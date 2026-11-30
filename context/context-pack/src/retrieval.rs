@@ -95,10 +95,8 @@ fn provider_chunks(
         task: input.task.clone(),
         metadata: query,
     };
-    let output = host
-        .context_provider_json(provider_id.to_owned(), serde_json::to_string(&request)?)
-        .map_err(|error| anyhow::anyhow!("{}", error.message))?;
-    Ok(serde_json::from_str(&output)?)
+    host.context_provider_chunks(request)
+        .map_err(|error| anyhow::anyhow!("{}", error.message))
 }
 
 pub(super) fn search_best_effort(
