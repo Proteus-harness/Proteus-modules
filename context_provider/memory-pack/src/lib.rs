@@ -82,7 +82,7 @@ impl JsonlMemoryStoreModule {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
         let payload = serde_json::to_string(item)
             .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-        remember_impl(&self.path, &self.lock, &payload)
+        remember_impl(&self.path, &self.lock, payload)
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
     }
     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
@@ -91,9 +91,9 @@ impl JsonlMemoryStoreModule {
     }
 }
 
-fn remember_impl(path: &PathBuf, lock: &Mutex<()>, item_json: &str) -> Result<()> {
+fn remember_impl(path: &PathBuf, lock: &Mutex<()>, item_json: String) -> Result<()> {
     let item: MemoryItem =
-        serde_json::from_str(item_json).with_context(|| "invalid MemoryItem JSON")?;
+        serde_json::from_str(&item_json).with_context(|| "invalid MemoryItem JSON")?;
     let _guard = lock
         .lock()
         .map_err(|_| anyhow!("jsonl memory mutex poisoned"))?;
@@ -106,7 +106,11 @@ fn remember_impl(path: &PathBuf, lock: &Mutex<()>, item_json: &str) -> Result<()
         .append(true)
         .open(path)
         .with_context(|| format!("failed to open memory {}", path.display()))?;
-    let mut line = serde_json::to_vec(&item)?;
+    // Preserve legacy normalization, then reuse that input's owned bytes for
+    // the final line instead of growing a second serialization buffer.
+    let mut line = item_json.into_bytes();
+    line.clear();
+    serde_json::to_writer(&mut line, &item)?;
     line.push(b'\n');
     file.write_all(&line)?;
     file.flush()?;
@@ -179,6 +183,44 @@ pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), Process
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remember_reuses_bytes_without_changing_legacy_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.jsonl");
+        let store = JsonlMemoryStoreModule::new(path.clone());
+        let mut expected = Vec::new();
+        for item in [
+            MemoryItem::new(
+                "note",
+                "контент ☕\n \\ \t".repeat(16_384),
+                serde_json::json!({
+                    "nested": {"s": "quoted \" text", "number": 1.2345678901234567_f64},
+                    "signed_zero": -0.0,
+                    "list": [null, false, {}],
+                }),
+            ),
+            MemoryItem::new("empty", "", Value::Null),
+        ] {
+            let payload = serde_json::to_string(&item).unwrap();
+            let normalized: MemoryItem = serde_json::from_str(&payload).unwrap();
+            expected.extend(serde_json::to_vec(&normalized).unwrap());
+            expected.push(b'\n');
+            store.remember(&item).unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), expected);
+
+        let deep = (0..140).fold(Value::Null, |value, _| Value::Array(vec![value]));
+        let deep = MemoryItem::new("deep", "depth fixture", deep);
+        let payload = serde_json::to_string(&deep).unwrap();
+        let legacy_error = serde_json::from_str::<MemoryItem>(&payload).unwrap_err();
+        let actual = store.remember(&deep).unwrap_err();
+        assert_eq!(
+            actual.message,
+            format!("invalid MemoryItem JSON: {legacy_error}")
+        );
+        assert_eq!(fs::read(path).unwrap(), expected);
+    }
 
     #[test]
     fn jsonl_recall_preserves_line_boundaries_and_stops_at_the_limit() {
