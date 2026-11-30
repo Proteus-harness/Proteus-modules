@@ -166,11 +166,30 @@ fn build_repo_aware_context(
         match provider.as_str() {
             "project_instructions" => chunks.extend(project_instruction_chunks(&input, &config)?),
             "environment" => chunks.extend(environment_chunks(&input)),
-            "manifest" => chunks.extend(manifest_chunks(&input, &config)?),
+            "manifest" => chunks.extend(manifest_chunks(
+                &input,
+                &config.manifest_files,
+                config.max_bytes_per_file,
+            )?),
             "git_status" => chunks.extend(git_status_chunks(&input)?),
-            "repo_tree" => chunks.extend(repo_tree_chunks(&input, &config)?),
-            "memory" => chunks.extend(memory_chunks(&input, host, &config)?),
-            "search" => chunks.extend(search_chunks(&input, host, &config)?),
+            "repo_tree" => chunks.extend(repo_tree_chunks(
+                &input,
+                config.repo_tree_max_entries,
+                config.repo_tree_max_depth,
+                &config.repo_tree_skip_entries,
+            )?),
+            "memory" => chunks.extend(memory_chunks(
+                &input,
+                host,
+                config.memory_provider.as_deref(),
+                config.memory_limit,
+            )?),
+            "search" => chunks.extend(search_chunks(
+                &input,
+                host,
+                config.search_provider.as_deref(),
+                config.max_search_results,
+            )?),
             external => chunks.extend(external_provider_chunks(&input, host, external)?),
         }
     }
@@ -273,16 +292,17 @@ fn project_instruction_chunk_for_dir(
 
 fn manifest_chunks(
     input: &ContextBuilderModuleInput,
-    config: &RepoAwareContextConfig,
+    manifest_files: &[String],
+    max_bytes_per_file: usize,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     let mut chunks = Vec::new();
-    for file in &config.manifest_files {
+    for file in manifest_files {
         let Some(relative_path) = safe_relative_path(file) else {
             continue;
         };
         let path = input.task.cwd.join(&relative_path);
         let Some(content) =
-            read_bounded_workspace_utf8_file(&input.task.cwd, &path, config.max_bytes_per_file)?
+            read_bounded_workspace_utf8_file(&input.task.cwd, &path, max_bytes_per_file)?
         else {
             continue;
         };
@@ -390,15 +410,17 @@ fn git_diff_chunks(
 
 fn repo_tree_chunks(
     input: &ContextBuilderModuleInput,
-    config: &RepoAwareContextConfig,
+    max_entries: usize,
+    max_depth: usize,
+    skip_entries: &[String],
 ) -> anyhow::Result<Vec<ContextChunk>> {
     let mut entries = Vec::new();
     collect_tree_entries(
         &input.task.cwd,
         &input.task.cwd,
-        config.repo_tree_max_entries,
-        config.repo_tree_max_depth,
-        &config.repo_tree_skip_entries,
+        max_entries,
+        max_depth,
+        skip_entries,
         &mut entries,
     )?;
     if entries.is_empty() {

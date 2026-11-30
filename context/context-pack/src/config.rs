@@ -123,25 +123,6 @@ impl Default for CodexContextConfig {
     }
 }
 
-impl From<&CodexContextConfig> for RepoAwareContextConfig {
-    fn from(config: &CodexContextConfig) -> Self {
-        Self {
-            search_provider: config.search_provider.clone(),
-            memory_provider: config.memory_provider.clone(),
-            providers: config.providers.clone(),
-            max_context_bytes: config.max_context_bytes,
-            max_bytes_per_file: config.max_bytes_per_file,
-            max_search_results: config.max_search_results,
-            memory_limit: config.memory_limit,
-            repo_tree_max_entries: config.repo_tree_max_entries,
-            repo_tree_max_depth: config.repo_tree_max_depth,
-            repo_tree_skip_entries: config.repo_tree_skip_entries.clone(),
-            project_instruction_files: config.project_instruction_files.clone(),
-            manifest_files: config.manifest_files.clone(),
-        }
-    }
-}
-
 fn default_max_context_search_results() -> usize {
     50
 }

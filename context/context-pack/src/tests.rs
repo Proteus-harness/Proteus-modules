@@ -91,7 +91,7 @@ fn context_configs_reject_unknown_keys_and_keep_known_limits() {
 }
 
 #[test]
-fn zero_search_limit_skips_host_search_in_simple_and_repo_aware() {
+fn zero_search_limit_skips_host_search_in_all_builders() {
     use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
 
     struct NoSearchHost;
@@ -122,17 +122,85 @@ fn zero_search_limit_skips_host_search_in_simple_and_repo_aware() {
     )
     .unwrap();
     assert_eq!(simple.chunks.len(), 1);
-    let repo = search_chunks(
-        &input,
+    let repo = build_repo_aware_context(
+        input.clone(),
         &mut host,
-        &RepoAwareContextConfig {
+        RepoAwareContextConfig {
+            providers: vec!["search".into()],
             max_search_results: 0,
             search_provider: Some("search-fixture".into()),
             ..Default::default()
         },
     )
     .unwrap();
-    assert!(repo.is_empty());
+    assert_eq!(repo.chunks.len(), 1);
+    let codex = build_codex_context(
+        input,
+        &mut host,
+        CodexContextConfig {
+            providers: vec!["search".into()],
+            max_search_results: 0,
+            search_provider: Some("search-fixture".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(codex.chunks.is_empty());
+}
+
+#[test]
+fn both_profiles_honor_manifest_and_tree_limits() {
+    use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
+
+    struct NoHost;
+    impl ContextBuilderModuleHost for NoHost {
+        fn context_provider_json(&self, _: String, _: String) -> ProcessModuleResult<String> {
+            panic!("file collectors must not call a provider")
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("Manifest.txt"), "abcdefgh").unwrap();
+    std::fs::write(root.path().join("Ignored.txt"), "ignore me").unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/nested.txt"), "nested").unwrap();
+
+    let input = serde_json::to_string(&ContextBuilderModuleInput {
+        task: proteus_contracts::domain::AgentTask::new("inspect", root.path().into()),
+        attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
+            proteus_contracts::domain::new_execution_id(),
+        ),
+        config: json!({
+            "providers": ["manifest", "repo_tree"],
+            "manifest_files": ["Manifest.txt"],
+            "max_bytes_per_file": 4,
+            "repo_tree_max_entries": 4,
+            "repo_tree_max_depth": 0,
+            "repo_tree_skip_entries": ["Ignored.txt"],
+        }),
+    })
+    .unwrap();
+    for (builder, profile, task_chunks) in [
+        (
+            &RepoAwareContextBuilderModule as &dyn ContextBuilderModule,
+            "repo_aware",
+            1,
+        ),
+        (
+            &CodexContextBuilderModule as &dyn ContextBuilderModule,
+            "codex_context",
+            0,
+        ),
+    ] {
+        let bundle: ContextBundle =
+            serde_json::from_str(&builder.build_json(input.clone(), &mut NoHost).unwrap()).unwrap();
+        let collectors = &bundle.chunks[task_chunks..];
+        assert_eq!(collectors.len(), 2);
+        assert_eq!(collectors[0].source, format!("{profile}:manifest"));
+        assert_eq!(collectors[0].content, "abcd");
+        assert_eq!(collectors[1].source, format!("{profile}:repo_tree"));
+        assert_eq!(collectors[1].content, "Manifest.txt\nsrc/");
+    }
 }
 
 #[test]
@@ -422,18 +490,27 @@ fn provider_enrichment_preserves_metadata_precedence_and_non_object_handling() {
                 "nested": {"examples": ["Пример🙂", null, 17]}
             });
             let chunks = match provider_id.as_str() {
-                "memory-fixture" => vec![
-                    ContextChunk::new("memory:fact", "object").with_metadata(object),
-                    ContextChunk::new("memory:preference", "array").with_metadata(json!([1, 2])),
-                ],
-                "search-fixture" => vec![
-                    ContextChunk::new("rg", "matched line")
-                        .with_path("src/fixture.rs".into())
-                        .with_metadata(object),
-                    ContextChunk::new("rg", "matched line")
-                        .with_path("src/fixture.rs".into())
-                        .with_metadata(json!({"should_be_deduped": true})),
-                ],
+                "memory-fixture" => {
+                    let query: MemoryQuery = serde_json::from_value(request.metadata).unwrap();
+                    assert_eq!(query.limit, 11);
+                    vec![
+                        ContextChunk::new("memory:fact", "object").with_metadata(object),
+                        ContextChunk::new("memory:preference", "array")
+                            .with_metadata(json!([1, 2])),
+                    ]
+                }
+                "search-fixture" => {
+                    let query: SearchQuery = serde_json::from_value(request.metadata).unwrap();
+                    assert_eq!(query.max_results, 3);
+                    vec![
+                        ContextChunk::new("rg", "matched line")
+                            .with_path("src/fixture.rs".into())
+                            .with_metadata(object),
+                        ContextChunk::new("rg", "matched line")
+                            .with_path("src/fixture.rs".into())
+                            .with_metadata(json!({"should_be_deduped": true})),
+                    ]
+                }
                 "external-fixture" => vec![
                     ContextChunk::new("other", "scalar").with_metadata(json!("text")),
                     ContextChunk::new("repo_aware:other", "external object").with_metadata(object),
@@ -448,6 +525,8 @@ fn provider_enrichment_preserves_metadata_precedence_and_non_object_handling() {
         "providers": ["memory", "search", "external-fixture"],
         "memory_provider": "memory-fixture",
         "search_provider": "search-fixture",
+        "memory_limit": 11,
+        "max_search_results": 3,
     });
     let input = serde_json::to_string(&ContextBuilderModuleInput {
         task: AgentTask::new("needle", PathBuf::from("fixture")),

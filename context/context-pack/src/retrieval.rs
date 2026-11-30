@@ -4,13 +4,14 @@ use crate::search_queries::extract_search_queries;
 pub(super) fn memory_chunks(
     input: &ContextBuilderModuleInput,
     host: &mut ContextBuilderModuleHostMut<'_>,
-    config: &RepoAwareContextConfig,
+    provider_id: Option<&str>,
+    limit: usize,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     let mut chunks = recall_memory(
         input,
         host,
-        config.memory_provider.as_deref(),
-        MemoryQuery::new(input.task.text.clone(), config.memory_limit),
+        provider_id,
+        MemoryQuery::new(input.task.text.clone(), limit),
     )?;
     for chunk in &mut chunks {
         chunk.source = format!("repo_aware:{}", chunk.source);
@@ -23,23 +24,24 @@ pub(super) fn memory_chunks(
 pub(super) fn search_chunks(
     input: &ContextBuilderModuleInput,
     host: &mut ContextBuilderModuleHostMut<'_>,
-    config: &RepoAwareContextConfig,
+    provider_id: Option<&str>,
+    max_results: usize,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    if config.max_search_results == 0 || config.search_provider.is_none() {
+    if max_results == 0 || provider_id.is_none() {
         return Ok(Vec::new());
     }
     let queries = extract_search_queries(&input.task.text);
     if queries.is_empty() {
         return Ok(Vec::new());
     }
-    let per_query_limit = config.max_search_results.div_ceil(queries.len()).max(1);
+    let per_query_limit = max_results.div_ceil(queries.len()).max(1);
     let mut chunks = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for query in queries {
         let results = search_best_effort(
             input,
             host,
-            config.search_provider.as_deref(),
+            provider_id,
             SearchQuery::new(query.clone(), input.task.cwd.clone(), per_query_limit)
                 .with_use_case("repo_aware_context"),
             "repo_aware_context",
@@ -66,7 +68,7 @@ pub(super) fn search_chunks(
                 metadata_with(chunk.metadata.take(), "query", json!(query)),
             );
             chunks.push(chunk);
-            if chunks.len() >= config.max_search_results {
+            if chunks.len() >= max_results {
                 return Ok(chunks);
             }
         }

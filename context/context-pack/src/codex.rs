@@ -5,19 +5,35 @@ pub(super) fn build_codex_context(
     host: &mut ContextBuilderModuleHostMut<'_>,
     config: CodexContextConfig,
 ) -> anyhow::Result<ContextBundle> {
-    let repo_config = RepoAwareContextConfig::from(&config);
     let mut chunks = Vec::new();
 
     for provider in &config.providers {
         let mut provider_chunks = match provider.as_str() {
             "project_instructions" => codex_project_instruction_chunks(&input, &config)?,
             "environment" => environment_chunks(&input),
-            "manifest" => manifest_chunks(&input, &repo_config)?,
+            "manifest" => {
+                manifest_chunks(&input, &config.manifest_files, config.max_bytes_per_file)?
+            }
             "git_status" => git_status_chunks(&input)?,
             "git_diff" => git_diff_chunks(&input, &config)?,
-            "repo_tree" => repo_tree_chunks(&input, &repo_config)?,
-            "memory" => memory_chunks(&input, host, &repo_config)?,
-            "search" => search_chunks(&input, host, &repo_config)?,
+            "repo_tree" => repo_tree_chunks(
+                &input,
+                config.repo_tree_max_entries,
+                config.repo_tree_max_depth,
+                &config.repo_tree_skip_entries,
+            )?,
+            "memory" => memory_chunks(
+                &input,
+                host,
+                config.memory_provider.as_deref(),
+                config.memory_limit,
+            )?,
+            "search" => search_chunks(
+                &input,
+                host,
+                config.search_provider.as_deref(),
+                config.max_search_results,
+            )?,
             external => external_provider_chunks(&input, host, external)?,
         };
         if provider == "project_instructions" {
