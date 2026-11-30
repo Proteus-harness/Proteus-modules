@@ -16,12 +16,13 @@ use proteus_contracts::{
     },
 };
 use proteus_module_protocol::process_contract_authority;
+use proteus_module_sdk::hosts::{
+    ContextHostBridge, HookHostBridge, HostBridge, ModelHostBridge, ToolHostBridge,
+    WorkflowHostBridge,
+};
 use serde_json::Value;
 
-use crate::{
-    hosts::{ContextHostBridge, HookHostBridge, HostBridge, ToolHostBridge, WorkflowHostBridge},
-    registry::CollectedModules,
-};
+use crate::registry::CollectedModules;
 
 mod tools;
 use tools::ToolCatalog;
@@ -251,17 +252,17 @@ impl ModuleExport {
                 if !params.is_null() {
                     bail!("model catalog params must be null");
                 }
-                encode(model.catalog(&crate::hosts::ModelHostBridge(bridge.clone()))?)
+                encode(model.catalog(&ModelHostBridge(bridge.clone()))?)
             }
             PROCESS_MODEL_QUOTA_METHOD => {
                 if !params.is_null() {
                     bail!("model quota params must be null");
                 }
-                encode(model.quota(&crate::hosts::ModelHostBridge(bridge.clone()))?)
+                encode(model.quota(&ModelHostBridge(bridge.clone()))?)
             }
             PROCESS_MODEL_STREAM_METHOD => {
                 let input = decode(params)?;
-                encode(model.stream(input, &crate::hosts::ModelHostBridge(bridge.clone()))?)
+                encode(model.stream(input, &ModelHostBridge(bridge.clone()))?)
             }
             _ => unreachable!(),
         }

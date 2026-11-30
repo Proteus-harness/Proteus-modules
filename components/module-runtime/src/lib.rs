@@ -1,7 +1,6 @@
 //! Shared wiring for independently linked implementations. Wire, authority and
 //! callbacks remain owned by the pinned Core SDK; this crate selects no modules.
 mod exports;
-mod hosts;
 mod process_memory;
 mod registry;
 
