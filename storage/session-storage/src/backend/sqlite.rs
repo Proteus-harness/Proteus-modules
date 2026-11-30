@@ -5,7 +5,6 @@ use ring::digest::{Context as HashContext, SHA256};
 use rusqlite::{Connection, OpenFlags, params};
 mod record;
 
-pub(crate) const FILE: &str = "journal.sqlite";
 // Exact schema text of the built-in writer (SQLite drops IF NOT EXISTS).
 // Anything else, including hand-built compatible tables, uses the seek reader.
 const WRITER_JOURNAL_SCHEMA: &str = "CREATE TABLE journal (
@@ -19,10 +18,10 @@ pub(crate) struct Sqlite {
 
 fn open_read(dir: &Path) -> Result<Option<Connection>> {
     ensure!(
-        !dir.join(crate::codec::JOURNAL_FILE).try_exists()?,
+        !dir.join(JSONL_JOURNAL_FILE).try_exists()?,
         "session contains a JSONL journal; select its storage implementation or explicitly migrate it"
     );
-    let path = dir.join(FILE);
+    let path = dir.join(SQLITE_JOURNAL_FILE);
     if !path.try_exists()? {
         return Ok(None);
     }
@@ -252,11 +251,11 @@ impl JournalBackend for Sqlite {
     }
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()> {
         ensure!(
-            !dir.join(crate::codec::JOURNAL_FILE).try_exists()?,
+            !dir.join(JSONL_JOURNAL_FILE).try_exists()?,
             "session contains a JSONL journal; storage implementations cannot silently replace it"
         );
         if self.writer.is_none() {
-            let conn = Connection::open(dir.join(FILE))?;
+            let conn = Connection::open(dir.join(SQLITE_JOURNAL_FILE))?;
             conn.execute_batch(
                 "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
             )?;

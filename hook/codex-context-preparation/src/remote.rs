@@ -17,9 +17,8 @@ use serde_json::json;
 use crate::{
     config::CompactorConfig,
     history::{HistoryParts, collect_user_messages},
-    recovery::{retry_delay, wait_for_retry},
+    host_call::{ensure_not_cancelled, retry_delay, suppress_stream_deltas, wait_for_retry},
     remote_history::{estimate_messages_with_estimates, select_recent_users},
-    summary::{ensure_not_cancelled, suppress_stream_deltas},
 };
 
 pub(crate) fn compact(

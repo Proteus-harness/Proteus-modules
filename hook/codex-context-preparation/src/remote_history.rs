@@ -8,7 +8,8 @@ use proteus_contracts::{
 
 use crate::{
     budget::{estimate_text_tokens, truncate_to_tokens},
-    history::{SelectedUserMessages, part_text},
+    history::SelectedUserMessages,
+    message_text::part_text,
 };
 
 // All current OpenAI ImageRef inputs are encoded with detail:auto. Pinned Codex

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Generate the Git source catalog from the independent package manifests."""
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-import package
+_manifest_spec = importlib.util.spec_from_file_location(
+    "_proteus_package_manifest", ROOT / "package_manifest.py")
+_package_manifest = importlib.util.module_from_spec(_manifest_spec)
+_manifest_spec.loader.exec_module(_package_manifest)
 
 
 CATEGORIES = {
@@ -63,7 +66,7 @@ def catalog(root=ROOT):
     root = Path(root).resolve()
     entries = []
     categories = set()
-    for identity, selected in sorted(package.packages(root).items()):
+    for identity, selected in sorted(_package_manifest.packages(root).items()):
         slot = selected.implementation.relative_to(root).parts[0]
         category = slot.replace("_", "-")
         categories.add((category, CATEGORIES.get(slot, slot)))
@@ -102,7 +105,7 @@ def main(argv=None, *, root=ROOT):
     value = catalog(root)
     destination = Path(root) / "proteus-catalog.json"
     if args.write:
-        package.atomic_json(value, destination)
+        _package_manifest.atomic_json(value, destination)
         print(f"{destination}: {len(value['entries'])} модулей")
         return 0
     expected = json.dumps(value, ensure_ascii=False, indent=2) + "\n"

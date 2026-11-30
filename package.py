@@ -1,105 +1,30 @@
 #!/usr/bin/env python3
 """Build and deliver independent backend processes, without Core or Desktop."""
 import argparse
-from dataclasses import dataclass
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
 
-
-@dataclass(frozen=True)
-class Package:
-    identity: str
-    binary: str
-    version: str
-    manifest: Path
-    implementation: Path
-    exports: dict
-    requirements: tuple[str, ...] = ()
-    model_connections: tuple[dict, ...] = ()
-
-
-def model_connections(path, exports):
-    """Author-owned creation presets; packages remain independent of providers."""
-    if not path.is_file():
-        return ()
-    entries = json.loads(path.read_text())
-    if not isinstance(entries, list):
-        raise ValueError(f"Invalid model connection presets: {path}")
-    identities = set()
-    fields = {"id", "title", "description", "module_id", "module_config", "env_allowlist"}
-    for entry in entries:
-        if (not isinstance(entry, dict) or set(entry) - {"auth"} != fields
-                or not all(isinstance(entry[key], str) and entry[key].strip()
-                           for key in ("id", "title", "description", "module_id"))
-                or any(entry[key] != entry[key].strip() or any(ord(char) < 32 or ord(char) == 127 for char in entry[key])
-                       for key in ("id", "module_id"))
-                or entry["id"] in identities or entry["module_id"] == "*"
-                or not isinstance(entry["module_config"], dict)
-                or not isinstance(entry["env_allowlist"], list)
-                or not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
-                           for name in entry["env_allowlist"])):
-            raise ValueError(f"Invalid model connection preset: {path}")
-        auth = entry.get("auth")
-        if auth is not None:
-            if (not isinstance(auth, dict) or set(auth) != {"command", "credential_file_key"}
-                    or not isinstance(auth["command"], list) or not 1 <= len(auth["command"]) <= 16
-                    or not all(isinstance(arg, str) and arg and len(arg) <= 1024
-                               and not any(ord(char) < 32 or ord(char) == 127 for char in arg)
-                               for arg in auth["command"])
-                    or not isinstance(auth["credential_file_key"], str)
-                    or not auth["credential_file_key"]
-                    or any(ord(char) < 32 or ord(char) == 127 for char in auth["credential_file_key"])):
-                raise ValueError(f"Invalid model connection authentication: {path}")
-        if not any(value in exports.get("model", []) for value in ("*", entry["module_id"])):
-            raise ValueError(f"Model connection preset is not exported: {path}")
-        identities.add(entry["id"])
-    return tuple(entries)
-
-
-def packages(root=ROOT):
-    found = {}
-    for exports in sorted((root / "components").glob("*/exports.json")):
-        manifest = exports.with_name("Cargo.toml")
-        spec = tomllib.loads(manifest.read_text())["package"]
-        metadata = spec["metadata"]["proteus"]
-        identity = metadata["id"]
-        if identity in found:
-            raise SystemExit(f"Duplicate module package: {identity}")
-        requirements = metadata.get("requirements", [])
-        if (not isinstance(requirements, list)
-                or not all(isinstance(value, str) and value.strip() for value in requirements)):
-            raise SystemExit(f"Invalid build requirements for module package: {identity}")
-        declared_exports = json.loads(exports.read_text())
-        found[identity] = Package(identity, spec["name"], spec["version"], manifest.resolve(),
-                                  root / metadata["implementation"], declared_exports,
-                                  tuple(dict.fromkeys(requirements)),
-                                  model_connections(exports.with_name("model-connections.json"), declared_exports))
-    if not found:
-        raise SystemExit(f"No module packages in {root}")
-    return found
-
-
-def atomic_json(value, destination):
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
-    try:
-        with os.fdopen(descriptor, "w") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-        os.replace(temporary, destination)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+# The packager can also be loaded by absolute file path outside this checkout.
+_manifest_spec = importlib.util.spec_from_file_location(
+    "_proteus_package_manifest", ROOT / "package_manifest.py")
+_package_manifest = importlib.util.module_from_spec(_manifest_spec)
+_manifest_spec.loader.exec_module(_package_manifest)
+Package = _package_manifest.Package
+atomic_json = _package_manifest.atomic_json
+model_connections = _package_manifest.model_connections
+packages = _package_manifest.packages
+package_index = _package_manifest.package_index
+load_package = _package_manifest.load_package
 
 
 def index_path(profile, root=ROOT):
@@ -131,27 +56,19 @@ def cargo_lines(text):
     yield from text[start:].splitlines()
 
 
-def build(selected, profile="release", target_dir=None, env=None, root=ROOT, *, digests=None):
-    command = ["cargo", "build", "--locked", "--profile", profile,
-               "--message-format=json-render-diagnostics"]
-    for package in selected:
-        command += ["-p", package.binary]
-    command += ["--bin", selected[0].binary] if len(selected) == 1 else ["--bins"]
-    if target_dir is not None:
-        command += ["--target-dir", str(Path(target_dir).resolve())]
-    print("+ " + " ".join(command), file=sys.stderr, flush=True)
-    result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE, text=True)
+def _collect_cargo_artifacts(stdout, selected, root, diagnostics):
+    """Observe Cargo stdout without launching a build or publishing records."""
     manifests = {package.manifest: package for package in selected}
     binaries = {package.binary for package in selected}
     outputs = {package.identity: [] for package in selected}
     finished = []
     targets = set()
     invalid = False
-    for line in cargo_lines(result.stdout):
+    for line in cargo_lines(stdout):
         try:
             record = json.loads(line)
         except ValueError:
-            print(line, file=sys.stderr)
+            print(line, file=diagnostics)
             invalid = True
             continue
         if not isinstance(record, dict):
@@ -159,7 +76,7 @@ def build(selected, profile="release", target_dir=None, env=None, root=ROOT, *, 
             continue
         reason = record.get("reason")
         if reason == "compiler-message":
-            print(record["message"].get("rendered", ""), end="", file=sys.stderr)
+            print(record["message"].get("rendered", ""), end="", file=diagnostics)
         elif reason == "build-finished":
             finished.append(record.get("success"))
         elif reason == "compiler-artifact":
@@ -181,6 +98,21 @@ def build(selected, profile="release", target_dir=None, env=None, root=ROOT, *, 
                     outputs[package.identity].append((root / executable).resolve())
                 else:
                     invalid = True
+    return outputs, finished, targets, invalid
+
+
+def build(selected, profile="release", target_dir=None, env=None, root=ROOT, *, digests=None):
+    command = ["cargo", "build", "--locked", "--profile", profile,
+               "--message-format=json-render-diagnostics"]
+    for package in selected:
+        command += ["-p", package.binary]
+    command += ["--bin", selected[0].binary] if len(selected) == 1 else ["--bins"]
+    if target_dir is not None:
+        command += ["--target-dir", str(Path(target_dir).resolve())]
+    print("+ " + " ".join(command), file=sys.stderr, flush=True)
+    result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE, text=True)
+    outputs, finished, targets, invalid = _collect_cargo_artifacts(
+        result.stdout, selected, root, sys.stderr)
     if result.returncode:
         raise subprocess.CalledProcessError(result.returncode, command, output=result.stdout)
     if invalid or len(finished) != 1 or finished[0] is not True:
@@ -376,7 +308,7 @@ def archive(package, binary, output, root=ROOT, *, expected_sha256=None):
         return destination
 
 
-def main(argv=None):
+def main(argv=None, *, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", action="append", metavar="ID", help="select only this package (repeatable)")
     parser.add_argument("--profile", default="release", help="Cargo profile (default: release)")
@@ -388,26 +320,26 @@ def main(argv=None):
     modes.add_argument("--print-artifacts", action="store_true", help="print selected binary paths as JSON; do not package")
     modes.add_argument("--output", type=Path, help="ZIP directory (default: dist)")
     args = parser.parse_args(argv)
-    available = packages()
+    available = package_index(root)
     requested = args.package or list(available)
     if len(set(requested)) != len(requested) or any(name not in available for name in requested):
         parser.error("--package must name distinct known packages: " + ", ".join(available))
     if args.install and (not args.package or len(requested) != 1):
         parser.error("--install requires exactly one --package")
-    selected = [available[name] for name in requested]
+    selected = [load_package(name, available[name]) for name in requested]
     digests = {}
-    outputs = (reuse(selected, args.profile, digests=digests) if args.no_build else
-               build(selected, args.profile, args.target_dir, digests=digests))
+    outputs = (reuse(selected, args.profile, root=root, digests=digests) if args.no_build else
+               build(selected, args.profile, args.target_dir, root=root, digests=digests))
     if args.print_artifacts:
         print(json.dumps({identity: str(path) for identity, path in outputs.items()}))
     elif args.bundle or args.install:
         for package in selected:
             install(package, outputs[package.identity], args.bundle or args.install,
-                    expected_sha256=digests[package.identity])
+                    root=root, expected_sha256=digests[package.identity])
     else:
         for package in selected:
-            print(archive(package, outputs[package.identity], args.output or ROOT / "dist",
-                          expected_sha256=digests[package.identity]))
+            print(archive(package, outputs[package.identity], args.output or root / "dist",
+                          root=root, expected_sha256=digests[package.identity]))
 
 
 if __name__ == "__main__":

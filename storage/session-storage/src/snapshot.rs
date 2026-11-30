@@ -347,7 +347,7 @@ impl SnapshotState {
             }
             let record_bytes = match known_bytes {
                 Some(bytes) => bytes,
-                None => crate::codec::encoded_bytes(&record)?,
+                None => crate::io::compact_json_len(&record)?,
             };
             ensure!(
                 record_bytes <= SESSION_STORAGE_MAX_RECORD_BYTES,

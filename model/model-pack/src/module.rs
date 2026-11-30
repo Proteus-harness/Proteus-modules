@@ -18,11 +18,10 @@ use crate::{
     adapters::{
         build_anthropic_messages_adapter, build_codex_responses_adapter,
         build_openai_responses_adapter,
+        openai::{OpenAiResponsesClient, go::Go},
     },
     fake::FakeModelClient,
 };
-
-use crate::adapters::openai::go::Go;
 
 struct ProviderModule {
     go: Option<Arc<Go>>,
@@ -53,12 +52,20 @@ pub fn register_model(registry: &mut dyn ModuleRegistry, id: &str) -> ProcessMod
         match &go {
             Some(g) => (
                 Arc::new(
-                    g.transport(registry.module_config().clone(), true)
-                        .map_err(error)?,
+                    OpenAiResponsesClient::from_opencode_go_config(
+                        g,
+                        registry.module_config().clone(),
+                        true,
+                    )
+                    .map_err(error)?,
                 ),
                 Arc::new(
-                    g.transport(registry.module_config().clone(), false)
-                        .map_err(error)?,
+                    OpenAiResponsesClient::from_opencode_go_config(
+                        g,
+                        registry.module_config().clone(),
+                        false,
+                    )
+                    .map_err(error)?,
                 ),
             ),
             None => (

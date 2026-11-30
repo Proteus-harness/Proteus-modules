@@ -15,6 +15,12 @@ pub(super) struct FileStamp {
     inode: u64,
     changed: (i64, i64),
 }
+impl FileStamp {
+    pub(super) fn same_file(&self, other: &Self) -> bool {
+        self.device == other.device && self.inode == other.inode
+    }
+}
+
 fn stamp(path: &Path) -> Result<Option<FileStamp>> {
     match std::fs::metadata(path) {
         Ok(meta) => Ok(Some(file_stamp(&meta)?)),
@@ -108,34 +114,7 @@ impl WriterHead {
 }
 
 impl State {
-    pub(super) fn close_writer(&mut self, session: &SessionLocator, writer: Writer) {
-        let Writer {
-            backend,
-            _ownership,
-            ..
-        } = writer;
-        // SQLite may checkpoint and remove its WAL when the last writer
-        // connection closes. Rebind an already verified head while the
-        // session lease still excludes another writer.
-        let head = self.catalog_before_sqlite_close(session);
-        drop(backend);
-        if let Some((dir, mut prefix, summary)) = head
-            && let Ok(stamps) = source_stamp(&dir, self.kind)
-            && stamps != prefix.stamps
-            && stamps[2] == prefix.stamps[2]
-            && stamps[0]
-                .as_ref()
-                .zip(prefix.stamps[0].as_ref())
-                .is_some_and(|(new, old)| new.device == old.device && new.inode == old.inode)
-            && let Some(blobs) = durable::blob_stamps(&dir)
-            && Some(durable::blob_stamp_digest(&blobs)) == prefix.blob_digest
-        {
-            prefix.stamps = stamps;
-            self.save_catalog_head(&dir, summary, &prefix, blobs);
-        }
-    }
-
-    fn catalog_before_sqlite_close(
+    pub(super) fn catalog_before_sqlite_close(
         &self,
         session: &SessionLocator,
     ) -> Option<(PathBuf, super::views::PrefixCache, StorageSessionSummary)> {

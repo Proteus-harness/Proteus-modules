@@ -22,7 +22,7 @@ pub(crate) fn for_messages(
     if parts.is_empty() {
         return Ok(ModelInputEstimate::default());
     }
-    crate::summary::ensure_not_cancelled(host)?;
+    crate::host_call::ensure_not_cancelled(host)?;
     let request = ModelInputEstimateRequest {
         model: model.clone(),
         parts,
@@ -30,7 +30,7 @@ pub(crate) fn for_messages(
     request.validate().map_err(super::error)?;
     let result =
         host.estimate_model_input_json(serde_json::to_string(&request).map_err(super::error)?)?;
-    crate::summary::ensure_not_cancelled(host)?;
+    crate::host_call::ensure_not_cancelled(host)?;
     let estimate: Option<ModelInputEstimate> =
         serde_json::from_str(&result).map_err(super::error)?;
     let estimate = estimate.unwrap_or_default();

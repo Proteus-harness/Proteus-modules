@@ -260,8 +260,8 @@ pub(super) fn load(
 
 fn journal_kind(descriptor: &StorageSessionDescriptor) -> Option<BackendKind> {
     match descriptor.record_location.as_ref()?.file_name()?.to_str()? {
-        "journal.jsonl" => Some(BackendKind::Jsonl),
-        "journal.sqlite" => Some(BackendKind::Sqlite),
+        JSONL_JOURNAL_FILE => Some(BackendKind::Jsonl),
+        SQLITE_JOURNAL_FILE => Some(BackendKind::Sqlite),
         _ => None,
     }
 }

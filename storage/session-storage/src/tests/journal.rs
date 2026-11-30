@@ -211,7 +211,7 @@ fn jsonl_writer_reopen_reuses_the_bounded_spill_for_multi_buffer_lines() {
     }
     let session = f.descriptor.session.clone();
     let path = f.descriptor.local_path.clone().unwrap();
-    let journal = path.join(crate::codec::JOURNAL_FILE);
+    let journal = path.join("journal.jsonl");
     let raw = std::fs::read(&journal).unwrap();
     let lengths: Vec<_> = raw
         .split_inclusive(|&byte| byte == b'\n')

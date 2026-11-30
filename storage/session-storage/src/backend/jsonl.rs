@@ -47,7 +47,7 @@ impl Jsonl {
         apply: impl Fn(&mut T, &JournalRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
     ) -> Result<(Box<dyn RecordSnapshot>, T)> {
         ensure!(
-            !dir.join("journal.sqlite").try_exists()?,
+            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
             "session contains a SQLite journal; select its storage implementation or explicitly migrate it"
         );
         let (mut source, version) = JsonlSnapshot::pin(dir, id, None)?;
@@ -93,7 +93,7 @@ impl Jsonl {
 impl JournalBackend for Jsonl {
     fn snapshot(&mut self, dir: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
         ensure!(
-            !dir.join("journal.sqlite").try_exists()?,
+            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
             "session contains a SQLite journal; select its storage implementation or explicitly migrate it"
         );
         Ok(Box::new(JsonlSnapshot::open(dir, id, None)?))
@@ -105,17 +105,17 @@ impl JournalBackend for Jsonl {
         hint: &PrefixHint,
     ) -> Result<Box<dyn RecordSnapshot>> {
         ensure!(
-            !dir.join("journal.sqlite").try_exists()?,
+            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
             "session contains a SQLite journal"
         );
         Ok(Box::new(JsonlSnapshot::open(dir, id, Some(hint))?))
     }
     fn recover(&mut self, dir: &Path, _id: SessionId) -> Result<()> {
         ensure!(
-            !dir.join("journal.sqlite").try_exists()?,
+            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
             "session contains a SQLite journal; storage implementations cannot silently replace it"
         );
-        let path = dir.join(codec::JOURNAL_FILE);
+        let path = dir.join(JSONL_JOURNAL_FILE);
         let length = match File::open(&path) {
             Ok(mut file) => complete_jsonl_offset(&mut file)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
@@ -126,7 +126,7 @@ impl JournalBackend for Jsonl {
         Ok(())
     }
     fn append(&mut self, dir: &Path, record: &JournalRecord) -> Result<Append> {
-        let path = dir.join(codec::JOURNAL_FILE);
+        let path = dir.join(JSONL_JOURNAL_FILE);
         let committed = self
             .committed_offset
             .context("JSONL writer must recover before append")?;
@@ -195,7 +195,7 @@ impl JsonlSnapshot {
         id: SessionId,
         hint: Option<&PrefixHint>,
     ) -> Result<(Self, Option<SourceVersion>)> {
-        let path = dir.join(codec::JOURNAL_FILE);
+        let path = dir.join(JSONL_JOURNAL_FILE);
         let mut file = match File::open(&path) {
             Ok(file) => Some(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

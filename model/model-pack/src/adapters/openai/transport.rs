@@ -1,13 +1,14 @@
 //! Responses authentication and transport differences stay inside model-pack.
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use reqwest::{
     StatusCode,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue},
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 
-use super::{OpenAiResponsesClient, errors::ensure_success, to_openai_request_with_cache};
+use super::{OpenAiResponsesClient, errors::ensure_success, go::Go, to_openai_request_with_cache};
 use crate::{
     adapters::{
         codex_auth::{CODEX_BASE_URL, CodexAuth, validate_endpoint},
@@ -17,6 +18,8 @@ use crate::{
         CanonicalModelRequest, CanonicalModelResponse, ModelFailure, ModelStreamEvent,
     },
 };
+
+const OPENCODE_GO_RESPONSES_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
 
 /// Metadata reads refresh once after 401, but never use inference retries.
 /// Callers own their deadline, cache lock, response decoding and publication.
@@ -98,6 +101,40 @@ impl OpenAiResponsesClient {
         client.base_url = base_url;
         client.codex_auth = Some(auth);
         client.quota_url = Some(quota_url);
+        Ok(client)
+    }
+
+    pub(crate) fn from_opencode_go_config(
+        go: &Arc<Go>,
+        mut config: Value,
+        stream: bool,
+    ) -> Result<Self> {
+        ensure!(
+            config
+                .as_object()
+                .is_some_and(|m| m.keys().all(|k| matches!(
+                    k.as_str(),
+                    "implementation" | "provider" | "api_key" | "database_path"
+                ))),
+            "unknown native OpenCode Go configuration field"
+        );
+        ensure!(
+            config
+                .get("provider")
+                .is_none_or(|provider| provider == "opencode-go"),
+            "native OpenCode Go requires the opencode-go provider"
+        );
+        config["base_url"] = json!(OPENCODE_GO_RESPONSES_BASE);
+        config["stream"] = json!(stream);
+        config["supports_compaction"] = json!(false);
+        config["session_header"] = json!("x-opencode-session");
+        config["user_agent"] = json!(concat!("Proteus/", env!("CARGO_PKG_VERSION")));
+        config["capabilities"] = json!({"supports_image_input":true,"supports_parallel_tool_calls":true,"supports_reasoning_config":true});
+        let mut client = Self::from_provider_config_with_http(
+            config,
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+        )?;
+        client.go = Some(Arc::clone(go));
         Ok(client)
     }
 

@@ -116,8 +116,9 @@ fn many_image_only_users_leave_no_image_payload_in_replacement() {
 use crate::{
     budget::estimate_messages_tokens,
     compaction::compact as compact_algorithm,
-    history::{message_text, select_recent_user_messages},
-    summary::{COMPACTION_PROMPT, SUMMARY_PREFIX, validate_summary_response_for_test},
+    history::select_recent_user_messages,
+    message_text::{SUMMARY_PREFIX, message_text},
+    summary::{COMPACTION_PROMPT, validate_summary_response_for_test},
 };
 
 mod history_recovery;

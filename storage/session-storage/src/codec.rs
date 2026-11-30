@@ -1,6 +1,9 @@
 //! Schema-21 JSONL encoding. Kept byte-format compatible with existing sessions.
 use crate::{
-    io::{MAX_PAYLOAD_BYTES, atomic_write, bounded_read, bounded_read_with_size_hint},
+    io::{
+        MAX_PAYLOAD_BYTES, atomic_write, bounded_read, bounded_read_with_size_hint,
+        compact_json_len,
+    },
     types::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -10,7 +13,6 @@ use std::path::{Component, Path, PathBuf};
 
 mod payload;
 
-pub(crate) const JOURNAL_FILE: &str = "journal.jsonl";
 pub(crate) const DEFAULT_BLOB_THRESHOLD: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,18 +42,6 @@ enum StoredPayload {
         bytes: u64,
         relative_path: PathBuf,
     },
-}
-
-pub(crate) fn canonicalize_entry(entry: JournalEntry) -> Result<JournalEntry> {
-    let kind = entry.kind();
-    let mut payload = entry.payload_value()?;
-    drop(entry);
-    proteus_session_semantics::redact_sensitive_values(&mut payload);
-    ensure!(
-        encoded_bytes(&payload)? <= MAX_PAYLOAD_BYTES,
-        "journal payload exceeds maximum"
-    );
-    JournalEntry::from_kind_and_payload(kind, payload).map_err(Into::into)
 }
 
 pub(crate) fn encode(
@@ -167,7 +157,8 @@ pub(crate) fn decode_with_witness(
             // and structural tokens cannot grow. The whole line also bounds
             // the payload source. Larger lines keep the exact size check.
             ensure!(
-                line.len() <= MAX_PAYLOAD_BYTES / 32 || encoded_bytes(&value)? <= MAX_PAYLOAD_BYTES,
+                line.len() <= MAX_PAYLOAD_BYTES / 32
+                    || compact_json_len(&value)? <= MAX_PAYLOAD_BYTES,
                 "inline payload exceeds maximum"
             );
             JournalEntry::from_stored_kind_and_payload(stored.kind, value)?
@@ -238,42 +229,6 @@ fn validate_blob(hash: &str, path: &Path) -> Result<()> {
         return Ok(());
     }
     bail!("journal blob path must be blobs/<sha256>.json")
-}
-
-pub(crate) fn encoded_bytes(value: &impl serde::Serialize) -> Result<usize> {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .ok_or_else(|| std::io::Error::other("encoded record size overflow"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Counter(0);
-    serde_json::to_writer(&mut count, value)?;
-    Ok(count.0)
-}
-
-#[cfg(test)]
-#[test]
-fn encoded_bytes_matches_compact_json_after_deserialization() {
-    for raw in [
-        r#" { "name" : "\u3053\u3093", "a": null, "name" : "é" } "#,
-        r#"[1e1, -0.0, 1e-300, 18446744073709551615]"#,
-        r#""\u0000\t\r\b\f\n\"\\\/😺""#,
-        r#"{"empty":{},"array":[[],true,null,false]}"#,
-    ] {
-        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(
-            encoded_bytes(&value).unwrap(),
-            serde_json::to_vec(&value).unwrap().len()
-        );
-    }
 }
 
 #[cfg(test)]

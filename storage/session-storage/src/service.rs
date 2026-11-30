@@ -1,6 +1,6 @@
 //! Typed storage service. No provider-, workflow- or tool-specific dispatch.
 use crate::{
-    backend::{JournalBackend, Jsonl, Sqlite},
+    backend::{JSONL_JOURNAL_FILE, JournalBackend, Jsonl, SQLITE_JOURNAL_FILE, Sqlite},
     identity,
     lease::SessionWriteOwnership,
     path_identity::canonicalize_unmaterialized_path,
@@ -66,8 +66,8 @@ struct Writer {
 impl BackendKind {
     fn description_path(self, dir: &Path) -> PathBuf {
         dir.join(match self {
-            Self::Jsonl => crate::codec::JOURNAL_FILE,
-            Self::Sqlite => crate::backend::SQLITE_JOURNAL_FILE,
+            Self::Jsonl => JSONL_JOURNAL_FILE,
+            Self::Sqlite => SQLITE_JOURNAL_FILE,
         })
     }
 
@@ -349,6 +349,33 @@ impl State {
     }
     fn checked_path(&self, session: &SessionLocator) -> Result<PathBuf> {
         checked_path(session)
+    }
+
+    fn close_writer(&mut self, session: &SessionLocator, writer: Writer) {
+        let Writer {
+            backend,
+            _ownership,
+            ..
+        } = writer;
+        // SQLite may checkpoint and remove its WAL when the last writer
+        // connection closes. Rebind an already verified head while the
+        // session lease still excludes another writer.
+        let head = self.catalog_before_sqlite_close(session);
+        drop(backend);
+        if let Some((dir, mut prefix, summary)) = head
+            && let Ok(stamps) = catalog::source_stamp(&dir, self.kind)
+            && stamps != prefix.stamps
+            && stamps[2] == prefix.stamps[2]
+            && stamps[0]
+                .as_ref()
+                .zip(prefix.stamps[0].as_ref())
+                .is_some_and(|(new, old)| new.same_file(old))
+            && let Some(blobs) = catalog::durable::blob_stamps(&dir)
+            && Some(catalog::durable::blob_stamp_digest(&blobs)) == prefix.blob_digest
+        {
+            prefix.stamps = stamps;
+            self.save_catalog_head(&dir, summary, &prefix, blobs);
+        }
     }
 
     fn writer(&mut self, lease: &StorageWriterLease) -> Result<&mut Writer> {

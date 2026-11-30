@@ -1,11 +1,10 @@
-//! Native OpenCode Go model discovery, account metadata and Responses transport.
+//! Native OpenCode Go model discovery and account metadata.
 mod catalog;
 mod credentials;
 mod quota;
 #[cfg(test)]
 mod tests;
 
-use super::OpenAiResponsesClient;
 use anyhow::{Context, Result, ensure};
 use catalog::Models;
 use futures_util::StreamExt;
@@ -14,7 +13,7 @@ use proteus_contracts::{
     model_standard::ModelCapabilities,
 };
 use reqwest::{Client, RequestBuilder};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     sync::{Arc, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -24,7 +23,6 @@ use tokio::sync::Mutex;
 const MODELS: &str = "https://opencode.ai/inference/go/v1/models";
 const USAGE: &str = "https://opencode.ai/inference/go/v1/usage";
 const BUDGETS: &str = "https://opencode.ai/console/api/policies/current-budgets";
-const BASE: &str = "https://opencode.ai/inference/go/openai/v1";
 
 #[derive(Debug)]
 pub(crate) struct Go {
@@ -44,39 +42,6 @@ impl Go {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         }))
-    }
-    pub(crate) fn transport(
-        self: &Arc<Self>,
-        mut config: Value,
-        stream: bool,
-    ) -> Result<OpenAiResponsesClient> {
-        ensure!(
-            config
-                .as_object()
-                .is_some_and(|m| m.keys().all(|k| matches!(
-                    k.as_str(),
-                    "implementation" | "provider" | "api_key" | "database_path"
-                ))),
-            "unknown native OpenCode Go configuration field"
-        );
-        ensure!(
-            config
-                .get("provider")
-                .is_none_or(|provider| provider == "opencode-go"),
-            "native OpenCode Go requires the opencode-go provider"
-        );
-        config["base_url"] = json!(BASE);
-        config["stream"] = json!(stream);
-        config["supports_compaction"] = json!(false);
-        config["session_header"] = json!("x-opencode-session");
-        config["user_agent"] = json!(concat!("Proteus/", env!("CARGO_PKG_VERSION")));
-        config["capabilities"] = json!({"supports_image_input":true,"supports_parallel_tool_calls":true,"supports_reasoning_config":true});
-        let mut client = OpenAiResponsesClient::from_provider_config_with_http(
-            config,
-            Client::builder().redirect(reqwest::redirect::Policy::none()),
-        )?;
-        client.go = Some(self.clone());
-        Ok(client)
     }
     pub(super) fn key(&self, config: &Value) -> Result<String> {
         credentials::key(config)

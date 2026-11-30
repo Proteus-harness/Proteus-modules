@@ -33,7 +33,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_catalog_contains_exactly_the_independent_delivery_packages(self):
         value = catalog.catalog()
-        available = catalog.package.packages()
+        available = catalog._package_manifest.packages(ROOT)
         self.assertTrue(available)
         self.assertEqual({entry["id"] for entry in value["entries"]}, set(available))
         self.assertNotIn("process-module", {entry["id"] for entry in value["entries"]})
@@ -57,7 +57,7 @@ class CatalogTests(unittest.TestCase):
         # The shared aggregate fixture has no independent package export manifest.
         (self.root / "components/process-module").mkdir()
         (self.root / "components/process-module/Cargo.toml").write_text("[package]\nname='fixture'\n")
-        with patch.object(catalog.package.subprocess, "run", side_effect=AssertionError("must not build")):
+        with patch("subprocess.run", side_effect=AssertionError("must not build")):
             value = catalog.catalog(self.root)
         self.assertEqual(len(value["entries"]), 1)
         entry = value["entries"][0]
@@ -71,7 +71,7 @@ class CatalogTests(unittest.TestCase):
     def test_check_reports_stale_metadata_and_write_never_builds(self):
         component = self.add_package("example")
         with (contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
-              patch.object(catalog.package.subprocess, "run", side_effect=AssertionError("must not build"))):
+              patch("subprocess.run", side_effect=AssertionError("must not build"))):
             self.assertEqual(catalog.main(["--check"], root=self.root), 1)
             self.assertEqual(catalog.main(["--write"], root=self.root), 0)
             self.assertEqual(catalog.main(["--check"], root=self.root), 0)

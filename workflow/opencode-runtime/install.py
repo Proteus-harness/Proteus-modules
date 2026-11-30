@@ -2,19 +2,22 @@
 """Install the pinned OpenCode adapters into an existing Proteus prefix."""
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import shutil
 import subprocess
-import sys
+
+# Load shared code from this installer's checkout, not the caller's data path.
+_manifest_spec = importlib.util.spec_from_file_location(
+    "_proteus_package_manifest", Path(__file__).resolve().parents[2] / "package_manifest.py")
+_package_manifest = importlib.util.module_from_spec(_manifest_spec)
+_manifest_spec.loader.exec_module(_package_manifest)
 
 
 def write_module_manifest(prefix, source=None):
     """Describe creation options without npm, network or runtime startup."""
     source = source or Path(__file__).resolve().parent
-    modules = source.parent.parent
-    sys.path.insert(0, str(modules))
-    from package import atomic_json, model_connections
     prefix = prefix.resolve()
     binary = prefix / "bin/proteus-opencode-module"
     exports = json.loads((source / "module-exports.json").read_text())
@@ -24,9 +27,10 @@ def write_module_manifest(prefix, source=None):
     manifest = {"id": "opencode-runtime", "version": version,
                 "command": ["bin/proteus-opencode-module"], "exports": exports,
                 "sha256": digest,
-                "model_connections": model_connections(source / "model-connections.json", exports)}
+                "model_connections": _package_manifest.model_connections(
+                    source / "model-connections.json", exports)}
     destination = prefix / "share/modules/opencode-runtime/module.json"
-    atomic_json(manifest, destination)
+    _package_manifest.atomic_json(manifest, destination)
     return destination
 
 

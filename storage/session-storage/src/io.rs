@@ -9,6 +9,25 @@ use std::{
 
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
+pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("encoded record size overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Counter(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
+}
+
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     digest_hex(digest(&SHA256, bytes))
 }
@@ -218,6 +237,23 @@ fn read_bounded(file: File, maximum: usize, capacity: usize) -> Result<Vec<u8>> 
         bail!("storage object exceeds {maximum} bytes");
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn encoded_bytes_matches_compact_json_after_deserialization() {
+    for raw in [
+        r#" { "name" : "\u3053\u3093", "a": null, "name" : "é" } "#,
+        r#"[1e1, -0.0, 1e-300, 18446744073709551615]"#,
+        r#""\u0000\t\r\b\f\n\"\\\/😺""#,
+        r#"{"empty":{},"array":[[],true,null,false]}"#,
+    ] {
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            compact_json_len(&value).unwrap(),
+            serde_json::to_vec(&value).unwrap().len()
+        );
+    }
 }
 
 #[cfg(test)]

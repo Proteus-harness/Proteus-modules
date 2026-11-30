@@ -1,4 +1,4 @@
-use crate::history::message_text_len;
+use crate::message_text::message_text_len;
 use proteus_contracts::{contracts::ContextPreparationInput, model_standard::CanonicalMessage};
 
 const DEFAULT_USER_MESSAGE_BUDGET_TOKENS: usize = 20_000;

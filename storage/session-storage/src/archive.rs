@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    backend::{JSONL_JOURNAL_FILE, SQLITE_JOURNAL_FILE},
     blob_codec,
     io::{MAX_PAYLOAD_BYTES, atomic_write, bounded_read},
     lease::SessionWriteOwnership,
@@ -86,10 +87,10 @@ pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
     let _ownership = SessionWriteOwnership::acquire_slot(&session)?;
     crate::identity::resolve_session_identity(&session)?;
     ensure!(
-        !session.join("journal.sqlite").try_exists()?,
+        !session.join(SQLITE_JOURNAL_FILE).try_exists()?,
         "archive compaction requires a JSONL session"
     );
-    let journal = session.join(crate::codec::JOURNAL_FILE);
+    let journal = session.join(JSONL_JOURNAL_FILE);
     let mut reader = BufReader::new(File::open(&journal)?);
     let mut payloads = BTreeMap::new();
     let mut line = Vec::new();

@@ -1,12 +1,14 @@
 //! Local summary retry and context-window recovery at the compactor boundary.
-use crate::summary::{ensure_not_cancelled, try_model_summary};
+use crate::{
+    host_call::{retry_delay, wait_for_retry},
+    summary::try_model_summary,
+};
 use proteus_contracts::{
     contracts::ContextPreparationInput,
     model_standard::{CanonicalMessage, ContentPart, ModelFailureKind},
     process_module::{HookModuleHost, ProcessModuleError},
 };
-use rand::Rng;
-use std::{collections::HashSet, time::Duration};
+use std::collections::HashSet;
 
 pub(crate) fn complete_summary_with_recovery(
     input: &ContextPreparationInput,
@@ -47,30 +49,6 @@ pub(crate) fn complete_summary_with_recovery(
             },
         }
     }
-}
-
-// Pinned Codex uses a 200ms exponential reconnect backoff (factor 2) plus a
-// random multiplier in [0.9, 1.1).
-pub(crate) fn retry_delay(attempt: u64) -> Duration {
-    let exponent = attempt.saturating_sub(1).min(63);
-    let base = 200u64.saturating_mul(1u64 << exponent);
-    let jitter = rand::rng().random_range(0.9..1.1);
-    Duration::from_millis((base as f64 * jitter) as u64)
-}
-
-pub(crate) fn wait_for_retry(
-    host: &mut dyn HookModuleHost,
-    delay: Duration,
-) -> Result<(), ProcessModuleError> {
-    let mut remaining = delay;
-    let slice = Duration::from_millis(20);
-    while !remaining.is_zero() {
-        ensure_not_cancelled(host)?;
-        let current = remaining.min(slice);
-        std::thread::sleep(current);
-        remaining = remaining.saturating_sub(current);
-    }
-    ensure_not_cancelled(host)
 }
 
 /// Equivalent to Codex `ContextManager::remove_first_item` for the canonical

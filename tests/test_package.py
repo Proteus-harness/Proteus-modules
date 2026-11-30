@@ -1,5 +1,6 @@
 """Build scope, recorded Cargo outputs and independent package publication."""
 import importlib.util
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -68,6 +69,30 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(after["packages"]["two"], before)
         self.assertEqual(after["last_build"]["selected"], ["one"])
 
+    def test_cargo_stdout_observation_has_no_build_or_publication_side_effects(self):
+        selected = self.packages["one"]
+        emitted = {"reason": "compiler-artifact",
+                   "manifest_path": str(selected.manifest.relative_to(self.root)),
+                   "target": {"name": selected.binary, "kind": ["bin"]},
+                   "profile": {"test": False},
+                   "executable": str(self.outputs["one"].relative_to(self.root))}
+        diagnostics = StringIO()
+        lines = [
+            json.dumps({"reason": "compiler-message", "message": {"rendered": "first diagnostic\n"}}),
+            "malformed Cargo output",
+            json.dumps(dict(emitted, profile={"test": True}, executable="ignored-test")),
+            json.dumps(dict(emitted, target={"name": "transitive", "kind": ["lib"]})),
+            json.dumps(emitted),
+            json.dumps({"reason": "build-finished", "success": True}),
+        ]
+
+        self.assertEqual(
+            package._collect_cargo_artifacts("\r\n".join(lines), [selected], self.root, diagnostics),
+            ({"one": [self.outputs["one"]]}, [True], {selected.binary, "transitive"}, True),
+        )
+        self.assertEqual(diagnostics.getvalue(), "first diagnostic\nmalformed Cargo output\n")
+        self.assertFalse(package.index_path("release", self.root).exists())
+
     def test_failed_build_never_replaces_recorded_outputs(self):
         self.build(["one"])
         path = package.index_path("release", self.root)
@@ -110,6 +135,38 @@ class PackageTests(unittest.TestCase):
         manifest = json.loads((destination / "share/modules/one/module.json").read_text())
         self.assertEqual(manifest["exports"], {"tool": ["one"]})
         self.assertEqual(manifest["command"], ["bin/proteus-one-module"])
+
+    def test_selected_install_does_not_read_unrelated_package_payloads(self):
+        self.build(["one"])
+        unrelated = self.root / "components/two"
+        for filename, invalid in (
+            ("exports.json", "{"),
+            ("model-connections.json", "{}"),
+        ):
+            path = unrelated / filename
+            original = path.read_bytes() if path.exists() else None
+            path.write_text(invalid)
+            with self.subTest(filename=filename):
+                destination = self.root / f"runtime-{filename}"
+                package.main(["--package", "one", "--no-build", "--install", str(destination)],
+                             root=self.root)
+                self.assertEqual((destination / "bin/proteus-one-module").read_bytes(), b"new one")
+                self.assertFalse((destination / "share/modules/two").exists())
+                for args in (["--package", "two"], []):
+                    with self.assertRaises(ValueError):
+                        package.main([*args, "--no-build", "--print-artifacts"], root=self.root)
+                with self.assertRaises(ValueError):
+                    package.packages(self.root)
+            if original is None:
+                path.unlink()
+            else:
+                path.write_bytes(original)
+
+    def test_selected_package_still_rejects_duplicate_workspace_ids(self):
+        manifest = self.root / "components/two/Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('id = "two"', 'id = "one"'))
+        with self.assertRaisesRegex(SystemExit, "Duplicate module package: one"):
+            package.main(["--package", "one", "--no-build", "--print-artifacts"], root=self.root)
 
     def test_author_owned_model_creation_presets_survive_package_delivery(self):
         component = self.root / "components/one"
@@ -276,12 +333,11 @@ class PackageTests(unittest.TestCase):
         self.assertFalse((self.root / "zip/one.zip").exists())
 
     def test_invalid_selection_fails_before_cargo(self):
-        with patch.object(package, "packages", return_value=self.packages), \
-             patch.object(package, "build") as build:
+        with patch.object(package, "build") as build:
             for args in (["--package", "missing"], ["--package", "one", "--package", "one"],
                          ["--install", str(self.root)]):
                 with self.subTest(args=args), self.assertRaises(SystemExit):
-                    package.main(args)
+                    package.main(args, root=self.root)
             build.assert_not_called()
 
 

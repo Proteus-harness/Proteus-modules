@@ -1,5 +1,19 @@
 use super::*;
+use crate::io::{MAX_PAYLOAD_BYTES, compact_json_len};
 use proteus_contracts::domain::RecordId;
+
+fn canonicalize_entry(entry: JournalEntry) -> Result<JournalEntry> {
+    let kind = entry.kind();
+    let mut payload = entry.payload_value()?;
+    drop(entry);
+    proteus_session_semantics::redact_sensitive_values(&mut payload);
+    ensure!(
+        compact_json_len(&payload)? <= MAX_PAYLOAD_BYTES,
+        "journal payload exceeds maximum"
+    );
+    JournalEntry::from_kind_and_payload(kind, payload).map_err(Into::into)
+}
+
 impl State {
     pub(super) fn commit(&mut self, commit: StorageCommit) -> Result<SessionStorageResponse> {
         let mut record = JournalRecord {
@@ -20,7 +34,7 @@ impl State {
         if let JournalEntry::HookInvoked(trace) = &record.entry {
             proteus_session_semantics::journal::hooks::validate_raw_trace(&record, trace)?;
         }
-        record.entry = crate::codec::canonicalize_entry(record.entry)?;
+        record.entry = canonicalize_entry(record.entry)?;
         let fold = self.writer_fold(&commit.lease)?;
         let actual = fold.revision();
         if actual != commit.expected || fold.validation.contains_record_id(&record.record_id) {

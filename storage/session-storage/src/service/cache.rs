@@ -98,9 +98,9 @@ impl State {
             source: &cache.source,
             value: (),
         };
-        if crate::codec::encoded_bytes(&header)? > CACHE_ENVELOPE_ALLOWANCE {
+        if crate::io::compact_json_len(&header)? > CACHE_ENVELOPE_ALLOWANCE {
             ensure!(
-                crate::codec::encoded_bytes(&cache)? <= MAX_CACHE_FILE_BYTES,
+                crate::io::compact_json_len(&cache)? <= MAX_CACHE_FILE_BYTES,
                 "cache value exceeds maximum"
             );
         }

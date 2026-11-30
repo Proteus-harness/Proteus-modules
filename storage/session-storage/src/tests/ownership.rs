@@ -140,17 +140,36 @@ fn selecting_another_backend_never_silently_opens_existing_history_as_empty() {
         f.append(vec![text("must not disappear")]);
         let session = f.descriptor.session.clone();
         drop(f.service);
-        let other = StorageService::new(match kind {
-            BackendKind::Jsonl => BackendKind::Sqlite,
-            BackendKind::Sqlite => BackendKind::Jsonl,
-        });
-        assert!(
-            other
-                .execute(SessionStorageRequest::Open {
-                    path: f.descriptor.local_path.clone().unwrap(),
-                })
-                .is_err()
-        );
+        let (other_kind, journal_name, other_name) = match kind {
+            BackendKind::Jsonl => (BackendKind::Sqlite, "journal.jsonl", "journal.sqlite"),
+            BackendKind::Sqlite => (BackendKind::Jsonl, "journal.sqlite", "journal.jsonl"),
+        };
+        let dir = f.descriptor.local_path.clone().unwrap();
+        let journal = dir.join(journal_name);
+        let original = std::fs::read(&journal).unwrap();
+        let same = StorageService::new(kind);
+        let other = StorageService::new(other_kind);
+        for path in [dir.clone(), journal.clone()] {
+            let SessionStorageResponse::Session { descriptor } = same
+                .execute(SessionStorageRequest::Open { path: path.clone() })
+                .unwrap()
+            else {
+                panic!("expected session descriptor");
+            };
+            assert_eq!(descriptor.session, session);
+            assert_eq!(descriptor.local_path.as_deref(), Some(dir.as_path()));
+            assert_eq!(
+                descriptor.record_location.as_deref(),
+                Some(journal.as_path())
+            );
+            let error = other
+                .execute(SessionStorageRequest::Open { path })
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "session contains another canonical journal format; select its storage implementation or explicitly migrate it"
+            );
+        }
         assert!(
             other
                 .execute(SessionStorageRequest::Create {
@@ -173,6 +192,8 @@ fn selecting_another_backend_never_silently_opens_existing_history_as_empty() {
                 .execute(SessionStorageRequest::AcquireWriter { session })
                 .is_err()
         );
+        assert!(!dir.join(other_name).exists());
+        assert_eq!(std::fs::read(journal).unwrap(), original);
     }
 }
 

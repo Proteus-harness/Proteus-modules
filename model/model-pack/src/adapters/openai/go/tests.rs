@@ -1,10 +1,11 @@
 use super::*;
-use crate::adapters::test_http;
+use crate::adapters::{openai::OpenAiResponsesClient, test_http};
 use crate::contracts::Model;
 use crate::domain::ModelRef;
 use crate::model_standard::{CanonicalMessage, CanonicalModelRequest, MessageRole};
 use futures_util::StreamExt;
 use rusqlite::Connection;
+use serde_json::json;
 use std::collections::BTreeMap;
 
 #[test]
@@ -54,12 +55,12 @@ fn quota_preserves_limit_reset_and_per_model_amount() {
 #[tokio::test]
 async fn go_streams_responses_tools_with_session_affinity() {
     let go = Go::new().unwrap();
-    let mut client = go
-        .transport(
-            json!({"implementation":"opencode_go","api_key":"test-only"}),
-            true,
-        )
-        .unwrap();
+    let mut client = OpenAiResponsesClient::from_opencode_go_config(
+        &go,
+        json!({"implementation":"opencode_go","api_key":"test-only"}),
+        true,
+    )
+    .unwrap();
     let id = "deepseek-v4.1-flash";
     assert!(go.capabilities(id).unwrap().supports_image_input);
     assert!(go.capabilities("missing").is_err());

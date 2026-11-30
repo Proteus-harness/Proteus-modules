@@ -7,7 +7,11 @@ use std::path::{Path, PathBuf};
 mod jsonl;
 mod sqlite;
 pub(crate) use jsonl::Jsonl;
-pub(crate) use sqlite::{FILE as SQLITE_JOURNAL_FILE, Sqlite};
+pub(crate) use sqlite::Sqlite;
+
+// Basenames of the canonical records in a session directory.
+pub(crate) const JSONL_JOURNAL_FILE: &str = "journal.jsonl";
+pub(crate) const SQLITE_JOURNAL_FILE: &str = "journal.sqlite";
 
 #[derive(Clone)]
 pub(crate) struct PrefixHint {
