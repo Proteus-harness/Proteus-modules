@@ -111,12 +111,17 @@ impl ModelModule for ProviderModule {
     fn estimate_input_json(&self, request_json: String) -> ProcessModuleResult<String> {
         let request: proteus_contracts::contracts::ModelInputEstimateRequest =
             serde_json::from_str(&request_json).map_err(error)?;
+        serde_json::to_string(&self.estimate_input(request)?).map_err(error)
+    }
+
+    fn estimate_input(
+        &self,
+        request: proteus_contracts::contracts::ModelInputEstimateRequest,
+    ) -> ProcessModuleResult<Option<proteus_contracts::contracts::ModelInputEstimate>> {
         request.validate().map_err(error)?;
-        let estimate = self
-            .runtime
+        self.runtime
             .block_on(self.streaming.estimate_input(request))
-            .map_err(error)?;
-        serde_json::to_string(&estimate).map_err(error)
+            .map_err(error)
     }
 
     fn describe(&self, model: ModelRef) -> ProcessModuleResult<ProcessModelDescriptor> {

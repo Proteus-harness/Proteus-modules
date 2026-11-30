@@ -266,12 +266,12 @@ impl ModuleExport {
                 }
                 let input: proteus_contracts::contracts::ModelInputEstimateRequest =
                     decode(params)?;
-                input.validate().map_err(anyhow::Error::msg)?;
-                let response = model.estimate_input_json(serde_json::to_string(&input)?)?;
-                let response: Option<proteus_contracts::contracts::ModelInputEstimate> =
-                    serde_json::from_str(&response)?;
+                let validation = input.validation_context().map_err(anyhow::Error::msg)?;
+                let response = model.estimate_input(input)?;
                 if let Some(response) = &response {
-                    response.validate(&input).map_err(anyhow::Error::msg)?;
+                    validation
+                        .validate_response(response)
+                        .map_err(anyhow::Error::msg)?;
                 }
                 encode(response)
             }
