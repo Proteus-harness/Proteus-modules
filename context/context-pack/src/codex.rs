@@ -139,6 +139,7 @@ fn shape_codex_project_instructions(chunk: &mut ContextChunk, root: &Path) {
         .path
         .as_deref()
         .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| root.join(parent))
         .unwrap_or_else(|| root.to_path_buf());
     chunk.content = format!(
