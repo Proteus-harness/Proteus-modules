@@ -338,10 +338,7 @@ impl ModuleExport {
             );
         }
         let input: proteus_contracts::contracts::ProcessContextProviderRequest = decode(params)?;
-        let output = provider.provide_json(serde_json::to_string(&input)?)?;
-        encode(ProcessContextChunksResponse::new(serde_json::from_str(
-            output.as_str(),
-        )?))
+        encode(ProcessContextChunksResponse::new(provider.provide(input)?))
     }
 
     fn workflow(&self, params: Value, bridge: &HostBridge) -> Result<Value> {
