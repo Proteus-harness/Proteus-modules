@@ -32,7 +32,10 @@ process adapters принадлежат [Proteus-core](https://github.com/Proteu
 
 `python3 scripts/test.py -p PACKAGE ...` — затронутый scope,
 `python3 scripts/test.py full` — взаимодействие crates, contracts или wiring.
-Runner задаёт PROTEUS_TEST_HARNESS_ROOT из закреплённого Cargo dependency;
+Для выбранных packages, которым нужны исходники Core, runner задаёт
+`PROTEUS_TEST_HARNESS_ROOT` из закреплённого Cargo dependency. При добавлении
+такой fixture обновите `CORE_SOURCE_FIXTURES` в `scripts/test.py`; полные прогоны
+разрешают Core как раньше. Для независимых packages этот запрос не нужен.
 DCP отложен в research/dcp и исключён из штатной сборки и проверок.
 Не запускайте сборки или установки из Rust tests. Выбирайте
 реальные проверки поведения и контрактов, без тестов на расположение исходников.
