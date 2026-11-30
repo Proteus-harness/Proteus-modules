@@ -2063,6 +2063,8 @@ version = "0.1.0-alpha.3"
 dependencies = [
  "model-pack",
  "proteus-module-runtime",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

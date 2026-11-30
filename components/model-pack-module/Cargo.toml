@@ -18,3 +18,7 @@ bench = false
 [dependencies]
 proteus-module-runtime = { path = "../module-runtime" }
 model-pack = { path = "../../model/model-pack", default-features = false }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
