@@ -68,8 +68,13 @@ pub(crate) fn encode(
     );
     let mut blobs = Vec::new();
     let payload = if bytes.len() < blob_threshold {
+        // The measured JSON buffer is no longer needed while writing the line.
+        drop(bytes);
         StoredPayload::Inline { value }
     } else {
+        // The serialized bytes now own the payload; never retain a second tree
+        // while hashing and writing the external blob.
+        drop(value);
         let identity = crate::blob_codec::BlobIdentity::new(&bytes)?;
         let name = PathBuf::from(format!("{}.json", identity.sha256()));
         let relative_path = Path::new("blobs").join(&name);
@@ -83,11 +88,13 @@ pub(crate) fn encode(
             packed.chunk_files()?
         };
         blobs.push(name);
-        StoredPayload::Blob {
+        let payload = StoredPayload::Blob {
             sha256: identity.into_sha256(),
             bytes: bytes.len() as u64,
             relative_path,
-        }
+        };
+        drop(bytes);
+        payload
     };
     let stored = StoredRecord {
         schema_version: record.schema_version,
