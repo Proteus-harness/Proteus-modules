@@ -33,6 +33,16 @@ impl ContextProviderModule for SkillsContextProvider {
                 )));
             }
         };
+        let chunks = self.provide(request)?;
+        serde_json::to_string(&chunks).map_err(|error| {
+            ProcessModuleError::new(format!("failed to serialize skills context: {error}"))
+        })
+    }
+
+    fn provide(
+        &self,
+        request: ProcessContextProviderRequest,
+    ) -> Result<Vec<ContextChunk>, ProcessModuleError> {
         let input = request.input;
         if input.provider_id != PROVIDER_ID {
             return Err(ProcessModuleError::new(format!(
@@ -47,13 +57,7 @@ impl ContextProviderModule for SkillsContextProvider {
                 .collect::<Vec<_>>(),
             Err(error) => return Err(ProcessModuleError::new(error)),
         };
-        let chunks = vec![available_skills_chunk(&skills)];
-        match serde_json::to_string(&chunks) {
-            Ok(output) => Ok(String::from(output)),
-            Err(error) => Err(ProcessModuleError::new(format!(
-                "failed to serialize skills context: {error}"
-            ))),
-        }
+        Ok(vec![available_skills_chunk(&skills)])
     }
 
     fn skill_catalog(
