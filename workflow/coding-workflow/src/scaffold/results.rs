@@ -9,7 +9,7 @@ impl TurnScaffold {
         let mut completed = Vec::new();
         for (call_id, binding) in &self.result_bindings {
             if let Some((message, result)) = accepted_result(messages, call_id)? {
-                if &binding.message(result.clone()) != message {
+                if !binding.matches_message(message, result) {
                     return Err(ProcessModuleError::new(
                         "checkpoint acknowledgement changed a reserved tool result identity",
                     ));
@@ -37,7 +37,7 @@ impl TurnScaffold {
                     ));
                 }
                 if let Some(binding) = self.result_bindings.get(&call_id) {
-                    if &binding.message(accepted.clone()) != message {
+                    if !binding.matches_message(message, accepted) {
                         return Err(ProcessModuleError::new(
                             "accepted tool result changed its reserved identity",
                         ));
