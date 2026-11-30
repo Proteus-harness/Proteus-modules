@@ -105,9 +105,7 @@ impl SqliteMemoryStore {
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
     }
     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
-        let payload = serde_json::to_string(query)
-            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-        let body = recall_impl(&self.conn, &payload)
+        let body = recall_impl(&self.conn, query)
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
         serde_json::from_str(&body).map_err(|error| ProcessModuleError::new(error.to_string()))
     }
@@ -133,9 +131,7 @@ fn remember_impl(conn: &Mutex<Connection>, payload: &str) -> Result<()> {
     Ok(())
 }
 
-fn recall_impl(conn: &Mutex<Connection>, payload: &str) -> Result<String> {
-    let query: MemoryQuery =
-        serde_json::from_str(payload).with_context(|| "failed to deserialize MemoryQuery JSON")?;
+fn recall_impl(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<String> {
     if query.limit == 0 {
         return Ok("[]".to_owned());
     }
@@ -261,7 +257,7 @@ mod tests {
         )
         .expect("remember fact");
 
-        let payload = recall_impl(&conn, r#"{"text":"dark","limit":5}"#).expect("recall");
+        let payload = recall_impl(&conn, &MemoryQuery::new("dark", 5)).expect("recall");
         let items: Vec<MemoryItem> = serde_json::from_str(&payload).expect("items");
 
         assert_eq!(items.len(), 1);
@@ -273,11 +269,7 @@ mod tests {
             .execute("UPDATE memory_items SET metadata = 'broken-json'", [])
             .unwrap();
         for text in ["", "dark"] {
-            let error = recall_impl(
-                &conn,
-                &serde_json::json!({"text":text,"limit":5}).to_string(),
-            )
-            .unwrap_err();
+            let error = recall_impl(&conn, &MemoryQuery::new(text, 5)).unwrap_err();
             assert!(error.to_string().contains("Conversion error"), "{error:#}");
         }
     }
@@ -307,7 +299,7 @@ mod tests {
         )
         .unwrap();
         let items: Vec<MemoryItem> =
-            serde_json::from_str(&recall_impl(&conn, r#"{"text":"","limit":3}"#).unwrap()).unwrap();
+            serde_json::from_str(&recall_impl(&conn, &MemoryQuery::new("", 3)).unwrap()).unwrap();
         assert_eq!(
             items,
             [
@@ -331,7 +323,7 @@ mod tests {
         )
         .expect("second");
 
-        let payload = recall_impl(&conn, r#"{"text":"","limit":2}"#).expect("recall");
+        let payload = recall_impl(&conn, &MemoryQuery::new("", 2)).expect("recall");
         let items: Vec<MemoryItem> = serde_json::from_str(&payload).expect("items");
 
         assert_eq!(items.len(), 2);
@@ -348,11 +340,7 @@ mod tests {
         )
         .unwrap();
         for text in ["", "remembered"] {
-            let payload = recall_impl(
-                &conn,
-                &serde_json::json!({ "text": text, "limit": 0 }).to_string(),
-            )
-            .unwrap();
+            let payload = recall_impl(&conn, &MemoryQuery::new(text, 0)).unwrap();
             let items: Vec<MemoryItem> = serde_json::from_str(&payload).unwrap();
             assert!(items.is_empty());
         }

@@ -9,11 +9,7 @@ fn remember_text(conn: &Mutex<Connection>, content: &str) {
 }
 
 fn recall_texts(conn: &Mutex<Connection>, text: &str) -> Vec<String> {
-    let body = recall_impl(
-        conn,
-        &serde_json::json!({"text": text, "limit": 20}).to_string(),
-    )
-    .expect("recall");
+    let body = recall_impl(conn, &MemoryQuery::new(text, 20)).expect("recall");
     let items: Vec<MemoryItem> = serde_json::from_str(&body).expect("memory items");
     items.into_iter().map(|item| item.content).collect()
 }
@@ -94,5 +90,37 @@ fn empty_span_gate_preserves_recent_fallback_and_legacy_empty_phrases() {
     for query in ["-", "_"] {
         assert_eq!(fts_match_expression(query), format!("\"{query}\"*"));
         assert!(recall_texts(&conn, query).is_empty());
+    }
+}
+
+#[test]
+fn stored_metadata_keeps_existing_recall_depth_boundary() {
+    let store = SqliteMemoryStore { conn: fresh_conn() };
+    let query = MemoryQuery::new("fixture", 1);
+    for (depth, accepted) in [(125, true), (126, false)] {
+        let metadata = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(serde_json::from_str::<Value>(&metadata).is_ok());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO memory_items (kind, content, metadata, created_at)
+             VALUES ('fact', 'fixture', ?1, 0)",
+                [&metadata],
+            )
+            .unwrap();
+        let result = store.recall(&query);
+        if accepted {
+            assert_eq!(result.unwrap().len(), 1);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("recursion limit"));
+        }
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM memory_items", [])
+            .unwrap();
     }
 }
