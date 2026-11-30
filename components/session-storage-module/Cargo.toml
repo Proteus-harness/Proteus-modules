@@ -16,7 +16,8 @@ test = false
 bench = false
 
 [dependencies]
-proteus-module-sdk = { workspace = true }
+# Keep this revision in sync with the other Core dependencies in the workspace.
+proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "0c1b7572313230e5d123e95c722e1258a2e9ecd6", default-features = false }
 proteus-contracts = { workspace = true }
 session-storage = { path = "../../storage/session-storage" }
 anyhow = "1"
