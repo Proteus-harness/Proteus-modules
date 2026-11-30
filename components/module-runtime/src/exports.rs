@@ -11,8 +11,12 @@ use proteus_contracts::{
         ProcessWorkflowResponse, TOOL_TERMINAL_FEATURE, WorkflowOutput,
     },
     process_module::{
-        ContextBuilderModuleInput, PolicyModuleInvocationContext, PolicyModuleVisibilityContext,
-        ToolModuleInvocationContext, WorkflowModuleInput, WorkflowModuleOutput,
+        ContextBuilderModule, ContextBuilderModuleInput, ContextBuilderModuleObject,
+        ContextProviderModule, ContextProviderModuleObject, HookModule, HookModuleObject,
+        ModelModule, ModelModuleObject, PolicyModule, PolicyModuleInvocationContext,
+        PolicyModuleObject, PolicyModuleVisibilityContext, ToolModuleInvocationContext,
+        ToolModuleObject, WorkflowModule, WorkflowModuleInput, WorkflowModuleObject,
+        WorkflowModuleOutput,
     },
 };
 use proteus_module_protocol::process_contract_authority;
@@ -33,28 +37,54 @@ mod input_estimate_tests;
 #[cfg(all(test, unix))]
 mod hook_diagnostics_tests;
 
+/// Registration validates the package, then a bound export owns only its
+/// selected implementation. Missing registrations still fail on invocation.
+enum BoundExport {
+    Hook(Option<HookModuleObject>),
+    Model(Option<ModelModuleObject>),
+    Tool {
+        tools: Vec<ToolModuleObject>,
+        catalog: ToolCatalog,
+    },
+    Policy(Option<PolicyModuleObject>),
+    Context(Option<ContextBuilderModuleObject>),
+    ContextProvider(Option<ContextProviderModuleObject>),
+    Workflow(Option<WorkflowModuleObject>),
+    Unsupported,
+}
+
 pub struct ModuleExport {
     binding: ProcessComponentExportInitialize,
-    modules: CollectedModules,
-    tool_catalog: ToolCatalog,
+    selected: BoundExport,
     config_schema: Option<proteus_contracts::domain::ModuleConfigSchema>,
 }
 
 impl ModuleExport {
     pub fn new(
         binding: ProcessComponentExportInitialize,
-        modules: CollectedModules,
+        mut modules: CollectedModules,
         config_schema: Option<proteus_contracts::domain::ModuleConfigSchema>,
     ) -> Self {
-        let tool_catalog = if binding.slot == "tool" {
-            ToolCatalog::new(&modules.tools)
-        } else {
-            ToolCatalog::default()
+        let id = &binding.module_id;
+        let selected = match binding.slot.as_str() {
+            "hook" => BoundExport::Hook(modules.hooks.remove(id)),
+            "model" => BoundExport::Model(modules.models.remove(id)),
+            "tool" => {
+                let tools = std::mem::take(&mut modules.tools);
+                let catalog = ToolCatalog::new(&tools);
+                BoundExport::Tool { tools, catalog }
+            }
+            "policy" => BoundExport::Policy(modules.policies.remove(id)),
+            "context" => BoundExport::Context(modules.contexts.remove(id)),
+            "context_provider" => {
+                BoundExport::ContextProvider(modules.context_providers.remove(id))
+            }
+            "workflow" => BoundExport::Workflow(modules.workflows.remove(id)),
+            _ => BoundExport::Unsupported,
         };
         Self {
             binding,
-            modules,
-            tool_catalog,
+            selected,
             config_schema,
         }
     }
@@ -75,25 +105,17 @@ impl ModuleExport {
                 .filter(|feature| {
                     (self.binding.slot == "hook"
                         && feature.as_str() == HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE)
-                        || (self.binding.slot == "tool"
-                            && feature.as_str() == TOOL_TERMINAL_FEATURE
-                            && self
-                                .modules
-                                .tools
-                                .iter()
-                                .any(|tool| tool.supports_terminal_control()))
-                        || (self.binding.slot == "model"
-                            && (matches!(
+                        || matches!(&self.selected, BoundExport::Tool { tools, .. }
+                            if feature.as_str() == TOOL_TERMINAL_FEATURE
+                                && tools.iter().any(|tool| tool.supports_terminal_control()))
+                        || matches!(&self.selected, BoundExport::Model(model)
+                            if matches!(
                                 feature.as_str(),
                                 proteus_contracts::contracts::MODEL_CATALOG_FEATURE
                                     | proteus_contracts::contracts::MODEL_QUOTA_FEATURE
                             ) || (feature.as_str()
                                 == proteus_contracts::contracts::MODEL_INPUT_ESTIMATE_FEATURE
-                                && self
-                                    .modules
-                                    .models
-                                    .get(&self.binding.module_id)
-                                    .is_some_and(|model| model.supports_input_estimate()))))
+                                && model.as_ref().is_some_and(|model| model.supports_input_estimate())))
                 })
                 .cloned()
                 .collect(),
@@ -116,25 +138,33 @@ impl ModuleExport {
                 self.binding.slot
             );
         }
-        match self.binding.slot.as_str() {
-            "hook" => self.hook(params, bridge),
-            "model" => self.model(method, params, bridge),
-            "tool" => self.tool(method, params, bridge),
-            "policy" => self.policy(method, params),
-            "context" => self.context(params, bridge),
-            "context_provider" => self.context_provider(method, params),
-            "workflow" => self.workflow(params, bridge),
-            slot => bail!("reference-module does not dispatch slot {slot:?}"),
+        match &self.selected {
+            BoundExport::Hook(hook) => self.hook(hook.as_deref(), params, bridge),
+            BoundExport::Model(model) => self.model(model.as_deref(), method, params, bridge),
+            BoundExport::Tool { tools, catalog } => {
+                self.tool(tools, catalog, method, params, bridge)
+            }
+            BoundExport::Policy(policy) => self.policy(policy.as_deref(), method, params),
+            BoundExport::Context(builder) => self.context(builder.as_deref(), params, bridge),
+            BoundExport::ContextProvider(provider) => {
+                self.context_provider(provider.as_deref(), method, params)
+            }
+            BoundExport::Workflow(workflow) => self.workflow(workflow.as_deref(), params, bridge),
+            BoundExport::Unsupported => bail!(
+                "reference-module does not dispatch slot {:?}",
+                self.binding.slot
+            ),
         }
     }
 
-    fn hook(&self, params: Value, bridge: &HostBridge) -> Result<Value> {
+    fn hook(
+        &self,
+        hook: Option<&dyn HookModule>,
+        params: Value,
+        bridge: &HostBridge,
+    ) -> Result<Value> {
         let input: proteus_contracts::contracts::HookInput = decode(params)?;
-        let hook = self
-            .modules
-            .hooks
-            .get(&self.binding.module_id)
-            .ok_or_else(|| anyhow!("hook module missing"))?;
+        let hook = hook.ok_or_else(|| anyhow!("hook module missing"))?;
         let output = hook.invoke_json(
             serde_json::to_string(&input)?,
             &mut HookHostBridge(bridge.clone()),
@@ -157,23 +187,24 @@ impl ModuleExport {
         encode(proteus_contracts::contracts::ProcessHookResponse { result: response })
     }
 
-    fn tool(&self, method: &str, params: Value, bridge: &HostBridge) -> Result<Value> {
+    fn tool(
+        &self,
+        tools: &[ToolModuleObject],
+        catalog: &ToolCatalog,
+        method: &str,
+        params: Value,
+        bridge: &HostBridge,
+    ) -> Result<Value> {
         match method {
             PROCESS_TOOL_LIST_METHOD => {
                 if !params.is_null() {
                     bail!("tool list params must be null");
                 }
-                encode(ProcessToolListResponse::new(
-                    self.tool_catalog.definitions()?,
-                ))
+                encode(ProcessToolListResponse::new(catalog.definitions()?))
             }
             PROCESS_TOOL_TERMINAL_METHOD => {
                 let input: ProcessToolTerminalInput = decode(params)?;
-                let mut providers = self
-                    .modules
-                    .tools
-                    .iter()
-                    .filter(|tool| tool.supports_terminal_control());
+                let mut providers = tools.iter().filter(|tool| tool.supports_terminal_control());
                 let tool = providers
                     .next()
                     .ok_or_else(|| anyhow!("tool export has no terminal provider"))?;
@@ -186,11 +217,10 @@ impl ModuleExport {
             }
             PROCESS_TOOL_INVOKE_METHOD => {
                 let input: ProcessToolInvokeInput = decode(params)?;
-                let index = self
-                    .tool_catalog
+                let index = catalog
                     .index(&input.call.name)
                     .ok_or_else(|| anyhow!("tool module does not provide {}", input.call.name))?;
-                let tool = &self.modules.tools[index];
+                let tool = &tools[index];
                 let call_json = serde_json::to_string(&input.call)?;
                 let context_json = serde_json::to_string(&ToolModuleInvocationContext {
                     cwd: input.cwd,
@@ -213,16 +243,18 @@ impl ModuleExport {
         }
     }
 
-    fn model(&self, method: &str, params: Value, bridge: &HostBridge) -> Result<Value> {
+    fn model(
+        &self,
+        model: Option<&dyn ModelModule>,
+        method: &str,
+        params: Value,
+        bridge: &HostBridge,
+    ) -> Result<Value> {
         use proteus_contracts::contracts::{
             PROCESS_MODEL_CATALOG_METHOD, PROCESS_MODEL_DESCRIBE_METHOD,
             PROCESS_MODEL_ESTIMATE_METHOD, PROCESS_MODEL_QUOTA_METHOD, PROCESS_MODEL_STREAM_METHOD,
         };
-        let model = self
-            .modules
-            .models
-            .get(&self.binding.module_id)
-            .ok_or_else(|| anyhow!("model module was not registered"))?;
+        let model = model.ok_or_else(|| anyhow!("model module was not registered"))?;
         match method {
             PROCESS_MODEL_ESTIMATE_METHOD => {
                 if !model.supports_input_estimate()
@@ -268,12 +300,13 @@ impl ModuleExport {
         }
     }
 
-    fn policy(&self, method: &str, params: Value) -> Result<Value> {
-        let policy = self
-            .modules
-            .policies
-            .get(&self.binding.module_id)
-            .ok_or_else(|| anyhow!("policy module was not registered"))?;
+    fn policy(
+        &self,
+        policy: Option<&dyn PolicyModule>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let policy = policy.ok_or_else(|| anyhow!("policy module was not registered"))?;
         let output = match method {
             PROCESS_POLICY_EVALUATE_METHOD => {
                 let input: ProcessPolicyEvaluateInput = decode(params)?;
@@ -304,13 +337,14 @@ impl ModuleExport {
         )?))
     }
 
-    fn context(&self, params: Value, bridge: &HostBridge) -> Result<Value> {
+    fn context(
+        &self,
+        builder: Option<&dyn ContextBuilderModule>,
+        params: Value,
+        bridge: &HostBridge,
+    ) -> Result<Value> {
         let input: ProcessContextInput = decode(params)?;
-        let builder = self
-            .modules
-            .contexts
-            .get(&self.binding.module_id)
-            .ok_or_else(|| anyhow!("context module was not registered"))?;
+        let builder = builder.ok_or_else(|| anyhow!("context module was not registered"))?;
         let module_input = ContextBuilderModuleInput {
             task: input.task,
             attribution: input.attribution,
@@ -323,12 +357,14 @@ impl ModuleExport {
         )?))
     }
 
-    fn context_provider(&self, method: &str, params: Value) -> Result<Value> {
-        let provider = self
-            .modules
-            .context_providers
-            .get(&self.binding.module_id)
-            .ok_or_else(|| anyhow!("context provider module was not registered"))?;
+    fn context_provider(
+        &self,
+        provider: Option<&dyn ContextProviderModule>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let provider =
+            provider.ok_or_else(|| anyhow!("context provider module was not registered"))?;
         if method == proteus_contracts::contracts::PROCESS_CONTEXT_PROVIDER_CATALOG_METHOD {
             let input = decode(params)?;
             return encode(
@@ -341,13 +377,14 @@ impl ModuleExport {
         encode(ProcessContextChunksResponse::new(provider.provide(input)?))
     }
 
-    fn workflow(&self, params: Value, bridge: &HostBridge) -> Result<Value> {
+    fn workflow(
+        &self,
+        workflow: Option<&dyn WorkflowModule>,
+        params: Value,
+        bridge: &HostBridge,
+    ) -> Result<Value> {
         let input: ProcessWorkflowInput = decode(params)?;
-        let workflow = self
-            .modules
-            .workflows
-            .get(&self.binding.module_id)
-            .ok_or_else(|| anyhow!("workflow module was not registered"))?;
+        let workflow = workflow.ok_or_else(|| anyhow!("workflow module was not registered"))?;
         let module_input = WorkflowModuleInput {
             task: input.task,
             history: input.history,
@@ -386,5 +423,63 @@ impl proteus_module_sdk::Export for ModuleExport {
 
     fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
         self.dispatch(method, params, host)
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+    use proteus_contracts::{
+        contracts::{PROCESS_CONTEXT_CONTRACT_VERSION, ProcessModuleComposition},
+        process_module::{ContextBuilderModuleHost, ModuleRegistry, ProcessModuleResult},
+    };
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct Probe(Arc<AtomicBool>);
+
+    impl ContextBuilderModule for Probe {
+        fn build_json(
+            &self,
+            _: String,
+            _: &mut dyn ContextBuilderModuleHost,
+        ) -> ProcessModuleResult<String> {
+            unreachable!("retention check does not invoke builders")
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn binding_drops_unselected_builders_without_dropping_the_selected_one() {
+        let selected = Arc::new(AtomicBool::new(false));
+        let sibling = Arc::new(AtomicBool::new(false));
+        let mut modules = CollectedModules::default();
+        modules
+            .register_context("selected".into(), Box::new(Probe(selected.clone())))
+            .unwrap();
+        modules
+            .register_context("sibling".into(), Box::new(Probe(sibling.clone())))
+            .unwrap();
+        let binding = ProcessComponentExportInitialize::new(
+            "context",
+            "selected",
+            PROCESS_CONTEXT_CONTRACT_VERSION,
+            ProcessModuleComposition::SelectOne,
+            json!({}),
+            Vec::<String>::new(),
+        );
+        let export = ModuleExport::new(binding, modules, None);
+        assert!(sibling.load(Ordering::Relaxed));
+        assert!(!selected.load(Ordering::Relaxed));
+        drop(export);
+        assert!(selected.load(Ordering::Relaxed));
     }
 }
