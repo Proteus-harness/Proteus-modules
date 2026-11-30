@@ -120,9 +120,17 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
     let mut go = Go::new().unwrap();
     Arc::get_mut(&mut go).unwrap().http = Client::builder().no_proxy().build().unwrap();
     let seed = go.models.read().unwrap().catalog();
-    assert!(seed.models.iter().any(|entry| entry.id == "deepseek-v4.1-flash"));
+    assert!(
+        seed.models
+            .iter()
+            .any(|entry| entry.id == "deepseek-v4.1-flash")
+    );
     for invalid in [
         json!({}),
+        json!({"data":[{"id":"embedding-only","type":"embedding"}]}),
+        json!({"data":[{"id":"","type":"chat"}]}),
+        json!({"data":[{"id":"  ","type":"chat"}]}),
+        json!({"data":[{"id":"duplicate","type":"chat"},{"id":"duplicate","type":"chat"}]}),
         json!({"data":[{"id":"next-model","type":"chat",
             "capabilities":{"reasoning":{"effort":["low","low"]}}}]}),
     ] {
@@ -134,7 +142,7 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
     }
     *go.refresh_after.lock().await = None;
     let fixture = json!({"data":[
-        {"id":"ignored","type":"embedding"},
+        {"id":"next-model","type":"embedding"},
         {"id":"next-model","type":"chat","limit":{"input":900,"output":100}},
         {"id":"legacy","type":"chat","name":"Former model","description":"Old",
          "status":"deprecated","capabilities":{"reasoning":{"effort":["low","high"]}}}
@@ -158,6 +166,20 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
         Some(900)
     );
     assert_eq!(server.await.unwrap().len(), 1);
+
+    *go.refresh_after.lock().await = None;
+    let duplicate = json!({"data":[
+        {"id":"next-model","type":"chat","limit":{"input":1}},
+        {"id":"next-model","type":"chat"}
+    ]});
+    let (bad, bad_server) =
+        test_http::server(vec![(200, "application/json", duplicate.to_string())]).await;
+    assert_eq!(go.catalog_from(&bad).await.unwrap(), a);
+    assert_eq!(
+        go.capabilities("next-model").unwrap().max_input_tokens,
+        Some(900)
+    );
+    assert_eq!(bad_server.await.unwrap().len(), 1);
 }
 
 #[tokio::test]

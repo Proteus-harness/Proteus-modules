@@ -2,7 +2,6 @@ use anyhow::{Context, Result, ensure};
 use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
 use proteus_contracts::model_standard::ModelCapabilities;
 use serde::Deserialize;
-use std::collections::HashSet;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Models {
@@ -64,14 +63,9 @@ impl Models {
         let mut models: Self =
             serde_json::from_slice(bytes).context("invalid OpenCode Go model list")?;
         models.data.retain(|entry| entry.kind == "chat");
-        let mut ids = HashSet::new();
         ensure!(
-            !models.data.is_empty()
-                && models
-                    .data
-                    .iter()
-                    .all(|entry| !entry.id.is_empty() && ids.insert(&entry.id)),
-            "invalid OpenCode Go chat model IDs"
+            !models.data.is_empty(),
+            "OpenCode Go model list has no chat models"
         );
         let catalog = models.catalog();
         catalog.validate().map_err(anyhow::Error::msg)?;
