@@ -1,6 +1,5 @@
 pub(crate) fn extract_search_queries(task: &str) -> Vec<String> {
-    let mut queries = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut queries: Vec<String> = Vec::new();
     for raw in task.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')) {
         let token = raw.trim_matches(|ch: char| ch == '_' || ch == '-');
         if token.len() < 3 {
@@ -11,11 +10,15 @@ pub(crate) fn extract_search_queries(task: &str) -> Vec<String> {
         let looks_like_word = token.len() >= 4
             && token.chars().all(|ch| ch.is_ascii_lowercase())
             && !REPO_SEARCH_STOPWORDS.contains(&token);
-        if (looks_code_like || looks_like_word) && seen.insert(token.to_ascii_lowercase()) {
+        // At most three previous queries can precede a new one. Compare
+        // their original text in place instead of storing lowercase copies.
+        if (looks_code_like || looks_like_word)
+            && !queries.iter().any(|seen| seen.eq_ignore_ascii_case(token))
+        {
             queries.push(token.to_owned());
-        }
-        if queries.len() >= 4 {
-            return queries;
+            if queries.len() == 4 {
+                return queries;
+            }
         }
     }
     if queries.is_empty() {
@@ -32,3 +35,24 @@ const REPO_SEARCH_STOPWORDS: &[&str] = &[
     "just", "like", "more", "need", "only", "over", "should", "some", "that", "then", "there",
     "this", "what", "when", "where", "while", "with", "without", "would",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_spelling_of_each_query_wins_until_four_distinct_results() {
+        assert_eq!(
+            extract_search_queries(
+                "this __BuildCache__ buildcache BUILDCACHE route Route API api response Later"
+            ),
+            ["BuildCache", "route", "API", "response"]
+        );
+        assert_eq!(
+            extract_search_queries("разбор\u{2003}текста"),
+            ["разбор\u{2003}текста"]
+        );
+        assert_eq!(extract_search_queries(&"🍀".repeat(81)), ["🍀".repeat(80)]);
+        assert!(extract_search_queries(" \t").is_empty());
+    }
+}

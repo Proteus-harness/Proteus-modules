@@ -150,6 +150,24 @@ class PackageTests(unittest.TestCase):
             self.assertIn("share/modules/one/licenses/LICENSE", zipped.namelist())
             self.assertFalse(any("two" in name for name in zipped.namelist()))
 
+    def test_zip_uses_same_staged_payload_without_installing_it(self):
+        item = self.packages["one"]
+        notice = item.implementation / "upstream" / "NOTICE"
+        notice.parent.mkdir()
+        notice.write_text("synthetic provenance")
+        destination = self.root / "installed"
+        package.install(item, self.outputs["one"], destination, self.root)
+        with patch.object(package.os, "replace", wraps=package.os.replace) as replace:
+            archive = package.archive(item, self.outputs["one"], self.root / "dist", self.root)
+        self.assertEqual(replace.call_count, 1)
+        self.assertEqual(replace.call_args.args[1], archive)
+        with zipfile.ZipFile(archive) as zipped:
+            self.assertEqual(zipped.namelist(), sorted(self.snapshot(destination)))
+            for entry in zipped.infolist():
+                target = destination / entry.filename
+                self.assertEqual(zipped.read(entry), target.read_bytes())
+                self.assertEqual(entry.external_attr >> 16, target.stat().st_mode)
+
     def test_reuse_rejects_changed_bytes_metadata_and_missing_digest(self):
         self.build(["one"])
         index_path = package.index_path("release", self.root)

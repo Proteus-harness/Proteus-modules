@@ -8,25 +8,8 @@ pub(crate) fn read_bounded_workspace_utf8_file(
     path: &Path,
     max_bytes: usize,
 ) -> anyhow::Result<Option<String>> {
-    let root = root.canonicalize()?;
-    let resolved = match path.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if !resolved.starts_with(&root) {
-        return Ok(None);
-    }
-    let metadata = std::fs::metadata(&resolved)?;
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    let mut bytes = Vec::with_capacity(max_bytes.min(8192));
-    let mut file = std::fs::File::open(resolved)?;
-    file.by_ref()
-        .take(max_bytes as u64)
-        .read_to_end(&mut bytes)?;
-    Ok(Some(String::from_utf8_lossy(&bytes).to_string()))
+    Ok(read_bounded_workspace_bytes(root, path, max_bytes)?
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string()))
 }
 
 pub(crate) struct BoundedUtf8Prefix {
@@ -42,6 +25,25 @@ pub(crate) fn read_bounded_workspace_utf8_prefix(
     path: &Path,
     max_bytes: usize,
 ) -> anyhow::Result<Option<BoundedUtf8Prefix>> {
+    let Some(bytes) = read_bounded_workspace_bytes(root, path, max_bytes)? else {
+        return Ok(None);
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()])?,
+    };
+    Ok(Some(BoundedUtf8Prefix {
+        content: text.to_owned(),
+        bytes_read: bytes.len(),
+    }))
+}
+
+/// The two text policies share the same confinement check and raw-byte limit.
+fn read_bounded_workspace_bytes(
+    root: &Path,
+    path: &Path,
+    max_bytes: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let root = root.canonicalize()?;
     let resolved = match path.canonicalize() {
         Ok(path) => path,
@@ -55,20 +57,12 @@ pub(crate) fn read_bounded_workspace_utf8_prefix(
     if !metadata.is_file() {
         return Ok(None);
     }
-
     let mut bytes = Vec::with_capacity(max_bytes.min(8192));
     let mut file = std::fs::File::open(resolved)?;
     file.by_ref()
         .take(max_bytes as u64)
         .read_to_end(&mut bytes)?;
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text,
-        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()])?,
-    };
-    Ok(Some(BoundedUtf8Prefix {
-        content: text.to_owned(),
-        bytes_read: bytes.len(),
-    }))
+    Ok(Some(bytes))
 }
 
 pub(crate) fn safe_relative_path(value: &str) -> Option<PathBuf> {
@@ -166,4 +160,44 @@ pub(crate) fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
         &text[..end],
         text.len().saturating_sub(end)
     )
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    #[test]
+    fn shared_reader_preserves_distinct_text_decoding_and_raw_cost() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("notes.txt");
+        std::fs::write(&file, b"A\xf0\x9f\xa6\x80Z").unwrap();
+        for (limit, lossy, prefix) in [
+            (0, "", ""),
+            (1, "A", "A"),
+            (3, "A�", "A"),
+            (5, "A🦀", "A🦀"),
+            (99, "A🦀Z", "A🦀Z"),
+        ] {
+            let decoded = read_bounded_workspace_utf8_file(root.path(), &file, limit)
+                .unwrap()
+                .unwrap();
+            let bounded = read_bounded_workspace_utf8_prefix(root.path(), &file, limit)
+                .unwrap()
+                .unwrap();
+            assert_eq!(decoded, lossy);
+            assert_eq!(bounded.content, prefix);
+            assert_eq!(bounded.bytes_read, limit.min(6));
+        }
+        let missing = root.path().join("missing.txt");
+        assert!(
+            read_bounded_workspace_utf8_file(root.path(), &missing, 32)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_bounded_workspace_utf8_prefix(root.path(), &missing, 32)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

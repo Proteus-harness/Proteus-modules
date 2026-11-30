@@ -234,9 +234,8 @@ def reuse(selected, profile="release", root=ROOT, *, digests=None):
     return outputs
 
 
-def install(package, binary, destination, root=ROOT, *, expected_sha256=None):
-    """Stage one module, then publish with rollback on caught failures."""
-    destination = destination.resolve()
+def _stage_module(package, binary, destination, root, allocate, expected_sha256):
+    """Prepare the same checked payload for a live install or an archive."""
     module = destination / "share/modules" / package.identity
     executable = destination / "bin" / package.binary
     metadata = module / "module.json"
@@ -265,6 +264,31 @@ def install(package, binary, destination, root=ROOT, *, expected_sha256=None):
         if target.exists() and not target.is_file():
             raise SystemExit(f"Module output is not a regular file: {target}")
 
+    staged = {}
+    for target, source in sources.items():
+        temporary = allocate(target)
+        shutil.copy2(source, temporary)
+        staged[target] = temporary
+    # Hash the staged bytes consumed by the final install or ZIP.
+    digest = file_sha256(staged[executable])
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise SystemExit(f"{package.identity}: artifact changed before publication; "
+                         "rebuild that package without --no-build")
+    staged[metadata] = allocate(metadata)
+    with staged[metadata].open("w") as stream:
+        manifest = {"id": package.identity, "version": package.version,
+                    "command": [f"bin/{package.binary}"], "exports": package.exports,
+                    "sha256": digest}
+        if package.model_connections:
+            manifest["model_connections"] = package.model_connections
+        json.dump(manifest, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+    return staged
+
+
+def install(package, binary, destination, root=ROOT, *, expected_sha256=None):
+    """Stage one module, then publish with rollback on caught failures."""
+    destination = destination.resolve()
     temporaries = []
     retained = set()
 
@@ -277,25 +301,10 @@ def install(package, binary, destination, root=ROOT, *, expected_sha256=None):
         return temporary
 
     try:
-        staged = {}
-        for target, source in sources.items():
-            temporary = temporary_for(target, "stage")
-            shutil.copy2(source, temporary)
-            staged[target] = temporary
-        # Hash the same immutable staged bytes that will be renamed into place.
-        digest = file_sha256(staged[executable])
-        if expected_sha256 is not None and digest != expected_sha256:
-            raise SystemExit(f"{package.identity}: artifact changed before publication; "
-                             "rebuild that package without --no-build")
-        staged[metadata] = temporary_for(metadata, "stage")
-        with staged[metadata].open("w") as stream:
-            manifest = {"id": package.identity, "version": package.version,
-                        "command": [f"bin/{package.binary}"], "exports": package.exports,
-                        "sha256": digest}
-            if package.model_connections:
-                manifest["model_connections"] = package.model_connections
-            json.dump(manifest, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
+        staged = _stage_module(
+            package, binary, destination, root,
+            lambda target: temporary_for(target, "stage"), expected_sha256,
+        )
 
         # Complete every fallible copy/serialization before changing live files.
         backups = {}
@@ -346,17 +355,21 @@ def install(package, binary, destination, root=ROOT, *, expected_sha256=None):
 
 def archive(package, binary, output, root=ROOT, *, expected_sha256=None):
     with tempfile.TemporaryDirectory(prefix="proteus-module-package-") as directory:
-        stage = Path(directory) / package.identity
-        install(package, binary, stage, root, expected_sha256=expected_sha256)
+        stage = Path(directory).resolve()
+
+        def allocate(_target):
+            with tempfile.NamedTemporaryFile(dir=stage, delete=False) as stream:
+                return Path(stream.name)
+
+        staged = _stage_module(package, binary, stage, root, allocate, expected_sha256)
         output.mkdir(parents=True, exist_ok=True)
         destination = output / f"{package.identity}.zip"
         descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=output)
         os.close(descriptor)
         try:
             with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as zipped:
-                for path in sorted(stage.rglob("*")):
-                    if path.is_file():
-                        zipped.write(path, path.relative_to(stage))
+                for target, path in sorted(staged.items()):
+                    zipped.write(path, target.relative_to(stage))
             os.replace(temporary, destination)
         finally:
             Path(temporary).unlink(missing_ok=True)

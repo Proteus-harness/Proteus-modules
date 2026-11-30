@@ -147,7 +147,7 @@ impl ModelModule for ProviderModule {
         self.runtime.block_on(async {
             tokio::select! {
                 result = self.streaming.catalog() => result.map_err(error),
-                _ = async { while !host.is_cancelled() { tokio::time::sleep(Duration::from_millis(5)).await; } } => {
+                _ = wait_for_cancellation(host) => {
                     Err(ProcessModuleError::new("model catalog canceled"))
                 }
             }
@@ -161,7 +161,7 @@ impl ModelModule for ProviderModule {
         self.runtime.block_on(async {
             tokio::select! {
                 result = self.streaming.quota() => result.map_err(error),
-                _ = async { while !host.is_cancelled() { tokio::time::sleep(Duration::from_millis(5)).await; } } => {
+                _ = wait_for_cancellation(host) => {
                     Err(ProcessModuleError::new("model quota canceled"))
                 }
             }
@@ -175,17 +175,10 @@ impl ModelModule for ProviderModule {
     ) -> ProcessModuleResult<ProcessModelOutput> {
         self.runtime.block_on(async {
             let adapter = if input.stream { &self.streaming } else { &self.complete };
-            let canceled = async {
-                loop {
-                    if host.is_cancelled() { break; }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            };
-            tokio::pin!(canceled);
             let mut count = 0;
             let terminal = tokio::select! {
                 biased;
-                _ = &mut canceled => return Err(ProcessModuleError::new("model invocation canceled")),
+                _ = wait_for_cancellation(host) => return Err(ProcessModuleError::new("model invocation canceled")),
                 result = async {
                     let mut stream = match adapter.stream(input.request).await {
                         Ok(stream) => stream,
@@ -212,9 +205,55 @@ impl ModelModule for ProviderModule {
     }
 }
 
+// The worker host exposes a flag, not an async subscription. All model
+// methods use the same bridge; each select keeps its own completion policy.
+async fn wait_for_cancellation(host: &dyn ModelModuleHost) {
+    while !host.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn error(value: impl std::fmt::Display) -> ProcessModuleError {
     ProcessModuleError::new(value.to_string())
 }
 
 #[cfg(test)]
 mod input_estimate_tests;
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct Host(AtomicBool);
+
+    impl ModelModuleHost for Host {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        fn emit(&self, _: ProcessModelEvent) -> ProcessModuleResult<()> {
+            panic!("the cancellation wait does not emit model events")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_cancellation_checks_immediately_then_waits_on_the_same_interval() {
+        use tokio::time::{Instant, sleep, timeout};
+
+        let host = Host::default();
+        let start = Instant::now();
+        let ((), ()) = tokio::join!(wait_for_cancellation(&host), async {
+            sleep(Duration::from_millis(2)).await;
+            host.0.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(start.elapsed(), Duration::from_millis(5));
+
+        let start = Instant::now();
+        timeout(Duration::ZERO, wait_for_cancellation(&host))
+            .await
+            .expect("an already cancelled host must not wait for the next tick");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+}

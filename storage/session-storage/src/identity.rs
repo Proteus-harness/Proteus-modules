@@ -16,15 +16,9 @@ const SHORT_SESSION_ID_MODULUS: u128 = 10_000_000_000;
 const SHORT_SESSION_ID_LEN: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SessionDirectoryKind {
-    ShortNumeric,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResolvedSessionIdentity {
     pub session_id: SessionId,
     pub parent_session_id: Option<SessionId>,
-    pub directory_kind: SessionDirectoryKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,50 +98,45 @@ pub(crate) fn resolve_session_identity(session_dir: &Path) -> Result<ResolvedSes
     Ok(ResolvedSessionIdentity {
         session_id: metadata.session_id,
         parent_session_id: metadata.parent_session_id,
-        directory_kind: SessionDirectoryKind::ShortNumeric,
     })
 }
 
 pub(crate) fn ensure_writable_identity(
     session_dir: &Path,
     session_id: SessionId,
-    directory_kind: SessionDirectoryKind,
     parent_session_id: Option<SessionId>,
     workspace_path: &Path,
     directory_was_created: bool,
 ) -> Result<()> {
-    match directory_kind {
-        SessionDirectoryKind::ShortNumeric => {
-            let metadata_path = metadata_path(session_dir);
-            match std::fs::read_to_string(&metadata_path) {
-                Ok(content) => {
-                    let metadata = parse_metadata(&metadata_path, &content)?;
-                    if metadata.session_id != session_id {
-                        bail!(
-                            "short session directory collision at {}: metadata belongs to {}, attempted {}",
-                            session_dir.display(),
-                            metadata.session_id,
-                            session_id
-                        );
-                    }
-                    anyhow::ensure!(
-                        metadata.parent_session_id == parent_session_id,
-                        "session parent identity changed"
-                    );
-                    Ok(())
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    if !directory_was_created && directory_has_entries(session_dir)? {
-                        bail!(
-                            "short session directory is missing required metadata and already contains data: {}",
-                            session_dir.display()
-                        );
-                    }
-                    write_metadata(session_dir, session_id, parent_session_id, workspace_path)
-                }
-                Err(error) => Err(error)
-                    .with_context(|| format!("failed to read {}", metadata_path.display())),
+    let metadata_path = metadata_path(session_dir);
+    match std::fs::read_to_string(&metadata_path) {
+        Ok(content) => {
+            let metadata = parse_metadata(&metadata_path, &content)?;
+            if metadata.session_id != session_id {
+                bail!(
+                    "short session directory collision at {}: metadata belongs to {}, attempted {}",
+                    session_dir.display(),
+                    metadata.session_id,
+                    session_id
+                );
             }
+            anyhow::ensure!(
+                metadata.parent_session_id == parent_session_id,
+                "session parent identity changed"
+            );
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if !directory_was_created && directory_has_entries(session_dir)? {
+                bail!(
+                    "short session directory is missing required metadata and already contains data: {}",
+                    session_dir.display()
+                );
+            }
+            write_metadata(session_dir, session_id, parent_session_id, workspace_path)
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to read {}", metadata_path.display()))
         }
     }
 }

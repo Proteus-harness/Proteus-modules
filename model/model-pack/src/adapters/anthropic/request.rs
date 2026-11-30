@@ -287,10 +287,10 @@ fn append_content_blocks(message: &CanonicalMessage, blocks: &mut Vec<Value>) ->
                 }
                 blocks.push(data.clone());
             }
-            ContentPart::Image { image } => blocks.push(json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": image.mime_type, "data": super::super::images::encoded(image)? }
-            })),
+            ContentPart::Image { image } => {
+                let data = super::super::images::encoded(image)?;
+                blocks.push(image_block(&image.mime_type, data));
+            }
             ContentPart::FileRef { path, content } => blocks.push(json!({
                 "type": "text",
                 "text": format!(
@@ -319,6 +319,34 @@ fn tool_result_blocks(message: &CanonicalMessage) -> impl Iterator<Item = Value>
         })
 }
 
+/// Provider wire shape shared by local attachments and inline tool images.
+fn image_block(mime_type: &str, data: String) -> Value {
+    let mut image = json!({
+        "type": "image",
+        "source": { "type": "base64", "media_type": mime_type, "data": null },
+    });
+    image["source"]["data"] = Value::String(data);
+    image
+}
+
+#[cfg(test)]
+#[test]
+fn image_block_moves_the_encoded_payload_and_keeps_the_wire_layout() {
+    let data = "ABCD".repeat(128 * 1024);
+    let ptr = data.as_ptr();
+    let expected = json!({
+        "type": "image",
+        "source": { "type": "base64", "media_type": "image/png", "data": data },
+    });
+    assert_ne!(expected["source"]["data"].as_str().unwrap().as_ptr(), ptr);
+    let image = image_block("image/png", data);
+    assert_eq!(image["source"]["data"].as_str().unwrap().as_ptr(), ptr);
+    assert_eq!(
+        serde_json::to_vec(&image).unwrap(),
+        serde_json::to_vec(&expected).unwrap(),
+    );
+}
+
 fn tool_result_block(result: &crate::domain::ToolResult) -> Value {
     let mut images = result
         .content
@@ -334,10 +362,7 @@ fn tool_result_block(result: &crate::domain::ToolResult) -> Value {
         text["text"] = Value::String(result.text_or_status());
         let mut blocks = vec![text];
         for (mime_type, data) in images {
-            blocks.push(json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": mime_type, "data": data },
-            }));
+            blocks.push(image_block(mime_type, data.clone()));
         }
         Value::Array(blocks)
     } else {

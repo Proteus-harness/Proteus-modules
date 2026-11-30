@@ -287,7 +287,6 @@ impl State {
         identity::ensure_writable_identity(
             &path,
             session.session_id,
-            identity::SessionDirectoryKind::ShortNumeric,
             descriptor.parent_session_id,
             &descriptor.workspace_path,
             created,
