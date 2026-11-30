@@ -143,7 +143,7 @@ fn intervening_commit_revalidates_before_publishing_a_cold_catalog() {
         let mut f = Fixture::new(kind);
         f.append(vec![text("old")]);
         let (dir, read, old) = pending(&f);
-        assert_eq!(old.0.message_count, 1);
+        assert_eq!(old.message_count, 1);
         f.append(vec![text("new")]);
         let current = f
             .service
@@ -204,10 +204,38 @@ fn retired_replay_cannot_publish_into_a_recreated_session() {
 }
 
 #[test]
+fn audit_still_publishes_only_the_verified_prefix() {
+    for kind in backends() {
+        let mut fixture = Fixture::new(kind);
+        fixture.append(vec![text("audit fixture")]);
+        let dir = fixture.descriptor.local_path.as_deref().unwrap();
+        let index = dir.join(".storage-catalog-v1.json");
+        let before = std::fs::read(&index).ok();
+        let service = StorageService::new(kind);
+        let summary = service.catalog_summary(dir, true).unwrap();
+        let state = service.lock_state().unwrap();
+        assert_eq!(summary.message_count, 1);
+        assert!(state.catalog.is_empty());
+        assert!(state.catalog_order.is_empty());
+        assert_eq!(
+            state.prefixes[&summary.descriptor.session]
+                .revision
+                .session_seq,
+            1
+        );
+        assert_eq!(std::fs::read(index).ok(), before);
+    }
+}
+
+#[test]
 fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order() {
-    let (_, _, (summary, prefix)) = pending(&Fixture::new(BackendKind::Jsonl));
+    let fixture = Fixture::new(BackendKind::Jsonl);
+    let (dir, read, projection) = pending(&fixture);
     let service = StorageService::new(BackendKind::Jsonl);
     let mut state = service.lock_state().unwrap();
+    let summary = read.publish(&mut state, &dir, projection, true);
+    let prefix = state.prefixes.remove(&summary.descriptor.session).unwrap();
+    state.prefix_order.clear();
     let key = |i: usize| SessionLocator {
         key: format!("resident-{i}"),
         ..summary.descriptor.session.clone()

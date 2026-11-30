@@ -249,7 +249,13 @@ struct CatalogRead {
     blobs: Option<durable::BlobStamps>,
 }
 
-type Projection = (StorageSessionSummary, super::views::PrefixCache);
+struct Projection {
+    message_count: usize,
+    preview: Option<String>,
+    revision: StorageRevision,
+    hint: crate::backend::PrefixHint,
+    blob_digest: Option<durable::BlobStampDigest>,
+}
 
 impl CatalogRead {
     fn replay(&self, kind: BackendKind, dir: &Path) -> Result<Projection> {
@@ -272,20 +278,14 @@ impl CatalogRead {
                 (fold, hint)
             }
         };
-        let prefix = super::views::PrefixCache {
-            stamps: self.stamps.clone(),
+        let messages = fold.validation.history();
+        Ok(Projection {
+            message_count: messages.len(),
+            preview: crate::snapshot::preview(messages),
             revision: fold.revision(),
             hint,
             blob_digest: self.blobs.as_ref().map(durable::blob_stamp_digest),
-        };
-        Ok((
-            StorageSessionSummary {
-                descriptor: self.descriptor.clone(),
-                message_count: fold.validation.history().len(),
-                preview: crate::snapshot::preview(fold.validation.history()),
-            },
-            prefix,
-        ))
+        })
     }
 
     fn publish(
@@ -295,13 +295,25 @@ impl CatalogRead {
         result: Projection,
         audit: bool,
     ) -> StorageSessionSummary {
-        let (summary, prefix) = result;
-        state.remember_prefix(summary.descriptor.session.clone(), prefix.clone());
-        if !audit {
-            if let Some(blobs) = self.blobs {
-                durable::save(dir, &summary, &prefix, blobs);
-            }
-            state.remember_summary(self.stamps, summary.clone());
+        let summary = StorageSessionSummary {
+            descriptor: self.descriptor,
+            message_count: result.message_count,
+            preview: result.preview,
+        };
+        let session = summary.descriptor.session.clone();
+        let prefix = super::views::PrefixCache {
+            stamps: self.stamps,
+            revision: result.revision,
+            hint: result.hint,
+            blob_digest: result.blob_digest,
+        };
+        if !audit && let Some(blobs) = self.blobs {
+            durable::save(dir, &summary, &prefix, blobs);
+        }
+        let summary_stamps = (!audit).then(|| prefix.stamps.clone());
+        state.remember_prefix(session, prefix);
+        if let Some(stamps) = summary_stamps {
+            state.remember_summary(stamps, summary.clone());
         }
         summary
     }
@@ -345,7 +357,7 @@ impl StorageService {
     fn finish_catalog(
         &self,
         dir: &Path,
-        read: CatalogRead,
+        mut read: CatalogRead,
         projection: Result<Projection>,
         audit: bool,
     ) -> Result<StorageSessionSummary> {
@@ -368,8 +380,8 @@ impl StorageService {
             let result = current.replay(self.kind, dir)?;
             return Ok(current.publish(&mut state, dir, result, audit));
         }
-        let (mut summary, prefix) = projection?;
-        summary.descriptor = descriptor;
-        Ok(read.publish(&mut state, dir, (summary, prefix), audit))
+        let projection = projection?;
+        read.descriptor = descriptor;
+        Ok(read.publish(&mut state, dir, projection, audit))
     }
 }
