@@ -4,7 +4,9 @@ use std::sync::{
 };
 
 use proteus_contracts::{
-    contracts::{ProcessToolDefinition, ToolUserCommand},
+    contracts::{
+        ProcessModuleResponse, ProcessToolDefinition, ProcessToolListResponse, ToolUserCommand,
+    },
     domain::{ToolResult, ToolSafety, ToolSpec},
     process_module::{ProcessModuleResult, ToolModule, ToolModuleHost, ToolModuleObject},
 };
@@ -125,8 +127,15 @@ fn catalog_preserves_order_metadata_and_exact_name_lookup() {
         .collect::<Vec<_>>();
     let catalog = ToolCatalog::new(&tools);
 
-    assert_eq!(catalog.definitions().unwrap(), expected);
-    assert_eq!(catalog.definitions().unwrap(), expected);
+    let definitions = catalog.definitions().unwrap();
+    assert_eq!(definitions, expected);
+    assert!(std::ptr::eq(definitions, catalog.definitions().unwrap()));
+    let borrowed = ProcessModuleResponse::new(definitions);
+    let owned = ProcessToolListResponse::new(expected.clone());
+    assert_eq!(
+        serde_json::to_vec(&borrowed).unwrap(),
+        serde_json::to_vec(&owned).unwrap()
+    );
     for (index, definition) in expected.iter().enumerate() {
         assert_eq!(catalog.index(&definition.spec.name), Some(index));
     }

@@ -5,9 +5,9 @@ use proteus_contracts::{
         PROCESS_POLICY_VISIBILITY_METHOD, PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD,
         PROCESS_TOOL_TERMINAL_METHOD, ProcessComponentExportInitialize,
         ProcessComponentExportManifest, ProcessContextChunksResponse, ProcessContextInput,
-        ProcessContextResponse, ProcessPolicyEvaluateInput, ProcessPolicyResponse,
-        ProcessPolicyVisibilityInput, ProcessToolInvokeInput, ProcessToolInvokeResponse,
-        ProcessToolListResponse, ProcessToolTerminalInput, ProcessWorkflowInput,
+        ProcessContextResponse, ProcessModuleResponse, ProcessPolicyEvaluateInput,
+        ProcessPolicyResponse, ProcessPolicyVisibilityInput, ProcessToolInvokeInput,
+        ProcessToolInvokeResponse, ProcessToolTerminalInput, ProcessWorkflowInput,
         ProcessWorkflowResponse, TOOL_TERMINAL_FEATURE, WorkflowOutput,
     },
     process_module::{
@@ -200,7 +200,7 @@ impl ModuleExport {
                 if !params.is_null() {
                     bail!("tool list params must be null");
                 }
-                encode(ProcessToolListResponse::new(catalog.definitions()?))
+                encode(ProcessModuleResponse::new(catalog.definitions()?))
             }
             PROCESS_TOOL_TERMINAL_METHOD => {
                 let input: ProcessToolTerminalInput = decode(params)?;

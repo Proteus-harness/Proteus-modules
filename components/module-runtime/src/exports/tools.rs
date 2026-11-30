@@ -8,15 +8,20 @@ use proteus_contracts::{
 /// One immutable catalog per loaded tool export; never shared across bindings.
 /// The ordered definitions remain authoritative for list, including duplicates.
 /// Core still owns duplicate-name and schema validation before registration.
-#[derive(Default)]
 pub(super) struct ToolCatalog {
-    definitions: Vec<std::result::Result<ProcessToolDefinition, String>>,
+    definitions: std::result::Result<Vec<ProcessToolDefinition>, String>,
     first_by_name: HashMap<String, usize>,
+}
+
+impl Default for ToolCatalog {
+    fn default() -> Self {
+        Self::new(&[])
+    }
 }
 
 impl ToolCatalog {
     pub(super) fn new(tools: &[ToolModuleObject]) -> Self {
-        let mut definitions = Vec::with_capacity(tools.len());
+        let mut definitions = Ok(Vec::with_capacity(tools.len()));
         let mut first_by_name = HashMap::with_capacity(tools.len());
         for (index, tool) in tools.iter().enumerate() {
             let definition = serde_json::from_str::<ToolSpec>(&tool.spec_json())
@@ -26,15 +31,20 @@ impl ToolCatalog {
                     user_command: tool.user_command(),
                 })
                 .map_err(|error| error.to_string());
-            if let Ok(definition) = &definition {
-                // Match the previous linear find: exact name, first valid spec.
-                first_by_name
-                    .entry(definition.spec.name.clone())
-                    .or_insert(index);
+            match definition {
+                Ok(definition) => {
+                    // Dispatch still indexes every valid spec, even when
+                    // a different spec has made the entire list unavailable.
+                    first_by_name
+                        .entry(definition.spec.name.clone())
+                        .or_insert(index);
+                    if let Ok(entries) = &mut definitions {
+                        entries.push(definition);
+                    }
+                }
+                Err(error) if definitions.is_ok() => definitions = Err(error),
+                Err(_) => {}
             }
-            // Retain parse failures: list must not silently omit invalid tools,
-            // while invocation lookup previously skipped their invalid specs.
-            definitions.push(definition);
         }
         Self {
             definitions,
@@ -42,14 +52,10 @@ impl ToolCatalog {
         }
     }
 
-    pub(super) fn definitions(&self) -> Result<Vec<ProcessToolDefinition>> {
+    pub(super) fn definitions(&self) -> Result<&[ProcessToolDefinition]> {
         self.definitions
-            .iter()
-            .map(|definition| match definition {
-                Ok(definition) => Ok(definition.clone()),
-                Err(error) => Err(anyhow!(error.clone())),
-            })
-            .collect()
+            .as_deref()
+            .map_err(|error| anyhow!(error.clone()))
     }
 
     pub(super) fn index(&self, name: &str) -> Option<usize> {
