@@ -19,10 +19,12 @@ use proteus_contracts::{
         WorkflowModuleOutput,
     },
 };
-use proteus_module_protocol::process_contract_authority;
-use proteus_module_sdk::hosts::{
-    ContextHostBridge, HookHostBridge, HostBridge, ModelHostBridge, ToolHostBridge,
-    WorkflowHostBridge,
+use proteus_module_sdk::{
+    hosts::{
+        ContextHostBridge, HookHostBridge, HostBridge, ModelHostBridge, ToolHostBridge,
+        WorkflowHostBridge,
+    },
+    protocol::process_contract_authority,
 };
 use serde_json::Value;
 

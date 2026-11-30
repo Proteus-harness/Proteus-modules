@@ -13,6 +13,7 @@ use proteus_contracts::domain::SessionId;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -64,6 +65,16 @@ struct Writer {
     _ownership: SessionWriteOwnership,
 }
 impl BackendKind {
+    pub(crate) fn from_journal_file_name(name: &OsStr) -> Option<Self> {
+        if name == JSONL_JOURNAL_FILE {
+            Some(Self::Jsonl)
+        } else if name == SQLITE_JOURNAL_FILE {
+            Some(Self::Sqlite)
+        } else {
+            None
+        }
+    }
+
     fn description_path(self, dir: &Path) -> PathBuf {
         dir.join(match self {
             Self::Jsonl => JSONL_JOURNAL_FILE,

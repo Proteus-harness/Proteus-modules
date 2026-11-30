@@ -8,7 +8,6 @@ publish = false
 [dependencies]
 anyhow = "1"
 proteus-contracts = { workspace = true }
-proteus-module-protocol = { workspace = true }
 proteus-module-sdk = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

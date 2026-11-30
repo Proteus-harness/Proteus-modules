@@ -259,11 +259,7 @@ pub(super) fn load(
 }
 
 fn journal_kind(descriptor: &StorageSessionDescriptor) -> Option<BackendKind> {
-    match descriptor.record_location.as_ref()?.file_name()?.to_str()? {
-        JSONL_JOURNAL_FILE => Some(BackendKind::Jsonl),
-        SQLITE_JOURNAL_FILE => Some(BackendKind::Sqlite),
-        _ => None,
-    }
+    BackendKind::from_journal_file_name(descriptor.record_location.as_ref()?.file_name()?)
 }
 
 /// Write the compact v1 envelope in field order, leaving room to backfill

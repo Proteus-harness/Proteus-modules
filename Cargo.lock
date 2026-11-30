@@ -2102,7 +2102,6 @@ version = "0.1.0-alpha.3"
 dependencies = [
  "anyhow",
  "proteus-contracts",
- "proteus-module-protocol",
  "proteus-module-sdk",
  "serde",
  "serde_json",

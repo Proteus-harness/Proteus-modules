@@ -22,7 +22,8 @@ fn check_selected_format(kind: BackendKind, path: &Path) -> Result<()> {
 pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescriptor> {
     let path = if path
         .file_name()
-        .is_some_and(|name| name == JSONL_JOURNAL_FILE || name == SQLITE_JOURNAL_FILE)
+        .and_then(BackendKind::from_journal_file_name)
+        .is_some()
     {
         path.parent()
             .context("record location has no session parent")?
