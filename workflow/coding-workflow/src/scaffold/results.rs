@@ -31,7 +31,7 @@ impl TurnScaffold {
             let call_id = result.call_id.clone();
             if let Some((message, accepted)) = accepted_result(&self.persistent_messages, &call_id)?
             {
-                if !same_outcome(accepted, &result) {
+                if !accepted.same_outcome_ignoring_duration(&result) {
                     return Err(ProcessModuleError::new(
                         "joined tool result differs from its accepted checkpoint outcome",
                     ));
@@ -79,14 +79,4 @@ fn accepted_result<'a>(
         ));
     }
     Ok(result)
-}
-fn same_outcome(a: &ToolResult, b: &ToolResult) -> bool {
-    let mut a = a.clone();
-    let mut b = b.clone();
-    for result in [&mut a, &mut b] {
-        if let Some(metadata) = result.metadata.as_object_mut() {
-            metadata.remove("duration_ms");
-        }
-    }
-    a == b
 }
