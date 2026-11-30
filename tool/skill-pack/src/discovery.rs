@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -163,15 +163,9 @@ pub(crate) fn discover_from_roots(
 ) -> Result<Vec<SkillDocument>, String> {
     let mut skills = BTreeMap::new();
     if let Some(root) = user_root {
-        insert_root(&mut skills, root, SkillSource::User, false, body_mode)?;
+        insert_root(&mut skills, root, SkillSource::User, body_mode)?;
     }
-    insert_root(
-        &mut skills,
-        project_root,
-        SkillSource::Project,
-        true,
-        body_mode,
-    )?;
+    insert_root(&mut skills, project_root, SkillSource::Project, body_mode)?;
     if skills.len() > MAX_SKILLS {
         return Err(format!(
             "skill discovery found {} skills; maximum is {MAX_SKILLS}",
@@ -185,7 +179,6 @@ fn insert_root(
     skills: &mut BTreeMap<String, SkillDocument>,
     root: &Path,
     source: SkillSource,
-    replace_existing: bool,
     body_mode: BodyMode<'_>,
 ) -> Result<(), String> {
     let entries = match fs::read_dir(root) {
@@ -213,7 +206,6 @@ fn insert_root(
         })?;
     candidates.sort();
 
-    let mut root_names = BTreeMap::<String, PathBuf>::new();
     for directory in candidates {
         if !directory.is_dir() {
             continue;
@@ -237,16 +229,23 @@ fn insert_root(
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("skill directory name is not UTF-8: {}", directory.display()))?;
         let document = parse_skill_file(&canonical_path, directory_name, source, body_mode)?;
-        if let Some(previous) = root_names.insert(document.name.clone(), canonical_path.clone()) {
-            return Err(format!(
-                "duplicate skill name '{}' in {} and {}",
-                document.name,
-                previous.display(),
-                canonical_path.display()
-            ));
-        }
-        if replace_existing || !skills.contains_key(&document.name) {
-            skills.insert(document.name.clone(), document);
+        // Each source is scanned once, user before project. The selected
+        // document already records both the root identity and duplicate path.
+        match skills.entry(document.name.clone()) {
+            Entry::Occupied(entry) if entry.get().source == source => {
+                return Err(format!(
+                    "duplicate skill name '{}' in {} and {}",
+                    document.name,
+                    entry.get().path.display(),
+                    document.path.display()
+                ));
+            }
+            Entry::Occupied(mut entry) => {
+                entry.insert(document);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(document);
+            }
         }
     }
     Ok(())
