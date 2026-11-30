@@ -54,18 +54,7 @@ impl ContextBuilderModule for SimpleContextBuilderModule {
         input_json: String,
         host: &mut ContextBuilderModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let mut input: ContextBuilderModuleInput = match serde_json::from_str(input_json.as_str()) {
-            Ok(input) => input,
-            Err(error) => return context_err(error),
-        };
-        let config = match config_or_default::<SimpleContextConfig>(input.config.take()) {
-            Ok(config) => config,
-            Err(error) => return context_err(error),
-        };
-        match build_simple_context(input, host, config) {
-            Ok(bundle) => json_ok(&bundle),
-            Err(error) => context_err(error),
-        }
+        build_json(input_json, host, build_simple_context)
     }
 }
 
@@ -75,18 +64,7 @@ impl ContextBuilderModule for RepoAwareContextBuilderModule {
         input_json: String,
         host: &mut ContextBuilderModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let mut input: ContextBuilderModuleInput = match serde_json::from_str(input_json.as_str()) {
-            Ok(input) => input,
-            Err(error) => return context_err(error),
-        };
-        let config = match config_or_default::<RepoAwareContextConfig>(input.config.take()) {
-            Ok(config) => config,
-            Err(error) => return context_err(error),
-        };
-        match build_repo_aware_context(input, host, config) {
-            Ok(bundle) => json_ok(&bundle),
-            Err(error) => context_err(error),
-        }
+        build_json(input_json, host, build_repo_aware_context)
     }
 }
 
@@ -96,18 +74,7 @@ impl ContextBuilderModule for CodexContextBuilderModule {
         input_json: String,
         host: &mut ContextBuilderModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let mut input: ContextBuilderModuleInput = match serde_json::from_str(input_json.as_str()) {
-            Ok(input) => input,
-            Err(error) => return context_err(error),
-        };
-        let config = match config_or_default::<CodexContextConfig>(input.config.take()) {
-            Ok(config) => config,
-            Err(error) => return context_err(error),
-        };
-        match build_codex_context(input, host, config) {
-            Ok(bundle) => json_ok(&bundle),
-            Err(error) => context_err(error),
-        }
+        build_json(input_json, host, build_codex_context)
     }
 }
 
@@ -505,15 +472,22 @@ where
     }
 }
 
-fn json_ok<T: serde::Serialize>(value: &T) -> Result<String, ProcessModuleError> {
-    match serde_json::to_string(value) {
-        Ok(json) => Ok(String::from(json)),
-        Err(error) => context_err(error),
-    }
-}
-
-fn context_err<T>(error: impl ToString) -> Result<T, ProcessModuleError> {
-    Err(ProcessModuleError::new(error.to_string()))
+fn build_json<T: Default + DeserializeOwned>(
+    input_json: String,
+    host: &mut ContextBuilderModuleHostMut<'_>,
+    build: impl FnOnce(
+        ContextBuilderModuleInput,
+        &mut ContextBuilderModuleHostMut<'_>,
+        T,
+    ) -> anyhow::Result<ContextBundle>,
+) -> Result<String, ProcessModuleError> {
+    (|| -> anyhow::Result<_> {
+        let mut input: ContextBuilderModuleInput = serde_json::from_str(&input_json)?;
+        let config = config_or_default(input.config.take())?;
+        let bundle = build(input, host, config)?;
+        Ok(serde_json::to_string(&bundle)?)
+    })()
+    .map_err(|error| ProcessModuleError::new(error.to_string()))
 }
 
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
