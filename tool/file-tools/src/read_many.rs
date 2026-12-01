@@ -131,7 +131,7 @@ impl ToolModule for ReadManyFilesTool {
                 break;
             }
             let content_budget = remaining - header.len();
-            let absolute = match workspace_path(cwd_path, Path::new(&requested_path)) {
+            let absolute = match workspace_path(cwd_path, Path::new(requested_path)) {
                 Ok(path) => path,
                 Err(e) => return err_result(&call.id, &call.name, e),
             };
@@ -219,7 +219,7 @@ struct FileRead {
     truncated: bool,
 }
 
-fn required_paths(args: &Value, tool_name: &str) -> Result<Vec<String>, String> {
+fn required_paths<'a>(args: &'a Value, tool_name: &str) -> Result<Vec<&'a str>, String> {
     let Some(value) = args.get("paths") else {
         return Err(format!("tool '{tool_name}' requires array arg 'paths'"));
     };
@@ -236,7 +236,7 @@ fn required_paths(args: &Value, tool_name: &str) -> Result<Vec<String>, String> 
                 "tool '{tool_name}' requires array arg 'paths' to contain only strings"
             ));
         };
-        result.push(path.to_owned());
+        result.push(path);
     }
     Ok(result)
 }
