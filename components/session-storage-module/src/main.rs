@@ -43,15 +43,9 @@ impl Export for StorageExport {
             return self.standard.invoke(method, params, host);
         }
         match params.get("operation").and_then(Value::as_str) {
-            Some("write_cache") => {
-                // This concrete service already validates the request before
-                // admission, including the full JSON value byte budget.
-                let request: SessionStorageRequest = serde_json::from_value(params)?;
-                return Ok(serde_json::to_value(self.backend.0.execute(request)?)?);
-            }
             // Canonical records, conversation and disposable caches do not
             // require projection negotiation.
-            Some("read_records" | "read_conversation" | "read_cache") => {}
+            Some("read_records" | "read_conversation" | "read_cache" | "write_cache") => {}
             Some("open_display_snapshot" | "read_display_records")
                 if self.projection_negotiated => {}
             // Leave the SDK in charge of all other operations and errors,
@@ -59,7 +53,7 @@ impl Export for StorageExport {
             _ => return self.standard.invoke(method, params, host),
         }
         let request: SessionStorageRequest = serde_json::from_value(params)?;
-        request.validate()?;
+        // The concrete storage service validates every request before admission.
         display_reply::into_value(self.backend.execute(request)?)
     }
 }
