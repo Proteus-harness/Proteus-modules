@@ -42,7 +42,6 @@ class RunnerFixturesTests(unittest.TestCase):
         for args in (
             ["-prg-search"], ["--package=rg-search", "-pfile-tools"], ["-p", "model-pack"],
             ["--workspace", "-p", "git-tools"], ["-p", "rg-search@0.1.0-alpha.3"],
-            ["--package=proteus-reference-module"],
         ):
             with self.subTest(args=args):
                 capture, setup, cargo = self.invoke(args)
@@ -58,8 +57,33 @@ class RunnerFixturesTests(unittest.TestCase):
                         "--profile", "dev", "--package", "session-storage", "--print-artifacts",
                     ])
 
+    def test_only_cargo_package_selectors_trigger_specialized_fixtures(self):
+        for token in ("model-pack", "proteus-reference-module"):
+            for args in (
+                ["-p", "file-tools", token],
+                ["-p", "file-tools", "--", token, f"-p{token}", f"--package={token}"],
+            ):
+                with self.subTest(args=args):
+                    capture, setup, cargo = self.invoke(args)
+                    capture.assert_not_called()
+                    setup.assert_not_called()
+                    self.assertEqual(cargo.call_args.args[0], ["cargo", "test", "--locked", *args])
+
+    def test_model_selector_spellings_keep_storage_preparation(self):
+        for args in (["-p", "model-pack"], ["-pmodel-pack"], ["--package=model-pack"]):
+            with self.subTest(args=args):
+                capture, setup, cargo = self.invoke(args)
+                self.assertEqual(capture.call_count, 2)
+                setup.assert_not_called()
+                env = cargo.call_args.kwargs["env"]
+                self.assertEqual(env["PROTEUS_TEST_HARNESS_ROOT"], "/pinned")
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], "/fixtures/storage")
+
     def test_full_and_reference_keep_integration_preparation(self):
-        for args in (["full"], ["--package", "proteus-reference-module"]):
+        for args in (
+            ["full"], ["--package", "proteus-reference-module"],
+            ["--package=proteus-reference-module"], ["-pproteus-reference-module"],
+        ):
             with self.subTest(args=args):
                 capture, setup, cargo = self.invoke(args)
                 self.assertEqual(capture.call_count, 2)

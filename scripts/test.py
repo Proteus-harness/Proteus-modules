@@ -10,22 +10,25 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 
 
+REFERENCE_MODULE = "proteus-reference-module"
+MODEL_PACK = "model-pack"
 # These packages invoke fixtures from the pinned Core source checkout.
-CORE_SOURCE_FIXTURES = {"model-pack", "rg-search", "proteus-reference-module"}
+CORE_SOURCE_FIXTURES = {MODEL_PACK, "rg-search", REFERENCE_MODULE}
 
 
 def explicit_packages(args):
-    """Recognize plain package IDs only; keep legacy prep for broader Cargo selectors."""
+    """Read plain Cargo package IDs and flag selections that still need metadata."""
     selectors = {"--workspace", "--all", "--exclude", "--manifest-path"}
     packages = set()
-    args = iter(args)
-    for arg in args:
-        if arg == "--":
-            break
+    broad = False
+    boundary = args.index("--") if "--" in args else len(args)
+    cargo_args = iter(args[:boundary])
+    for arg in cargo_args:
         if arg.split("=", 1)[0] in selectors:
-            return set()
+            broad = True
+            continue
         if arg in ("-p", "--package"):
-            package = next(args, "")
+            package = next(cargo_args, "")
         elif arg.startswith("--package="):
             package = arg.split("=", 1)[1]
         elif arg.startswith("-p"):
@@ -33,9 +36,10 @@ def explicit_packages(args):
         else:
             continue
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", package):
-            return set()
+            broad = True
+            continue
         packages.add(package)
-    return packages
+    return packages, broad
 
 
 def main(args):
@@ -52,10 +56,10 @@ def main(args):
     for key in ("NO_PROXY", "no_proxy"):
         values = [value for value in env.get(key, "").split(",") if value]
         env[key] = ",".join(dict.fromkeys([*values, "localhost", "127.0.0.1", "::1"]))
-    packages = explicit_packages(args)
-    reference = full or "proteus-reference-module" in args
-    model = any(arg in ("model-pack", "-pmodel-pack", "--package=model-pack") for arg in args)
-    if not packages or reference or model or packages & CORE_SOURCE_FIXTURES:
+    packages, broad = explicit_packages(args)
+    reference = full or REFERENCE_MODULE in packages
+    model = MODEL_PACK in packages
+    if broad or not packages or packages & CORE_SOURCE_FIXTURES:
         metadata = json.loads(subprocess.check_output(
             ["cargo", "metadata", "--locked", "--format-version=1"],
             cwd=ROOT, env=env, text=True,
