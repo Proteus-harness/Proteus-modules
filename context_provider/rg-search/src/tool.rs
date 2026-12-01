@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use proteus_contracts::{
     domain::{ContextChunk, SearchQuery, ToolCall, ToolResult, ToolSafety, ToolSpec},
     process_module::{
@@ -78,23 +80,23 @@ fn format_search_output(chunks: &[ContextChunk]) -> String {
     if chunks.is_empty() {
         return "(no matches)".to_owned();
     }
-    chunks
-        .iter()
-        .map(|chunk| {
-            let path = chunk
-                .path
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| chunk.source.clone());
-            let content = chunk.content.trim();
-            if let Some(line) = chunk.metadata.get("line").and_then(Value::as_u64) {
-                format!("{path}:{line}: {content}")
-            } else {
-                format!("{path}: {content}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut output = String::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        if index != 0 {
+            output.push('\n');
+        }
+        if let Some(path) = &chunk.path {
+            write!(output, "{}", path.display()).expect("writing to a String cannot fail");
+        } else {
+            output.push_str(&chunk.source);
+        }
+        if let Some(line) = chunk.metadata.get("line").and_then(Value::as_u64) {
+            write!(output, ":{line}").expect("writing to a String cannot fail");
+        }
+        output.push_str(": ");
+        output.push_str(chunk.content.trim());
+    }
+    output
 }
 
 fn string_array_arg(args: &Value, name: &str) -> ProcessModuleResult<Vec<String>> {
@@ -113,4 +115,20 @@ fn string_array_arg(args: &Value, name: &str) -> ProcessModuleResult<Vec<String>
 
 fn error(error: serde_json::Error) -> ProcessModuleError {
     ProcessModuleError::new(error.to_string())
+}
+
+#[test]
+fn search_text_preserves_fallback_source_and_optional_line() {
+    let results = [
+        ContextChunk::new("repo", "  первый результат\n")
+            .with_path("dir:sample.rs".into())
+            .with_metadata(json!({"line": 2})),
+        ContextChunk::new("fallback source", "  второй  ").with_metadata(json!({"line": "3"})),
+        ContextChunk::new("empty", "\t"),
+    ];
+    assert_eq!(
+        format_search_output(&results),
+        "dir:sample.rs:2: первый результат\nfallback source: второй\nempty: "
+    );
+    assert_eq!(format_search_output(&[]), "(no matches)");
 }
