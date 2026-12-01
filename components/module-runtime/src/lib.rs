@@ -7,7 +7,6 @@ mod registry;
 pub use exports::ModuleExport;
 pub use process_memory::initialize as initialize_process;
 pub use proteus_contracts as contracts;
-pub use registry::CollectedModules;
 
 use anyhow::{Result, bail};
 use proteus_contracts::{
@@ -47,10 +46,9 @@ pub fn main(
                     binding.module_id
                 );
             }
-            let mut modules = CollectedModules::with_config(binding.module_config.clone());
-            register(&mut modules, &binding)?;
-            let config_schema = schema(&binding);
-            Ok(Box::new(ModuleExport::new(binding, modules, config_schema)))
+            Ok(Box::new(ModuleExport::register(
+                binding, &register, &schema,
+            )?))
         })
     })();
     if let Err(error) = result {

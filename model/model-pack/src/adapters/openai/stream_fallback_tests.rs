@@ -78,12 +78,14 @@ async fn exercise_transport_failure(fallback: bool, fallback_fails: bool) {
     let expected_first = client.request_body(&request, true).unwrap();
     let expected_fallback = client.request_body(&request, false).unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-        let events = client
-            .stream_response(request)
-            .await
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await;
+        let prior_owners = Arc::strong_count(&client.catalog_cache);
+        let stream = client.stream_response(request).await.unwrap();
+        assert_eq!(
+            Arc::strong_count(&client.catalog_cache),
+            prior_owners + usize::from(fallback),
+            "only diagnostic replay needs to retain the adapter"
+        );
+        let events = stream.collect::<Vec<_>>().await;
         let bodies = (&mut server).await.unwrap();
         (events, bodies)
     })

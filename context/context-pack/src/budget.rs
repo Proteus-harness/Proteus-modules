@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 /// Their source-file limit is applied by the loader; this aggregate limit must
 /// not silently remove a loaded rules file or split its shaped wrapper.
 pub(super) fn apply_byte_budget(
-    chunks: Vec<ContextChunk>,
+    mut chunks: Vec<ContextChunk>,
     max_context_bytes: usize,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     // Ranking only affects admission when a whole chunk must be dropped.
@@ -19,10 +19,12 @@ pub(super) fn apply_byte_budget(
         return Ok(chunks);
     }
 
-    let mut selected = Vec::new();
+    // Keep the original vector as the sole owner of the payload. Rank only
+    // its indices, then compact it in provider order.
+    let mut selected = vec![false; chunks.len()];
     let mut ranked = Vec::new();
     let mut used = 0usize;
-    for (index, chunk) in chunks.into_iter().enumerate() {
+    for (index, chunk) in chunks.iter().enumerate() {
         if chunk.metadata["provider"] == "project_instructions" {
             used = used
                 .checked_add(chunk.content.len())
@@ -31,25 +33,29 @@ pub(super) fn apply_byte_budget(
                 used <= max_context_bytes,
                 "max_context_bytes ({max_context_bytes}) cannot fit loaded project instructions ({used} bytes)"
             );
-            selected.push((index, chunk));
+            selected[index] = true;
         } else {
-            ranked.push((index, chunk));
+            ranked.push(index);
         }
     }
-    ranked.sort_by(|(left_index, left), (right_index, right)| {
-        right
+    ranked.sort_by(|&left, &right| {
+        chunks[right]
             .score
             .unwrap_or(0.0)
-            .partial_cmp(&left.score.unwrap_or(0.0))
+            .partial_cmp(&chunks[left].score.unwrap_or(0.0))
             .unwrap_or(Ordering::Equal)
-            .then_with(|| left_index.cmp(right_index))
+            .then_with(|| left.cmp(&right))
     });
-    for (index, chunk) in ranked {
-        if chunk.content.len() <= max_context_bytes - used {
-            used += chunk.content.len();
-            selected.push((index, chunk));
+    for index in ranked {
+        let bytes = chunks[index].content.len();
+        if bytes <= max_context_bytes - used {
+            used += bytes;
+            selected[index] = true;
         }
     }
-    selected.sort_by_key(|(index, _)| *index);
-    Ok(selected.into_iter().map(|(_, chunk)| chunk).collect())
+    let mut selected = selected.into_iter();
+    chunks.retain(|_| selected.next() == Some(true));
+    // A heavily filtered vector must not retain all its original slots.
+    chunks.shrink_to_fit();
+    Ok(chunks)
 }

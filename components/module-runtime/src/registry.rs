@@ -4,11 +4,11 @@ use proteus_contracts::process_module::{
     ContextBuilderModuleObject, ContextProviderModuleObject, ModuleRegistry, PolicyModuleObject,
     ProcessModuleError, ProcessModuleResult, ToolModuleObject, WorkflowModuleObject,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
-pub struct CollectedModules {
+pub struct CollectedModules<'a> {
     pub models: HashMap<String, proteus_contracts::process_module::ModelModuleObject>,
-    module_config: Value,
+    module_config: &'a Value,
     pub tools: Vec<ToolModuleObject>,
     pub policies: HashMap<String, PolicyModuleObject>,
     pub context_providers: HashMap<String, ContextProviderModuleObject>,
@@ -17,8 +17,8 @@ pub struct CollectedModules {
     pub workflows: HashMap<String, WorkflowModuleObject>,
 }
 
-impl CollectedModules {
-    pub fn with_config(module_config: Value) -> Self {
+impl<'a> CollectedModules<'a> {
+    pub(crate) fn with_config(module_config: &'a Value) -> Self {
         Self {
             models: HashMap::new(),
             module_config,
@@ -29,12 +29,6 @@ impl CollectedModules {
             workflows: HashMap::new(),
             hooks: HashMap::new(),
         }
-    }
-}
-
-impl Default for CollectedModules {
-    fn default() -> Self {
-        Self::with_config(json!({}))
     }
 }
 
@@ -50,7 +44,7 @@ fn insert<T>(map: &mut HashMap<String, T>, id: String, value: T) -> ProcessModul
     Ok(())
 }
 
-impl ModuleRegistry for CollectedModules {
+impl ModuleRegistry for CollectedModules<'_> {
     fn register_model(
         &mut self,
         module_id: String,
@@ -59,7 +53,7 @@ impl ModuleRegistry for CollectedModules {
         insert(&mut self.models, module_id, model)
     }
     fn module_config(&self) -> &Value {
-        &self.module_config
+        self.module_config
     }
 
     fn register_tool(&mut self, tool: ToolModuleObject) -> ProcessModuleResult<()> {

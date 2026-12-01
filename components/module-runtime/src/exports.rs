@@ -13,10 +13,10 @@ use proteus_contracts::{
     process_module::{
         ContextBuilderModule, ContextBuilderModuleInput, ContextBuilderModuleObject,
         ContextProviderModule, ContextProviderModuleObject, HookModule, HookModuleObject,
-        ModelModule, ModelModuleObject, PolicyModule, PolicyModuleInvocationContext,
-        PolicyModuleObject, PolicyModuleVisibilityContext, ToolModuleInvocationContext,
-        ToolModuleObject, WorkflowModule, WorkflowModuleInput, WorkflowModuleObject,
-        WorkflowModuleOutput,
+        ModelModule, ModelModuleObject, ModuleRegistry, PolicyModule,
+        PolicyModuleInvocationContext, PolicyModuleObject, PolicyModuleVisibilityContext,
+        ToolModuleInvocationContext, ToolModuleObject, WorkflowModule, WorkflowModuleInput,
+        WorkflowModuleObject, WorkflowModuleOutput,
     },
 };
 use proteus_module_sdk::{
@@ -62,11 +62,19 @@ pub struct ModuleExport {
 }
 
 impl ModuleExport {
-    pub fn new(
+    /// Registration borrows configuration from the binding. Only the selected
+    /// implementation escapes registration; the binding still owns its config.
+    pub fn register(
         binding: ProcessComponentExportInitialize,
-        mut modules: CollectedModules,
-        config_schema: Option<proteus_contracts::domain::ModuleConfigSchema>,
-    ) -> Self {
+        register: impl FnOnce(&mut dyn ModuleRegistry, &ProcessComponentExportInitialize) -> Result<()>,
+        schema: impl FnOnce(
+            &ProcessComponentExportInitialize,
+        ) -> Option<proteus_contracts::domain::ModuleConfigSchema>,
+    ) -> Result<Self> {
+        let mut modules = CollectedModules::with_config(&binding.module_config);
+        register(&mut modules, &binding)?;
+        let config_schema = schema(&binding);
+
         let id = &binding.module_id;
         let selected = match binding.slot.as_str() {
             "hook" => BoundExport::Hook(modules.hooks.remove(id)),
@@ -84,11 +92,12 @@ impl ModuleExport {
             "workflow" => BoundExport::Workflow(modules.workflows.remove(id)),
             _ => BoundExport::Unsupported,
         };
-        Self {
+        drop(modules);
+        Ok(Self {
             binding,
             selected,
             config_schema,
-        }
+        })
     }
 
     pub(crate) fn manifest(&self) -> ProcessComponentExportManifest {
@@ -438,7 +447,7 @@ mod bound_tests {
     use super::*;
     use proteus_contracts::{
         contracts::{PROCESS_CONTEXT_CONTRACT_VERSION, ProcessModuleComposition},
-        process_module::{ContextBuilderModuleHost, ModuleRegistry, ProcessModuleResult},
+        process_module::{ContextBuilderModuleHost, ProcessModuleResult},
     };
     use serde_json::json;
     use std::sync::{
@@ -468,22 +477,30 @@ mod bound_tests {
     fn binding_drops_unselected_builders_without_dropping_the_selected_one() {
         let selected = Arc::new(AtomicBool::new(false));
         let sibling = Arc::new(AtomicBool::new(false));
-        let mut modules = CollectedModules::default();
-        modules
-            .register_context("selected".into(), Box::new(Probe(selected.clone())))
-            .unwrap();
-        modules
-            .register_context("sibling".into(), Box::new(Probe(sibling.clone())))
-            .unwrap();
         let binding = ProcessComponentExportInitialize::new(
             "context",
             "selected",
             PROCESS_CONTEXT_CONTRACT_VERSION,
             ProcessModuleComposition::SelectOne,
-            json!({}),
+            json!({"fixture": {"key": "value"}}),
             Vec::<String>::new(),
         );
-        let export = ModuleExport::new(binding, modules, None);
+        let config_before = binding.module_config.clone();
+        let export = ModuleExport::register(
+            binding,
+            |modules, binding| {
+                assert!(std::ptr::eq(
+                    modules.module_config(),
+                    &binding.module_config
+                ));
+                modules.register_context("selected".into(), Box::new(Probe(selected.clone())))?;
+                modules.register_context("sibling".into(), Box::new(Probe(sibling.clone())))?;
+                Ok(())
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(export.binding.module_config, config_before);
         assert!(sibling.load(Ordering::Relaxed));
         assert!(!selected.load(Ordering::Relaxed));
         drop(export);

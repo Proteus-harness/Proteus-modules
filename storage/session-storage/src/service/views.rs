@@ -21,9 +21,6 @@ impl PrefixCache {
     }
 }
 impl State {
-    pub(super) fn remember_prefix(&mut self, session: SessionLocator, cache: PrefixCache) {
-        catalog::remember_catalog_entry(&mut self.prefixes, &mut self.prefix_order, session, cache);
-    }
     pub(super) fn prepare_snapshot(&mut self, session: SessionLocator) -> Result<SnapshotState> {
         let dir = self.checked_path(&session)?;
         let stamps = catalog::source_stamp(&dir, self.kind)?;

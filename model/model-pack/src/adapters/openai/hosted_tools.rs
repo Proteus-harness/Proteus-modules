@@ -25,7 +25,7 @@ impl OpenAiHostedToolsProfile {
                 ..Self::default()
             });
         };
-        let raw: RawHostedTools = serde_json::from_value(raw.clone())
+        let raw = RawHostedTools::deserialize(raw)
             .map_err(|error| anyhow::anyhow!("invalid openai hosted_tools config: {error}"))?;
 
         if raw.max_tool_calls == Some(0) {
@@ -246,6 +246,40 @@ mod tests {
         )
         .expect_err("unknown nested config must fail");
         assert!(unknown.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn borrowed_hosted_config_matches_owned_deserialization() {
+        for value in [
+            Value::Null,
+            json!(false),
+            json!("hosted"),
+            json!([]),
+            json!({}),
+            json!({"max_tool_calls": 7}),
+            json!({"max_tool_calls": -1}),
+            json!({"max_tool_calls": 1.5}),
+            json!({"max_tool_calls": "bad"}),
+            json!({"web_search":{"allowed_domains":["example.test"],"include_sources":true}}),
+            json!({"web_search":{"allowed_domains":[false]}}),
+            json!({"web_search":{"external_web_access":null}}),
+            json!({"web_search":{"search_context_size":"wrong"}}),
+            json!({"file_search":{"vector_store_ids":["vs_fixture"],"max_num_results":3}}),
+            json!({"file_search":{"vector_store_ids":"vs_fixture"}}),
+            json!({"unrecognized":{"payload":"雪".repeat(32_768)}}),
+        ] {
+            let expected = serde_json::from_value::<RawHostedTools>(value.clone());
+            let actual = RawHostedTools::deserialize(&value);
+            match (expected, actual) {
+                (Ok(expected), Ok(actual)) => {
+                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"))
+                }
+                (Err(expected), Err(actual)) => {
+                    assert_eq!(actual.to_string(), expected.to_string())
+                }
+                pair => panic!("unexpected difference for {value}: {pair:?}"),
+            }
+        }
     }
 
     #[test]

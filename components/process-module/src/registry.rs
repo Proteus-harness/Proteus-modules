@@ -1,27 +1,24 @@
 use anyhow::{Result, bail};
 use proteus_contracts::process_module::{ModuleRegistry, ProcessModuleResult};
-use proteus_module_runtime::CollectedModules;
-use serde_json::Value;
 
 type RegisterFn = fn(&mut dyn ModuleRegistry) -> ProcessModuleResult<()>;
 
-pub fn load(slot: &str, module_id: &str, module_config: Value) -> Result<CollectedModules> {
-    let mut modules = CollectedModules::with_config(module_config);
+pub fn register(modules: &mut dyn ModuleRegistry, slot: &str, module_id: &str) -> Result<()> {
     if slot == "hook" {
         if module_id == "codex_compact" {
-            codex_context_preparation::register_modules(&mut modules)?;
+            codex_context_preparation::register_modules(modules)?;
         } else if module_id == "codex_base_instructions" {
-            codex_context_preparation::register_base_instructions(&mut modules)?;
+            codex_context_preparation::register_base_instructions(modules)?;
         } else if module_id == "tool_selection.dynamic" {
-            tool_selection_hook::register_modules(&mut modules)?;
+            tool_selection_hook::register_modules(modules)?;
         } else {
-            hook_pack::register_hook(&mut modules, module_id)?;
+            hook_pack::register_hook(modules, module_id)?;
         }
-        return Ok(modules);
+        return Ok(());
     }
     if slot == "model" {
-        model_pack::register_model(&mut modules, module_id)?;
-        return Ok(modules);
+        model_pack::register_model(modules, module_id)?;
+        return Ok(());
     }
     if (slot, module_id) == ("tool", "reference.tools") {
         for register in [
@@ -33,9 +30,9 @@ pub fn load(slot: &str, module_id: &str, module_config: Value) -> Result<Collect
             skill_pack::register_modules,
             policy_pack::register_modules,
         ] {
-            register(&mut modules).map_err(anyhow::Error::new)?;
+            register(modules).map_err(anyhow::Error::new)?;
         }
-        return Ok(modules);
+        return Ok(());
     }
     let register: RegisterFn = match (slot, module_id) {
         ("tool", "file_tools") => file_tools::register_modules,
@@ -66,6 +63,6 @@ pub fn load(slot: &str, module_id: &str, module_config: Value) -> Result<Collect
         _ => bail!("reference module has no {slot} module {module_id:?}"),
     };
 
-    register(&mut modules).map_err(anyhow::Error::new)?;
-    Ok(modules)
+    register(modules).map_err(anyhow::Error::new)?;
+    Ok(())
 }

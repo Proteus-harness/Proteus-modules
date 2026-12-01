@@ -77,16 +77,21 @@ fn roundtrip(supported: bool, invalid: bool) -> (Value, Value, usize) {
     let server = thread::spawn(move || {
         let out = worker.try_clone().unwrap();
         proteus_module_sdk::serve(BufReader::new(worker), out, move |binding| {
-            let mut modules = CollectedModules::default();
-            modules.models.insert(
-                binding.module_id.clone(),
-                Box::new(Probe {
-                    supported,
-                    invalid,
-                    calls: worker_calls.clone(),
-                }),
-            );
-            Ok(Box::new(ModuleExport::new(binding, modules, None)))
+            Ok(Box::new(ModuleExport::register(
+                binding,
+                |modules, binding| {
+                    modules.register_model(
+                        binding.module_id.clone(),
+                        Box::new(Probe {
+                            supported,
+                            invalid,
+                            calls: worker_calls.clone(),
+                        }),
+                    )?;
+                    Ok(())
+                },
+                |_| None,
+            )?))
         })
     });
     fn exchange(

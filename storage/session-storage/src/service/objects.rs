@@ -151,11 +151,7 @@ impl State {
             .complete = true;
         super::control::save(&dir, &control)?;
         self.prefixes.remove(&lease.session);
-        self.prefix_order
-            .retain(|session| session != &lease.session);
         self.catalog.remove(&lease.session);
-        self.catalog_order
-            .retain(|session| session != &lease.session);
         self.snapshots
             .retain(|_, snapshot| snapshot.identity.session != lease.session);
         self.snapshot_order

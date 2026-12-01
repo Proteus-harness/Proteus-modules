@@ -51,11 +51,14 @@ fn diagnostics_are_negotiated_and_old_hosts_receive_full_output() {
         let server = thread::spawn(move || {
             let out = worker.try_clone().unwrap();
             proteus_module_sdk::serve(BufReader::new(worker), out, move |binding| {
-                let mut modules = CollectedModules::default();
-                modules
-                    .hooks
-                    .insert(binding.module_id.clone(), Box::new(Probe));
-                Ok(Box::new(ModuleExport::new(binding, modules, None)))
+                Ok(Box::new(ModuleExport::register(
+                    binding,
+                    |modules, binding| {
+                        modules.register_hook(binding.module_id.clone(), Box::new(Probe))?;
+                        Ok(())
+                    },
+                    |_| None,
+                )?))
             })
         });
         let binding = ProcessComponentExportInitialize::new(

@@ -315,13 +315,15 @@ impl OpenAiResponsesClient {
         // reqwest bytes_stream → eventsource-stream Event → наши ModelStreamEvent.
         // State-parser хранит накопленные text parts / tool_calls / usage и
         // выплёвывает финальный `Response` на event `response.completed`.
-        let client = self.clone();
+        let idle_timeout = self.stream_idle_timeout;
+        // Only the optional replay needs the adapter after opening the stream.
+        let fallback = fallback_request.map(|request| (self.clone(), request));
         let mut sse = response.bytes_stream().eventsource();
         let events = async_stream::stream! {
             let mut state = OpenAiStreamState::for_compaction(compact);
             let mut saw_terminal_event = false;
             loop {
-                let chunk = match client.stream_idle_timeout.next(&mut sse).await {
+                let chunk = match idle_timeout.next(&mut sse).await {
                     Ok(Some(chunk)) => chunk,
                     Ok(None) => break,
                     Err(failure) => {
@@ -350,8 +352,8 @@ impl OpenAiResponsesClient {
                         }
                     }
                     Err(error) => {
-                        if let Some(fallback_request) = fallback_request {
-                            match client.complete_response(fallback_request).await {
+                        if let Some((client, request)) = fallback {
+                            match client.complete_response(request).await {
                                 Ok(response) => yield Ok(ModelStreamEvent::Response { response }),
                                 Err(fallback_error) => {
                                     let failure = ModelFailure::from_error(&fallback_error);

@@ -43,7 +43,7 @@ fn jsonl_cold_snapshot_and_catalog_replay_hash_the_complete_prefix_once() {
     let catalog_io = crate::diagnostics::get();
     assert_eq!(summary.message_count, 24);
     let state = catalog.lock_state().unwrap();
-    let head = &state.prefixes[&summary.descriptor.session];
+    let head = &state.prefixes.entries[&summary.descriptor.session];
     assert_eq!(head.revision, fold.revision());
     assert_eq!(head.hint.fingerprint, hash);
     assert_eq!(head.hint.extent, bytes);
@@ -245,7 +245,7 @@ fn sqlite_cold_catalog_replay_hashes_the_strict_rows_once() {
             "no supplementary fingerprint scan"
         );
 
-        let prefix = &storage.lock_state().unwrap().prefixes[&summary.descriptor.session];
+        let prefix = &storage.lock_state().unwrap().prefixes.entries[&summary.descriptor.session];
         assert_eq!(prefix.hint.extent, count as u64);
         assert_eq!(prefix.revision, stock_fold.revision());
         assert_eq!(prefix.hint.fingerprint, hash);

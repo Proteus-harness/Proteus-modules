@@ -197,15 +197,9 @@ fn fts_match_expression(text: &str) -> String {
 }
 
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
-    let config: SqliteMemoryConfig = match serde_json::from_value(registry.module_config().clone())
-    {
-        Ok(config) => config,
-        Err(error) => {
-            return Err(ProcessModuleError::new(format!(
-                "invalid sqlite memory config: {error}"
-            )));
-        }
-    };
+    let config = SqliteMemoryConfig::deserialize(registry.module_config()).map_err(|error| {
+        ProcessModuleError::new(format!("invalid sqlite memory config: {error}"))
+    })?;
     let store = match SqliteMemoryStore::open(config.path) {
         Ok(store) => store,
         Err(error) => {

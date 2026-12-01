@@ -14,7 +14,11 @@ fn resident_catalog_uses_observed_descriptor_with_the_cached_projection() {
         std::fs::remove_file(&index).unwrap();
         {
             let mut state = f.service.lock_state().unwrap();
-            let cached = state.catalog.get_mut(&expected.descriptor.session).unwrap();
+            let cached = state
+                .catalog
+                .entries
+                .get_mut(&expected.descriptor.session)
+                .unwrap();
             // Model older descriptor data in the disposable, verified cache.
             // The source journal, locator and source stamps are untouched.
             cached.summary.descriptor.created_at_ms ^= 1;
@@ -215,10 +219,10 @@ fn audit_still_publishes_only_the_verified_prefix() {
         let summary = service.catalog_summary(dir, true).unwrap();
         let state = service.lock_state().unwrap();
         assert_eq!(summary.message_count, 1);
-        assert!(state.catalog.is_empty());
-        assert!(state.catalog_order.is_empty());
+        assert!(state.catalog.entries.is_empty());
+        assert!(state.catalog.order.is_empty());
         assert_eq!(
-            state.prefixes[&summary.descriptor.session]
+            state.prefixes.entries[&summary.descriptor.session]
                 .revision
                 .session_seq,
             1
@@ -235,7 +239,7 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
     let mut state = service.lock_state().unwrap();
     let summary = read.publish(&mut state, &dir, projection, true);
     let prefix = state.prefixes.remove(&summary.descriptor.session).unwrap();
-    state.prefix_order.clear();
+    assert!(state.prefixes.order.is_empty());
     let key = |i: usize| SessionLocator {
         key: format!("resident-{i}"),
         ..summary.descriptor.session.clone()
@@ -246,7 +250,7 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
         summary.message_count = seq;
         let mut prefix = prefix.clone();
         prefix.revision.session_seq = seq as u64;
-        state.remember_prefix(key(i), prefix);
+        state.prefixes.remember(key(i), prefix);
         state.remember_summary(Vec::new(), summary);
     };
     for i in 0..MAX_CATALOG_ENTRIES {
@@ -255,24 +259,24 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
     remember(&mut state, 0, 1);
     remember(&mut state, 0, 2);
     assert_eq!(
-        (state.catalog.len(), state.prefixes.len()),
+        (state.catalog.entries.len(), state.prefixes.entries.len()),
         (MAX_CATALOG_ENTRIES, MAX_CATALOG_ENTRIES),
         "a refresh must not evict any other resident"
     );
-    assert_eq!(state.catalog[&key(0)].summary.message_count, 2);
-    assert_eq!(state.prefixes[&key(0)].revision.session_seq, 2);
+    assert_eq!(state.catalog.entries[&key(0)].summary.message_count, 2);
+    assert_eq!(state.prefixes.entries[&key(0)].revision.session_seq, 2);
 
     remember(&mut state, MAX_CATALOG_ENTRIES, 3);
     let expected: VecDeque<_> = (2..MAX_CATALOG_ENTRIES)
         .chain([0, MAX_CATALOG_ENTRIES])
         .map(key)
         .collect();
-    assert_eq!(state.catalog_order, expected);
-    assert_eq!(state.prefix_order, expected);
-    assert!(!state.catalog.contains_key(&key(1)));
-    assert!(!state.prefixes.contains_key(&key(1)));
+    assert_eq!(state.catalog.order, expected);
+    assert_eq!(state.prefixes.order, expected);
+    assert!(!state.catalog.entries.contains_key(&key(1)));
+    assert!(!state.prefixes.entries.contains_key(&key(1)));
     assert_eq!(
-        (state.catalog.len(), state.prefixes.len()),
+        (state.catalog.entries.len(), state.prefixes.entries.len()),
         (MAX_CATALOG_ENTRIES, MAX_CATALOG_ENTRIES)
     );
 }

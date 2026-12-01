@@ -159,7 +159,7 @@ fn recall_impl(path: &PathBuf, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
 }
 
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
-    let config: JsonlMemoryConfig = serde_json::from_value(registry.module_config().clone())
+    let config: JsonlMemoryConfig = JsonlMemoryConfig::deserialize(registry.module_config())
         .map_err(|error| {
             ProcessModuleError::new(format!("invalid jsonl memory config: {error}"))
         })?;

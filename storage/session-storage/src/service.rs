@@ -51,10 +51,8 @@ struct State {
     writers: HashMap<SessionLocator, Writer>,
     snapshots: HashMap<String, SnapshotState>,
     snapshot_order: VecDeque<String>,
-    catalog: HashMap<SessionLocator, catalog::CachedSummary>,
-    catalog_order: VecDeque<SessionLocator>,
-    prefixes: HashMap<SessionLocator, views::PrefixCache>,
-    prefix_order: VecDeque<SessionLocator>,
+    catalog: catalog::CatalogCache<catalog::CachedSummary>,
+    prefixes: catalog::CatalogCache<views::PrefixCache>,
 }
 struct Writer {
     lease: StorageWriterLease,
@@ -99,10 +97,8 @@ impl StorageService {
                 writers: HashMap::new(),
                 snapshots: HashMap::new(),
                 snapshot_order: VecDeque::new(),
-                catalog: HashMap::new(),
-                catalog_order: VecDeque::new(),
-                prefixes: HashMap::new(),
-                prefix_order: VecDeque::new(),
+                catalog: catalog::CatalogCache::default(),
+                prefixes: catalog::CatalogCache::default(),
             }),
         }
     }

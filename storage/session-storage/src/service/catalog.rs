@@ -138,7 +138,8 @@ impl State {
         stamps: &SourceStamp,
     ) -> Option<super::views::PrefixCache> {
         let (summary, prefix) = durable::load(dir, descriptor, stamps)?;
-        self.remember_prefix(descriptor.session.clone(), prefix.clone());
+        self.prefixes
+            .remember(descriptor.session.clone(), prefix.clone());
         self.remember_summary(stamps.clone(), summary);
         Some(prefix)
     }
@@ -151,14 +152,15 @@ impl State {
         blobs: durable::BlobStamps,
     ) {
         durable::save(dir, &summary, prefix, blobs);
-        self.remember_prefix(summary.descriptor.session.clone(), prefix.clone());
+        self.prefixes
+            .remember(summary.descriptor.session.clone(), prefix.clone());
         self.remember_summary(prefix.stamps.clone(), summary);
     }
 
     pub(super) fn resident_catalog_paths(&self) -> HashSet<PathBuf> {
         self.catalog
             .iter()
-            .filter(|(key, _)| self.prefixes.contains_key(*key))
+            .filter(|(key, _)| self.prefixes.get(key).is_some())
             .filter_map(|(_, cached)| cached.summary.descriptor.local_path.clone())
             .collect()
     }
@@ -185,40 +187,61 @@ impl State {
         let Some((summary, prefix)) = durable::load(dir, &descriptor, stamps) else {
             return Err(descriptor);
         };
-        self.remember_prefix(descriptor.session.clone(), prefix);
+        self.prefixes.remember(descriptor.session.clone(), prefix);
         self.remember_summary(stamps.clone(), summary.clone());
         Ok(summary)
     }
 
     fn remember_summary(&mut self, stamps: SourceStamp, summary: StorageSessionSummary) {
         let session = summary.descriptor.session.clone();
-        remember_catalog_entry(
-            &mut self.catalog,
-            &mut self.catalog_order,
-            session,
-            CachedSummary { stamps, summary },
-        );
+        self.catalog
+            .remember(session, CachedSummary { stamps, summary });
     }
 }
 
-// Each resident has exactly one queue entry. Only a refresh can already
-// be in the queue, and only a new admission may evict a resident.
-pub(super) fn remember_catalog_entry<V>(
-    entries: &mut HashMap<SessionLocator, V>,
-    order: &mut VecDeque<SessionLocator>,
-    session: SessionLocator,
-    value: V,
-) {
-    if entries.insert(session.clone(), value).is_some() {
-        if order.back() == Some(&session) {
-            return;
+/// Each resident has one queue entry. Lookup does not change eviction order;
+/// only a refresh renews a resident, and only admission can evict another.
+pub(super) struct CatalogCache<V> {
+    entries: HashMap<SessionLocator, V>,
+    order: VecDeque<SessionLocator>,
+}
+
+impl<V> Default for CatalogCache<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
         }
-        order.retain(|old| old != &session);
-    } else if order.len() == MAX_CATALOG_ENTRIES {
-        let oldest = order.pop_front().expect("full catalog queue");
-        entries.remove(&oldest);
     }
-    order.push_back(session);
+}
+
+impl<V> CatalogCache<V> {
+    pub(super) fn get(&self, session: &SessionLocator) -> Option<&V> {
+        self.entries.get(session)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&SessionLocator, &V)> {
+        self.entries.iter()
+    }
+
+    pub(super) fn remove(&mut self, session: &SessionLocator) -> Option<V> {
+        let entry = self.entries.remove(session)?;
+        self.order.retain(|old| old != session);
+        Some(entry)
+    }
+
+    pub(super) fn remember(&mut self, session: SessionLocator, value: V) {
+        if self.entries.insert(session.clone(), value).is_some() {
+            if self.order.back() == Some(&session) {
+                return;
+            }
+            self.order.retain(|old| old != &session);
+        } else if self.order.len() == MAX_CATALOG_ENTRIES {
+            let oldest = self.order.pop_front().expect("full catalog queue");
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(session);
+    }
 }
 
 // The readonly replay owns no service handles and publishes no state or files.
@@ -290,7 +313,7 @@ impl CatalogRead {
             durable::save(dir, &summary, &prefix, blobs);
         }
         let summary_stamps = (!audit).then(|| prefix.stamps.clone());
-        state.remember_prefix(session, prefix);
+        state.prefixes.remember(session, prefix);
         if let Some(stamps) = summary_stamps {
             state.remember_summary(stamps, summary.clone());
         }
