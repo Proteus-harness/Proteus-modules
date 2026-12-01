@@ -43,6 +43,31 @@ mod policy;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+fn assert_uncompacted_context(
+    event: &proteus_contracts::contracts::HookEvent,
+    response: &proteus_contracts::contracts::HookResponse,
+) {
+    use proteus_contracts::contracts::{HookEvent, HookResponse, apply_hook_response};
+
+    let HookResponse::ContextPreparationDiagnostics { diagnostics } = response else {
+        panic!("expected diagnostics without a replacement history: {response:?}");
+    };
+    assert_eq!(
+        diagnostics.skipped_reason.as_deref(),
+        Some("no_trigger_threshold")
+    );
+    let HookEvent::BeforeContext { output: before, .. } = event else {
+        panic!("expected the original context event");
+    };
+    let HookEvent::BeforeContext { output: after, .. } =
+        apply_hook_response(event, response).expect("apply unchanged-context diagnostics")
+    else {
+        panic!("expected the updated context event");
+    };
+    assert!(!after.changed);
+    assert_eq!(after.messages, before.messages);
+}
+
 fn selection_hook_input(
     workspace: &Path,
     input: ToolSelectionInput,
@@ -275,8 +300,15 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
             inner: session.clone(),
             target: target.clone(),
         };
-        let response: ProcessHookResponse =
-            invoke(&export, "hook.invoke", serde_json::to_value(input).unwrap());
+        let response: ProcessHookResponse = invoke(
+            &export,
+            "hook.invoke",
+            serde_json::to_value(&input).unwrap(),
+        );
+        if target.module_id == "codex_compact" {
+            assert_uncompacted_context(&input.event, &response.result);
+            continue;
+        }
         match response.result {
             HookResponse::ModelContext {
                 instructions,
@@ -287,10 +319,6 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
             }
             HookResponse::ToolSelection { output } => assert!(output.tools.is_empty()),
             HookResponse::ToolOutput { output } => assert_eq!(output, "аёж"),
-            HookResponse::ContextPreparation { output } => {
-                assert!(!output.changed);
-                assert!(output.messages.is_empty());
-            }
             other => panic!("unexpected hook response {other:?}"),
         }
     }
@@ -693,30 +721,23 @@ fn policy_selection_provider_and_preparation_execute_in_worker() {
     let messages = vec![CanonicalMessage::text(MessageRole::User, "small history")];
     let input = proteus_contracts::contracts::ContextPreparationInput::new(messages.clone(), None)
         .with_token_estimate(Some(10));
+    let request = proteus_contracts::contracts::HookInput {
+        event: proteus_contracts::contracts::HookEvent::BeforeContext {
+            model_capabilities: None,
+            output: proteus_contracts::contracts::ContextPreparationOutput::unchanged(messages),
+            input,
+            target: None,
+        },
+        attribution: ExecutionAttribution::detached(new_execution_id()),
+        cwd: workspace.path().to_path_buf(),
+        conversation: None,
+    };
     let prepared: ProcessHookResponse = invoke(
         &hook,
         PROCESS_HOOK_INVOKE_METHOD,
-        serde_json::to_value(proteus_contracts::contracts::HookInput {
-            event: proteus_contracts::contracts::HookEvent::BeforeContext {
-                model_capabilities: None,
-                output: proteus_contracts::contracts::ContextPreparationOutput::unchanged(
-                    messages.clone(),
-                ),
-                input,
-                target: None,
-            },
-            attribution: ExecutionAttribution::detached(new_execution_id()),
-            cwd: workspace.path().to_path_buf(),
-            conversation: None,
-        })
-        .unwrap(),
+        serde_json::to_value(&request).unwrap(),
     );
-    let proteus_contracts::contracts::HookResponse::ContextPreparation { output } = prepared.result
-    else {
-        panic!("expected preparation report")
-    };
-    assert!(!output.changed);
-    assert_eq!(output.messages, messages);
+    assert_uncompacted_context(&request.event, &prepared.result);
 }
 
 struct ContextDispatcher;
