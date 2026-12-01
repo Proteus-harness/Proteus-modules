@@ -1559,10 +1559,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
+name = "memory-adapter"
+version = "0.1.0"
+dependencies = [
+ "proteus-contracts",
+ "serde_json",
+]
+
+[[package]]
 name = "memory-pack"
 version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
+ "memory-adapter",
  "proteus-contracts",
  "serde",
  "serde_json",
@@ -2975,6 +2984,7 @@ version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "chrono",
+ "memory-adapter",
  "proteus-contracts",
  "rusqlite",
  "serde",

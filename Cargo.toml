@@ -39,6 +39,7 @@ members = [
     "tool/rust-lsp",
     "tool/skill-pack",
     "context_provider/rg-search",
+    "context_provider/memory-adapter",
     "context_provider/memory-pack",
     "context_provider/sqlite-memory",
     "components/process-module",

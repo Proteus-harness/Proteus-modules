@@ -6,7 +6,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -15,8 +15,6 @@ use proteus_contracts::{
     process_module::{ModuleRegistry, ProcessModuleError},
 };
 use serde::Deserialize;
-mod provider;
-mod tools;
 #[cfg(test)]
 use serde_json::Value;
 
@@ -78,7 +76,7 @@ impl Default for JsonlMemoryStoreModule {
     }
 }
 
-impl JsonlMemoryStoreModule {
+impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
         let payload = serde_json::to_string(item)
             .map_err(|error| ProcessModuleError::new(error.to_string()))?;
@@ -165,24 +163,13 @@ pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), Process
         .map_err(|error| {
             ProcessModuleError::new(format!("invalid jsonl memory config: {error}"))
         })?;
-    let store = Arc::new(JsonlMemoryStoreModule::new(config.path));
-    registry.register_tool(Box::new(tools::MemoryTool {
-        store: store.clone(),
-        remember: true,
-    }))?;
-    registry.register_tool(Box::new(tools::MemoryTool {
-        store: store.clone(),
-        remember: false,
-    }))?;
-    registry.register_context_provider(
-        "jsonl_memory".into(),
-        Box::new(provider::MemoryProvider { store }),
-    )
+    memory_adapter::register(registry, "jsonl_memory", JsonlMemoryStoreModule::new(config.path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use memory_adapter::MemoryStore as _;
 
     #[test]
     fn remember_reuses_bytes_without_changing_legacy_normalization() {

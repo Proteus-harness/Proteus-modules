@@ -8,12 +8,12 @@ use proteus_contracts::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub(crate) struct MemoryTool {
-    pub store: Arc<super::JsonlMemoryStoreModule>,
+pub(super) struct MemoryTool<S> {
+    pub store: Arc<S>,
     pub remember: bool,
 }
 
-impl ToolModule for MemoryTool {
+impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
     fn spec_json(&self) -> String {
         let spec = if self.remember {
             ToolSpec::new(

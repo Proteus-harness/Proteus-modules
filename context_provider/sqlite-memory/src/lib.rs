@@ -10,7 +10,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -22,8 +22,6 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::Value;
 
-mod provider;
-mod tools;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +95,7 @@ impl SqliteMemoryStore {
     }
 }
 
-impl SqliteMemoryStore {
+impl memory_adapter::MemoryStore for SqliteMemoryStore {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
         let payload = serde_json::to_string(item)
             .map_err(|error| ProcessModuleError::new(error.to_string()))?;
@@ -216,24 +214,13 @@ pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), Process
             )));
         }
     };
-    let store = Arc::new(store);
-    registry.register_tool(Box::new(tools::MemoryTool {
-        store: store.clone(),
-        remember: true,
-    }))?;
-    registry.register_tool(Box::new(tools::MemoryTool {
-        store: store.clone(),
-        remember: false,
-    }))?;
-    registry.register_context_provider(
-        "sqlite_memory".into(),
-        Box::new(provider::MemoryProvider { store }),
-    )
+    memory_adapter::register(registry, "sqlite_memory", store)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use memory_adapter::MemoryStore as _;
 
     mod recall;
 

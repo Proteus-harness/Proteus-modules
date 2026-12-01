@@ -5,11 +5,11 @@ use proteus_contracts::{
 };
 use std::sync::Arc;
 
-pub(crate) struct MemoryProvider {
-    pub store: Arc<super::JsonlMemoryStoreModule>,
+pub(super) struct MemoryProvider<S> {
+    pub store: Arc<S>,
 }
 
-impl ContextProviderModule for MemoryProvider {
+impl<S: super::MemoryStore> ContextProviderModule for MemoryProvider<S> {
     fn provide_json(&self, input_json: String) -> ProcessModuleResult<String> {
         let request: ProcessContextProviderRequest = serde_json::from_str(&input_json)
             .map_err(|error| ProcessModuleError::new(error.to_string()))?;
