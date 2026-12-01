@@ -111,6 +111,7 @@ impl ToolModule for ReadManyFilesTool {
 
         let cwd_path = context.cwd.as_path();
         let mut output = String::new();
+        let mut scratch = Vec::new();
         let mut files = Vec::new();
         let mut remaining = max_bytes_total;
         let mut total_original_bytes = 0usize;
@@ -155,12 +156,14 @@ impl ToolModule for ReadManyFilesTool {
 
             let limit = content_budget.min(max_bytes_per_file);
             let original_bytes = metadata.len().try_into().unwrap_or(usize::MAX);
-            let file_read = match read_text_prefix(&absolute, limit, original_bytes) {
+            let file_read = match read_text_prefix(&absolute, limit, original_bytes, &mut scratch) {
                 Ok(read) => read,
                 Err(e) => return err_result(&call.id, &call.name, e),
             };
+            let numbered;
             let mut rendered = if line_numbers {
-                add_line_numbers(&file_read.text, content_budget)
+                numbered = add_line_numbers(file_read.text, content_budget);
+                numbered.as_str()
             } else {
                 file_read.text
             };
@@ -170,7 +173,7 @@ impl ToolModule for ReadManyFilesTool {
                 while !rendered.is_char_boundary(end) {
                     end -= 1;
                 }
-                rendered.truncate(end);
+                rendered = &rendered[..end];
             }
             let returned_bytes = rendered.len();
             let file_truncated = file_read.truncated || rendered_truncated_by_budget;
@@ -179,7 +182,7 @@ impl ToolModule for ReadManyFilesTool {
             remaining -= header.len() + returned_bytes;
 
             output.push_str(&header);
-            output.push_str(&rendered);
+            output.push_str(rendered);
             files.push(json!({
                 "path": requested_path,
                 "original_bytes": file_read.original_bytes,
@@ -192,6 +195,7 @@ impl ToolModule for ReadManyFilesTool {
             }
         }
 
+        drop(scratch);
         let total_returned_bytes = output.len();
         ok_result(
             &call.id,
@@ -213,8 +217,8 @@ impl ToolModule for ReadManyFilesTool {
 }
 
 #[derive(Debug)]
-struct FileRead {
-    text: String,
+struct FileRead<'a> {
+    text: &'a str,
     original_bytes: usize,
     truncated: bool,
 }
@@ -241,22 +245,27 @@ fn required_paths<'a>(args: &'a Value, tool_name: &str) -> Result<Vec<&'a str>, 
     Ok(result)
 }
 
-fn read_text_prefix(path: &Path, limit: usize, original_bytes: usize) -> Result<FileRead, String> {
+fn read_text_prefix<'a>(
+    path: &Path,
+    limit: usize,
+    original_bytes: usize,
+    bytes: &'a mut Vec<u8>,
+) -> Result<FileRead<'a>, String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    let mut bytes = Vec::with_capacity(limit.saturating_add(1));
+    bytes.clear();
+    bytes.reserve_exact(limit.saturating_add(1));
     file.by_ref()
         .take(limit.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)
+        .read_to_end(bytes)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let at_budget_boundary = bytes.len() > limit;
     let truncated = at_budget_boundary || original_bytes > bytes.len();
     if at_budget_boundary {
         bytes.truncate(limit);
     }
-    let text = decode_read_bytes(&bytes, at_budget_boundary)
-        .map_err(|e| format!("failed to decode {} as UTF-8: {e}", path.display()))?
-        .to_owned();
+    let text = decode_read_bytes(bytes, at_budget_boundary)
+        .map_err(|e| format!("failed to decode {} as UTF-8: {e}", path.display()))?;
     Ok(FileRead {
         text,
         original_bytes,

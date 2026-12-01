@@ -2,12 +2,13 @@ use super::*;
 
 #[test]
 fn observed_eof_is_strict_even_when_old_metadata_claims_more_bytes() {
+    let mut scratch = Vec::new();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tail.txt");
     std::fs::write(&path, b"valid\xc3").unwrap();
     for original_bytes in [6, 100] {
         for limit in [6, 10] {
-            let error = read_text_prefix(&path, limit, original_bytes).unwrap_err();
+            let error = read_text_prefix(&path, limit, original_bytes, &mut scratch).unwrap_err();
             assert!(error.contains("failed to decode"));
         }
     }
@@ -15,23 +16,50 @@ fn observed_eof_is_strict_even_when_old_metadata_claims_more_bytes() {
 
 #[test]
 fn byte_cut_allows_only_incomplete_tail_and_preserves_conservative_metadata() {
+    let mut scratch = Vec::new();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("text.txt");
     std::fs::write(&path, "valid😀tail").unwrap();
     for limit in 6..9 {
-        let read = read_text_prefix(&path, limit, 13).unwrap();
+        let read = read_text_prefix(&path, limit, 13, &mut scratch).unwrap();
         assert_eq!(read.text, "valid");
         assert!(read.truncated);
         assert_eq!(read.original_bytes, 13);
     }
     std::fs::write(&path, b"valid\xfftail").unwrap();
-    assert!(read_text_prefix(&path, 7, 10).is_err());
+    assert!(read_text_prefix(&path, 7, 10, &mut scratch).is_err());
     std::fs::write(&path, "short").unwrap();
-    let read = read_text_prefix(&path, 10, 100).unwrap();
+    let read = read_text_prefix(&path, 10, 100, &mut scratch).unwrap();
     assert_eq!(read.text, "short");
     assert_eq!(read.original_bytes, 100);
     assert!(
         read.truncated,
         "retain the existing conservative metadata claim"
     );
+}
+
+#[test]
+fn batch_prefix_borrows_one_scratch_buffer_across_large_and_small_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.txt");
+    let large = "Ж🦀".repeat(12_000);
+    let mut scratch = Vec::new();
+    let mut previous = None;
+    for (text, budget) in [
+        (large.as_str(), 100 * 1024),
+        ("small", 16),
+        (&large, 100 * 1024),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let read = read_text_prefix(&path, budget, text.len(), &mut scratch).unwrap();
+        assert_eq!(read.text, text);
+        assert!(!read.truncated);
+        let address = read.text.as_ptr();
+        assert_eq!(address, scratch.as_ptr());
+        let storage = (address, scratch.capacity());
+        if let Some(previous) = previous {
+            assert_eq!(storage, previous);
+        }
+        previous = Some(storage);
+    }
 }
