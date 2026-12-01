@@ -93,14 +93,18 @@ fn build_simple_context(
         &input,
         host,
         config.memory_provider.as_deref(),
-        MemoryQuery::new(input.task.text.clone(), 5),
+        5,
     )?);
 
-    if config.max_search_results > 0 {
+    if let Some(provider_id) = config
+        .search_provider
+        .as_deref()
+        .filter(|_| config.max_search_results > 0)
+    {
         chunks.extend(search_best_effort(
             &input,
             host,
-            config.search_provider.as_deref(),
+            provider_id,
             SearchQuery::new(
                 input.task.text.clone(),
                 input.task.cwd.clone(),

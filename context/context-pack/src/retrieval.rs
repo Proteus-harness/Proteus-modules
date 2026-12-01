@@ -7,12 +7,7 @@ pub(super) fn memory_chunks(
     provider_id: Option<&str>,
     limit: usize,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let mut chunks = recall_memory(
-        input,
-        host,
-        provider_id,
-        MemoryQuery::new(input.task.text.clone(), limit),
-    )?;
+    let mut chunks = recall_memory(input, host, provider_id, limit)?;
     for chunk in &mut chunks {
         chunk.source = format!("repo_aware:{}", chunk.source);
         chunk.score = Some(0.7);
@@ -27,9 +22,9 @@ pub(super) fn search_chunks(
     provider_id: Option<&str>,
     max_results: usize,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    if max_results == 0 || provider_id.is_none() {
+    let Some(provider_id) = provider_id.filter(|_| max_results > 0) else {
         return Ok(Vec::new());
-    }
+    };
     let queries = extract_search_queries(&input.task.text);
     if queries.is_empty() {
         return Ok(Vec::new());
@@ -102,13 +97,10 @@ fn provider_chunks(
 pub(super) fn search_best_effort(
     input: &ContextBuilderModuleInput,
     host: &mut ContextBuilderModuleHostMut<'_>,
-    provider_id: Option<&str>,
+    provider_id: &str,
     query: SearchQuery,
     provider: &str,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let Some(provider_id) = provider_id else {
-        return Ok(Vec::new());
-    };
     match provider_chunks(input, host, provider_id, serde_json::to_value(query)?) {
         Ok(chunks) => Ok(chunks),
         Err(error) => Ok(vec![
@@ -130,10 +122,11 @@ pub(super) fn recall_memory(
     input: &ContextBuilderModuleInput,
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: Option<&str>,
-    query: MemoryQuery,
+    limit: usize,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     let Some(provider_id) = provider_id else {
         return Ok(Vec::new());
     };
+    let query = MemoryQuery::new(input.task.text.clone(), limit);
     provider_chunks(input, host, provider_id, serde_json::to_value(query)?)
 }
