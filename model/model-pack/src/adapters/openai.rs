@@ -272,9 +272,23 @@ impl Model for OpenAiResponsesClient {
     }
 
     async fn stream(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
+        self.stream_with_mode(request, self.stream_enabled).await
+    }
+}
+
+impl OpenAiResponsesClient {
+    pub(crate) fn go_catalog_to_refresh(&self, model: &ModelRef) -> Option<&go::Go> {
+        self.go.as_deref().filter(|go| !go.contains(&model.model))
+    }
+
+    pub(crate) async fn stream_with_mode(
+        &self,
+        request: CanonicalModelRequest,
+        stream: bool,
+    ) -> Result<ModelEventStream> {
         // Native compaction is a strict streaming operation even when ordinary
         // generation uses a non-streaming provider configuration.
-        if self.stream_enabled || request.operation == ModelOperation::Compact {
+        if stream || request.operation == ModelOperation::Compact {
             self.stream_response(request).await
         } else {
             let response = if self.codex_auth.is_some() {
@@ -287,9 +301,7 @@ impl Model for OpenAiResponsesClient {
             })))
         }
     }
-}
 
-impl OpenAiResponsesClient {
     async fn complete_response(
         &self,
         request: CanonicalModelRequest,

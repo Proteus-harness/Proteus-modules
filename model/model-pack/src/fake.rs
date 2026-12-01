@@ -56,13 +56,24 @@ impl Model for FakeModelClient {
     }
 
     async fn stream(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
+        self.stream_with_mode(request, true)
+    }
+}
+
+impl FakeModelClient {
+    pub(crate) fn stream_with_mode(
+        &self,
+        request: CanonicalModelRequest,
+        stream: bool,
+    ) -> Result<ModelEventStream> {
         let response = self.complete_response(request)?;
-        let Some(chunking) = self.stream_chunking.clone() else {
+        let Some(chunking) = self.stream_chunking.as_ref().filter(|_| stream) else {
             // Обычное поведение: всё одним Response-event'ом.
             return Ok(Box::pin(stream::once(async move {
                 Ok(ModelStreamEvent::Response { response })
             })));
         };
+        let delay = chunking.delay;
 
         // Stream-режим: бьём текст на слова, эмитим TextDelta каждое,
         // в конце отдаём финальный Response.
@@ -78,7 +89,7 @@ impl Model for FakeModelClient {
             .collect::<Vec<_>>();
         let stream = async_stream::stream! {
             for (message_id, phase, word) in words {
-                if let Some(delay) = chunking.delay {
+                if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
                 }
                 yield Ok(ModelStreamEvent::TextDelta { message_id, phase, text: word });

@@ -58,7 +58,7 @@ fn metadata_request_error(operation: &str, error: reqwest::Error) -> anyhow::Err
 }
 
 impl OpenAiResponsesClient {
-    pub(super) fn from_codex_config(mut config: Value) -> Result<Self> {
+    pub(crate) fn from_codex_config(mut config: Value) -> Result<Self> {
         super::codex_config::validate(&config)?;
         let object = config
             .as_object_mut()

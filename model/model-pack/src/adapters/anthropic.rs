@@ -175,7 +175,17 @@ impl Model for AnthropicMessagesClient {
     }
 
     async fn stream(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
-        if self.stream_enabled {
+        self.stream_with_mode(request, self.stream_enabled).await
+    }
+}
+
+impl AnthropicMessagesClient {
+    pub(crate) async fn stream_with_mode(
+        &self,
+        request: CanonicalModelRequest,
+        stream: bool,
+    ) -> Result<ModelEventStream> {
+        if stream {
             self.stream_response(request).await
         } else {
             let response = self.complete_response(request).await?;
@@ -184,9 +194,7 @@ impl Model for AnthropicMessagesClient {
             })))
         }
     }
-}
 
-impl AnthropicMessagesClient {
     async fn complete_response(
         &self,
         request: CanonicalModelRequest,

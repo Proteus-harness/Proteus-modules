@@ -11,16 +11,11 @@ fn provider(implementation: &str, config: Value) -> ProviderModule {
         .enable_all()
         .build()
         .unwrap();
-    let client = {
+    let provider = {
         let _guard = runtime.enter();
-        build(implementation, &config, true).unwrap()
+        build(implementation, &config).unwrap()
     };
-    ProviderModule {
-        go: None,
-        runtime,
-        streaming: client.clone(),
-        complete: client,
-    }
+    ProviderModule { runtime, provider }
 }
 
 fn request() -> ModelInputEstimateRequest {

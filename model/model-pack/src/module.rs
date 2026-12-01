@@ -1,10 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use proteus_contracts::{
     contracts::{
-        Model, ProcessModelDescriptor, ProcessModelEvent, ProcessModelInput, ProcessModelOutput,
-        ProcessModelTerminal,
+        Model, ModelEventStream, ProcessModelDescriptor, ProcessModelEvent, ProcessModelInput,
+        ProcessModelOutput, ProcessModelTerminal,
     },
     domain::ModelRef,
     model_standard::{ModelFailure, ModelStreamEvent},
@@ -16,18 +16,39 @@ use serde_json::Value;
 
 use crate::{
     adapters::{
-        build_anthropic_messages_adapter, build_codex_responses_adapter,
-        build_openai_responses_adapter,
+        anthropic::AnthropicMessagesClient,
         openai::{OpenAiResponsesClient, go::Go},
     },
     fake::FakeModelClient,
 };
 
 struct ProviderModule {
-    go: Option<Arc<Go>>,
     runtime: tokio::runtime::Runtime,
-    streaming: Arc<dyn Model>,
-    complete: Arc<dyn Model>,
+    provider: Provider,
+}
+
+enum Provider {
+    Responses(Box<OpenAiResponsesClient>),
+    Messages(Box<AnthropicMessagesClient>),
+    Fake(FakeModelClient),
+}
+
+impl Provider {
+    fn model(&self) -> &dyn Model {
+        match self {
+            Self::Responses(client) => client.as_ref(),
+            Self::Messages(client) => client.as_ref(),
+            Self::Fake(client) => client,
+        }
+    }
+
+    async fn stream(&self, input: ProcessModelInput) -> anyhow::Result<ModelEventStream> {
+        match self {
+            Self::Responses(client) => client.stream_with_mode(input.request, input.stream).await,
+            Self::Messages(client) => client.stream_with_mode(input.request, input.stream).await,
+            Self::Fake(client) => client.stream_with_mode(input.request, input.stream),
+        }
+    }
 }
 
 pub fn register_model(registry: &mut dyn ModuleRegistry, id: &str) -> ProcessModuleResult<()> {
@@ -43,66 +64,46 @@ pub fn register_model(registry: &mut dyn ModuleRegistry, id: &str) -> ProcessMod
         .enable_all()
         .build()
         .map_err(error)?;
-    let go = (implementation == "opencode_go")
-        .then(Go::new)
-        .transpose()
-        .map_err(error)?;
-    let (streaming, complete): (Arc<dyn Model>, Arc<dyn Model>) = {
+    let provider = {
         let _guard = runtime.enter();
-        match &go {
-            Some(g) => (
-                Arc::new(
-                    OpenAiResponsesClient::from_opencode_go_config(
-                        g,
-                        registry.module_config().clone(),
-                        true,
-                    )
-                    .map_err(error)?,
-                ),
-                Arc::new(
-                    OpenAiResponsesClient::from_opencode_go_config(
-                        g,
-                        registry.module_config().clone(),
-                        false,
-                    )
-                    .map_err(error)?,
-                ),
-            ),
-            None => (
-                build(implementation, registry.module_config(), true)?,
-                build(implementation, registry.module_config(), false)?,
-            ),
-        }
+        build(implementation, registry.module_config())?
     };
     registry.register_model(
         id.to_owned(),
-        Box::new(ProviderModule {
-            go,
-            runtime,
-            streaming,
-            complete,
-        }),
+        Box::new(ProviderModule { runtime, provider }),
     )
 }
 
-fn build(id: &str, config: &Value, stream: bool) -> ProcessModuleResult<Arc<dyn Model>> {
+fn build(id: &str, config: &Value) -> ProcessModuleResult<Provider> {
     let mut config = config
         .as_object()
         .cloned()
         .ok_or_else(|| ProcessModuleError::new("model module_config must be an object"))?;
-    config.insert("stream".into(), stream.into());
+    // The worker always follows ProcessModelInput.stream. The default in the
+    // provider configuration is only used by the standalone Model interface.
+    if id != "opencode_go" {
+        config.insert("stream".into(), true.into());
+    }
     let config = Value::Object(config);
     match id {
-        "openai" | "openai_compatible" => build_openai_responses_adapter(config).map_err(error),
-        "openai_codex" => build_codex_responses_adapter(config).map_err(error),
-        "anthropic" => build_anthropic_messages_adapter(config).map_err(error),
-        "fake" => Ok(if stream {
-            Arc::new(FakeModelClient::with_streaming(
-                config.get("stream_delay_ms").and_then(Value::as_u64),
-            ))
-        } else {
-            Arc::new(FakeModelClient::default())
-        }),
+        "openai" | "openai_compatible" => Ok(Provider::Responses(Box::new(
+            OpenAiResponsesClient::from_provider_config(config).map_err(error)?,
+        ))),
+        "openai_codex" => Ok(Provider::Responses(Box::new(
+            OpenAiResponsesClient::from_codex_config(config).map_err(error)?,
+        ))),
+        "opencode_go" => {
+            let go = Go::new().map_err(error)?;
+            Ok(Provider::Responses(Box::new(
+                OpenAiResponsesClient::from_opencode_go_config(&go, config, true).map_err(error)?,
+            )))
+        }
+        "anthropic" => Ok(Provider::Messages(Box::new(
+            AnthropicMessagesClient::from_provider_config(config).map_err(error)?,
+        ))),
+        "fake" => Ok(Provider::Fake(FakeModelClient::with_streaming(
+            config.get("stream_delay_ms").and_then(Value::as_u64),
+        ))),
         _ => Err(ProcessModuleError::new(format!(
             "unknown reference model {id}"
         ))),
@@ -127,23 +128,21 @@ impl ModelModule for ProviderModule {
     ) -> ProcessModuleResult<Option<proteus_contracts::contracts::ModelInputEstimate>> {
         request.validate().map_err(error)?;
         self.runtime
-            .block_on(self.streaming.estimate_input(request))
+            .block_on(self.provider.model().estimate_input(request))
             .map_err(error)
     }
 
     fn describe(&self, model: ModelRef) -> ProcessModuleResult<ProcessModelDescriptor> {
-        if let Some(go) = &self.go
-            && !go.contains(&model.model)
+        if let Provider::Responses(client) = &self.provider
+            && let Some(go) = client.go_catalog_to_refresh(&model)
         {
             self.runtime.block_on(go.catalog()).map_err(error)?;
         }
+        let client = self.provider.model();
         Ok(ProcessModelDescriptor {
-            adapter_id: self.streaming.id().into_owned(),
-            capabilities: self.streaming.capabilities(&model).map_err(error)?,
-            hosted_tools: self
-                .streaming
-                .provider_hosted_tools(&model)
-                .map_err(error)?,
+            adapter_id: client.id().into_owned(),
+            capabilities: client.capabilities(&model).map_err(error)?,
+            hosted_tools: client.provider_hosted_tools(&model).map_err(error)?,
         })
     }
 
@@ -153,7 +152,7 @@ impl ModelModule for ProviderModule {
     ) -> ProcessModuleResult<Option<proteus_contracts::contracts::ModelCatalog>> {
         self.runtime.block_on(async {
             tokio::select! {
-                result = self.streaming.catalog() => result.map_err(error),
+                result = self.provider.model().catalog() => result.map_err(error),
                 _ = wait_for_cancellation(host) => {
                     Err(ProcessModuleError::new("model catalog canceled"))
                 }
@@ -167,7 +166,7 @@ impl ModelModule for ProviderModule {
     ) -> ProcessModuleResult<Option<proteus_contracts::contracts::ModelQuotaSnapshot>> {
         self.runtime.block_on(async {
             tokio::select! {
-                result = self.streaming.quota() => result.map_err(error),
+                result = self.provider.model().quota() => result.map_err(error),
                 _ = wait_for_cancellation(host) => {
                     Err(ProcessModuleError::new("model quota canceled"))
                 }
@@ -181,13 +180,12 @@ impl ModelModule for ProviderModule {
         host: &dyn ModelModuleHost,
     ) -> ProcessModuleResult<ProcessModelOutput> {
         self.runtime.block_on(async {
-            let adapter = if input.stream { &self.streaming } else { &self.complete };
             let mut count = 0;
             let terminal = tokio::select! {
                 biased;
                 _ = wait_for_cancellation(host) => return Err(ProcessModuleError::new("model invocation canceled")),
                 result = async {
-                    let mut stream = match adapter.stream(input.request).await {
+                    let mut stream = match self.provider.stream(input).await {
                         Ok(stream) => stream,
                         Err(err) => return Ok(ProcessModelTerminal::RequestError { failure: ModelFailure::from_error(&err) }),
                     };
@@ -226,6 +224,33 @@ fn error(value: impl std::fmt::Display) -> ProcessModuleError {
 
 #[cfg(test)]
 mod input_estimate_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn one_provider_selects_streaming_for_each_invocation() {
+    use crate::model_standard::{CanonicalMessage, CanonicalModelRequest, MessageRole};
+
+    let provider = build("fake", &serde_json::json!({})).unwrap();
+    for stream in [false, true, false] {
+        let mut events = provider
+            .stream(ProcessModelInput {
+                request: CanonicalModelRequest::new(
+                    ModelRef::new("fake", "fixture"),
+                    vec![CanonicalMessage::text(MessageRole::User, "fixture")],
+                ),
+                stream,
+            })
+            .await
+            .unwrap();
+        let first = events.next().await.unwrap().unwrap();
+        if stream {
+            assert!(matches!(first, ModelStreamEvent::TextDelta { .. }));
+        } else {
+            assert!(matches!(first, ModelStreamEvent::Response { .. }));
+            assert!(events.next().await.is_none());
+        }
+    }
+}
 
 #[cfg(test)]
 mod cancellation_tests {
