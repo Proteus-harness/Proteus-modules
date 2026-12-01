@@ -4,7 +4,7 @@ use super::*;
 fn catalog_preview_trims_before_cutting_at_a_unicode_scalar_boundary() {
     let prefix = "🦀".repeat(160);
     let selected = |s: String| {
-        crate::snapshot::preview(&[
+        proteus_session_semantics::session_preview::canonical(&[
             CanonicalMessage::text(MessageRole::Assistant, "fallback"),
             CanonicalMessage::new(
                 MessageRole::User,

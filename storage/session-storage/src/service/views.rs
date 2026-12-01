@@ -64,7 +64,7 @@ impl State {
             let summary = StorageSessionSummary {
                 descriptor,
                 message_count: messages.len(),
-                preview: crate::snapshot::preview(messages),
+                preview: proteus_session_semantics::session_preview::canonical(messages),
             };
             self.save_catalog_head(&dir, summary, &prefix, blobs);
             verified = true;
@@ -115,7 +115,7 @@ impl State {
                 let summary = StorageSessionSummary {
                     descriptor,
                     message_count: messages.len(),
-                    preview: crate::snapshot::preview(messages),
+                    preview: proteus_session_semantics::session_preview::canonical(messages),
                 };
                 self.save_catalog_head(&dir, summary, &prefix, blobs);
             }

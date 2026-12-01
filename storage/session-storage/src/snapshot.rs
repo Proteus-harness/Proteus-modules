@@ -1,6 +1,6 @@
 use crate::{backend::RecordSnapshot, codec::ExternalWitness, types::*};
 use anyhow::{Result, ensure};
-use proteus_contracts::{domain::SessionId, model_standard::CanonicalMessage};
+use proteus_contracts::domain::SessionId;
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
 
 #[derive(Default)]
@@ -488,49 +488,4 @@ impl SnapshotState {
             )
         })
     }
-}
-
-pub(crate) fn preview(messages: &[CanonicalMessage]) -> Option<String> {
-    use proteus_contracts::model_standard::{ContentPart, MessageRole};
-    fn excerpt(text: &str) -> Option<String> {
-        let text = text.trim();
-        if text.is_empty() {
-            return None;
-        }
-        const LIMIT: usize = 160;
-        if text.len() > LIMIT
-            && let Some((end, _)) = text.char_indices().nth(LIMIT)
-        {
-            let mut short = String::with_capacity(end + 3);
-            short.push_str(&text[..end]);
-            short.push_str("...");
-            return Some(short);
-        }
-        Some(text.to_owned())
-    }
-
-    let text = |message: &CanonicalMessage| {
-        message.parts.iter().find_map(|part| match &part.payload {
-            ContentPart::Text { text }
-            | ContentPart::ReasoningSummary { text }
-            | ContentPart::Reasoning { text, .. } => excerpt(text),
-            ContentPart::ToolResult { result } => {
-                let text = result
-                    .error
-                    .as_deref()
-                    .filter(|text| !text.is_empty())
-                    .or_else(|| (!result.output.is_empty()).then_some(result.output.as_str()));
-                match text {
-                    Some(text) => excerpt(text),
-                    None => excerpt(&result.text_or_status()),
-                }
-            }
-            _ => None,
-        })
-    };
-    messages
-        .iter()
-        .filter(|m| m.role == MessageRole::User)
-        .find_map(text)
-        .or_else(|| messages.iter().find_map(text))
 }

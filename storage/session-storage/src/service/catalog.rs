@@ -283,7 +283,7 @@ impl CatalogRead {
         let messages = fold.validation.history();
         Ok(Projection {
             message_count: messages.len(),
-            preview: crate::snapshot::preview(messages),
+            preview: proteus_session_semantics::session_preview::canonical(messages),
             revision: fold.revision(),
             hint,
             blob_digest: self.blobs.as_ref().map(durable::blob_stamp_digest),
