@@ -325,50 +325,33 @@ fn git_diff_chunks(
     input: &ContextBuilderModuleInput,
     config: &CodexContextConfig,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let mut sections = Vec::new();
-    if let Some(stat) = git::output(
-        &input.task.cwd,
-        &["diff", "--no-ext-diff", "--no-textconv", "--stat"],
-        config.git_diff_max_bytes,
-    )? {
-        sections.push(format!("Unstaged diff stat:\n{stat}"));
+    let mut content = String::new();
+    for (label, options) in [
+        ("Unstaged diff stat:", &["--stat"][..]),
+        ("Unstaged diff:", &[][..]),
+        ("Staged diff stat:", &["--cached", "--stat"][..]),
+        ("Staged diff:", &["--cached"][..]),
+    ] {
+        let mut args = ["diff", "--no-ext-diff", "--no-textconv", "", ""];
+        let end = 3 + options.len();
+        args[3..end].copy_from_slice(options);
+        if let Some(text) = git::output(&input.task.cwd, &args[..end], config.git_diff_max_bytes)? {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(label);
+            content.push('\n');
+            content.push_str(&text);
+        }
     }
-    if let Some(diff) = git::output(
-        &input.task.cwd,
-        &["diff", "--no-ext-diff", "--no-textconv"],
-        config.git_diff_max_bytes,
-    )? {
-        sections.push(format!("Unstaged diff:\n{diff}"));
-    }
-    if let Some(stat) = git::output(
-        &input.task.cwd,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--cached",
-            "--stat",
-        ],
-        config.git_diff_max_bytes,
-    )? {
-        sections.push(format!("Staged diff stat:\n{stat}"));
-    }
-    if let Some(diff) = git::output(
-        &input.task.cwd,
-        &["diff", "--no-ext-diff", "--no-textconv", "--cached"],
-        config.git_diff_max_bytes,
-    )? {
-        sections.push(format!("Staged diff:\n{diff}"));
-    }
-
-    if sections.is_empty() {
+    if content.is_empty() {
         return Ok(Vec::new());
     }
 
     Ok(vec![chunk(
         "codex_context:git_diff",
         None,
-        truncate_to_bytes(&sections.join("\n\n"), config.git_diff_max_bytes),
+        truncate_to_bytes(&content, config.git_diff_max_bytes),
         0.9,
         "git_diff",
         "current git diff",
