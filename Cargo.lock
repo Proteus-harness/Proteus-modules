@@ -767,6 +767,7 @@ name = "file-tools"
 version = "0.1.0-alpha.2"
 dependencies = [
  "proteus-contracts",
+ "rg-capture",
  "serde",
  "serde_json",
  "tempfile",
@@ -2518,12 +2519,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rg-capture"
+version = "0.1.0"
+
+[[package]]
 name = "rg-search"
 version = "0.1.0-alpha.2"
 dependencies = [
  "proteus-contracts",
  "proteus-module-protocol",
  "proteus-process-host",
+ "rg-capture",
  "serde_json",
 ]
 
