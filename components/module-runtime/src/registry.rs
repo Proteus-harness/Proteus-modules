@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use proteus_contracts::process_module::{
     ContextBuilderModuleObject, ContextProviderModuleObject, ModuleRegistry, PolicyModuleObject,
@@ -36,12 +36,16 @@ fn insert<T>(map: &mut HashMap<String, T>, id: String, value: T) -> ProcessModul
     if id.trim().is_empty() {
         return Err(ProcessModuleError::new("module id must not be empty"));
     }
-    if map.insert(id.clone(), value).is_some() {
-        return Err(ProcessModuleError::new(format!(
-            "duplicate module id: {id}"
-        )));
+    match map.entry(id) {
+        Entry::Vacant(entry) => {
+            entry.insert(value);
+            Ok(())
+        }
+        Entry::Occupied(entry) => Err(ProcessModuleError::new(format!(
+            "duplicate module id: {}",
+            entry.key(),
+        ))),
     }
-    Ok(())
 }
 
 impl ModuleRegistry for CollectedModules<'_> {
@@ -99,5 +103,19 @@ impl ModuleRegistry for CollectedModules<'_> {
         workflow: WorkflowModuleObject,
     ) -> ProcessModuleResult<()> {
         insert(&mut self.workflows, module_id, workflow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_duplicate_keeps_the_registered_module() {
+        let mut modules = HashMap::new();
+        insert(&mut modules, "example".into(), 1).unwrap();
+        let error = insert(&mut modules, "example".into(), 2).unwrap_err();
+        assert_eq!(error.to_string(), "duplicate module id: example");
+        assert_eq!(modules["example"], 1);
     }
 }
