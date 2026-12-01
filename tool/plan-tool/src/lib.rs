@@ -131,12 +131,16 @@ fn invoke_impl(call_json: &str) -> Result<String, String> {
 
     match validate_plan(args) {
         Ok(plan_args) => {
-            let counts = status_counts(&plan_args.plan);
-            let plan = plan_args
-                .plan
-                .into_iter()
-                .map(PlanStep::into_result_value)
-                .collect();
+            let mut counts = StatusCounts::default();
+            let mut plan = Vec::with_capacity(plan_args.plan.len());
+            for step in plan_args.plan {
+                match step.status {
+                    PlanStepStatus::Pending => counts.pending += 1,
+                    PlanStepStatus::InProgress => counts.in_progress += 1,
+                    PlanStepStatus::Completed => counts.completed += 1,
+                }
+                plan.push(step.into_result_value());
+            }
             let result = result_object([
                 ("call_id", call_id.into()),
                 ("ok", true.into()),
@@ -177,18 +181,6 @@ struct StatusCounts {
     pending: usize,
     in_progress: usize,
     completed: usize,
-}
-
-fn status_counts(steps: &[PlanStep]) -> StatusCounts {
-    let mut counts = StatusCounts::default();
-    for step in steps {
-        match step.status {
-            PlanStepStatus::Pending => counts.pending += 1,
-            PlanStepStatus::InProgress => counts.in_progress += 1,
-            PlanStepStatus::Completed => counts.completed += 1,
-        }
-    }
-    counts
 }
 
 fn validate_plan(args: Value) -> Result<PlanArgs, String> {
