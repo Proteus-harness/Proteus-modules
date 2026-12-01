@@ -12,7 +12,7 @@ path = "src/main.rs"
 proteus-module-runtime = { path = "../module-runtime" }
 anyhow = "1"
 proteus-contracts = { workspace = true }
-proteus-module-sdk = { workspace = true }
+proteus-module-sdk = { workspace = true, features = ["host"] }
 serde_json = "1"
 
 codex-patch = { path = "../../tool/codex-patch" }
