@@ -172,19 +172,24 @@ impl ModuleExport {
             &mut HookHostBridge(bridge.clone()),
         )?;
         let response: proteus_contracts::contracts::HookResponse = serde_json::from_str(&output)?;
-        proteus_contracts::contracts::apply_hook_response(&input.event, &response)?;
-        let response = if self
+        // Legacy diagnostic expansion already applies and validates the response.
+        // All other responses keep their existing variant after one validation.
+        let response = if matches!(
+            response,
+            proteus_contracts::contracts::HookResponse::ContextPreparationDiagnostics { .. }
+        ) && !self
             .binding
             .host_features
             .iter()
             .any(|feature| feature == HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE)
         {
-            response
-        } else {
             proteus_contracts::contracts::expand_context_preparation_response(
                 &input.event,
                 &response,
             )?
+        } else {
+            proteus_contracts::contracts::apply_hook_response(&input.event, &response)?;
+            response
         };
         encode(proteus_contracts::contracts::ProcessHookResponse { result: response })
     }

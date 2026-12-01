@@ -4,8 +4,8 @@ use proteus_contracts::{
     contracts::{
         ContextPreparationInput, ContextPreparationOutput, ExecutionAttribution,
         HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE, HookEvent, HookInput, HookResponse,
-        PROCESS_HOOK_CONTRACT_VERSION, PROCESS_HOOK_INVOKE_METHOD, ProcessComponentInitialize,
-        ProcessModuleComposition,
+        HookTurnStatus, PROCESS_HOOK_CONTRACT_VERSION, PROCESS_HOOK_INVOKE_METHOD,
+        ProcessComponentInitialize, ProcessModuleComposition,
     },
     model_standard::{CanonicalMessage, MessageRole},
     process_module::{HookModule, HookModuleHost, ProcessModuleResult},
@@ -26,8 +26,10 @@ impl HookModule for Probe {
         _: &mut dyn HookModuleHost,
     ) -> ProcessModuleResult<String> {
         let input: HookInput = serde_json::from_str(&input).unwrap();
-        let HookEvent::BeforeContext { mut output, .. } = input.event else {
-            panic!()
+        let mut output = match input.event {
+            HookEvent::BeforeContext { output, .. } => output,
+            // Deliberately emit an invalid response for this event.
+            _ => ContextPreparationOutput::unchanged(vec![]),
         };
         output.token_estimate = Some(42);
         Ok(
@@ -120,6 +122,27 @@ fn diagnostics_are_negotiated_and_old_hosts_receive_full_output() {
         };
         assert_eq!(output.messages, messages);
         assert_eq!(output.token_estimate, Some(42));
+        let invalid = HookInput {
+            event: HookEvent::TurnSettled {
+                status: HookTurnStatus::Success,
+                output: None,
+                error: None,
+            },
+            ..input
+        };
+        let denied = exchange(json!({
+            "jsonrpc":"2.0","id":"h:1:2","method":PROCESS_HOOK_INVOKE_METHOD,
+            "params":{"export":{"slot":"hook","module_id":"diagnostics"},
+                "lineage":{"root_invocation_id":"h:1:2","parent_invocation_id":null,"depth":0},
+                "params":invalid},
+        }));
+        assert_eq!(denied["error"]["code"], -32000);
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("hook response is not allowed for this event")
+        );
         writer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(reader);
         drop(writer);
