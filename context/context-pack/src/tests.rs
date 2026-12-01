@@ -3,6 +3,64 @@ use crate::search_queries::extract_search_queries;
 use std::process::Command;
 
 #[test]
+fn first_task_chunk_reuses_the_input_allocation() {
+    use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
+
+    let text = "Ж🦀".repeat(32_768);
+    let len = text.len();
+    let input = || ContextBuilderModuleInput {
+        task: proteus_contracts::domain::AgentTask::new(text.clone(), "fixture-root".into()),
+        attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
+            proteus_contracts::domain::new_execution_id(),
+        ),
+        config: Value::Null,
+    };
+
+    struct FixtureHost(std::sync::atomic::AtomicUsize);
+    impl ContextBuilderModuleHost for FixtureHost {
+        fn context_provider_json(&self, _: String, _: String) -> ProcessModuleResult<String> {
+            unreachable!("uses the typed callback")
+        }
+
+        fn context_provider_chunks(
+            &self,
+            request: proteus_contracts::contracts::ProcessContextProviderInput,
+        ) -> ProcessModuleResult<Vec<ContextChunk>> {
+            assert_eq!(request.task.text.len(), 192 * 1024);
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vec![
+                ContextChunk::new("tied-fixture", request.task.text).with_score(1.0),
+            ])
+        }
+    }
+    let mut host = FixtureHost(std::sync::atomic::AtomicUsize::new(0));
+    let simple = input();
+    let pointer = simple.task.text.as_ptr();
+    let bundle = build_simple_context(simple, &mut host, SimpleContextConfig::default()).unwrap();
+    assert_eq!(bundle.chunks[0].content.as_ptr(), pointer);
+    assert_eq!(bundle.chunks[0].content, text);
+
+    let repo = input();
+    let pointer = repo.task.text.as_ptr();
+    let bundle = build_repo_aware_context(
+        repo,
+        &mut host,
+        RepoAwareContextConfig {
+            providers: vec!["fixture-provider".into()],
+            max_context_bytes: len,
+            ..RepoAwareContextConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(bundle.chunks.len(), 1);
+    assert_eq!(bundle.chunks[0].source, "repo_aware:task");
+    assert_eq!(bundle.chunks[0].content.as_ptr(), pointer);
+    assert_eq!(bundle.chunks[0].content, text);
+    assert_eq!(bundle.token_estimate, Some(token_estimate(&bundle.chunks)));
+}
+
+#[test]
 fn context_entrypoints_decode_config_before_calling_providers() {
     use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
 

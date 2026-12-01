@@ -84,7 +84,7 @@ fn build_simple_context(
     config: SimpleContextConfig,
 ) -> anyhow::Result<ContextBundle> {
     let mut chunks = vec![
-        ContextChunk::new("task", input.task.text.clone())
+        ContextChunk::new("task", String::new())
             .with_score(1.0)
             .with_metadata(json!({})),
     ];
@@ -115,6 +115,7 @@ fn build_simple_context(
         )?);
     }
 
+    chunks[0].content = input.task.text;
     let token_estimate = token_estimate(&chunks);
     Ok(ContextBundle::new(chunks).with_token_estimate(token_estimate))
 }
@@ -125,7 +126,7 @@ fn build_repo_aware_context(
     config: RepoAwareContextConfig,
 ) -> anyhow::Result<ContextBundle> {
     let mut chunks = vec![
-        ContextChunk::new("repo_aware:task", input.task.text.clone())
+        ContextChunk::new("repo_aware:task", String::new())
             .with_score(1.0)
             .with_metadata(json!({
                 "provider": "task",
@@ -165,6 +166,7 @@ fn build_repo_aware_context(
         }
     }
 
+    chunks[0].content = input.task.text;
     let chunks = apply_byte_budget(chunks, config.max_context_bytes)?;
     let token_estimate = token_estimate(&chunks);
     Ok(ContextBundle::new(chunks)
