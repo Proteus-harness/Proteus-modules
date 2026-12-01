@@ -140,9 +140,12 @@ async fn every_independent_package_preserves_manifests_and_tool_catalogs() {
                     PROCESS_SESSION_STORAGE_CONTRACT_VERSION
                 );
                 assert_eq!(export.composition, ProcessModuleComposition::SelectOne);
+                // Display projection is a module capability, not a host callback.
                 assert!(
-                    export.module_features.is_empty(),
-                    "storage has no execution callbacks"
+                    export
+                        .module_features
+                        .iter()
+                        .any(|feature| feature == SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE)
                 );
                 let authority = current_process_contract_authority(&export.slot).unwrap();
                 assert!(authority.host_methods.is_empty());
