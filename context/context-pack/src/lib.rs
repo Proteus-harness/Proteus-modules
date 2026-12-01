@@ -466,6 +466,7 @@ fn build_json<T: Default + DeserializeOwned>(
 ) -> Result<String, ProcessModuleError> {
     (|| -> anyhow::Result<_> {
         let mut input: ContextBuilderModuleInput = serde_json::from_str(&input_json)?;
+        drop(input_json);
         let config = config_or_default(input.config.take())?;
         let bundle = build(input, host, config)?;
         Ok(serde_json::to_string(&bundle)?)

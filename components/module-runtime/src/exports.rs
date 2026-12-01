@@ -352,13 +352,13 @@ impl ModuleExport {
     ) -> Result<Value> {
         let input: ProcessContextInput = decode(params)?;
         let builder = builder.ok_or_else(|| anyhow!("context module was not registered"))?;
-        let module_input = ContextBuilderModuleInput {
+        let input_json = serde_json::to_string(&ContextBuilderModuleInput {
             task: input.task,
             attribution: input.attribution,
             config: self.binding.module_config.clone(),
-        };
+        })?;
         let mut host = ContextHostBridge(bridge.clone());
-        let output = builder.build_json(serde_json::to_string(&module_input)?, &mut host)?;
+        let output = builder.build_json(input_json, &mut host)?;
         encode(ProcessContextResponse::new(serde_json::from_str(
             output.as_str(),
         )?))
