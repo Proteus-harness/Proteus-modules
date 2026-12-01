@@ -12,6 +12,39 @@ fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
     );
     Ok(dir.join("images").join(sha256))
 }
+
+fn delete_completion(
+    control: &control::Control,
+    lease: &StorageWriterLease,
+    operation_id: Uuid,
+) -> Result<Option<bool>> {
+    let Some(receipt) = control.deletes.get(&operation_id) else {
+        return Ok(None);
+    };
+    ensure!(
+        receipt.generation == lease.generation && receipt.session_id == lease.session.session_id,
+        "delete operation id conflicts with earlier identity"
+    );
+    Ok(Some(receipt.complete))
+}
+
+fn recover_pending_delete(
+    dir: &Path,
+    lease: &StorageWriterLease,
+    operation_id: Uuid,
+) -> Result<Option<(SessionWriteOwnership, control::Control)>> {
+    let ownership = SessionWriteOwnership::acquire_slot(dir)?;
+    // Another worker can finish the deletion and release the slot before this
+    // worker acquires it. Only the ledger read under ownership can authorize it.
+    let control = control::load(dir)?;
+    if delete_completion(&control, lease, operation_id)?
+        .context("pending delete receipt disappeared")?
+    {
+        return Ok(None);
+    }
+    Ok(Some((ownership, control)))
+}
+
 impl State {
     pub(super) fn put_blob(
         &mut self,
@@ -99,43 +132,48 @@ impl State {
     ) -> Result<SessionStorageResponse> {
         let dir = super::locator::parse(&lease.session)?.path;
         let mut control = super::control::load(&dir)?;
-        if let Some(receipt) = control.deletes.get(&operation_id) {
-            ensure!(
-                receipt.generation == lease.generation
-                    && receipt.session_id == lease.session.session_id,
-                "delete operation id conflicts with earlier identity"
-            );
-            if receipt.complete {
-                return Ok(SessionStorageResponse::Done);
+        let recovered_ownership = match delete_completion(&control, &lease, operation_id)? {
+            Some(true) => return Ok(SessionStorageResponse::Done),
+            Some(false) if !self.writers.contains_key(&lease.session) => {
+                let Some((ownership, current)) =
+                    recover_pending_delete(&dir, &lease, operation_id)?
+                else {
+                    return Ok(SessionStorageResponse::Done);
+                };
+                control = current;
+                Some(ownership)
             }
-        } else {
-            self.writer_path(&lease)?;
-            ensure!(
-                self.writer(&lease)?.tokens.len() == 1,
-                "session has other live writer handles; deletion requires exclusive ownership"
-            );
-            ensure!(
-                control.generation == lease.generation && !control.deleted,
-                "session generation is retired"
-            );
-            control.deletes.insert(
-                operation_id,
-                super::control::DeleteReceipt {
-                    generation: lease.generation,
-                    session_id: lease.session.session_id,
-                    complete: false,
-                },
-            );
-            super::control::save(&dir, &control)?;
-        }
+            Some(false) => None,
+            None => {
+                let exclusive = self.writer(&lease)?.tokens.len() == 1;
+                self.checked_path(&lease.session)?;
+                ensure!(
+                    exclusive,
+                    "session has other live writer handles; deletion requires exclusive ownership"
+                );
+                ensure!(
+                    control.generation == lease.generation && !control.deleted,
+                    "session generation is retired"
+                );
+                control.deletes.insert(
+                    operation_id,
+                    super::control::DeleteReceipt {
+                        generation: lease.generation,
+                        session_id: lease.session.session_id,
+                        complete: false,
+                    },
+                );
+                super::control::save(&dir, &control)?;
+                None
+            }
+        };
+        ensure!(
+            control.generation == lease.generation,
+            "session generation is retired"
+        );
         // Keep ownership until both directory removal and durable receipt finish.
         let writer = self.writers.remove(&lease.session);
-        let recovered_ownership = if writer.is_none() {
-            Some(SessionWriteOwnership::acquire_slot(&dir)?)
-        } else {
-            None
-        };
-        if control.generation == lease.generation && dir.try_exists()? {
+        if dir.try_exists()? {
             ensure!(
                 identity::resolve_session_identity(&dir)?.session_id == lease.session.session_id,
                 "delete target identity changed"
@@ -158,5 +196,85 @@ impl State {
             .retain(|key| self.snapshots.contains_key(key));
         drop((writer, recovered_ownership));
         Ok(SessionStorageResponse::Done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::Fixture;
+
+    #[test]
+    fn pending_delete_recovery_rechecks_the_ledger_after_acquiring_ownership() {
+        for kind in [BackendKind::Jsonl, BackendKind::Sqlite] {
+            let f = Fixture::new(kind);
+            let path = f.descriptor.local_path.as_deref().unwrap();
+            let operation_id = Uuid::new_v4();
+            let mut observed = control::load(path).unwrap();
+            observed.deletes.insert(
+                operation_id,
+                control::DeleteReceipt {
+                    generation: f.lease.generation,
+                    session_id: f.lease.session.session_id,
+                    complete: false,
+                },
+            );
+            control::save(path, &observed).unwrap();
+            assert_eq!(
+                delete_completion(&observed, &f.lease, operation_id).unwrap(),
+                Some(false)
+            );
+
+            f.service
+                .execute(SessionStorageRequest::ReleaseWriter {
+                    lease: f.lease.clone(),
+                })
+                .unwrap();
+            let other = StorageService::new(kind);
+            other
+                .execute(SessionStorageRequest::Delete {
+                    lease: f.lease.clone(),
+                    operation_id,
+                })
+                .unwrap();
+            let SessionStorageResponse::Session { descriptor } = other
+                .execute(SessionStorageRequest::Create {
+                    config_root: f.root.path().to_owned(),
+                    workspace_path: f.descriptor.workspace_path.clone(),
+                    session_id: f.descriptor.session.session_id,
+                    parent_session_id: None,
+                })
+                .unwrap()
+            else {
+                panic!("expected reservation for a new incarnation");
+            };
+            let SessionStorageResponse::Writer { lease, .. } = other
+                .execute(SessionStorageRequest::AcquireWriter {
+                    session: descriptor.session.clone(),
+                })
+                .unwrap()
+            else {
+                panic!("expected writer for a new incarnation");
+            };
+            assert_ne!(f.lease.generation, lease.generation);
+            other
+                .execute(SessionStorageRequest::ReleaseWriter { lease })
+                .unwrap();
+
+            assert!(
+                recover_pending_delete(path, &f.lease, operation_id)
+                    .unwrap()
+                    .is_none()
+            );
+            let SessionStorageResponse::Session { descriptor: opened } = other
+                .execute(SessionStorageRequest::Open {
+                    path: path.to_owned(),
+                })
+                .unwrap()
+            else {
+                panic!("expected recreated session");
+            };
+            assert_eq!(opened.session, descriptor.session);
+        }
     }
 }
