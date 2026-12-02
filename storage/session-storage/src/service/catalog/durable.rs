@@ -219,6 +219,7 @@ fn checksum(mut bytes: Vec<u8>, index: &Index) -> Option<String> {
 }
 
 pub(super) fn load(
+    kind: BackendKind,
     dir: &Path,
     descriptor: &StorageSessionDescriptor,
     stamps: &SourceStamp,
@@ -232,10 +233,7 @@ pub(super) fn load(
         || index.summary.descriptor.session != descriptor.session
         || &index.stamps != stamps
         || !matches_blob_stamps(dir, &index.blobs)?
-        || source_stamp_items(dir, journal_kind(descriptor)?)
-            .ok()?
-            .as_slice()
-            != stamps.as_slice()
+        || !source_matches(dir, kind, stamps).ok()?
         || index.fingerprint.len() != 64
         || !index
             .fingerprint
@@ -258,10 +256,6 @@ pub(super) fn load(
     Some((summary, prefix))
 }
 
-fn journal_kind(descriptor: &StorageSessionDescriptor) -> Option<BackendKind> {
-    BackendKind::from_journal_file_name(descriptor.record_location.as_ref()?.file_name()?)
-}
-
 /// Write the compact v1 envelope in field order, leaving room to backfill
 /// the lowercase SHA-256 of exactly the serialized `data` value.
 fn encode<S: Serialize, T: Serialize, F: Serialize>(data: &Index<S, T, F>) -> Result<Vec<u8>> {
@@ -280,16 +274,16 @@ fn encode<S: Serialize, T: Serialize, F: Serialize>(data: &Index<S, T, F>) -> Re
 }
 
 pub(super) fn save(
+    kind: BackendKind,
     dir: &Path,
     summary: &StorageSessionSummary,
     prefix: &super::super::views::PrefixCache,
     blobs: BlobStamps,
 ) {
     let result = (|| -> Result<()> {
-        let kind = journal_kind(&summary.descriptor).context("catalog journal kind")?;
         // A concurrent append or payload replacement makes this generation unusable.
         ensure!(
-            source_stamp_items(dir, kind)?.as_slice() == prefix.stamps.as_slice(),
+            source_matches(dir, kind, &prefix.stamps)?,
             "catalog source changed"
         );
         ensure!(
@@ -388,7 +382,7 @@ mod tests {
             let dir = f.descriptor.local_path.as_ref().unwrap();
             let descriptor = &data.summary.descriptor;
             let bound = &data.stamps;
-            let (stock, prefix) = load(dir, descriptor, bound).unwrap();
+            let (stock, prefix) = load(kind, dir, descriptor, bound).unwrap();
             let path = dir.join(FILE);
             let compact = std::fs::read(&path).unwrap();
             assert!(compact.len() < STREAM_CHECKSUM_AT_CAPACITY);
@@ -398,7 +392,7 @@ mod tests {
             let mut spaced = compact;
             spaced.resize(STREAM_CHECKSUM_AT_CAPACITY + 1, b' ');
             std::fs::write(&path, &spaced).unwrap();
-            let (summary, observed) = load(dir, descriptor, bound).unwrap();
+            let (summary, observed) = load(kind, dir, descriptor, bound).unwrap();
             assert_eq!(summary, stock);
             assert!(observed.stamps == prefix.stamps);
             assert_eq!(observed.revision, prefix.revision);
@@ -417,7 +411,7 @@ mod tests {
             let mut bytes = serde_json::to_vec(&wrong).unwrap();
             bytes.resize(STREAM_CHECKSUM_AT_CAPACITY + 1, b' ');
             std::fs::write(&path, &bytes).unwrap();
-            assert!(load(dir, descriptor, bound).is_none());
+            assert!(load(kind, dir, descriptor, bound).is_none());
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
     }
@@ -447,7 +441,13 @@ mod tests {
         let sidecar = dir.join(FILE);
         let expected = std::fs::read(&sidecar).unwrap();
         let envelope: Envelope = serde_json::from_slice(&expected).unwrap();
-        let (_, prefix) = load(dir, &summary.descriptor, &envelope.data.stamps).unwrap();
+        let (_, prefix) = load(
+            BackendKind::Jsonl,
+            dir,
+            &summary.descriptor,
+            &envelope.data.stamps,
+        )
+        .unwrap();
         let inventory = envelope.data.blobs;
         assert!(!inventory.is_empty());
         let root = dir.join("blobs");
@@ -461,7 +461,13 @@ mod tests {
 
         assert_eq!(matches_blob_stamps(dir, &inventory), Some(true));
         std::fs::remove_file(&sidecar).unwrap();
-        save(dir, &summary, &prefix, inventory.clone());
+        save(
+            BackendKind::Jsonl,
+            dir,
+            &summary,
+            &prefix,
+            inventory.clone(),
+        );
         assert_eq!(std::fs::read(&sidecar).unwrap(), expected);
 
         let check_rejected = |outcome| {
@@ -471,7 +477,13 @@ mod tests {
                 outcome
             );
             assert!(source_stamp(dir, BackendKind::Jsonl).unwrap() == prefix.stamps);
-            save(dir, &summary, &prefix, inventory.clone());
+            save(
+                BackendKind::Jsonl,
+                dir,
+                &summary,
+                &prefix,
+                inventory.clone(),
+            );
             assert_eq!(std::fs::read(&sidecar).unwrap(), expected);
             assert_eq!(std::fs::read(journal).unwrap(), original_journal);
         };

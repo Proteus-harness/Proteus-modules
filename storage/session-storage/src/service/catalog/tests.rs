@@ -301,9 +301,9 @@ fn sidecar_load_checks_the_canonical_data_not_its_wire_spelling() {
         let stamps = source_stamp(dir, kind).unwrap();
         let index = dir.join(".storage-catalog-v1.json");
         let canonical = std::fs::read(&index).unwrap();
-        let (_, prefix) = durable::load(dir, &descriptor, &stamps).unwrap();
+        let (_, prefix) = durable::load(kind, dir, &descriptor, &stamps).unwrap();
         let assert_hit = || {
-            let (summary, actual) = durable::load(dir, &descriptor, &stamps).unwrap();
+            let (summary, actual) = durable::load(kind, dir, &descriptor, &stamps).unwrap();
             assert_eq!(summary, expected);
             assert_eq!(actual.revision, prefix.revision);
             assert_eq!(actual.hint.extent, prefix.hint.extent);
@@ -355,7 +355,7 @@ fn sidecar_load_checks_the_canonical_data_not_its_wire_spelling() {
         let mut changed = envelope;
         changed["data"]["summary"]["preview"] = json!("different");
         std::fs::write(&index, serde_json::to_vec(&changed).unwrap()).unwrap();
-        assert!(durable::load(dir, &descriptor, &stamps).is_none());
+        assert!(durable::load(kind, dir, &descriptor, &stamps).is_none());
     }
 }
 
@@ -377,11 +377,11 @@ fn sidecar_load_limit_still_covers_the_original_wire_bytes() {
         bytes.resize(limit, b' ');
         std::fs::write(&index, &bytes).unwrap();
         assert_eq!(
-            durable::load(dir, &descriptor, &stamps).unwrap().0,
+            durable::load(kind, dir, &descriptor, &stamps).unwrap().0,
             expected
         );
         bytes.push(b' ');
         std::fs::write(&index, &bytes).unwrap();
-        assert!(durable::load(dir, &descriptor, &stamps).is_none());
+        assert!(durable::load(kind, dir, &descriptor, &stamps).is_none());
     }
 }

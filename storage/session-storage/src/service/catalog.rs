@@ -137,7 +137,7 @@ impl State {
         descriptor: &StorageSessionDescriptor,
         stamps: &SourceStamp,
     ) -> Option<super::views::PrefixCache> {
-        let (summary, prefix) = durable::load(dir, descriptor, stamps)?;
+        let (summary, prefix) = durable::load(self.kind, dir, descriptor, stamps)?;
         self.prefixes
             .remember(descriptor.session.clone(), prefix.clone());
         self.remember_summary(stamps.clone(), summary);
@@ -151,7 +151,7 @@ impl State {
         prefix: &super::views::PrefixCache,
         blobs: durable::BlobStamps,
     ) {
-        durable::save(dir, &summary, prefix, blobs);
+        durable::save(self.kind, dir, &summary, prefix, blobs);
         self.prefixes
             .remember(summary.descriptor.session.clone(), prefix.clone());
         self.remember_summary(prefix.stamps.clone(), summary);
@@ -184,7 +184,7 @@ impl State {
                 preview: cached.summary.preview.clone(),
             });
         }
-        let Some((summary, prefix)) = durable::load(dir, &descriptor, stamps) else {
+        let Some((summary, prefix)) = durable::load(self.kind, dir, &descriptor, stamps) else {
             return Err(descriptor);
         };
         self.prefixes.remember(descriptor.session.clone(), prefix);
@@ -310,7 +310,7 @@ impl CatalogRead {
             blob_digest: result.blob_digest,
         };
         if !audit && let Some(blobs) = self.blobs {
-            durable::save(dir, &summary, &prefix, blobs);
+            durable::save(state.kind, dir, &summary, &prefix, blobs);
         }
         let summary_stamps = (!audit).then(|| prefix.stamps.clone());
         state.prefixes.remember(session, prefix);
