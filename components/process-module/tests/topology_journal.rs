@@ -12,17 +12,17 @@ use std::{
 use async_trait::async_trait;
 use proteus_contracts::{
     contracts::{
-        CONTEXT_HOST_PROVIDER_METHOD, CancellationToken, OPERATION_HOST_COMPLETE_MODEL_METHOD,
-        UserInputRequest, UserInputResponse, UserInputTransport,
-        WORKFLOW_HOST_COMPLETE_MODEL_METHOD, WORKFLOW_HOST_EXECUTE_TOOL_METHOD,
+        CONTEXT_HOST_PROVIDER_METHOD, CancellationToken, ModelCallOrigin,
+        OPERATION_HOST_COMPLETE_MODEL_METHOD, OperationOwner, UserInputRequest, UserInputResponse,
+        UserInputTransport, WORKFLOW_HOST_COMPLETE_MODEL_METHOD, WORKFLOW_HOST_EXECUTE_TOOL_METHOD,
     },
     domain::{ToolCall, new_call_id},
     model_standard::ContentPart,
 };
 use proteus_core::{
     core::{
-        AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
-        TurnSettlementStatus, WorkflowReplayOptions, replay_workflow,
+        AgentRuntime, AppConfig, JOURNAL_FILE, JournalEntry, ModelResponseOutcome, ModuleCatalog,
+        ToolCallRecordPhase, TurnSettlementStatus,
     },
     process_adapters::ProcessComponentConfig,
 };
@@ -139,7 +139,7 @@ impl UserInputTransport for BlockingUserInput {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_component_profile_preserves_pid_authority_cancellation_and_journal_replay() {
+async fn one_component_profile_preserves_pid_authority_cancellation_and_cold_journal() {
     let config_root = tempfile::tempdir().expect("config root");
     let workspace = tempfile::tempdir().expect("workspace");
     let marker = config_root.path().join("component-pids.txt");
@@ -247,8 +247,13 @@ async fn one_component_profile_preserves_pid_authority_cancellation_and_journal_
     );
 
     let session_dir = runtime.session_dir().expect("session dir").to_path_buf();
-    let store = crate::session_storage::open(session_dir.clone()).expect("session store");
+    let live_history = runtime.history().await.expect("live canonical history");
+    drop(runtime);
+    let journal_path = session_dir.join(JOURNAL_FILE);
+    let journal_before_read = std::fs::read(&journal_path).expect("original journal bytes");
+    let store = crate::session_storage::open(session_dir).expect("cold session store");
     let projection = store.load_projection().expect("canonical projection");
+    assert_eq!(projection.history, live_history);
     assert!(projection.unsettled_turns.is_empty());
     assert!(projection.interrupted_model_exchanges.is_empty());
 
@@ -256,13 +261,13 @@ async fn one_component_profile_preserves_pid_authority_cancellation_and_journal_
         .records
         .iter()
         .filter_map(|record| match (&record.turn_id, &record.entry) {
-            (Some(turn_id), JournalEntry::TurnSettled(settled)) => Some((*turn_id, settled.status)),
+            (Some(turn_id), JournalEntry::TurnSettled(settled)) => Some((*turn_id, settled)),
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(settlements.len(), 2);
-    assert_eq!(settlements[0].1, TurnSettlementStatus::Canceled);
-    assert_eq!(settlements[1].1, TurnSettlementStatus::Success);
+    assert_eq!(settlements[0].1.status, TurnSettlementStatus::Canceled);
+    assert_eq!(settlements[1].1.status, TurnSettlementStatus::Success);
     let canceled_turn = settlements[0].0;
     let successful_turn = settlements[1].0;
 
@@ -287,75 +292,87 @@ async fn one_component_profile_preserves_pid_authority_cancellation_and_journal_
         "only externally canceled work may remain without a tool result"
     );
 
-    let successful_tool_call = projection
+    assert_eq!(settlements[1].1.output.as_ref(), Some(&output));
+    assert!(settlements[1].1.error.is_none());
+
+    let mut tool_requests = Vec::new();
+    let mut tool_results = Vec::new();
+    let mut model_requests = Vec::new();
+    let mut model_responses = Vec::new();
+    for record in projection
         .records
         .iter()
-        .find_map(|record| match &record.entry {
+        .filter(|record| record.turn_id == Some(successful_turn))
+    {
+        match &record.entry {
             JournalEntry::ToolCallRecorded(tool)
-                if record.turn_id == Some(successful_turn)
-                    && matches!(tool.phase, ToolCallRecordPhase::Requested { .. })
-                    && tool.call.name == "read_file" =>
+                if matches!(tool.phase, ToolCallRecordPhase::Requested { .. }) =>
             {
-                Some(tool.call.id.clone())
+                assert!(matches!(
+                    tool.phase,
+                    ToolCallRecordPhase::Requested {
+                        owner: OperationOwner::Workflow
+                    }
+                ));
+                tool_requests.push((record, &tool.call));
             }
-            _ => None,
-        });
-    let successful_tool_call = successful_tool_call.expect("recorded process tool call");
+            JournalEntry::ToolResultRecorded(tool) => tool_results.push((record, &tool.result)),
+            JournalEntry::ModelRequestRecorded(model) => model_requests.push((record, model)),
+            JournalEntry::ModelResponseRecorded(model) => model_responses.push((record, model)),
+            _ => {}
+        }
+    }
+    let [(tool_request, call)] = tool_requests.as_slice() else {
+        panic!("the successful turn must request exactly one tool");
+    };
+    let [(tool_result, result)] = tool_results.as_slice() else {
+        panic!("the successful turn must produce exactly one tool result");
+    };
+    assert_eq!(call.name, "read_file");
+    assert_eq!(result.call_id, call.id);
+    assert!(result.ok);
     assert!(
-        !projection
-            .unresolved_tool_calls
-            .contains(&successful_tool_call)
+        result
+            .output
+            .contains("P4 tool call stayed in the shared component")
     );
-    assert!(projection.records.iter().any(|record| {
-        matches!(
-            &record.entry,
-            JournalEntry::ToolResultRecorded(result)
-                if record.turn_id == Some(successful_turn)
-                    && result.result.call_id == successful_tool_call
-        )
-    }));
-    assert!(projection.records.iter().any(|record| {
-        matches!(
-            &record.entry,
-            JournalEntry::ModelRequestRecorded(model)
-                if record.turn_id == Some(successful_turn)
-                    && model.request.messages.iter().any(|message| message.parts.iter().any(
-                        |part| matches!(part.payload, ContentPart::Context { .. })
-                    ))
-        )
+    assert!(tool_request.session_seq < tool_result.session_seq);
+    assert!(tool_request.execution_id.is_some());
+    assert_eq!(tool_request.execution_id, tool_result.execution_id);
+    assert!(!projection.unresolved_tool_calls.contains(&call.id));
+
+    assert!(!model_requests.is_empty(), "workflow called the model");
+    assert_eq!(model_requests.len(), model_responses.len());
+    let mut exchange_ids = HashSet::new();
+    for ((request_record, request), (response_record, response)) in
+        model_requests.iter().zip(model_responses.iter())
+    {
+        assert!(exchange_ids.insert(request.exchange_id));
+        assert_eq!(request.exchange_id, response.exchange_id);
+        assert_eq!(request.origin, ModelCallOrigin::Direct);
+        assert_eq!(request.owner, OperationOwner::Workflow);
+        assert_eq!(request_record.execution_id, tool_request.execution_id);
+        assert_eq!(response_record.execution_id, request_record.execution_id);
+        assert!(request_record.session_seq < response_record.session_seq);
+        assert!(matches!(
+            response.outcome,
+            ModelResponseOutcome::Response { .. }
+        ));
+    }
+    assert!(model_requests.iter().any(|(_, model)| {
+        model.request.messages.iter().any(|message| {
+            message
+                .parts
+                .iter()
+                .any(|part| matches!(part.payload, ContentPart::Context { .. }))
+        })
     }));
 
     drop(store);
-    drop(runtime);
-
-    let replay_catalog = ModuleCatalog::from_config(&config).expect("replay catalog");
-    let replay = replay_workflow(
-        &session_dir,
-        &config,
-        &replay_catalog,
-        WorkflowReplayOptions {
-            turn_id: Some(successful_turn),
-        },
-    )
-    .await
-    .expect("workflow replay");
-    assert!(
-        replay.comparison.matched,
-        "issues={:?}; replay error={:?}",
-        replay.comparison.issues, replay.replay.error
-    );
-    assert!(replay.source_journal_unchanged);
-    assert_eq!(replay.recorded.status, TurnSettlementStatus::Success);
-    assert_eq!(replay.replay.status, TurnSettlementStatus::Success);
-    assert_eq!(replay.tool_calls.recorded, 1);
-    assert_eq!(replay.tool_calls.replayed, 1);
-    drop(replay_catalog);
-
-    let all_pids = recorded_pids(&marker);
+    assert_eq!(std::fs::read(journal_path).unwrap(), journal_before_read);
     assert_eq!(
-        all_pids.len(),
-        2,
-        "live run and replay each start one process"
+        recorded_pids(&marker),
+        [live_pid],
+        "opening committed history must not start another profile process"
     );
-    assert_ne!(all_pids[0], all_pids[1]);
 }
