@@ -27,8 +27,12 @@ impl State {
         &mut self,
         session: SessionLocator,
     ) -> Result<SessionStorageResponse> {
-        let dir = self.checked_path(&session)?;
+        // describe validates the locator and returns its local directory.
         let descriptor = self.describe(&session)?;
+        let dir = descriptor
+            .local_path
+            .clone()
+            .context("missing local session path")?;
         let stamps = catalog::source_stamp(&dir, self.kind)?;
         let blobs = catalog::durable::blob_stamps(&dir);
         let cut = self
