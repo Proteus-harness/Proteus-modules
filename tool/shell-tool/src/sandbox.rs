@@ -3,13 +3,14 @@
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow};
 use proteus_contracts::domain::EXEC_SHELL;
 use serde_json::Value;
+
+use crate::child_exit_wake::ChildExitWake;
 
 const SANDBOX_ENV: &str = "PROTEUS_SHELL_SANDBOX";
 
@@ -142,10 +143,13 @@ fn bwrap_is_usable(executable: &Path, workspace: &str) -> bool {
     };
 
     let deadline = Instant::now() + Duration::from_secs(1);
+    let exit_wake = ChildExitWake::new(Some(child.id()));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => {
+                exit_wake.wait_for(deadline.saturating_duration_since(Instant::now()));
+            }
             Ok(None) | Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
