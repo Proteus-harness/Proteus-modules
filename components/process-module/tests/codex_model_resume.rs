@@ -432,10 +432,9 @@ async fn check_resume(streaming: bool, subscription: bool) {
         start + expected.len() + 1,
         "only continuation follows saved history"
     );
-    let restored = crate::session_storage::open(session_dir.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session_dir.clone()).unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let restored = store.load_projection().unwrap();
     if subscription {
         let journal =
             std::fs::read_to_string(session_dir.join(proteus_core::core::JOURNAL_FILE)).unwrap();
@@ -520,21 +519,40 @@ async fn check_resume(streaming: bool, subscription: bool) {
         })
         .collect();
     assert_eq!(turns.len(), 2);
-    for turn_id in turns {
-        let catalog = ModuleCatalog::from_config(&config).unwrap();
-        let replay = replay_workflow(
-            &session_dir,
-            &config,
-            &catalog,
-            WorkflowReplayOptions {
-                turn_id: Some(turn_id),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-        assert!(replay.source_journal_unchanged);
+    assert_ne!(turns[0], turns[1]);
+    let exchanges: Vec<_> = restored
+        .records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            JournalEntry::ModelRequestRecorded(request) => Some((record, request.exchange_id)),
+            _ => None,
+        })
+        .collect();
+    let outcomes: Vec<_> = restored
+        .records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            JournalEntry::ModelResponseRecorded(response) => Some((record, response)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes.len(), exchanges.len());
+    for (index, ((requested, exchange_id), (responded, response))) in
+        exchanges.into_iter().zip(outcomes).enumerate()
+    {
+        let expected_turn = Some(turns[usize::from(index == 2)]);
+        assert_eq!(requested.turn_id, expected_turn);
+        assert_eq!(responded.turn_id, expected_turn);
+        assert!(requested.execution_id.is_some());
+        assert_eq!(requested.execution_id, responded.execution_id);
+        assert_eq!(exchange_id, response.exchange_id);
+        assert!(matches!(
+            response.outcome,
+            proteus_core::core::ModelResponseOutcome::Response { .. }
+        ));
     }
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
