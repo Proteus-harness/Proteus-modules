@@ -405,6 +405,13 @@ ReadOnly `git_status` / `git_diff` и workspace Git API Core использую�
 драйвера требует отдельной операции с соответствующими полномочиями; один
 `--no-textconv` эту границу не обеспечивает.
 
+`find_files`, `grep` и provider/tool `rg_search` используют общий `rg-capture`.
+Он ждёт завершения parser через уже существующий bounded по времени `recv_timeout`,
+поэтому готовый результат или достижение лимита совпадений не ждут очередного
+10-мс polling tick. Если parser увидел EOF раньше выхода процесса, остаётся
+прежний опрос child; отключённый канал не вызывает busy loop. Exit status,
+ошибки parser/stderr, timeout и остановка команды после result cap сохраняются.
+
 ## Живой Просмотр Терминала
 
 Опциональная capability `tool_terminal/v1` у `exec_command` публикует handle

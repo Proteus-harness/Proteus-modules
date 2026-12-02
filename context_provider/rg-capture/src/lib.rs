@@ -46,8 +46,9 @@ pub fn capture<T: Send + 'static>(
 
     let started = Instant::now();
     let mut pending_chunks = None;
+    let mut received = None;
     let result = loop {
-        match rx.try_recv() {
+        match received.take().map_or_else(|| rx.try_recv(), Ok) {
             Ok(Ok((chunks, true))) => match child.try_wait()? {
                 Some(status) if !status.success() && status.code() != Some(1) => {
                     break Err(io::Error::other(format!("rg exited with {status}")));
@@ -90,7 +91,21 @@ pub fn capture<T: Send + 'static>(
             let _ = child.wait();
             break Err(io::Error::new(io::ErrorKind::TimedOut, "rg timed out"));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let pause = timeout
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_millis(10));
+        if pending_chunks.is_some() {
+            // EOF may precede process exit. The parser has dropped its sender,
+            // so recv_timeout would return Disconnected immediately and spin.
+            // Keep the existing child observation cadence on this path.
+            std::thread::sleep(pause);
+        } else {
+            // The existing completion channel can wake us as soon as parsing
+            // finishes or reaches its cap, without a full polling interval.
+            // Timeout/disconnect are rechecked by try_recv on the next pass,
+            // preserving priority for a result that became ready meanwhile.
+            received = rx.recv_timeout(pause).ok();
+        }
     };
     let stderr = stderr_reader
         .join()
@@ -157,5 +172,50 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "rg timed out");
+    }
+
+    #[test]
+    fn early_stdout_eof_does_not_hide_a_late_process_failure() {
+        let error = capture(
+            shell("exec 1>&-; sleep 0.02; printf late-error >&2; exit 2"),
+            Duration::from_secs(2),
+            "rg",
+            |reader| Ok((reader.lines().collect::<io::Result<Vec<_>>>()?, false)),
+        )
+        .unwrap_err();
+        assert!(error.to_string().starts_with("rg exited with "));
+        assert!(error.to_string().ends_with(": late-error"));
+    }
+
+    #[test]
+    fn early_stdout_eof_waits_for_successful_exit() {
+        let started = Instant::now();
+        let result = capture(
+            shell("exec 1>&-; sleep 0.02; exit 0"),
+            Duration::from_secs(2),
+            "rg",
+            |reader| Ok((reader.lines().collect::<io::Result<Vec<_>>>()?, false)),
+        )
+        .unwrap();
+        assert!(result.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn parser_failure_stops_a_live_process_without_returning_pending_rows() {
+        let error = capture::<String>(
+            shell("while :; do :; done"),
+            Duration::from_secs(2),
+            "rg",
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "parser rejected rows",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "parser rejected rows");
     }
 }
