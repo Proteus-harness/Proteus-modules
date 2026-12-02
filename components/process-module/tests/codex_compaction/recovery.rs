@@ -1,10 +1,6 @@
 //! Terminal summary failures keep the completed tool/history; no fake summary.
 use super::*;
 use proteus_contracts::{contracts::CancellationToken, model_standard::ModelFailureKind};
-use proteus_core::core::{
-    ModelResponseOutcome, ModuleCatalog, TurnSettlementStatus, WorkflowReplayOptions,
-    replay_workflow,
-};
 
 #[derive(Clone, Copy)]
 enum Failure {
@@ -115,7 +111,7 @@ async fn check(failure: Failure, workflow: &str) {
     )
     .await
     .unwrap();
-    assert!(result.is_err());
+    let err = result.expect_err("fixture summary failure");
     let requests = server.await.unwrap();
     match failure {
         Failure::RetryExhausted => {
@@ -152,7 +148,32 @@ async fn check(failure: Failure, workflow: &str) {
     } else {
         TurnSettlementStatus::Error
     };
-    assert!(projection.records.iter().any(|record| matches!(&record.entry, JournalEntry::TurnSettled(settled) if settled.status == status)));
+    let turn_id = projection
+        .records
+        .iter()
+        .find_map(|record| match &record.entry {
+            JournalEntry::TurnOpened(_) => record.turn_id,
+            _ => None,
+        })
+        .expect("original turn");
+    if !matches!(failure, Failure::Cancel) {
+        let mut origins = vec![ModelCallOrigin::Direct];
+        origins.resize(requests.len() + 1, ModelCallOrigin::Auxiliary);
+        let (tools, settled) =
+            check_recorded_exchanges(&projection.records, turn_id, &origins, requests.len());
+        let [tool] = tools.as_slice() else {
+            panic!("summary failure must not repeat the completed tool: {tools:?}");
+        };
+        assert_eq!(tool.call_id, "call_read");
+        assert!(tool.ok);
+        assert!(tool.output.contains("known tool result"));
+        assert_eq!(settled.status, status);
+        assert!(settled.output.is_none());
+        assert_eq!(settled.error.as_deref(), Some(format!("{err:#}").as_str()));
+    } else {
+        assert!(projection.records.iter().any(|record| matches!(&record.entry,
+            JournalEntry::TurnSettled(settled) if record.turn_id == Some(turn_id) && settled.status == status)));
+    }
     if !matches!(failure, Failure::Cancel) {
         let kind = if matches!(failure, Failure::MinimalPrompt) {
             ModelFailureKind::ContextWindowExceeded
@@ -165,6 +186,8 @@ async fn check(failure: Failure, workflow: &str) {
             JournalEntry::ModelResponseRecorded(outcome) if matches!(&outcome.outcome, ModelResponseOutcome::Error { failure } if failure.kind == kind))));
     }
     drop(runtime);
+    let journal = session.join(proteus_core::core::JOURNAL_FILE);
+    let journal_before_resume = std::fs::read(&journal).unwrap();
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
         config.clone(),
         root.path().to_owned(),
@@ -179,24 +202,7 @@ async fn check(failure: Failure, workflow: &str) {
             .is_some_and(|tool| tool.call_id == "call_read" && tool.status == "done")
     }));
     drop(cold);
-    // Failed preparation and its auxiliary child exchanges replay without a checkpoint.
-    if !matches!(failure, Failure::Cancel) {
-        let replay = replay_workflow(
-            &session,
-            &config,
-            &ModuleCatalog::from_config(&config).unwrap(),
-            WorkflowReplayOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            replay.comparison.matched,
-            "issues={:?}; replay error={:?}",
-            replay.comparison.issues, replay.replay.error
-        );
-        assert!(replay.source_journal_unchanged);
-        assert_eq!(replay.replay.status, TurnSettlementStatus::Error);
-    }
+    assert_eq!(std::fs::read(journal).unwrap(), journal_before_resume);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -6,10 +6,14 @@ mod session_storage;
 use std::time::Duration;
 
 use proteus_contracts::{
-    domain::new_session_id,
+    contracts::{ModelCallOrigin, OperationOwner},
+    domain::{ToolResult, TurnId, new_session_id},
     model_standard::{ContentPart, MessageRole},
+    storage::journal::{JournalRecord, TurnSettled},
 };
-use proteus_core::core::{AgentRuntime, AppConfig, JournalEntry};
+use proteus_core::core::{
+    AgentRuntime, AppConfig, JournalEntry, ModelResponseOutcome, TurnSettlementStatus,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -20,8 +24,6 @@ use tokio::{
 mod compatibility;
 #[path = "codex_compaction/recovery.rs"]
 mod recovery;
-#[path = "codex_compaction/replay.rs"]
-mod replay;
 
 const COMPACTION_PROMPT: &str =
     include_str!("../../../hook/codex-context-preparation/src/upstream/compact_prompt.md");
@@ -435,20 +437,104 @@ async fn check_codex_compaction(retry: SummaryRetry) {
             )
         })
     }));
-    assert_eq!(
-        cold.records
-            .iter()
-            .filter(|record| {
-                matches!(
-                    &record.entry,
-                    JournalEntry::ToolResultRecorded(result) if result.result.call_id == "call_read"
-                )
-            })
-            .count(),
-        1,
-        "compaction recovery must not repeat the already completed tool"
+    let turn_id = cold
+        .records
+        .iter()
+        .find_map(|record| match &record.entry {
+            JournalEntry::TurnOpened(_) => record.turn_id,
+            _ => None,
+        })
+        .expect("original turn");
+    let mut expected_origins = vec![ModelCallOrigin::Direct, ModelCallOrigin::Auxiliary];
+    if retried {
+        expected_origins.push(ModelCallOrigin::Auxiliary);
+    }
+    expected_origins.push(ModelCallOrigin::Direct);
+    let (results, settles) = check_recorded_exchanges(
+        &cold.records,
+        turn_id,
+        &expected_origins,
+        usize::from(retried),
     );
-    replay::check(&session_dir, &workspace, &config, retried).await;
+    let [tool] = results.as_slice() else {
+        panic!("compaction must not repeat the completed tool: {results:?}");
+    };
+    assert_eq!(tool.call_id, "call_read");
+    assert!(tool.ok);
+    assert!(tool.output.contains("fixture file contents"));
+    assert_eq!(settles.status, TurnSettlementStatus::Success);
+    assert_eq!(settles.output.as_ref(), Some(&output));
+
+    let journal = session_dir.join(proteus_core::core::JOURNAL_FILE);
+    let journal_before_eval = std::fs::read(&journal).unwrap();
+    let eval = crate::session_storage::eval(&session_dir).expect("recorded model usage");
+    assert_eq!(eval.model_calls, expected_origins.len());
+    assert_eq!(eval.provider_input_tokens, 12_800);
+    assert_eq!(eval.provider_output_tokens, 460);
+    assert_eq!(std::fs::read(journal).unwrap(), journal_before_eval);
+}
+
+// Inspect the real run, including the auxiliary exchanges that the previous
+// workflow replay only covered indirectly. Pair requests and outcomes by id.
+fn check_recorded_exchanges<'a>(
+    records: &'a [JournalRecord],
+    turn_id: TurnId,
+    expected: &[ModelCallOrigin],
+    failed_summary_count: usize,
+) -> (Vec<&'a ToolResult>, &'a TurnSettled) {
+    let mut opened = None;
+    let mut requests = Vec::new();
+    let mut responses = Vec::new();
+    let mut tools = Vec::new();
+    let mut settled = None;
+    for record in records.iter().filter(|row| row.turn_id == Some(turn_id)) {
+        assert!(settled.is_none(), "record after settlement for {turn_id:?}");
+        match &record.entry {
+            JournalEntry::TurnOpened(_) => {
+                assert!(opened.is_none());
+                opened = Some(record.execution_id.expect("turn execution"));
+            }
+            JournalEntry::ModelRequestRecorded(request) => {
+                assert_eq!(record.execution_id, opened);
+                assert!(matches!(
+                    (&request.origin, &request.owner),
+                    (ModelCallOrigin::Direct, OperationOwner::Workflow)
+                        | (ModelCallOrigin::Auxiliary, OperationOwner::Hook { .. })
+                ));
+                requests.push((request.exchange_id, request.origin, record.session_seq));
+            }
+            JournalEntry::ModelResponseRecorded(response) => {
+                assert_eq!(record.execution_id, opened);
+                responses.push((response.exchange_id, &response.outcome, record.session_seq));
+            }
+            JournalEntry::ToolResultRecorded(tool) => {
+                assert_eq!(record.execution_id, opened);
+                tools.push(&tool.result);
+            }
+            JournalEntry::TurnSettled(outcome) => {
+                settled = Some(outcome);
+            }
+            _ => {}
+        }
+    }
+    assert!(opened.is_some());
+    assert_eq!(
+        requests.iter().map(|row| row.1).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(requests.len(), responses.len());
+    for (index, ((request_id, _, request_seq), (response_id, outcome, response_seq))) in
+        requests.iter().zip(&responses).enumerate()
+    {
+        assert!(!requests[..index].iter().any(|row| row.0 == *request_id));
+        assert_eq!(request_id, response_id);
+        assert!(request_seq < response_seq);
+        assert_eq!(
+            matches!(outcome, ModelResponseOutcome::Error { .. }),
+            (1..=failed_summary_count).contains(&index),
+        );
+    }
+    (tools, settled.expect("original turn settled"))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
