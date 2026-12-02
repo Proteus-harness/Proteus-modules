@@ -62,6 +62,61 @@ pub(super) fn build_codex_context(
         .with_token_estimate(token_estimate))
 }
 
+fn git_diff_chunks(
+    input: &ContextBuilderModuleInput,
+    config: &CodexContextConfig,
+) -> anyhow::Result<Vec<ContextChunk>> {
+    let mut content = String::new();
+    for (label, options) in [
+        ("Unstaged diff stat:", &["--stat"][..]),
+        ("Unstaged diff:", &[][..]),
+        ("Staged diff stat:", &["--cached", "--stat"][..]),
+        ("Staged diff:", &["--cached"][..]),
+    ] {
+        let mut args = ["diff", "--no-ext-diff", "--no-textconv", "", ""];
+        let end = 3 + options.len();
+        args[3..end].copy_from_slice(options);
+        if let Some(text) = git::output(&input.task.cwd, &args[..end], config.git_diff_max_bytes)? {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(label);
+            content.push('\n');
+            content.push_str(&text);
+        }
+    }
+    if content.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    Ok(vec![chunk(
+        "codex_context:git_diff",
+        None,
+        finish_git_diff(content, config.git_diff_max_bytes),
+        0.9,
+        "git_diff",
+        "current git diff",
+    )])
+}
+
+fn finish_git_diff(mut text: String, limit: usize) -> String {
+    if text.len() <= limit {
+        return text;
+    }
+    if limit == 0 {
+        return "[truncated]".to_owned();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len() - end;
+    text.truncate(end);
+    use std::fmt::Write as _;
+    write!(text, "\n[{omitted} bytes truncated by codex_context]").expect("writing into a String");
+    text
+}
+
 fn codex_project_instruction_chunks(
     cwd: &Path,
     config: &CodexContextConfig,
@@ -153,6 +208,25 @@ fn shape_codex_project_instructions(chunk: &mut ContextChunk, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_diff_keeps_ownership_and_reports_the_original_omitted_bytes() {
+        let text = "Ж🦀Z".repeat(1024);
+        let pointer = text.as_ptr();
+        let len = text.len();
+        assert_eq!(finish_git_diff(text, len).as_ptr(), pointer);
+        let text = "A🦀Z";
+        assert_eq!(finish_git_diff(text.into(), 0), "[truncated]");
+        assert_eq!(
+            finish_git_diff(text.into(), 2),
+            "A\n[5 bytes truncated by codex_context]"
+        );
+        assert_eq!(
+            finish_git_diff(text.into(), 5),
+            "A🦀\n[1 bytes truncated by codex_context]"
+        );
+        assert_eq!(finish_git_diff(text.into(), 6), text);
+    }
 
     #[test]
     fn codex_context_shapes_project_instructions_verbatim() {

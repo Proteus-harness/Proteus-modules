@@ -281,7 +281,10 @@ fn cold_catalog_matches_strict_model_turn_history_and_audit() {
             panic!("expected a single catalog entry");
         };
         assert_eq!(summary.descriptor.session, full.snapshot.session);
-        assert_eq!(summary.message_count, full.state.conversation.messages.len());
+        assert_eq!(
+            summary.message_count,
+            full.state.conversation.messages.len()
+        );
         assert_eq!(summary.preview.as_deref(), Some("первый чат 🦀"));
 
         let index: serde_json::Value =
@@ -302,6 +305,44 @@ fn cold_catalog_matches_strict_model_turn_history_and_audit() {
         assert_eq!(
             crate::diagnostics::get().decoded,
             full.snapshot.revision.session_seq
+        );
+    }
+}
+
+#[test]
+fn historical_conversation_keeps_its_boundary_with_trailing_model_records() {
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        f.append(vec![text("message at the selected revision")]);
+        let earlier = f.snapshot();
+        let read = |f: &Fixture, snapshot, point| {
+            let SessionStorageResponse::Conversation { conversation } = f
+                .service
+                .execute(SessionStorageRequest::ReadConversation { snapshot, point })
+                .unwrap()
+            else {
+                panic!("expected a conversation");
+            };
+            conversation
+        };
+        let prior = read(&f, earlier, StorageHistoryPoint::Current);
+        add_turn(&mut f, false); // Adds model and lifecycle records, not history.
+        let later = f.snapshot();
+        let historical = read(
+            &f,
+            later.clone(),
+            StorageHistoryPoint::Revision {
+                history_revision: prior.revision.history_revision,
+            },
+        );
+        let current = read(&f, later.clone(), StorageHistoryPoint::Current);
+        assert_eq!(historical, prior);
+        assert_eq!(current.messages, prior.messages);
+        assert_eq!(current.revision, later.revision);
+        assert!(current.revision.session_seq > historical.revision.session_seq);
+        assert_eq!(
+            current.revision.history_revision,
+            historical.revision.history_revision
         );
     }
 }

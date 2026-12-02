@@ -157,24 +157,6 @@ fn should_skip_tree_entry(skip_entries: &[String], file_name: &str, relative: &s
         .any(|skip| skip == file_name || skip == relative)
 }
 
-pub(crate) fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    if max_bytes == 0 {
-        return "[truncated]".to_owned();
-    }
-    let mut end = max_bytes.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!(
-        "{}\n[{} bytes truncated by codex_context]",
-        &text[..end],
-        text.len().saturating_sub(end)
-    )
-}
-
 #[cfg(test)]
 mod read_tests {
     use super::*;

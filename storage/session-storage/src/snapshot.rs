@@ -232,6 +232,14 @@ impl SnapshotState {
         &mut self,
         capture: bool,
     ) -> Result<(Fold, Option<Terminal>)> {
+        self.fold_snapshot(capture, Fold::apply_projected::<MODEL_CONTEXT, USAGE>)
+    }
+
+    fn fold_snapshot(
+        &mut self,
+        capture: bool,
+        mut apply: impl FnMut(&mut Fold, SessionId, &JournalRecord) -> Result<()>,
+    ) -> Result<(Fold, Option<Terminal>)> {
         self.reset_page_cursor();
         self.verified = false;
         let version = self.source.source_version()?;
@@ -249,10 +257,7 @@ impl SnapshotState {
                 self.source.next_with_scratch(&mut line)?
             };
             let Some(record) = next else { break };
-            state.apply_projected::<MODEL_CONTEXT, USAGE>(
-                self.identity.session.session_id,
-                &record,
-            )?;
+            apply(&mut state, self.identity.session.session_id, &record)?;
             if capture && record.session_seq == self.identity.revision.session_seq {
                 terminal = Some(Terminal { record, external });
             }
@@ -442,18 +447,14 @@ impl SnapshotState {
                 messages: state.validation.into_history(),
             });
         }
-        self.reset_page_cursor();
-        self.source.reset()?;
-        let mut state = Fold::default();
         let mut selected = matches!(
             point,
             StorageHistoryPoint::Revision {
                 history_revision: 0
             }
         )
-        .then(|| state.conversation());
-        let mut line = Vec::new();
-        while let Some(record) = self.source.next_with_scratch(&mut line)? {
+        .then(|| Fold::default().conversation());
+        self.fold_snapshot(false, |state, id, record| {
             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
                 let compacted = mutation
                     .compaction
@@ -479,13 +480,14 @@ impl SnapshotState {
                     }
                 }
             }
-            state.apply_projected::<true, false>(self.identity.session.session_id, &record)?;
+            state.apply_projected::<true, false>(id, record)?;
             if let StorageHistoryPoint::Revision { history_revision } = point {
                 if selected.is_none() && state.validation.history_revision() == history_revision {
                     selected = Some(state.conversation());
                 }
             }
-        }
+            Ok(())
+        })?;
         // Finish the immutable prefix verification before exposing a prior state.
         selected.ok_or_else(|| {
             anyhow::anyhow!(

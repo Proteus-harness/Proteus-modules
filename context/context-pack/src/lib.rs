@@ -31,9 +31,7 @@ use retrieval::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use workspace_files::{
-    collect_tree_entries, read_bounded_workspace_utf8_file, safe_relative_path, truncate_to_bytes,
-};
+use workspace_files::{collect_tree_entries, read_bounded_workspace_utf8_file, safe_relative_path};
 
 const SIMPLE_MODULE_ID: &str = "simple";
 const REPO_AWARE_MODULE_ID: &str = "repo_aware";
@@ -324,43 +322,6 @@ fn git_status_chunks(input: &ContextBuilderModuleInput) -> anyhow::Result<Vec<Co
         0.75,
         "git_status",
         "current git status",
-    )])
-}
-
-fn git_diff_chunks(
-    input: &ContextBuilderModuleInput,
-    config: &CodexContextConfig,
-) -> anyhow::Result<Vec<ContextChunk>> {
-    let mut content = String::new();
-    for (label, options) in [
-        ("Unstaged diff stat:", &["--stat"][..]),
-        ("Unstaged diff:", &[][..]),
-        ("Staged diff stat:", &["--cached", "--stat"][..]),
-        ("Staged diff:", &["--cached"][..]),
-    ] {
-        let mut args = ["diff", "--no-ext-diff", "--no-textconv", "", ""];
-        let end = 3 + options.len();
-        args[3..end].copy_from_slice(options);
-        if let Some(text) = git::output(&input.task.cwd, &args[..end], config.git_diff_max_bytes)? {
-            if !content.is_empty() {
-                content.push_str("\n\n");
-            }
-            content.push_str(label);
-            content.push('\n');
-            content.push_str(&text);
-        }
-    }
-    if content.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    Ok(vec![chunk(
-        "codex_context:git_diff",
-        None,
-        truncate_to_bytes(&content, config.git_diff_max_bytes),
-        0.9,
-        "git_diff",
-        "current git diff",
     )])
 }
 
