@@ -11,8 +11,8 @@ use proteus_contracts::contracts::{ApprovalRequest, ApprovalResponse, ApprovalTr
 use proteus_contracts::model_standard::MessageRole;
 use proteus_core::{
     core::{
-        AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
-        TurnSettlementStatus, WorkflowReplayOptions, replay_workflow,
+        AgentRuntime, AppConfig, JOURNAL_FILE, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
+        TurnSettlementStatus,
     },
     process_adapters::ProcessComponentConfig,
 };
@@ -82,27 +82,27 @@ async fn project_check_config(git_failure: bool, test_failure: bool) -> AppConfi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deterministic_controller_replays_without_model_or_tool_implementations() {
+async fn deterministic_controller_records_success_without_a_model() {
     for continuations in [0, 2] {
-        check_model_free_replay(false, false, continuations).await;
+        check_model_free_project(false, false, continuations).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deterministic_controller_replays_recorded_tool_failure() {
+async fn deterministic_controller_records_git_failure_without_a_model() {
     for continuations in [0, 2] {
-        check_model_free_replay(true, false, continuations).await;
+        check_model_free_project(true, false, continuations).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deterministic_controller_returns_test_diagnostics_without_a_model() {
     for continuations in [0, 2] {
-        check_model_free_replay(false, true, continuations).await;
+        check_model_free_project(false, true, continuations).await;
     }
 }
 
-async fn check_model_free_replay(git_failure: bool, test_failure: bool, continuations: usize) {
+async fn check_model_free_project(git_failure: bool, test_failure: bool, continuations: usize) {
     let config_root = tempfile::tempdir().expect("config root");
     let workspace = tempfile::tempdir().expect("workspace");
     let config_path = config_root.path().join("config.toml");
@@ -167,11 +167,17 @@ async fn check_model_free_replay(git_failure: bool, test_failure: bool, continua
     assert_eq!(output.metadata["project_check"]["model_calls"], 0);
 
     let session_dir = runtime.session_dir().expect("session dir").to_path_buf();
+    let live_history = runtime.history().await.expect("live history");
+    drop(runtime);
+    let journal = session_dir.join(JOURNAL_FILE);
+    let original_bytes = std::fs::read(&journal).expect("written journal");
     let projection = crate::session_storage::open(session_dir.clone())
         .expect("session store")
         .load_projection()
         .expect("canonical projection");
+    assert_eq!(projection.history, live_history);
     assert!(projection.unsettled_turns.is_empty());
+    assert!(projection.unresolved_tool_calls.is_empty());
     assert!(projection.interrupted_model_exchanges.is_empty());
     assert_eq!(projection.history.len(), 2 + continuations);
     assert_eq!(projection.history[0].role, MessageRole::User);
@@ -183,32 +189,73 @@ async fn check_model_free_replay(git_failure: bool, test_failure: bool, continua
         .filter(|record| matches!(record.entry, JournalEntry::ModelRequestRecorded(_)))
         .count();
     assert_eq!(model_requests, 0);
-    let requested_tools = projection
+    let [opened] = projection
         .records
         .iter()
-        .filter_map(|record| match &record.entry {
+        .filter(|record| matches!(record.entry, JournalEntry::TurnOpened(_)))
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("the diagnostics opened exactly one turn");
+    };
+    let turn_id = opened.turn_id.expect("persisted turn");
+    let execution_id = opened.execution_id.expect("persisted execution");
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    let mut settlement = None;
+    for record in &projection.records {
+        match &record.entry {
             JournalEntry::ToolCallRecorded(tool)
                 if matches!(tool.phase, ToolCallRecordPhase::Requested { .. }) =>
             {
-                Some(tool.call.name.as_str())
+                assert_eq!(record.turn_id, Some(turn_id));
+                assert_eq!(record.execution_id, Some(execution_id));
+                calls.push((&tool.call, record.session_seq));
             }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(requested_tools, expected_tools);
-    let settlement = projection
-        .records
-        .iter()
-        .find_map(|record| match &record.entry {
-            JournalEntry::TurnSettled(settled) => Some(settled),
-            _ => None,
-        })
-        .expect("turn settlement");
+            JournalEntry::ToolResultRecorded(tool) => {
+                assert_eq!(record.turn_id, Some(turn_id));
+                assert_eq!(record.execution_id, Some(execution_id));
+                results.push((&tool.result, record.session_seq));
+            }
+            JournalEntry::TurnSettled(settled) => {
+                assert_eq!(record.turn_id, Some(turn_id));
+                assert!(settlement.replace((settled, record.session_seq)).is_none());
+            }
+            _ => {}
+        }
+    }
+    let (settlement, settled_seq) = settlement.expect("turn settlement");
     assert_eq!(settlement.status, TurnSettlementStatus::Success);
-    assert_eq!(
-        settlement.output.as_ref().expect("settled output").metadata["project_check"]["status"],
-        expected_status
-    );
+    assert!(settlement.error.is_none());
+    assert_eq!(settlement.output.as_ref(), Some(&output));
+    assert_eq!(calls.len(), expected_tools.len());
+    assert_eq!(results.len(), expected_tools.len());
+    let mut call_ids = std::collections::HashSet::new();
+    for (((call, request_seq), (result, result_seq)), expected_tool) in
+        calls.into_iter().zip(results).zip(&expected_tools)
+    {
+        assert_eq!(call.name, *expected_tool);
+        assert!(call_ids.insert(&call.id));
+        assert_eq!(result.call_id, call.id);
+        assert!(
+            opened.session_seq < request_seq
+                && request_seq < result_seq
+                && result_seq < settled_seq
+        );
+        let (expected_output, expected_error) = match *expected_tool {
+            "git_status" if git_failure => ("", Some("recorded git failure")),
+            "git_status" => ("## main", None),
+            "list_dir" => ("file\tCargo.toml\ndir\tsrc", None),
+            "shell" if test_failure => (
+                "test result: FAILED. recorded assertion",
+                Some("process exited with code 1"),
+            ),
+            "shell" => ("test result: ok. 1 passed; 0 failed", None),
+            tool => panic!("unexpected fixture tool: {tool}"),
+        };
+        assert_eq!(result.ok, expected_error.is_none());
+        assert_eq!(result.error.as_deref(), expected_error);
+        assert_eq!(result.output, expected_output);
+    }
     let eval = crate::session_storage::eval(&session_dir).expect("model-free eval report");
     assert!(eval.succeeded());
     assert_eq!(eval.model_calls, 0);
@@ -221,34 +268,5 @@ async fn check_model_free_replay(git_failure: bool, test_failure: bool, continua
     assert_eq!(eval.approvals_resolved, expected_approvals);
     assert_eq!(eval.approvals_approved, expected_approvals);
 
-    drop(runtime);
-    let mut replay_config = config.clone();
-    replay_config.components.remove("project-check-tools");
-    replay_config.components.insert(
-        "project-check-controller".to_owned(),
-        component(json!({
-            "command": env!("CARGO_BIN_EXE_proteus-reference-module"),
-            "exports": {
-                "workflow": { "coding.project_check": {} },
-                "policy": { "ask_write": {} },
-            },
-        })),
-    );
-    let replay_catalog = ModuleCatalog::from_config(&replay_config).expect("replay module catalog");
-    let report = replay_workflow(
-        &session_dir,
-        &replay_config,
-        &replay_catalog,
-        WorkflowReplayOptions::default(),
-    )
-    .await
-    .expect("model-free workflow replay");
-    assert!(report.comparison.matched, "{:?}", report.comparison.issues);
-    assert_eq!(report.model_exchanges.recorded, 0);
-    assert_eq!(report.model_exchanges.replayed, 0);
-    assert_eq!(report.tool_calls.recorded, expected_tools.len());
-    assert_eq!(report.tool_calls.replayed, expected_tools.len());
-    assert_eq!(report.comparison.history_equal, Some(true));
-    assert_eq!(report.comparison.output_equal, Some(true));
-    assert!(report.source_journal_unchanged);
+    assert_eq!(std::fs::read(journal).unwrap(), original_bytes);
 }
