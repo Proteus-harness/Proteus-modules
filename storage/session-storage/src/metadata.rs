@@ -5,7 +5,7 @@ use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_MAX_METADATA_BYTES, StorageMetadataDocument,
 };
 use ring::digest::{Context, SHA256};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -16,10 +16,10 @@ const MAX_ENVELOPE: usize = 16 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Envelope {
+struct Envelope<Receipts = BTreeMap<Uuid, Receipt>> {
     // None is a durable tombstone: an old standalone file may not reappear.
     documents: BTreeMap<String, Option<StoredDocument>>,
-    receipts: BTreeMap<Uuid, Receipt>,
+    receipts: Receipts,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,12 +33,40 @@ struct Receipt {
     request_sha256: String,
     document: Option<StoredDocument>,
 }
+// Reads still validate every receipt, but do not need an operation index.
+#[derive(Default)]
+struct CheckedReceipts;
+
+impl<'de> Deserialize<'de> for CheckedReceipts {
+    fn deserialize<D: de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct CheckMap;
+        impl<'de> de::Visitor<'de> for CheckMap {
+            type Value = CheckedReceipts;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                while map.next_entry::<Uuid, Receipt>()?.is_some() {}
+                Ok(CheckedReceipts)
+            }
+        }
+        deserializer.deserialize_map(CheckMap)
+    }
+}
+
 fn missing(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
-fn load(dir: &Path) -> Result<Envelope> {
+fn load<R: de::DeserializeOwned + Default>(dir: &Path) -> Result<Envelope<R>> {
     match bounded_read(&dir.join(FILE), MAX_ENVELOPE) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(error) if missing(&error) => Ok(Envelope::default()),
@@ -132,7 +160,7 @@ fn legacy(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
     }
 }
 pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
-    let envelope = load(dir)?;
+    let envelope = load::<CheckedReceipts>(dir)?;
     if let Some(document) = envelope.documents.get(key) {
         hydrate(dir, document.as_ref())
     } else {
@@ -166,7 +194,7 @@ pub(crate) fn compare_exchange(
     value: Option<serde_json::Value>,
 ) -> Result<Option<StorageMetadataDocument>> {
     let request_hash = hash_request(&(&key, &expected, &value))?;
-    let mut envelope = load(dir)?;
+    let mut envelope: Envelope = load(dir)?;
     if let Some(receipt) = envelope.receipts.get(&operation_id) {
         ensure!(
             receipt.request_sha256 == request_hash,
@@ -207,6 +235,43 @@ pub(crate) fn compare_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_read_validates_every_receipt_even_when_unused() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = compare_exchange(
+            dir.path(),
+            Uuid::from_u128(1),
+            "settings".into(),
+            None,
+            Some(serde_json::json!({"value": "fixture"})),
+        )
+        .unwrap()
+        .unwrap();
+        let path = dir.path().join(FILE);
+        let original = std::fs::read(&path).unwrap();
+        let read_ok = read(dir.path(), "settings").unwrap().unwrap();
+        assert_eq!(read_ok.etag, document.etag);
+        assert_eq!(read_ok.value, document.value);
+        let envelope: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let key = Uuid::from_u128(1).to_string();
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!({"not-a-uuid": envelope["receipts"][&key]}),
+            serde_json::json!({key.clone(): {"request_sha256": "value", "document": null, "unknown": true}}),
+        ] {
+            let mut damaged = envelope.clone();
+            damaged["receipts"] = invalid;
+            std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+            assert!(read(dir.path(), "settings").is_err());
+            assert!(load::<BTreeMap<Uuid, Receipt>>(dir.path()).is_err());
+        }
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            read(dir.path(), "settings").unwrap().unwrap().etag,
+            document.etag
+        );
+    }
 
     #[test]
     fn metadata_etag_binds_raw_operation_uuid_but_object_path_only_binds_value() {
