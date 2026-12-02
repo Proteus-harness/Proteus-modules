@@ -123,12 +123,7 @@ impl StorageService {
                 config_root,
                 workspace_path,
             } => Ok(SessionStorageResponse::Candidates {
-                sessions: sessions::candidates(
-                    self.kind,
-                    &config_root,
-                    workspace_path.as_deref(),
-                    false,
-                )?,
+                sessions: sessions::candidates(self.kind, &config_root, workspace_path.as_deref())?,
             }),
             List {
                 config_root,

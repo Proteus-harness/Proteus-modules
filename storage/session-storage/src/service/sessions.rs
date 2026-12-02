@@ -80,16 +80,13 @@ pub(super) fn candidates(
     kind: BackendKind,
     root: &Path,
     workspace: Option<&Path>,
-    audit: bool,
 ) -> Result<Vec<StorageSessionDescriptor>> {
     let mut result = Vec::new();
-    for path in candidate_paths(root, workspace, audit)? {
-        match open(kind, &path) {
-            Ok(descriptor) => result.push(descriptor),
-            Err(error) if audit => return Err(error),
-            Err(_) => continue,
+    visit_candidate_paths(root, workspace, false, |path| {
+        if let Ok(descriptor) = open(kind, &path) {
+            result.push(descriptor);
         }
-    }
+    })?;
     result.sort_by(catalog_order);
     Ok(result)
 }
@@ -100,7 +97,12 @@ fn catalog_order(a: &StorageSessionDescriptor, b: &StorageSessionDescriptor) -> 
         .then_with(|| b.session.key.cmp(&a.session.key))
 }
 
-fn candidate_paths(root: &Path, workspace: Option<&Path>, audit: bool) -> Result<Vec<PathBuf>> {
+fn visit_candidate_paths(
+    root: &Path,
+    workspace: Option<&Path>,
+    audit: bool,
+    mut visit: impl FnMut(PathBuf),
+) -> Result<()> {
     let sessions = root.join("sessions");
     let workspace_dirs = if let Some(workspace) = workspace {
         vec![sessions.join(workspace_dir::encode_workspace_path(workspace)?)]
@@ -108,14 +110,13 @@ fn candidate_paths(root: &Path, workspace: Option<&Path>, audit: bool) -> Result
         match std::fs::read_dir(&sessions) {
             Ok(entries) => entries
                 .filter_map(|entry| entry.ok())
-                .filter(|e| e.path().is_dir())
-                .map(|e| e.path())
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
                 .collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error.into()),
         }
     };
-    let mut result = Vec::new();
     for dir in workspace_dirs {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -131,10 +132,10 @@ fn candidate_paths(root: &Path, workspace: Option<&Path>, audit: bool) -> Result
             if !path.is_dir() {
                 continue;
             }
-            result.push(path);
+            visit(path);
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 impl StorageService {
@@ -168,7 +169,10 @@ impl StorageService {
         audit: bool,
     ) -> Result<SessionStorageResponse> {
         let _scan = self.lock_catalog()?;
-        let mut paths = candidate_paths(root, workspace, audit)?;
+        // Full catalog scans still collect paths before validating journals:
+        // audit error order and resident-first scheduling depend on that.
+        let mut paths = Vec::new();
+        visit_candidate_paths(root, workspace, audit, |path| paths.push(path))?;
         self.prioritize_catalog_paths(&mut paths, audit);
         let mut result = Vec::new();
         for path in paths {
