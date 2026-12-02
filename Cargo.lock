@@ -996,6 +996,7 @@ dependencies = [
 name = "git-tools"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "libc",
  "proteus-contracts",
  "serde",
  "serde_json",

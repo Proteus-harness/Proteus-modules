@@ -213,3 +213,58 @@ fn readonly_git_invocations_refuse_matching_clean_and_process_filters() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn child_exit_wait_preserves_both_bounded_output_streams_and_exit_status() {
+    let child = Command::new("sh")
+        .args(["-c", "i=0; while [ $i -lt 1024 ]; do printf 0123456789abcdef; printf stderr-0123456789 >&2; i=$((i+1)); done; exit 7"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().unwrap();
+    let (output, timed_out) = wait_with_timeout(child, Duration::from_secs(5), 31).unwrap();
+    assert!(!timed_out);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout.bytes, b"0123456789abcdef0123456789abcde");
+    assert_eq!(output.stderr.bytes, b"stderr-0123456789stderr-0123456");
+    assert_eq!(output.stdout.original_len, 16 * 1024);
+    assert_eq!(output.stderr.original_len, 17 * 1024);
+    assert!(output.stdout.truncated && output.stderr.truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn child_exit_wait_still_kills_at_timeout_and_drains_pipes() {
+    let child = Command::new("sh")
+        .args([
+            "-c",
+            "printf before-timeout; printf error-before-timeout >&2; exec sleep 1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (output, timed_out) = wait_with_timeout(child, Duration::from_millis(100), 1024).unwrap();
+    assert!(timed_out);
+    assert!(!output.status.success());
+    assert_eq!(output.stdout.bytes, b"before-timeout");
+    assert_eq!(output.stderr.bytes, b"error-before-timeout");
+    assert!(!output.stdout.truncated && !output.stderr.truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn already_observed_child_keeps_its_cached_exit_status() {
+    let mut child = Command::new("sh")
+        .args(["-c", "printf done; exit 3"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+    let (output, timed_out) = wait_with_timeout(child, Duration::ZERO, 1024).unwrap();
+    assert!(!timed_out);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout.bytes, b"done");
+    assert!(output.stderr.bytes.is_empty());
+}

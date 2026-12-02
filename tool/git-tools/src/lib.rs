@@ -23,6 +23,8 @@ const TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_MAX_BYTES: usize = 64 * 1024;
 const MAX_MAX_BYTES: usize = 200 * 1024;
 
+mod exit_wait;
+
 struct GitStatusTool;
 struct GitDiffTool;
 
@@ -376,6 +378,7 @@ fn wait_with_timeout(
     timeout: Duration,
     max_bytes: usize,
 ) -> std::io::Result<(GitOutput, bool)> {
+    let exit_wait = exit_wait::ChildExitWait::new(child.id());
     let mut stdout = child.stdout.take().expect("stdout pipe");
     let mut stderr = child.stderr.take().expect("stderr pipe");
     let stdout_handle = std::thread::spawn(move || read_limited(&mut stdout, max_bytes));
@@ -391,7 +394,7 @@ fn wait_with_timeout(
             let _ = child.kill();
             break child.wait()?;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        exit_wait.wait(timeout.saturating_sub(start.elapsed()));
     };
     let stdout = join_reader(stdout_handle)?;
     let stderr = join_reader(stderr_handle)?;
