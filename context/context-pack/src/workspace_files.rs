@@ -8,8 +8,14 @@ pub(crate) fn read_bounded_workspace_utf8_file(
     path: &Path,
     max_bytes: usize,
 ) -> anyhow::Result<Option<String>> {
-    Ok(read_bounded_workspace_bytes(root, path, max_bytes)?
-        .map(|bytes| String::from_utf8_lossy(&bytes).to_string()))
+    Ok(
+        read_bounded_workspace_bytes(root, path, max_bytes)?.map(|bytes| {
+            match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            }
+        }),
+    )
 }
 
 pub(crate) struct BoundedUtf8Prefix {
@@ -28,13 +34,17 @@ pub(crate) fn read_bounded_workspace_utf8_prefix(
     let Some(bytes) = read_bounded_workspace_bytes(root, path, max_bytes)? else {
         return Ok(None);
     };
-    let text = match std::str::from_utf8(&bytes) {
+    let bytes_read = bytes.len();
+    let content = match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()])?,
+        Err(error) => {
+            let valid = error.utf8_error().valid_up_to();
+            std::str::from_utf8(&error.as_bytes()[..valid])?.to_owned()
+        }
     };
     Ok(Some(BoundedUtf8Prefix {
-        content: text.to_owned(),
-        bytes_read: bytes.len(),
+        content,
+        bytes_read,
     }))
 }
 
@@ -57,7 +67,10 @@ fn read_bounded_workspace_bytes(
     if !metadata.is_file() {
         return Ok(None);
     }
-    let mut bytes = Vec::with_capacity(max_bytes.min(8192));
+    // Valid text keeps this allocation after decoding, so a tiny regular file
+    // should not keep an 8 KiB reserve. The read limit still does not trust size.
+    let capacity = metadata.len().min(max_bytes as u64).min(8192) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
     let mut file = std::fs::File::open(resolved)?;
     file.by_ref()
         .take(max_bytes as u64)
@@ -188,6 +201,16 @@ mod read_tests {
             assert_eq!(bounded.content, prefix);
             assert_eq!(bounded.bytes_read, limit.min(6));
         }
+        std::fs::write(&file, b"A\xffZ").unwrap();
+        let decoded = read_bounded_workspace_utf8_file(root.path(), &file, 99)
+            .unwrap()
+            .unwrap();
+        let bounded = read_bounded_workspace_utf8_prefix(root.path(), &file, 99)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, "A�Z");
+        assert_eq!(bounded.content, "A");
+        assert_eq!(bounded.bytes_read, 3);
         let missing = root.path().join("missing.txt");
         assert!(
             read_bounded_workspace_utf8_file(root.path(), &missing, 32)
