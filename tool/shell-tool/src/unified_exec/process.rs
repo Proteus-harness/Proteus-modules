@@ -17,6 +17,7 @@ use super::session::{
     ExecSession, ExecSessionOwner, ProcessControl, ensure_session_janitor, lock, register_session,
     sessions,
 };
+use crate::child_exit_wake::ChildExitWake;
 #[cfg(unix)]
 use crate::pipe_io::set_nonblocking;
 use crate::sandbox::{EXEC_COMMAND_ENV, SandboxKind, bwrap_args};
@@ -184,6 +185,7 @@ fn run_pty(launch: Launch, ready: &Started) -> Result<()> {
     if let Some(capture) = &mut capture {
         capture.process_started();
     }
+    let exit_wake = ChildExitWake::new(child.process_id());
     let lifetime = Arc::new(PtyLifetime::new(child));
     let _finish = FinishOnDrop(|| lifetime.finish());
     let control = PtyControl {
@@ -210,7 +212,7 @@ fn run_pty(launch: Launch, ready: &Started) -> Result<()> {
                 wait_session.mark_exited(None);
                 break;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => exit_wake.wait(),
         }
     }
     // WNOWAIT retains process identity through the existing output drain
@@ -289,6 +291,7 @@ fn run_pipes(launch: Launch, ready: &Started) -> Result<()> {
     }
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
+    let exit_wake = ChildExitWake::new(Some(child.id()));
     let lifetime = Arc::new(PipeLifetime::new(child));
     let _finish = FinishOnDrop(|| lifetime.finish());
     #[cfg(unix)]
@@ -319,7 +322,7 @@ fn run_pipes(launch: Launch, ready: &Started) -> Result<()> {
             }
             Ok(None) => {}
         }
-        std::thread::sleep(Duration::from_millis(10));
+        exit_wake.wait();
     }
     loop {
         let closed = lock(&wait_session.output).readers.is_closed();

@@ -30,6 +30,7 @@ use proteus_contracts::{
 use serde_json::{Value, json};
 
 mod capture_config;
+mod child_exit_wake;
 #[cfg(unix)]
 mod child_status;
 mod execution;

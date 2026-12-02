@@ -448,6 +448,14 @@ preview сохраняют прежнюю semantics. Этот внутренни
 handle уже не имеет права сигналить по сохранённому PID. Число `111`, как и
 другие ненулевые exit codes, не имеет специальной lifecycle-семантики.
 
+В Linux owner `exec_command` ждёт готовность `pidfd`, если ядро разрешает его
+открыть. Это убирает периодический 10-мс опрос выхода, сохраняя прежние
+`waitid(WNOWAIT)`, process-group cleanup и reap. Во время ожидания lifetime lock
+свободен: cancellation и Stop могут завершить процесс и разбудить owner.
+При отсутствии `pidfd`, запрете открытия или ошибке readiness остаётся прежний
+10-мс polling; другие платформы сохраняют этот fallback. Сам handle не даёт
+прав сигналить после reap и освобождается при завершении owner.
+
 One-shot `shell` на Unix читает stdout/stderr неблокирующе. После timeout,
 cancel или ошибки канала отмены даётся короткий drain, затем оба reader threads
 закрывают свои pipes и присоединяются. Тихие readers ждут readiness; отмена
