@@ -207,10 +207,8 @@ async fn check(mode: Mode) {
         "x"
     );
     let session = runtime.session_dir().unwrap().to_owned();
-    let projection = crate::session_storage::open(session.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session.clone()).unwrap();
+    let projection = store.load_projection().unwrap();
     assert_eq!(projection.history, runtime.history().await.unwrap());
     let results = history_results(&projection.history);
     let expected_count = if matches!(mode, Mode::Pipes) { 3 } else { 2 };
@@ -232,11 +230,14 @@ async fn check(mode: Mode) {
         JournalEntry::TurnSettled(settled) if settled.status == TurnSettlementStatus::Success))
     );
     drop(runtime);
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let executions = root.path().join("executions");
+    std::fs::remove_file(&executions).unwrap();
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
-        config.clone(),
+        config,
         root.path().to_owned(),
         Some(&config_path),
-        session.clone(),
+        session,
     )
     .await
     .unwrap();
@@ -252,34 +253,26 @@ async fn check(mode: Mode) {
             .filter_map(|item| item.tool.as_ref())
             .any(|tool| tool.call_id == terminal.call_id && tool.status == "done")
     );
-    drop(cold);
-    std::fs::remove_file(root.path().join("executions")).unwrap();
-    let replay = replay_workflow(
-        &session,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert!(replay.comparison.matched, "{replay:#?}");
-    assert!(replay.source_journal_unchanged);
-    assert_eq!(replay.tool_calls.replayed, expected_count);
-    assert!(!root.path().join("executions").exists());
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    assert!(
+        !executions.exists(),
+        "opening the saved chat must not launch the command"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pipe_launch_closed_stdin_and_long_poll_preserve_history_and_replay() {
+async fn pipe_launch_closed_stdin_and_long_poll_preserve_saved_history() {
     check(Mode::Pipes).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_tty_input_and_nonzero_exit_preserve_history_and_replay() {
+async fn explicit_tty_input_and_nonzero_exit_preserve_saved_history() {
     check(Mode::Tty).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pipe_ctrl_c_is_terminal_data_in_history_and_replay() {
+async fn pipe_ctrl_c_is_terminal_data_in_saved_history() {
     check(Mode::Interrupt).await;
 }

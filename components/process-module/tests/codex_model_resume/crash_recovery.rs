@@ -6,9 +6,7 @@ use proteus_contracts::{
     domain::{Event, EventEnvelope},
     model_standard::ContentPart,
 };
-use proteus_core::core::{
-    AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, WorkflowReplayOptions, replay_workflow,
-};
+use proteus_core::core::{AgentRuntime, AppConfig, JournalEntry, TurnSettlementStatus};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
 
@@ -201,6 +199,7 @@ async fn crash_and_resume(after_result: bool, freeform: bool) {
     let projection = store.load_projection().unwrap();
     assert_eq!(projection.unsettled_turns.len(), 1);
     assert_eq!(projection.unresolved_tool_calls.is_empty(), after_result);
+    let crash_turn = projection.unsettled_turns[0];
     let actual_result = projection
         .records
         .iter()
@@ -266,6 +265,9 @@ async fn crash_and_resume(after_result: bool, freeform: bool) {
         usize::from(after_result),
         "unknown effects must not become fabricated durable results"
     );
+    drop(runtime);
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let effects = workspace.join("effects.log");
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
         config,
         workspace,
@@ -285,46 +287,28 @@ async fn crash_and_resume(after_result: bool, freeform: bool) {
         cards[0].status,
         if after_result { "done" } else { "interrupted" }
     );
+    assert!(
+        transcript
+            .iter()
+            .any(|message| message.text == "Продолжение.")
+    );
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    assert_eq!(std::fs::read_to_string(effects).unwrap(), "x");
+
     let projection = store.load_projection().unwrap();
-    let resumed_turn = projection
+    assert_eq!(projection.unsettled_turns, [crash_turn]);
+    let settled: Vec<_> = projection
         .records
         .iter()
-        .find_map(|record| match &record.entry {
-            JournalEntry::TurnSettled(_) => record.turn_id,
+        .filter_map(|record| match &record.entry {
+            JournalEntry::TurnSettled(turn) => Some((record.turn_id, turn.status)),
             _ => None,
         })
-        .unwrap();
-    let config: AppConfig = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
-    let catalog = ModuleCatalog::from_config(&config).unwrap();
-    let replay = replay_workflow(
-        store.session_dir(),
-        &config,
-        &catalog,
-        WorkflowReplayOptions {
-            turn_id: Some(resumed_turn),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        replay.comparison.matched,
-        "continuation replay diverged: {:?}",
-        replay.comparison.issues
-    );
-    let crash_turn = projection.unsettled_turns[0];
-    assert!(
-        replay_workflow(
-            store.session_dir(),
-            &config,
-            &catalog,
-            WorkflowReplayOptions {
-                turn_id: Some(crash_turn)
-            }
-        )
-        .await
-        .is_err(),
-        "a crashed turn is not a replayable terminal outcome"
-    );
+        .collect();
+    assert_eq!(settled.len(), 1);
+    assert!(settled[0].0.is_some_and(|id| id != crash_turn));
+    assert_eq!(settled[0].1, TurnSettlementStatus::Success);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

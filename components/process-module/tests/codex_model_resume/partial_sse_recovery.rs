@@ -8,8 +8,7 @@ use std::{
 
 use proteus_contracts::model_standard::{ContentPart, MessagePhase, MessageRole, ModelFailureKind};
 use proteus_core::core::{
-    AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
-    TurnSettlementStatus, WorkflowReplayOptions, replay_workflow,
+    AgentRuntime, AppConfig, JournalEntry, ToolCallRecordPhase, TurnSettlementStatus,
 };
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
@@ -252,10 +251,9 @@ fn assert_resume_request(request: &Value) {
 }
 
 async fn assert_final_state(config: &AppConfig, root: &Path, session_dir: &Path) {
-    let projection = crate::session_storage::open(session_dir.to_owned())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session_dir.to_owned()).unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let projection = store.load_projection().unwrap();
     assert_failed_history(&projection);
     let saved = completed_assistant_messages(&projection);
     let saved_ids: Vec<_> = saved.iter().map(|message| message.id).collect();
@@ -302,6 +300,8 @@ async fn assert_final_state(config: &AppConfig, root: &Path, session_dir: &Path)
         EFFECT
     );
 
+    assert_ne!(settlements[0].0, settlements[1].0);
+    std::fs::remove_file(root.join("workspace").join(TARGET_FILE)).unwrap();
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
         config.clone(),
         root.join("workspace"),
@@ -329,28 +329,9 @@ async fn assert_final_state(config: &AppConfig, root: &Path, session_dir: &Path)
             .all(|item| !item.text.contains(UNFINISHED))
     );
 
-    std::fs::remove_file(root.join("workspace").join(TARGET_FILE)).unwrap();
-
-    for (turn_id, status) in settlements {
-        let replay = replay_workflow(
-            session_dir,
-            config,
-            &ModuleCatalog::from_config(config).unwrap(),
-            WorkflowReplayOptions {
-                turn_id: Some(turn_id),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(replay.recorded.status, status);
-        assert_eq!(replay.replay.status, status);
-        assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-        assert!(replay.source_journal_unchanged);
-    }
-    assert!(
-        !root.join("workspace").join(TARGET_FILE).exists(),
-        "workflow replay must not execute the tool a second time"
-    );
+    cold.shutdown().await;
+    assert!(!root.join("workspace").join(TARGET_FILE).exists());
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

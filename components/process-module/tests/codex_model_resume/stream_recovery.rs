@@ -4,10 +4,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use proteus_contracts::model_standard::{ContentPart, MessagePhase, ModelFailureKind};
-use proteus_core::core::{
-    AgentRuntime, JournalEntry, ModelResponseOutcome, ModuleCatalog, TurnSettlementStatus,
-    WorkflowReplayOptions, replay_workflow,
-};
+use proteus_core::core::{AgentRuntime, JournalEntry, ModelResponseOutcome, TurnSettlementStatus};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 
@@ -279,10 +276,8 @@ async fn accepted_sse_disconnect_retries_same_turn_without_repeating_tool_effect
     );
 
     let session_dir = runtime.session_dir().unwrap().to_owned();
-    let projection = crate::session_storage::open(session_dir.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session_dir.clone()).unwrap();
+    let projection = store.load_projection().unwrap();
     assert_eq!(projection.history, runtime.history().await.unwrap());
     assert_eq!(
         projection
@@ -322,11 +317,15 @@ async fn accepted_sse_disconnect_retries_same_turn_without_repeating_tool_effect
         [TurnSettlementStatus::Success]
     );
 
+    drop(runtime);
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let effect = root.path().join("workspace").join(EFFECT_FILE);
+    std::fs::remove_file(&effect).unwrap();
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
-        config.clone(),
+        config,
         root.path().join("workspace"),
         Some(&config_path),
-        session_dir.clone(),
+        session_dir,
     )
     .await
     .unwrap();
@@ -344,22 +343,19 @@ async fn accepted_sse_disconnect_retries_same_turn_without_repeating_tool_effect
             .all(|item| !item.text.contains(UNFINISHED))
     );
 
-    std::fs::remove_file(root.path().join("workspace").join(EFFECT_FILE)).unwrap();
-    let replay = replay_workflow(
-        &session_dir,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(replay.recorded.status, TurnSettlementStatus::Success);
-    assert_eq!(replay.replay.status, TurnSettlementStatus::Success);
-    assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-    assert!(replay.source_journal_unchanged);
+    assert_eq!(
+        transcript
+            .iter()
+            .filter_map(|item| item.tool.as_ref())
+            .filter(|tool| tool.call_id == CALL_ID && tool.status == "done")
+            .count(),
+        1
+    );
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
     assert!(
-        !root.path().join("workspace").join(EFFECT_FILE).exists(),
-        "workflow replay must not execute the completed tool again"
+        !effect.exists(),
+        "opening the saved chat must not repeat the effect"
     );
 }
 
@@ -418,10 +414,8 @@ async fn accepted_sse_disconnect_stops_after_configured_retry_budget() {
     }
 
     let session_dir = runtime.session_dir().unwrap().to_owned();
-    let projection = crate::session_storage::open(session_dir.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session_dir.clone()).unwrap();
+    let projection = store.load_projection().unwrap();
     for text in EXHAUSTED {
         assert_eq!(
             projection
@@ -463,11 +457,13 @@ async fn accepted_sse_disconnect_stops_after_configured_retry_budget() {
         [TurnSettlementStatus::Error]
     );
 
+    drop(runtime);
+    let journal = std::fs::read(store.journal_path()).unwrap();
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
-        config.clone(),
+        config,
         root.path().join("workspace"),
         Some(&config_path),
-        session_dir.clone(),
+        session_dir,
     )
     .await
     .unwrap();
@@ -484,16 +480,6 @@ async fn accepted_sse_disconnect_stops_after_configured_retry_budget() {
             .all(|item| !item.text.contains(UNFINISHED))
     );
 
-    let replay = replay_workflow(
-        &session_dir,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(replay.recorded.status, TurnSettlementStatus::Error);
-    assert_eq!(replay.replay.status, TurnSettlementStatus::Error);
-    assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-    assert!(replay.source_journal_unchanged);
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
 }

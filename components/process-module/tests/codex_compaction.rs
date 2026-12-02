@@ -474,8 +474,8 @@ async fn check_codex_compaction(retry: SummaryRetry) {
     assert_eq!(std::fs::read(journal).unwrap(), journal_before_eval);
 }
 
-// Inspect the real run, including the auxiliary exchanges that the previous
-// workflow replay only covered indirectly. Pair requests and outcomes by id.
+// Inspect the recorded run, including auxiliary exchanges. Pair requests
+// and outcomes by id.
 fn check_recorded_exchanges<'a>(
     records: &'a [JournalRecord],
     turn_id: TurnId,

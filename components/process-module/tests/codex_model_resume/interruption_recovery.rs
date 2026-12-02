@@ -11,8 +11,7 @@ use proteus_contracts::{
     model_standard::{CanonicalMessage, ContentPart},
 };
 use proteus_core::core::{
-    AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
-    TurnSettlementStatus, WorkflowReplayOptions, replay_workflow,
+    AgentRuntime, AppConfig, JournalEntry, ToolCallRecordPhase, TurnSettlementStatus,
 };
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, sync::Notify};
@@ -437,7 +436,8 @@ async fn check_interruption(mode: Interruption) {
             .collect::<Vec<_>>(),
         [mode.status(), TurnSettlementStatus::Success]
     );
-    let resumed_turn = settlements[1].0;
+    assert_eq!(settlements[0].0, interrupted_turn);
+    assert_ne!(settlements[1].0, interrupted_turn);
     assert_eq!(results(&after.history, COMPLETED_CALL), known);
     assert!(
         results(&after.history, PENDING_CALL).is_empty(),
@@ -452,11 +452,12 @@ async fn check_interruption(mode: Interruption) {
             .count(),
         1
     );
+    let journal = std::fs::read(store.journal_path()).unwrap();
     let app = proteus_core::app_server::AgentAppServer::launch_resumed(
-        config.clone(),
-        workspace,
+        config,
+        workspace.clone(),
         Some(&config_path),
-        session_dir.clone(),
+        session_dir,
     )
     .await
     .unwrap();
@@ -488,44 +489,13 @@ async fn check_interruption(mode: Interruption) {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].status, status);
     }
-    let catalog = ModuleCatalog::from_config(&config).unwrap();
-    let resumed = replay_workflow(
-        &session_dir,
-        &config,
-        &catalog,
-        WorkflowReplayOptions {
-            turn_id: Some(resumed_turn),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        resumed.comparison.matched,
-        "{:?}",
-        resumed.comparison.issues
+    app.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("effects.log")).unwrap(),
+        "x"
     );
-    assert!(resumed.source_journal_unchanged);
-    let first = replay_workflow(
-        &session_dir,
-        &config,
-        &catalog,
-        WorkflowReplayOptions {
-            turn_id: Some(interrupted_turn),
-        },
-    )
-    .await;
-    let error = format!(
-        "{:#}",
-        first.expect_err("external interruption or unresolved approval is not replayable")
-    );
-    assert!(
-        error.contains(match mode {
-            Interruption::Cancel => "cannot reproduce external cancellation timing",
-            Interruption::Timeout => "cannot reproduce the runtime-owned timeout boundary",
-            Interruption::BatchError => "has no recorded resolution",
-        }),
-        "{error}"
-    );
+    assert!(!workspace.join("pending.txt").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -8,8 +8,7 @@ use proteus_contracts::{
     model_standard::ContentPart,
 };
 use proteus_core::core::{
-    AgentRuntime, HistoryMutationKind, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
-    TurnSettlementStatus, WorkflowReplayOptions, replay_workflow,
+    AgentRuntime, HistoryMutationKind, JournalEntry, ToolCallRecordPhase, TurnSettlementStatus,
 };
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener};
@@ -239,10 +238,9 @@ async fn check_surface(surface: Surface, policy_mode: PolicyMode, broken_stream:
         assert_eq!(std::fs::read_to_string(&target).unwrap(), CONTENT);
     }
 
-    let projection = crate::session_storage::open(session_dir.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session_dir.clone()).unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let projection = store.load_projection().unwrap();
     let checkpoint = projection
         .records
         .iter()
@@ -342,17 +340,6 @@ async fn check_surface(surface: Surface, policy_mode: PolicyMode, broken_stream:
             }
         }
     }
-    assert_eq!(
-        projection
-            .records
-            .iter()
-            .filter(|record| matches!(
-                &record.entry,
-                JournalEntry::ToolResultRecorded(result) if result.result.call_id == CALL_ID
-            ))
-            .count(),
-        1
-    );
     let turn_id = projection
         .records
         .iter()
@@ -365,7 +352,22 @@ async fn check_surface(surface: Surface, policy_mode: PolicyMode, broken_stream:
             _ => None,
         })
         .expect("successful turn");
+    let results = projection
+        .records
+        .iter()
+        .filter(|record| {
+            matches!(
+                &record.entry,
+                JournalEntry::ToolResultRecorded(result) if result.result.call_id == CALL_ID
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].turn_id, Some(turn_id));
 
+    if target.exists() {
+        std::fs::remove_file(&target).unwrap();
+    }
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
         config.clone(),
         workspace.clone(),
@@ -381,28 +383,11 @@ async fn check_surface(surface: Surface, policy_mode: PolicyMode, broken_stream:
             .iter()
             .any(|item| item.text == "Patch applied.")
     );
-    drop(cold);
-
-    if target.exists() {
-        std::fs::remove_file(&target).unwrap();
-    }
-    let replay = replay_workflow(
-        &session_dir,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions {
-            turn_id: Some(turn_id),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(replay.recorded.status, TurnSettlementStatus::Success);
-    assert_eq!(replay.replay.status, TurnSettlementStatus::Success);
-    assert!(replay.comparison.matched, "{replay:#?}");
-    assert!(replay.source_journal_unchanged);
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
     assert!(
         !target.exists(),
-        "workflow replay must not repeat the effective patch"
+        "opening history must not repeat the effective patch"
     );
 }
 

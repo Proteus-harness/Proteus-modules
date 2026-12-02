@@ -12,8 +12,8 @@ use proteus_contracts::{
     model_standard::{ContentPart, MessageRole, ModelFailureKind},
 };
 use proteus_core::core::{
-    AgentRuntime, AppConfig, JournalEntry, ModelResponseOutcome, ModuleCatalog,
-    ToolCallRecordPhase, TurnSettlementStatus, WorkflowReplayOptions, replay_workflow,
+    AgentRuntime, AppConfig, JournalEntry, ModelResponseOutcome, ToolCallRecordPhase,
+    TurnSettlementStatus,
 };
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
@@ -209,16 +209,15 @@ fn assert_requests(requests: &[Value]) {
     );
 }
 
-async fn assert_evidence(config: &AppConfig, root: &Path, session_dir: &Path, requests: &[Value]) {
+fn assert_evidence(root: &Path, session_dir: &Path, requests: &[Value]) {
     assert_requests(requests);
     assert_eq!(
         std::fs::read_to_string(root.join("workspace").join(TARGET_FILE)).unwrap(),
         WRITTEN_CONTENT
     );
-    let projection = crate::session_storage::open(session_dir.to_owned())
-        .expect("cold session")
-        .load_projection()
-        .expect("cold projection");
+    let store = crate::session_storage::open(session_dir.to_owned()).unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let projection = store.load_projection().unwrap();
     let origins: Vec<_> = projection
         .records
         .iter()
@@ -326,23 +325,27 @@ async fn assert_evidence(config: &AppConfig, root: &Path, session_dir: &Path, re
     assert_eq!(eval.model_calls, 4);
     assert_eq!(eval.provider_input_tokens, 130);
     assert_eq!(eval.provider_output_tokens, 19);
-    let catalog = ModuleCatalog::from_config(config).expect("catalog");
-    for (turn_id, status) in settlements {
-        let replay = replay_workflow(
-            session_dir,
-            config,
-            &catalog,
-            WorkflowReplayOptions {
-                turn_id: Some(turn_id),
-            },
-        )
-        .await
-        .expect("workflow replay");
-        assert_eq!(replay.recorded.status, status);
-        assert_eq!(replay.replay.status, status);
-        assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-        assert!(replay.source_journal_unchanged);
-    }
+    assert_ne!(settlements[0].0, settlements[1].0);
+    let belongs_to =
+        |turn, record: &proteus_core::core::JournalRecord| record.turn_id == Some(turn);
+    assert!(
+        projection
+            .records
+            .iter()
+            .any(|record| belongs_to(settlements[0].0, record)
+                && matches!(&record.entry, JournalEntry::ModelResponseRecorded(response)
+            if matches!(&response.outcome, ModelResponseOutcome::Error { failure }
+                if failure.kind == ModelFailureKind::ContextWindowExceeded)))
+    );
+    assert!(
+        projection
+            .records
+            .iter()
+            .any(|record| belongs_to(settlements[1].0, record)
+                && matches!(&record.entry, JournalEntry::HistoryMutated(mutation)
+            if mutation.compaction.as_ref().is_some_and(|report| report.changed)))
+    );
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -372,7 +375,7 @@ async fn context_overflow_compacts_on_warm_next_turn() {
         let requests = server.await.expect("fixture server");
         if stored {
             let session_dir = runtime.session_dir().expect("session dir");
-            assert_evidence(&config, root.path(), &session_dir, &requests).await;
+            assert_evidence(root.path(), &session_dir, &requests);
         } else {
             assert!(runtime.session_dir().is_none());
             assert_requests(&requests);
@@ -468,7 +471,7 @@ async fn run_child(root: &Path) {
 async fn context_overflow_compacts_after_cold_process_restart() {
     let root = tempfile::tempdir().expect("test root");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-    let config = configure(
+    configure(
         root.path(),
         &format!("http://{}", listener.local_addr().unwrap()),
     )
@@ -480,5 +483,5 @@ async fn context_overflow_compacts_after_cold_process_restart() {
     let note: Value =
         serde_json::from_slice(&std::fs::read(root.path().join("resume.json")).unwrap()).unwrap();
     let session_dir = PathBuf::from(note["session_dir"].as_str().unwrap());
-    assert_evidence(&config, root.path(), &session_dir, &requests).await;
+    assert_evidence(root.path(), &session_dir, &requests);
 }

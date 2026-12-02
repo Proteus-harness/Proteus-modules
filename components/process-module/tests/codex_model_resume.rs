@@ -12,10 +12,7 @@ use proteus_contracts::{
     domain::{ContextRenderMode, new_thread_id},
     model_standard::ContentPart,
 };
-use proteus_core::core::{
-    AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, TurnSettlementStatus,
-    WorkflowReplayOptions, replay_workflow,
-};
+use proteus_core::core::{AgentRuntime, AppConfig, JournalEntry, TurnSettlementStatus};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

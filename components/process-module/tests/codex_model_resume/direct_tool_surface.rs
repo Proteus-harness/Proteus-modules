@@ -8,8 +8,7 @@ use std::{
 use async_trait::async_trait;
 use proteus_contracts::contracts::{ApprovalRequest, ApprovalResponse, ApprovalTransport};
 use proteus_core::core::{
-    AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
-    TurnSettlementStatus, WorkflowReplayOptions, replay_workflow,
+    AgentRuntime, AppConfig, JournalEntry, ToolCallRecordPhase, TurnSettlementStatus,
 };
 use proteus_core::process_adapters::ProcessComponentConfig;
 use serde_json::{Value, json};
@@ -214,7 +213,7 @@ pub(super) async fn fixture_config(endpoint: &str) -> AppConfig {
         config.tools.enabled.push(name.to_owned());
     }
 
-    // Keep the existing context baseline for recovery/replay tests.
+    // Keep the existing context baseline for recovery tests.
     config
         .module_config
         .get_mut("context")
@@ -483,10 +482,9 @@ async fn extended_codex_profile_exposes_and_executes_policy_visible_tools_direct
     let note: Value =
         serde_json::from_slice(&std::fs::read(root.path().join("resume.json")).unwrap()).unwrap();
     let session_dir = PathBuf::from(note["session_dir"].as_str().unwrap());
-    let projection = crate::session_storage::open(session_dir.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session_dir.clone()).unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let projection = store.load_projection().unwrap();
     let requested: Vec<_> = projection
         .records
         .iter()
@@ -514,11 +512,13 @@ async fn extended_codex_profile_exposes_and_executes_policy_visible_tools_direct
     assert_eq!(results, 1, "one canonical result for the one execution");
     assert!(projection.unresolved_tool_calls.is_empty());
 
+    let target = root.path().join("workspace/created-by-direct-tool.txt");
+    std::fs::remove_file(&target).unwrap();
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
-        config.clone(),
+        config,
         root.path().join("workspace"),
         Some(&root.path().join("config.json")),
-        session_dir.clone(),
+        session_dir,
     )
     .await
     .unwrap();
@@ -547,19 +547,19 @@ async fn extended_codex_profile_exposes_and_executes_policy_visible_tools_direct
         })
         .collect();
     assert_eq!(turns.len(), 2);
-    for turn_id in turns {
-        let catalog = ModuleCatalog::from_config(&config).unwrap();
-        let replay = replay_workflow(
-            &session_dir,
-            &config,
-            &catalog,
-            WorkflowReplayOptions {
-                turn_id: Some(turn_id),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-        assert!(replay.source_journal_unchanged);
-    }
+    assert_ne!(turns[0], turns[1]);
+    assert_eq!(
+        transcript
+            .iter()
+            .filter_map(|item| item.tool.as_ref())
+            .filter(|tool| tool.call_id == "call_write" && tool.status == "done")
+            .count(),
+        1
+    );
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    assert!(
+        !target.exists(),
+        "opening the saved chat must not repeat write_file"
+    );
 }

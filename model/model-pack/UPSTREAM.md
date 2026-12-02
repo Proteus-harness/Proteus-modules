@@ -155,7 +155,8 @@ Client id соответствует OAuth-приложению Codex, как в
   подписки по сети.
 
 Browser/device OAuth, refresh и сетевой contract проверяются loopback fixtures.
-Process regression проверяет tool loop, journal, cold resume и workflow replay.
+Process regression проверяет tool loop, записанные результаты в журнале и
+продолжение сессии после холодного запуска.
 Эти проверки не доказывают доступ конкретного аккаунта к live backend; первый
 настоящий вход и model request требуют аккаунта владельца.
 

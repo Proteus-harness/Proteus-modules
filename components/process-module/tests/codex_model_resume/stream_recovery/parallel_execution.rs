@@ -281,11 +281,25 @@ async fn check(disconnect: bool, deny: bool, terminal_batch: bool) {
     } else {
         assert_eq!(std::fs::read_to_string(&effect).unwrap(), "write\n");
     }
-    let projection = crate::session_storage::open(session.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
-    assert_eq!(projection.history, runtime.history().await.unwrap());
+    let history = runtime.history().await.unwrap();
+    drop(runtime);
+    let store = crate::session_storage::open(session.clone()).unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let projection = store.load_projection().unwrap();
+    assert_eq!(projection.history, history);
+    assert!(projection.unsettled_turns.is_empty());
+    assert!(projection.unresolved_tool_calls.is_empty());
+    assert_eq!(
+        projection
+            .records
+            .iter()
+            .filter_map(|record| match &record.entry {
+                JournalEntry::TurnSettled(settled) => Some(settled.status),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [TurnSettlementStatus::Success]
+    );
     let result_order = projection
         .records
         .iter()
@@ -298,12 +312,14 @@ async fn check(disconnect: bool, deny: bool, terminal_batch: bool) {
         result_order,
         ["call_b", "call_a", "call_write", "call_serial", "call_c"]
     );
-    drop(runtime);
+    if effect.exists() {
+        std::fs::remove_file(&effect).unwrap();
+    }
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
-        config.clone(),
+        config,
         directory.clone(),
         Some(&config_path),
-        session.clone(),
+        session,
     )
     .await
     .unwrap();
@@ -324,21 +340,9 @@ async fn check(disconnect: bool, deny: bool, terminal_batch: bool) {
             1
         );
     }
-    drop(cold);
-    if effect.exists() {
-        std::fs::remove_file(&effect).unwrap();
-    }
-    let replay = replay_workflow(
-        &session,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-    assert!(replay.source_journal_unchanged);
-    assert!(!effect.exists(), "replay must not repeat the effect");
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    assert!(!effect.exists(), "cold history must not repeat the effect");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

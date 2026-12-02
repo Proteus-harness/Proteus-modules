@@ -137,8 +137,7 @@ commit не публикует изменения. Повреждённый/ст
 blocks. При каждой операции DCP сверяет block/tool references с текущей
 canonical history, поэтому валидность pruning state после compaction одинаково
 определяется в живом и перезапущенном component, без отдельного неперсистентного
-checkpoint cache. Хранилище использует строгий формат v1. Workflow replay
-использует записанные outcomes и не вызывает DCP.
+checkpoint cache. Хранилище использует строгий формат v1.
 Одновременная запись одной session разными DCP components не поддерживается.
 
 ## Лицензия И Проверки

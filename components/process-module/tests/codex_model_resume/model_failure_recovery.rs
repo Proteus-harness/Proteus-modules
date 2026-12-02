@@ -5,8 +5,8 @@ use std::{
 };
 
 use proteus_core::core::{
-    AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
-    TurnSettlementStatus, WorkflowReplayOptions, replay_workflow,
+    AgentRuntime, AppConfig, JournalEntry, ModelResponseOutcome, ToolCallRecordPhase,
+    TurnSettlementStatus,
 };
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
@@ -208,11 +208,10 @@ fn assert_resume_request(failed_round_request: &Value, request: &Value, deferred
     assert!(call_index < result_index && result_index < continue_index);
 }
 
-async fn assert_canonical_session(config: &AppConfig, session_dir: &Path) {
-    let projection = crate::session_storage::open(session_dir.to_owned())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+fn assert_canonical_session(session_dir: &Path) {
+    let store = crate::session_storage::open(session_dir.to_owned()).unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let projection = store.load_projection().unwrap();
     let requested = projection
         .records
         .iter()
@@ -256,37 +255,21 @@ async fn assert_canonical_session(config: &AppConfig, session_dir: &Path) {
         [TurnSettlementStatus::Error, TurnSettlementStatus::Success]
     );
 
-    for (turn_id, status) in settlements {
-        let catalog = ModuleCatalog::from_config(config).unwrap();
-        let replay = replay_workflow(
-            session_dir,
-            config,
-            &catalog,
-            WorkflowReplayOptions {
-                turn_id: Some(turn_id),
-            },
-        )
-        .await;
-        match status {
-            TurnSettlementStatus::Success => {
-                let replay = replay.unwrap();
-                assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-                assert!(replay.source_journal_unchanged);
-            }
-            TurnSettlementStatus::Error => {
-                let replay = replay.unwrap();
-                assert_eq!(replay.recorded.status, TurnSettlementStatus::Error);
-                assert_eq!(replay.replay.status, TurnSettlementStatus::Error);
-                assert!(
-                    replay.comparison.matched,
-                    "{} failed-turn replay diverged: {:?}; replay error: {:?}",
-                    replay.source.workflow_id, replay.comparison.issues, replay.replay.error,
-                );
-                assert!(replay.source_journal_unchanged);
-            }
-            _ => unreachable!(),
-        }
-    }
+    assert_ne!(settlements[0].0, settlements[1].0);
+    assert!(projection.interrupted_model_exchanges.is_empty());
+    assert!(projection.records.iter().any(|record| {
+        record.turn_id == Some(settlements[0].0)
+            && matches!(&record.entry,
+            JournalEntry::ModelResponseRecorded(response)
+                if matches!(response.outcome, ModelResponseOutcome::Error { .. }))
+    }));
+    assert!(projection.records.iter().any(|record| {
+        record.turn_id == Some(settlements[1].0)
+            && matches!(&record.entry,
+            JournalEntry::ModelResponseRecorded(response)
+                if matches!(response.outcome, ModelResponseOutcome::Response { .. }))
+    }));
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
 }
 
 async fn configure(root: &Path, endpoint: &str, workflow: &str, deferred: bool) -> AppConfig {
@@ -411,7 +394,7 @@ async fn completed_tool_survives_model_failure_and_warm_continuation() {
             .unwrap();
         assert_requests(&requests, workflow, deferred);
         let session_dir = runtime.session_dir().unwrap();
-        assert_canonical_session(&config, &session_dir).await;
+        assert_canonical_session(&session_dir);
         assert_cold_history(config, root.path(), &session_dir).await;
     }
 }
@@ -539,7 +522,7 @@ async fn completed_tool_survives_model_failure_and_cold_process_restart() {
             serde_json::from_slice(&std::fs::read(root.path().join("resume.json")).unwrap())
                 .unwrap();
         let session_dir = PathBuf::from(note["session_dir"].as_str().unwrap());
-        assert_canonical_session(&config, &session_dir).await;
+        assert_canonical_session(&session_dir);
         assert_cold_history(config, root.path(), &session_dir).await;
     }
 }

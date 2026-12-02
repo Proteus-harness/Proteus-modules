@@ -146,10 +146,8 @@ async fn check(ending: Ending) {
     );
 
     let session_dir = runtime.session_dir().unwrap().to_owned();
-    let projection = crate::session_storage::open(session_dir.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session_dir.clone()).unwrap();
+    let projection = store.load_projection().unwrap();
     assert_eq!(projection.history, runtime.history().await.unwrap());
     let failures = projection
         .records
@@ -200,11 +198,13 @@ async fn check(ending: Ending) {
         [TurnSettlementStatus::Error]
     );
     drop(runtime);
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    std::fs::remove_file(&effect).unwrap();
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
-        config.clone(),
+        config,
         root.path().join("workspace"),
         Some(&config_path),
-        session_dir.clone(),
+        session_dir,
     )
     .await
     .unwrap();
@@ -223,20 +223,12 @@ async fn check(ending: Ending) {
             .count(),
         1
     );
-    drop(cold);
-    std::fs::remove_file(&effect).unwrap();
-    let replay = replay_workflow(
-        &session_dir,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(replay.replay.status, TurnSettlementStatus::Error);
-    assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-    assert!(replay.source_journal_unchanged);
-    assert!(!effect.exists());
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    assert!(
+        !effect.exists(),
+        "opening the saved chat must not repeat the effect"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

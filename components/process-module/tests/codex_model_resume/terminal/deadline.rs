@@ -2,7 +2,7 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_export_timeout_constrains_terminal_and_replays_recorded_error() {
+async fn explicit_export_timeout_constrains_terminal_and_preserves_recorded_error() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = terminal_config(&format!("http://{}", listener.local_addr().unwrap()));
@@ -44,23 +44,36 @@ async fn explicit_export_timeout_constrains_terminal_and_replays_recorded_error(
     assert_eq!(output.text, "Export deadline observed.");
     server.await.unwrap();
     let session = runtime.session_dir().unwrap().to_owned();
-    let projection = crate::session_storage::open(session.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session.clone()).unwrap();
+    let projection = store.load_projection().unwrap();
     let results = history_results(&projection.history);
     assert_eq!(results.len(), 1);
     assert!(!results[0].ok);
     assert!(results[0].error.as_ref().unwrap().contains("timed out"));
     drop(runtime);
-    let replay = replay_workflow(
-        &session,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions::default(),
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
+        config,
+        root.path().to_owned(),
+        Some(&config_path),
+        session,
     )
     .await
     .unwrap();
-    assert!(replay.comparison.matched, "{replay:#?}");
-    assert!(replay.source_journal_unchanged);
+    let transcript = cold.transcript().await.unwrap();
+    assert!(
+        transcript
+            .iter()
+            .any(|item| item.text == "Export deadline observed.")
+    );
+    assert_eq!(
+        transcript
+            .iter()
+            .filter_map(|item| item.tool.as_ref())
+            .filter(|tool| tool.call_id == "call_exec" && tool.status == "failed")
+            .count(),
+        1
+    );
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
 }

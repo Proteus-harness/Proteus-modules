@@ -10,7 +10,6 @@ use proteus_contracts::{
 };
 use proteus_core::core::{
     AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, TurnSettlementStatus,
-    WorkflowReplayOptions, replay_workflow,
 };
 use serde_json::json;
 use tokio::{
@@ -19,16 +18,11 @@ use tokio::{
 };
 
 #[tokio::test]
-async fn context_search_profile_prefetches_code_and_preserves_workflow_replay() {
+async fn context_search_profile_prefetches_code_and_preserves_saved_history() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(
         workspace.path().join("AGENTS.md"),
         "Keep public names stable.\n",
-    )
-    .unwrap();
-    std::fs::write(
-        workspace.path().join("names.py"),
-        "def normalize_name(value): return value.strip()\n",
     )
     .unwrap();
     let root = PathBuf::from(
@@ -40,6 +34,11 @@ async fn context_search_profile_prefetches_code_and_preserves_workflow_replay() 
         serde_json::from_slice(&std::fs::read(artifacts).unwrap()).unwrap();
     let packages = artifacts["packages"].as_object().unwrap();
     for prefetch in [false, true] {
+        std::fs::write(
+            workspace.path().join("names.py"),
+            "def normalize_name(value): return value.strip()\n",
+        )
+        .unwrap();
         let store_root = tempfile::tempdir().unwrap();
         let config_path = store_root.path().join("config.json");
         // Exercise the native context/model assembly explicitly; the default
@@ -115,10 +114,9 @@ async fn context_search_profile_prefetches_code_and_preserves_workflow_replay() 
             .unwrap();
         let session_dir: PathBuf = runtime.session_dir().unwrap().into();
         drop(runtime);
-        let projection = crate::session_storage::open(session_dir.clone())
-            .unwrap()
-            .load_projection()
-            .unwrap();
+        let store = crate::session_storage::open(session_dir.clone()).unwrap();
+        let journal = std::fs::read(store.journal_path()).unwrap();
+        let projection = store.load_projection().unwrap();
         let request = projection
             .records
             .iter()
@@ -142,37 +140,49 @@ async fn context_search_profile_prefetches_code_and_preserves_workflow_replay() 
                 .any(|chunk| chunk.content.contains("Keep public names stable."))
         );
         assert_eq!(
-            chunks
-                .iter()
-                .any(|chunk| chunk.content.contains("def normalize_name(value)")),
+            chunks.iter().any(|chunk| chunk
+                .content
+                .contains("def normalize_name(value): return value.strip()")),
             prefetch,
             "{profile}"
         );
         assert!(projection.unsettled_turns.is_empty());
 
-        // Prove replay uses the recorded context, even after the source changes.
+        assert_eq!(
+            projection
+                .records
+                .iter()
+                .filter(|record| matches!(
+                    &record.entry,
+                    JournalEntry::TurnSettled(turn) if turn.status == TurnSettlementStatus::Success
+                ))
+                .count(),
+            1
+        );
+
+        // Reopening saved history must not rebuild context from changed source.
         std::fs::write(
             workspace.path().join("names.py"),
             "def normalize_name(value): return value.lower()\n",
         )
         .unwrap();
-        let replay = replay_workflow(
-            &session_dir,
-            &config,
-            &ModuleCatalog::from_config(&config).unwrap(),
-            WorkflowReplayOptions::default(),
+        let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
+            config,
+            workspace.path().to_path_buf(),
+            Some(&config_path),
+            session_dir,
         )
         .await
         .unwrap();
-        assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-        assert_eq!(replay.recorded.status, TurnSettlementStatus::Success);
-        assert_eq!(replay.replay.status, TurnSettlementStatus::Success);
-        assert!(replay.source_journal_unchanged);
+        let transcript = cold.transcript().await.unwrap();
+        assert!(transcript.iter().any(|item| item.text == "Проверено."));
+        cold.shutdown().await;
+        assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
     }
 }
 
 // Match the app-server's interactive approval surface. Headless mode hides
-// Ask tools, so it is a different setup for tool visibility and replay.
+// Ask tools, so it is a different setup for tool visibility.
 struct ClientApproval;
 
 #[async_trait::async_trait]

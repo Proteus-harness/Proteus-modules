@@ -8,10 +8,7 @@ use proteus_contracts::{
     contracts::CancellationToken,
     model_standard::{ContentPart, ModelFailureKind},
 };
-use proteus_core::core::{
-    AgentRuntime, JournalEntry, ModelResponseOutcome, ModuleCatalog, TurnSettlementStatus,
-    WorkflowReplayOptions, replay_workflow,
-};
+use proteus_core::core::{AgentRuntime, JournalEntry, ModelResponseOutcome, TurnSettlementStatus};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener, sync::Notify};
 
@@ -22,7 +19,7 @@ const PROMPT: &str = "Выполни изменение и проверь рез
 const FINAL: &str = "Запрос восстановлен без повторного изменения.";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn subscription_quota_stops_without_retry_and_preserves_error_replay() {
+async fn subscription_quota_stops_without_retry_and_preserves_saved_error() {
     check(Mode::SubscriptionQuota).await;
 }
 
@@ -293,10 +290,8 @@ async fn check(mode: Mode) {
         "x"
     );
     let session_dir = runtime.session_dir().unwrap().to_owned();
-    let projection = crate::session_storage::open(session_dir.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session_dir.clone()).unwrap();
+    let projection = store.load_projection().unwrap();
     assert_eq!(projection.history, runtime.history().await.unwrap());
     assert!(projection.unresolved_tool_calls.is_empty());
     if !matches!(mode, Mode::Cancel) {
@@ -414,11 +409,15 @@ async fn check(mode: Mode) {
             .count(),
         1
     );
+    drop(runtime);
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let effect = workspace.join("effects.log");
+    std::fs::remove_file(&effect).unwrap();
     let app = proteus_core::app_server::AgentAppServer::launch_resumed(
-        config.clone(),
-        workspace.clone(),
+        config,
+        workspace,
         Some(&config_path),
-        session_dir.clone(),
+        session_dir,
     )
     .await
     .unwrap();
@@ -431,23 +430,12 @@ async fn check(mode: Mode) {
             .count(),
         1
     );
-    if !matches!(mode, Mode::Cancel) {
-        let replay = replay_workflow(
-            &session_dir,
-            &config,
-            &ModuleCatalog::from_config(&config).unwrap(),
-            WorkflowReplayOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert!(replay.comparison.matched, "{replay:#?}");
-        assert!(replay.source_journal_unchanged);
-        assert_eq!(
-            std::fs::read_to_string(workspace.join("effects.log")).unwrap(),
-            "x",
-            "workflow replay must not repeat the tool effect"
-        );
-    }
+    app.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    assert!(
+        !effect.exists(),
+        "opening the saved chat must not repeat the tool effect"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -477,11 +465,11 @@ async fn exhausted_http_500_retries_continue_sampling_without_repeating_the_tool
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transient_failed_response_honors_advice_and_preserves_replay() {
+async fn transient_failed_response_honors_advice_and_preserves_saved_history() {
     check(Mode::TransientSseFailure).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quota_failed_response_is_terminal_and_preserves_replay() {
+async fn quota_failed_response_is_terminal_and_preserves_saved_history() {
     check(Mode::SseQuota).await;
 }

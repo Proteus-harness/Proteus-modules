@@ -135,10 +135,8 @@ async fn check(ending: Ending) {
     assert_eq!(std::fs::read_to_string(&effect).unwrap(), EFFECT);
 
     let session = runtime.session_dir().unwrap().to_owned();
-    let projection = crate::session_storage::open(session.clone())
-        .unwrap()
-        .load_projection()
-        .unwrap();
+    let store = crate::session_storage::open(session.clone()).unwrap();
+    let projection = store.load_projection().unwrap();
     assert_eq!(projection.history, runtime.history().await.unwrap());
     if ending == Ending::Idle {
         let failures = projection
@@ -171,11 +169,13 @@ async fn check(ending: Ending) {
         "journal proves execution while stream was open"
     );
     drop(runtime);
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    std::fs::remove_file(&effect).unwrap();
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
-        config.clone(),
+        config,
         workspace,
         Some(&config_path),
-        session.clone(),
+        session,
     )
     .await
     .unwrap();
@@ -189,19 +189,12 @@ async fn check(ending: Ending) {
             .count(),
         1
     );
-    drop(cold);
-    std::fs::remove_file(&effect).unwrap();
-    let replay = replay_workflow(
-        &session,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-    assert!(replay.source_journal_unchanged);
-    assert!(!effect.exists(), "replay must not repeat the effect");
+    cold.shutdown().await;
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    assert!(
+        !effect.exists(),
+        "opening the saved chat must not repeat the effect"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

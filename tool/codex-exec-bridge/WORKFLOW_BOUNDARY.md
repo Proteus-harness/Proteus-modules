@@ -1,5 +1,9 @@
 # Workflow/v20 alternative: eligible lifetime, incomplete parity
 
+> Historical investigation. The Workflow Replay implementation referenced
+> below has since been removed from Core. These observations are not current
+> replay guarantees.
+
 Verdict: a native runtime and turn-local exec/wait cells can live inside a single
 workflow invocation without an owned tool/v6 lease. The borrowed workflow host
 remains alive across all model rounds. This solves the earlier **lifetime**
