@@ -1,6 +1,12 @@
 //! Snapshot-local display records captured during the complete semantic fold.
-use crate::types::*;
 use anyhow::{Result, ensure};
+use proteus_contracts::contracts::session_storage::{
+    SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, SESSION_STORAGE_MAX_RECORD_BYTES,
+    SESSION_STORAGE_PAGE_BYTE_BUDGET, StorageResumeState, StorageRevision,
+};
+use proteus_contracts::storage::journal::{
+    HistoryMutationKind, JournalEntry, JournalRecord,
+};
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, Seek, Write},
@@ -162,6 +168,7 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
     use proteus_contracts::{
         domain::*,
         model_standard::{CanonicalMessage, MessageRole},
+        storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION},
     };
     let record = JournalRecord {
         schema_version: JOURNAL_SCHEMA_VERSION,
@@ -384,6 +391,7 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
     use proteus_contracts::{
         domain::*,
         model_standard::{CanonicalMessage, MessageRole},
+        storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION},
     };
 
     let id = new_session_id();

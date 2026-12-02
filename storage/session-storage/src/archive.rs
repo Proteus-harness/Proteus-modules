@@ -160,16 +160,14 @@ pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        BackendKind, StorageService,
-        types::{HistoryMutated, HistoryMutationKind, JournalEntry},
-    };
+    use crate::{BackendKind, StorageService};
     use proteus_contracts::{
         contracts::{
             SessionStorageRequest, SessionStorageResponse, StorageCommit, StorageRecordAttribution,
         },
         domain::{new_record_id, new_session_id, new_thread_id},
         model_standard::{CanonicalMessage, MessageRole},
+        storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry},
     };
 
     #[test]

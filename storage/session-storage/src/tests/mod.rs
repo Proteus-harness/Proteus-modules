@@ -1,5 +1,16 @@
 use super::*;
-use crate::types::*;
+use proteus_contracts::contracts::session_storage::{
+    SESSION_STORAGE_PAGE_BYTE_BUDGET, SessionStorageFailure, SessionStorageRequest,
+    SessionStorageResponse, StorageBlobRef, StorageCommit, StorageConversation,
+    StorageDisplaySnapshot, StorageHistoryPoint, StorageRecordAttribution, StorageRecordPage,
+    StorageRevision, StorageSessionDescriptor, StorageSnapshot, StorageWriterLease,
+    storage_value_etag,
+};
+use proteus_contracts::storage::journal::{
+    HistoryMutated, HistoryMutationKind, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord,
+    ModelRequestRecorded, ModelResponseOutcome, ModelResponseRecorded, TurnOpened, TurnSettled,
+    TurnSettlementStatus,
+};
 use proteus_contracts::{
     domain::{HistoryCompactionReport, new_record_id, new_session_id, new_thread_id},
     model_standard::{

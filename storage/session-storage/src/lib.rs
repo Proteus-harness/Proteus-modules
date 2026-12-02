@@ -13,7 +13,6 @@ mod metadata;
 mod path_identity;
 mod service;
 mod snapshot;
-mod types;
 mod workspace_dir;
 
 pub use service::{BackendKind, StorageService};

@@ -1,6 +1,11 @@
-use crate::{backend::RecordSnapshot, codec::ExternalWitness, types::*};
+use crate::{backend::RecordSnapshot, codec::ExternalWitness};
 use anyhow::{Result, ensure};
+use proteus_contracts::contracts::session_storage::{
+    SESSION_STORAGE_MAX_RECORD_BYTES, SESSION_STORAGE_PAGE_BYTE_BUDGET, StorageConversation,
+    StorageHistoryPoint, StorageRecordPage, StorageResumeState, StorageRevision, StorageSnapshot,
+};
 use proteus_contracts::domain::SessionId;
+use proteus_contracts::storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord};
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
 
 #[derive(Default)]

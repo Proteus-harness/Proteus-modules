@@ -1,7 +1,7 @@
 //! Independent durable representations. Semantic validation is shared, not a file format.
-use crate::types::*;
 use anyhow::Result;
 use proteus_contracts::domain::SessionId;
+use proteus_contracts::storage::journal::{JOURNAL_SCHEMA_VERSION, JournalRecord};
 use std::path::{Path, PathBuf};
 
 mod jsonl;

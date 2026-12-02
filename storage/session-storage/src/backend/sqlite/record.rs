@@ -1,6 +1,6 @@
 //! Self-contained SQLite rows with the explicit durable payload representation.
-use crate::types::{JournalEntry, JournalKind, JournalRecord};
 use proteus_contracts::domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId};
+use proteus_contracts::storage::journal::{JournalEntry, JournalKind, JournalRecord};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]

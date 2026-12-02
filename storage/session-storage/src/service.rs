@@ -5,11 +5,18 @@ use crate::{
     lease::SessionWriteOwnership,
     path_identity::canonicalize_unmaterialized_path,
     snapshot::{Fold, SnapshotState},
-    types::*,
     workspace_dir,
 };
 use anyhow::{Context, Result, bail, ensure};
+use proteus_contracts::contracts::session_storage::{
+    SESSION_STORAGE_MAX_BLOB_BYTES, SESSION_STORAGE_MAX_CACHE_BYTES,
+    SESSION_STORAGE_PAGE_BYTE_BUDGET, SessionLocator, SessionStorageFailure, SessionStorageRequest,
+    SessionStorageResponse, StorageBlobRef, StorageCommit, StorageCommitAck, StorageCommittedTurn,
+    StorageDisplaySnapshot, StorageMetadataDocument, StorageRevision, StorageSessionDescriptor,
+    StorageSessionSummary, StorageSnapshot, StorageWriterLease, storage_value_etag,
+};
 use proteus_contracts::domain::SessionId;
+use proteus_contracts::storage::journal::{JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},

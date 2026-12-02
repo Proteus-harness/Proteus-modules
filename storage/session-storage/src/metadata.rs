@@ -1,9 +1,9 @@
 //! Metadata CAS and its operation receipt commit in one atomic document.
-use crate::{
-    io::{atomic_write, bounded_file_eq, bounded_read, digest_hex, sha256_hex},
-    types::*,
-};
+use crate::io::{atomic_write, bounded_file_eq, bounded_read, digest_hex, sha256_hex};
 use anyhow::{Result, ensure};
+use proteus_contracts::contracts::session_storage::{
+    SESSION_STORAGE_MAX_METADATA_BYTES, StorageMetadataDocument,
+};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::{

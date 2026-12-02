@@ -1,13 +1,12 @@
 //! Schema-21 JSONL encoding. Kept byte-format compatible with existing sessions.
-use crate::{
-    io::{
-        MAX_PAYLOAD_BYTES, atomic_write, bounded_read, bounded_read_with_size_hint,
-        compact_json_len,
-    },
-    types::*,
+use crate::io::{
+    MAX_PAYLOAD_BYTES, atomic_write, bounded_read, bounded_read_with_size_hint, compact_json_len,
 };
 use anyhow::{Context, Result, bail, ensure};
 use proteus_contracts::domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId};
+use proteus_contracts::storage::journal::{
+    JOURNAL_SCHEMA_VERSION, JournalEntry, JournalKind, JournalRecord,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -235,7 +234,10 @@ fn validate_blob(hash: &str, path: &Path) -> Result<()> {
 #[test]
 fn fresh_and_reused_canonical_blob_have_identical_journal_bytes_and_touched_paths() {
     use crate::tests::text;
-    use proteus_contracts::domain::{new_record_id, new_session_id, new_thread_id};
+    use proteus_contracts::{
+        domain::{new_record_id, new_session_id, new_thread_id},
+        storage::journal::{HistoryMutated, HistoryMutationKind},
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let record = JournalRecord {

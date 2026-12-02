@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use proteus_contracts::domain::SessionId;
 
-use crate::types::JOURNAL_SCHEMA_VERSION;
+use proteus_contracts::storage::journal::JOURNAL_SCHEMA_VERSION;
 
 const SESSION_METADATA_FILE: &str = "session.json";
 const SESSION_SCHEMA_VERSION: u32 = 4;
