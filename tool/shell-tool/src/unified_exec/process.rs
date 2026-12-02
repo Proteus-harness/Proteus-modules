@@ -306,8 +306,8 @@ fn run_pipes(launch: Launch, ready: &Started) -> Result<()> {
             .with_capture(capture)
             .with_terminal(terminal),
     );
-    read_output(stdout, session.clone());
-    read_output(stderr, session.clone());
+    read_pipe_output(stdout, session.clone());
+    read_pipe_output(stderr, session.clone());
     publish_session(ready, &session);
     let wait_session = session;
     loop {
@@ -334,13 +334,43 @@ fn run_pipes(launch: Launch, ready: &Started) -> Result<()> {
     Ok(())
 }
 
-fn read_output(mut reader: impl Read + Send + 'static, session: Arc<ExecSession>) {
+#[cfg(unix)]
+fn read_pipe_output(
+    reader: impl Read + std::os::fd::AsRawFd + Send + 'static,
+    session: Arc<ExecSession>,
+) {
+    let descriptor = reader.as_raw_fd();
+    read_output_with_wait(reader, session, move || {
+        if crate::pipe_io::wait_readable(descriptor).is_err() {
+            // Preserve bounded polling if this platform rejects readiness;
+            // the next read still owns and reports its actual I/O outcome.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn read_pipe_output(reader: impl Read + Send + 'static, session: Arc<ExecSession>) {
+    read_output(reader, session);
+}
+
+fn read_output(reader: impl Read + Send + 'static, session: Arc<ExecSession>) {
+    read_output_with_wait(reader, session, || {
+        std::thread::sleep(Duration::from_millis(5))
+    });
+}
+
+fn read_output_with_wait(
+    mut reader: impl Read + Send + 'static,
+    session: Arc<ExecSession>,
+    on_would_block: impl FnMut() + Send + 'static,
+) {
     std::thread::spawn(move || {
         let end = super::reader::drain_output(
             &mut reader,
             || session.drain_expired(),
             |chunk| session.push_output(chunk),
-            || std::thread::sleep(Duration::from_millis(5)),
+            on_would_block,
         );
         session.mark_reader_ended(end);
     });

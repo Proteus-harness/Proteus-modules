@@ -456,6 +456,13 @@ handle уже не имеет права сигналить по сохранё�
 10-мс polling; другие платформы сохраняют этот fallback. Сам handle не даёт
 прав сигналить после reap и освобождается при завершении owner.
 
+Pipe readers `exec_command` на Unix ждут готовность существующего fd вместо
+фиксированного сна после `WouldBlock`: новый вывод или EOF будят reader сразу.
+Максимальная пауза перед повторной проверкой exit-drain остаётся 5 мс; ошибка
+readiness сохраняет прежний polling fallback. Сами bytes, причина завершения
+reader, capture и ограничения head/tail не меняются. Это не устраняет
+периодические пробуждения тихих pipe readers.
+
 One-shot `shell` на Unix читает stdout/stderr неблокирующе. После timeout,
 cancel или ошибки канала отмены даётся короткий drain, затем оба reader threads
 закрывают свои pipes и присоединяются. Тихие readers ждут readiness; отмена
