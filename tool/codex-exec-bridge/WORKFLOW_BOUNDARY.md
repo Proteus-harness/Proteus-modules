@@ -39,9 +39,7 @@ workflow replay normalization implementation:
    added to conversation history. This does **not** mean their execution journal
    is absent: normal registry execution records it independently.
 4. Two executions of actual native `text(Math.random())` produce different
-   output. The current Core `messages_equal` rejects those ToolResult histories
-   even after its normal ID normalization. Consequently merely re-running the
-   native runtime cannot guarantee current workflow replay.
+   output. Re-running native code is not equivalent to reading the stored result.
 5. `WorkflowFunction.call_surface()` is Function; native Freeform is distinct.
 
 ## Handoff
@@ -64,6 +62,5 @@ Relevant Core sources:
 - `crates/proteus-contracts/src/domain/tool.rs`: tool surfaces.
 - `crates/proteus-core/src/core/bound_tools.rs`: model surface validation and operation ownership.
 - `crates/proteus-core/src/core/workflow_host.rs`: normal registry/cancellation path.
-- `crates/proteus-core/src/core/session_journal/history_capture.rs`: checkpoint eligibility.
+- `crates/proteus-session-semantics/src/journal/history_capture.rs`: checkpoint eligibility.
 - `crates/proteus-core/src/core/model_call_scope.rs`: Core-owned operation scope.
-- `crates/proteus-core/src/core/workflow_replay/{normalize.rs,fixture/operations.rs}`: exact output and causal validation.

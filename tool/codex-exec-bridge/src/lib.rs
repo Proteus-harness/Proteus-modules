@@ -344,33 +344,5 @@ impl ToolModule for NativeSyncTool {
 #[cfg(test)]
 mod tests;
 
-// Reuse the current Core validators read-only in the isolated proof crate.
-// These facades preserve their crate-relative imports; no copy of validator
-// logic and no modification of the shared Core source is involved.
-#[cfg(test)]
-#[allow(unused_imports)]
-mod contracts {
-    pub use proteus_contracts::contracts::*;
-}
-#[cfg(test)]
-#[allow(unused_imports)]
-mod domain {
-    pub use proteus_contracts::domain::*;
-}
-#[cfg(test)]
-#[allow(unused_imports)]
-mod model_standard {
-    pub use proteus_contracts::model_standard::*;
-}
-#[cfg(test)]
-#[allow(dead_code)]
-mod core_history_capture {
-    include!(concat!(env!("OUT_DIR"), "/core_history_capture.rs"));
-}
-#[cfg(test)]
-#[allow(dead_code)]
-mod core_replay_normalize {
-    include!(concat!(env!("OUT_DIR"), "/core_replay_normalize.rs"));
-}
 #[cfg(test)]
 mod workflow_boundary_tests;

@@ -1,9 +1,8 @@
 //! Checked eligibility boundaries using the actual current Core validators.
 use super::*;
-use crate::contracts::WorkflowToolResultBinding;
-use crate::core_history_capture::HistoryCapture;
-use crate::model_standard::{CanonicalMessage, ContentPart, MessageRole};
-use std::collections::HashMap;
+use proteus_contracts::contracts::WorkflowToolResultBinding;
+use proteus_contracts::model_standard::{CanonicalMessage, ContentPart, MessageRole};
+use proteus_session_semantics::HistoryCapture;
 
 fn history(call: ToolCall) -> Vec<CanonicalMessage> {
     vec![CanonicalMessage::new(
@@ -82,7 +81,7 @@ fn unbound_workflow_callbacks_are_executable_but_not_durable_root_results() {
 }
 
 #[test]
-fn actual_native_random_workflow_result_fails_current_core_replay_equality() {
+fn actual_native_random_workflow_result_is_not_deterministic() {
     let native = crate::tests::tool();
     let host = crate::tests::Host::default();
     let first = native
@@ -104,26 +103,6 @@ fn actual_native_random_workflow_result_fails_current_core_replay_equality() {
     let first = crate::tests::text(&first);
     let second = crate::tests::text(&second);
     assert_ne!(first, second);
-    let messages = |output| {
-        vec![
-            CanonicalMessage::new(
-                MessageRole::Tool,
-                vec![ContentPart::ToolResult {
-                    result: ToolResult::ok("exec-parent".into(), output),
-                }],
-            )
-            .with_tool_call_id("exec-parent".into()),
-        ]
-    };
-    assert!(!crate::core_replay_normalize::messages_equal(
-        &messages(first.clone()),
-        &messages(second.clone()),
-        &HashMap::new()
-    ));
-    println!(
-        "WORKFLOW_REPLAY_RANDOM_PROOF {}",
-        json!({"first":first,"replayed":second,"core_messages_equal":false})
-    );
 }
 
 #[test]
