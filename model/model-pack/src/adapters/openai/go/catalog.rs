@@ -26,8 +26,17 @@ pub(super) struct Entry {
 
 #[derive(Default, Debug, Deserialize)]
 struct Modalities {
-    #[serde(default)]
-    input: Vec<String>,
+    #[serde(default, rename = "input", deserialize_with = "image_input_supported")]
+    supports_image_input: bool,
+}
+
+fn image_input_supported<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    let input = Vec::<String>::deserialize(deserializer)?;
+    Ok(input
+        .iter()
+        .any(|item| item == "image" || item.starts_with("image/")))
 }
 #[derive(Default, Debug, Deserialize)]
 struct Limits {
@@ -98,12 +107,7 @@ impl Entry {
         let mut caps = ModelCapabilities::empty()
             .with_tools(tools)
             .with_parallel_tool_calls(tools)
-            .with_image_input(
-                self.modalities
-                    .input
-                    .iter()
-                    .any(|m| m == "image" || m.starts_with("image/")),
-            )
+            .with_image_input(self.modalities.supports_image_input)
             .with_streaming(true)
             .with_system_role(true)
             .with_developer_role(true)
@@ -115,5 +119,45 @@ impl Entry {
     }
     pub(super) fn sampling(&self) -> (bool, bool) {
         (self.capabilities.temperature, self.capabilities.top_p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_input_is_projected_without_relaxing_catalog_decoding() {
+        let raw = br#"{"data":[
+            {"id":"default","type":"chat"},
+            {"id":"empty","type":"chat","modalities":{"input":[]}},
+            {"id":"image","type":"chat","modalities":{"input":["text","image"]}},
+            {"id":"mime","type":"chat","modalities":{"input":["image/png","text"]}},
+            {"id":"other","type":"chat","modalities":{"input":["images","Image","audio/image"]}}
+        ]}"#;
+        let models = Models::parse(raw).unwrap();
+        for (id, supported) in [
+            ("default", false),
+            ("empty", false),
+            ("image", true),
+            ("mime", true),
+            ("other", false),
+        ] {
+            assert_eq!(
+                models.get(id).unwrap().descriptor().supports_image_input,
+                supported,
+                "{id}"
+            );
+        }
+
+        // Finding an image capability must not bypass validation of the rest
+        // of the list, even on a row later filtered out of the chat catalog.
+        let invalid = br#"{"data":[
+            {"id":"embed","type":"embedding","modalities":{"input":["image",17]}},
+            {"id":"chat","type":"chat"}
+        ]}"#;
+        let error = Models::parse(invalid).unwrap_err();
+        assert_eq!(error.to_string(), "invalid OpenCode Go model list");
+        assert!(error.root_cause().to_string().contains("invalid type"));
     }
 }
