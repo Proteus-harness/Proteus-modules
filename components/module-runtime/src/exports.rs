@@ -62,10 +62,10 @@ pub struct ModuleExport {
 }
 
 impl ModuleExport {
-    /// Registration borrows configuration from the binding. Only the selected
-    /// implementation escapes registration; the binding still owns its config.
+    /// Registration and schema generation borrow configuration from the binding.
+    /// Only slots that receive the raw config on invocation retain it here.
     pub fn register(
-        binding: ProcessComponentExportInitialize,
+        mut binding: ProcessComponentExportInitialize,
         register: impl FnOnce(&mut dyn ModuleRegistry, &ProcessComponentExportInitialize) -> Result<()>,
         schema: impl FnOnce(
             &ProcessComponentExportInitialize,
@@ -93,6 +93,12 @@ impl ModuleExport {
             _ => BoundExport::Unsupported,
         };
         drop(modules);
+        if matches!(
+            &selected,
+            BoundExport::Hook(_) | BoundExport::Model(_) | BoundExport::ContextProvider(_)
+        ) {
+            binding.module_config = Value::Null;
+        }
         Ok(Self {
             binding,
             selected,
@@ -443,7 +449,11 @@ impl proteus_module_sdk::Export for ModuleExport {
 mod bound_tests {
     use super::*;
     use proteus_contracts::{
-        contracts::{PROCESS_CONTEXT_CONTRACT_VERSION, ProcessModuleComposition},
+        contracts::{
+            PROCESS_CONTEXT_CONTRACT_VERSION, PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
+            PROCESS_HOOK_CONTRACT_VERSION, PROCESS_MODEL_CONTRACT_VERSION,
+            ProcessModuleComposition,
+        },
         process_module::{ContextBuilderModuleHost, ProcessModuleResult},
     };
     use serde_json::json;
@@ -502,5 +512,42 @@ mod bound_tests {
         assert!(!selected.load(Ordering::Relaxed));
         drop(export);
         assert!(selected.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn passive_exports_discard_raw_config_after_registration_and_schema() {
+        let config = json!({"fixture": {"text": "configured"}});
+        for (slot, version) in [
+            ("hook", PROCESS_HOOK_CONTRACT_VERSION),
+            ("model", PROCESS_MODEL_CONTRACT_VERSION),
+            (
+                "context_provider",
+                PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
+            ),
+        ] {
+            let authority = process_contract_authority(slot, version).unwrap();
+            let export = ModuleExport::register(
+                ProcessComponentExportInitialize::new(
+                    slot,
+                    "selected",
+                    version,
+                    authority.composition,
+                    config.clone(),
+                    Vec::<String>::new(),
+                ),
+                |modules, binding| {
+                    assert_eq!(modules.module_config(), &config);
+                    assert_eq!(&binding.module_config, &config);
+                    Ok(())
+                },
+                |binding| {
+                    assert_eq!(&binding.module_config, &config);
+                    Some(Default::default())
+                },
+            )
+            .unwrap();
+            assert!(export.binding.module_config.is_null(), "{slot}");
+            assert!(export.manifest().config_schema.is_some());
+        }
     }
 }
