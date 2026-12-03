@@ -127,15 +127,14 @@ impl ToolModule for ReadManyFilesTool {
                 stopped_by_budget = true;
                 break;
             }
-            let header = format!(
-                "{}== {requested_path} ==\n",
-                if output.is_empty() { "" } else { "\n\n" }
-            );
-            if header.len() > remaining {
+            let header_prefix = if output.is_empty() { "== " } else { "\n\n== " };
+            let header_suffix = " ==\n";
+            let header_len = header_prefix.len() + requested_path.len() + header_suffix.len();
+            if header_len > remaining {
                 stopped_by_budget = true;
                 break;
             }
-            let content_budget = remaining - header.len();
+            let content_budget = remaining - header_len;
             let absolute = match workspace_path(cwd_path, Path::new(requested_path)) {
                 Ok(path) => path,
                 Err(e) => return err_result(&call.id, &call.name, e),
@@ -164,7 +163,10 @@ impl ToolModule for ReadManyFilesTool {
                 Ok(read) => read,
                 Err(e) => return err_result(&call.id, &call.name, e),
             };
-            output.push_str(&header);
+            output.reserve(header_len);
+            output.push_str(header_prefix);
+            output.push_str(requested_path);
+            output.push_str(header_suffix);
             let start = output.len();
             let rendered_truncated_by_budget = if line_numbers {
                 append_line_numbers(&mut output, file_read.text, content_budget)
@@ -177,7 +179,7 @@ impl ToolModule for ReadManyFilesTool {
             let file_truncated = file_read.truncated || rendered_truncated_by_budget;
             any_file_truncated |= file_truncated;
             total_original_bytes += file_read.original_bytes;
-            remaining -= header.len() + returned_bytes;
+            remaining -= header_len + returned_bytes;
 
             files.push(json!({
                 "path": requested_path,
