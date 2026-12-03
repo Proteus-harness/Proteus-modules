@@ -207,10 +207,8 @@ pub(crate) fn compare_exchange(
     } else {
         legacy(dir, &key)?
     };
-    ensure!(
-        actual.as_ref().map(|d| &d.etag) == expected.as_ref(),
-        "metadata etag conflict"
-    );
+    // Consume the verified old document before serializing its replacement.
+    ensure!(actual.map(|d| d.etag) == expected, "metadata etag conflict");
     let (document, stored) = value
         .map(|value| store(dir, operation_id, value))
         .transpose()?
