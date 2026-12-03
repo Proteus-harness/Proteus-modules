@@ -67,7 +67,7 @@ impl HookModule for OutputBudget {
         let input: HookInput = serde_json::from_str(&input_json).map_err(error)?;
         let result = match input.event {
             HookEvent::AfterTool { result, .. } if result.output.len() > self.0.max_bytes => {
-                let text = result.output;
+                let mut text = result.output;
                 let mut head = self.0.head_bytes;
                 while !text.is_char_boundary(head) {
                     head -= 1;
@@ -76,9 +76,9 @@ impl HookModule for OutputBudget {
                 while !text.is_char_boundary(tail) {
                     tail += 1;
                 }
-                HookResponse::ToolOutput {
-                    output: format!("{}{}", &text[..head], &text[tail..]),
-                }
+                text.replace_range(head..tail, "");
+                text.shrink_to_fit();
+                HookResponse::ToolOutput { output: text }
             }
             _ => HookResponse::Continue,
         };
@@ -138,17 +138,28 @@ mod tests {
             attribution: ExecutionAttribution::detached(new_execution_id()),
             cwd: "/tmp".into(),
         };
-        let response = OutputBudget(BudgetConfig {
-            max_bytes: 7,
-            head_bytes: 3,
-        })
-        .invoke_json(serde_json::to_string(&input).unwrap(), &mut NoHost)
-        .unwrap();
-        let HookResponse::ToolOutput { output } = serde_json::from_str(&response).unwrap() else {
-            panic!("expected trimmed output")
-        };
-        assert_eq!(output, "аёж");
-        assert!(output.len() <= 7);
+        for (max_bytes, head_bytes, expected) in [
+            (7, 3, Some("аёж")),
+            (7, 0, Some("еёж")),
+            (7, 7, Some("абв")),
+            (1, 0, Some("")),
+            (16, 8, None),
+        ] {
+            let response = OutputBudget(BudgetConfig {
+                max_bytes,
+                head_bytes,
+            })
+            .invoke_json(serde_json::to_string(&input).unwrap(), &mut NoHost)
+            .unwrap();
+            match serde_json::from_str(&response).unwrap() {
+                HookResponse::ToolOutput { output } => {
+                    assert_eq!(Some(output.as_str()), expected);
+                    assert!(output.len() <= max_bytes);
+                }
+                HookResponse::Continue => assert_eq!(expected, None),
+                _ => panic!("unexpected budget hook response"),
+            }
+        }
     }
     #[test]
     fn config_rejects_unknown_fields_and_missing_required_values() {
