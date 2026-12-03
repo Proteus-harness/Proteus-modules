@@ -30,22 +30,25 @@ pub(crate) fn compact(
     } else {
         ModelInputEstimate::default()
     };
-    let has_opaque = input
-        .messages
-        .iter()
-        .flat_map(|message| &message.parts)
-        .any(|part| matches!(part.payload, ContentPart::Opaque { .. }));
-    let token_estimate = if remote && has_opaque {
+    let has_remote_opaque = remote
+        && input
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .any(|part| matches!(part.payload, ContentPart::Opaque { .. }));
+    let token_estimate = if has_remote_opaque {
         let fallback =
-            crate::remote_history::estimate_messages_with_estimates(&input.messages, &estimates);
+            || crate::remote_history::estimate_messages_with_estimates(&input.messages, &estimates);
         match input
             .request
             .as_ref()
             .and_then(|request| ContextTokenEstimateSource::from_metadata(&request.metadata))
         {
-            Some(ContextTokenEstimateSource::Observed) => input.token_estimate.unwrap_or(fallback),
-            Some(ContextTokenEstimateSource::Estimated) => fallback,
-            None => input.token_estimate.unwrap_or(0).max(fallback),
+            Some(ContextTokenEstimateSource::Observed) => {
+                input.token_estimate.unwrap_or_else(fallback)
+            }
+            Some(ContextTokenEstimateSource::Estimated) => fallback(),
+            None => input.token_estimate.unwrap_or(0).max(fallback()),
         }
     } else {
         input

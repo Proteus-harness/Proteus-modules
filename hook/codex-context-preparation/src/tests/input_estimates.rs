@@ -62,12 +62,15 @@ fn known_zero_remains_zero_and_observed_usage_is_not_charged_again() {
     assert_eq!(output.token_estimate, Some(0));
     assert!(!output.changed);
     host.estimate_tokens = Some(433);
-    let mut input = estimated_input(opaque(), 300);
-    input.token_estimate = Some(214);
-    ContextTokenEstimateSource::Observed.write_metadata(&mut input.request.metadata);
-    let output = super::remote::remote(input, &mut host).unwrap();
-    assert_eq!(output.token_estimate, Some(214));
-    assert!(!output.changed);
+    for (observed, trigger, expected) in [(Some(214), 300, 214), (None, 500, 433)] {
+        let mut input = estimated_input(opaque(), trigger);
+        input.token_estimate = observed;
+        ContextTokenEstimateSource::Observed.write_metadata(&mut input.request.metadata);
+        let output = super::remote::remote(input, &mut host).unwrap();
+        assert_eq!(output.token_estimate, Some(expected));
+        assert!(!output.changed);
+    }
+    assert_eq!(host.estimate_requests.lock().unwrap().len(), 3);
     assert!(host.requests.lock().unwrap().is_empty());
 }
 
