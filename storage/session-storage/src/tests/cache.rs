@@ -39,6 +39,25 @@ fn cache_file_bytes_and_failed_replacement_are_stable() {
             }
         );
         assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+        assert_eq!(
+            f.service.execute(read.clone()).unwrap(),
+            SessionStorageResponse::Metadata {
+                document: Some(StorageMetadataDocument {
+                    etag: etag.clone(),
+                    value: value.clone()
+                }),
+            }
+        );
+        for tag in ["f".repeat(63), "f".repeat(64), "f".repeat(65)] {
+            assert_ne!(tag, etag);
+            let broken =
+                format!(r#"{{"etag":"{tag}","source":{source_json},"value":{value_json}}}"#);
+            std::fs::write(&path, broken).unwrap();
+            assert_eq!(
+                f.service.execute(read.clone()).unwrap(),
+                SessionStorageResponse::Metadata { document: None },
+            );
+        }
         let mut damaged: serde_json::Value = serde_json::from_str(&expected).unwrap();
         damaged["value"]["parts"][1] = serde_json::json!("changed");
         std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();

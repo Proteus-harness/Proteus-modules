@@ -62,11 +62,17 @@ pub(super) fn read_cache(
     {
         return Ok(SessionStorageResponse::Metadata { document: None });
     }
+    // Keep only the hex SHA-256 tag across hashing, not the input envelope.
+    let expected: Option<[u8; 64]> = match expected.map(|tag| tag.as_bytes().try_into()).transpose()
+    {
+        Ok(expected) => expected,
+        Err(_) => return Ok(SessionStorageResponse::Metadata { document: None }),
+    };
+    drop(bytes);
     let etag = storage_value_etag(&value)?;
-    if expected.is_some_and(|expected| expected != etag) {
+    if expected.is_some_and(|expected| expected.as_slice() != etag.as_bytes()) {
         return Ok(SessionStorageResponse::Metadata { document: None });
     }
-    drop(bytes);
     // Cache values are published by atomic rename. Recheck the locator after
     // reading so a retired incarnation cannot cross a concurrent replacement.
     checked_path(&session)?;
