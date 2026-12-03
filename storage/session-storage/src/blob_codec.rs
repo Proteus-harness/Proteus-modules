@@ -48,13 +48,24 @@ const fn gear_table() -> [u64; 256] {
 }
 const GEAR: [u64; 256] = gear_table();
 
-fn chunk_path(session: &Path, hash: &str) -> Result<PathBuf> {
-    Ok(session.join("blobs").join(chunk_file(hash)?))
+fn chunk_directory(session: &Path) -> PathBuf {
+    let mut path = session.join("blobs");
+    path.push("shared");
+    path
+}
+
+fn push_chunk_file(path: &mut PathBuf, hash: &str) -> Result<()> {
+    validate_chunk_hash(hash)?;
+    path.push(hash);
+    path.set_extension("bin");
+    Ok(())
 }
 
 fn chunk_file(hash: &str) -> Result<PathBuf> {
-    validate_chunk_hash(hash)?;
-    Ok(Path::new("shared").join(format!("{hash}.bin")))
+    let mut path = PathBuf::with_capacity("shared/".len() + 64 + ".bin".len());
+    path.push("shared");
+    push_chunk_file(&mut path, hash)?;
+    Ok(path)
 }
 
 fn validate_chunk_hash(hash: &str) -> Result<()> {
@@ -150,10 +161,11 @@ fn pack_inner(session: &Path, bytes: &[u8], known_sha256: Option<&str>) -> Resul
         });
     }
     let mut chunks = Vec::new();
+    let mut path = chunk_directory(session);
     let mut remaining = bytes;
     while !remaining.is_empty() {
         let (chunk, rest) = remaining.split_at(chunk_len(remaining));
-        chunks.push(store_chunk(session, chunk)?);
+        chunks.push(store_chunk(&mut path, chunk)?);
         remaining = rest;
     }
     let manifest = Manifest {
@@ -173,17 +185,18 @@ fn pack_inner(session: &Path, bytes: &[u8], known_sha256: Option<&str>) -> Resul
     })
 }
 
-fn store_chunk(session: &Path, bytes: &[u8]) -> Result<Chunk<'static>> {
+fn store_chunk(path: &mut PathBuf, bytes: &[u8]) -> Result<Chunk<'static>> {
     let sha256 = sha256_hex(bytes);
-    let path = chunk_path(session, &sha256)?;
+    push_chunk_file(path, &sha256)?;
     if path.try_exists()? {
         ensure!(
-            bounded_file_eq(&path, bytes, MAX_CHUNK)?,
+            bounded_file_eq(path, bytes, MAX_CHUNK)?,
             "shared blob collision"
         );
     } else {
-        atomic_write(&path, bytes)?;
+        atomic_write(path, bytes)?;
     }
+    path.pop();
     Ok(Chunk {
         sha256: Cow::Owned(sha256),
         bytes: bytes.len(),
@@ -281,9 +294,7 @@ fn chunk_end(chunk: &Chunk<'_>, start: usize, total: usize) -> Result<usize> {
 }
 
 fn read_verified_chunk(path: &mut PathBuf, chunk: &Chunk<'_>, content: &mut [u8]) -> Result<()> {
-    validate_chunk_hash(&chunk.sha256)?;
-    path.push(chunk.sha256.as_ref());
-    path.set_extension("bin");
+    push_chunk_file(path, &chunk.sha256)?;
     let count = bounded_read_into(path, MAX_CHUNK, content)?;
     ensure!(count == chunk.bytes, "shared blob chunk size mismatch");
     ensure!(
@@ -309,7 +320,7 @@ pub(crate) fn verify_expected(session: &Path, stored: &[u8], hash: &str, bytes: 
     let mut scratch = vec![0; MAX_CHUNK];
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut used = 0;
-    let mut path = session.join("blobs").join("shared");
+    let mut path = chunk_directory(session);
     for (i, chunk) in manifest.chunks.iter().enumerate() {
         used = chunk_end(chunk, used, manifest.bytes)?;
         let key = chunk.sha256.as_ref();
@@ -364,7 +375,7 @@ fn unpack_checked<'a>(
     // A chunk can occur many times in one payload. Index only ranges in our
     // output; a later unpack verifies its files independently.
     let mut verified = HashMap::new();
-    let mut path = session.join("blobs").join("shared");
+    let mut path = chunk_directory(session);
     for chunk in &manifest.chunks {
         let end = chunk_end(chunk, start, manifest.bytes)?;
         let vacant = match verified.entry(chunk.sha256.as_ref()) {
@@ -483,7 +494,10 @@ mod tests {
                 .to_string()
                 .contains("chunk size")
         );
-        let path = chunk_path(dir.path(), &manifest.chunks[0].sha256).unwrap();
+        let path = dir
+            .path()
+            .join("blobs")
+            .join(chunk_file(&manifest.chunks[0].sha256).unwrap());
         std::fs::write(path, vec![2; MAX_CHUNK]).unwrap();
         assert!(unpack(dir.path(), &packed).is_err());
     }
@@ -536,7 +550,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let packed = pack(dir.path(), &payload()).unwrap();
         let mut manifest: Manifest<'_> = serde_json::from_slice(&packed[MAGIC.len()..]).unwrap();
-        let chunk = chunk_path(dir.path(), &manifest.chunks[0].sha256).unwrap();
+        let chunk = dir
+            .path()
+            .join("blobs")
+            .join(chunk_file(&manifest.chunks[0].sha256).unwrap());
         let original = std::fs::read(&chunk).unwrap();
         std::fs::write(&chunk, vec![b'!'; original.len()]).unwrap();
         assert!(unpack(dir.path(), &packed).is_err());
