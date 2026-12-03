@@ -31,7 +31,9 @@ use retrieval::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use workspace_files::{collect_tree_entries, read_bounded_workspace_utf8_file, safe_relative_path};
+use workspace_files::{
+    read_bounded_workspace_utf8_file, render_workspace_tree, safe_relative_path,
+};
 
 const SIMPLE_MODULE_ID: &str = "simple";
 const REPO_AWARE_MODULE_ID: &str = "repo_aware";
@@ -331,22 +333,14 @@ fn repo_tree_chunks(
     max_depth: usize,
     skip_entries: &[String],
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let mut entries = Vec::new();
-    collect_tree_entries(
-        &input.task.cwd,
-        &input.task.cwd,
-        max_entries,
-        max_depth,
-        skip_entries,
-        &mut entries,
-    )?;
-    if entries.is_empty() {
+    let tree = render_workspace_tree(&input.task.cwd, max_entries, max_depth, skip_entries)?;
+    if tree.is_empty() {
         return Ok(Vec::new());
     }
     Ok(vec![chunk(
         "repo_aware:repo_tree",
         None,
-        entries.join("\n"),
+        tree,
         0.65,
         "repo_tree",
         "bounded workspace tree",

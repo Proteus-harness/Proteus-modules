@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -98,15 +99,33 @@ pub(crate) fn safe_relative_path(value: &str) -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn collect_tree_entries(
+pub(crate) fn render_workspace_tree(
+    root: &Path,
+    max_entries: usize,
+    max_depth: usize,
+    skip_entries: &[String],
+) -> anyhow::Result<String> {
+    let mut tree = TreeEntries::default();
+    append_tree_directory(root, root, max_entries, max_depth, skip_entries, &mut tree)?;
+    tree.text.shrink_to_fit();
+    Ok(tree.text)
+}
+
+#[derive(Default)]
+struct TreeEntries {
+    text: String,
+    count: usize,
+}
+
+fn append_tree_directory(
     root: &Path,
     current: &Path,
     max_entries: usize,
     max_depth: usize,
     skip_entries: &[String],
-    entries: &mut Vec<String>,
+    tree: &mut TreeEntries,
 ) -> anyhow::Result<()> {
-    if entries.len() >= max_entries {
+    if tree.count >= max_entries {
         return Ok(());
     }
     let depth = current
@@ -126,26 +145,35 @@ pub(crate) fn collect_tree_entries(
     children.sort_by_key(|entry| entry.file_name());
 
     for child in children {
-        if entries.len() >= max_entries {
+        if tree.count >= max_entries {
             break;
         }
         let file_name = child.file_name();
         let file_name = file_name.to_string_lossy();
         let path = child.path();
-        let relative = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+        let relative = if relative.contains('\\') {
+            Cow::Owned(relative.replace('\\', "/"))
+        } else {
+            relative
+        };
         if should_skip_tree_entry(skip_entries, file_name.as_ref(), &relative) {
             continue;
         }
         let file_type = child.file_type()?;
+        if !file_type.is_dir() && !file_type.is_file() {
+            continue;
+        }
+        // Entries are visited in final output order; emit them without
+        // holding a second copy of each line for a later join.
+        if tree.count > 0 {
+            tree.text.push('\n');
+        }
+        tree.text.push_str(&relative);
+        tree.count += 1;
         if file_type.is_dir() {
-            entries.push(format!("{relative}/"));
-            collect_tree_entries(root, &path, max_entries, max_depth, skip_entries, entries)?;
-        } else if file_type.is_file() {
-            entries.push(relative);
+            tree.text.push('/');
+            append_tree_directory(root, &path, max_entries, max_depth, skip_entries, tree)?;
         }
     }
     Ok(())
@@ -160,6 +188,50 @@ fn should_skip_tree_entry(skip_entries: &[String], file_name: &str, relative: &s
 #[cfg(test)]
 mod read_tests {
     use super::*;
+
+    #[test]
+    fn tree_keeps_depth_first_order_and_counts_only_visible_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        for name in ["z", "src/deep/log", "src/read", "src/secret", "ignore", "a"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        let skip = ["ignore".to_owned(), "src/secret".to_owned()];
+        for (max_entries, max_depth, expected) in [
+            (0, 9, ""),
+            (4, 1, "a\nsrc/\nsrc/deep/\nsrc/read"),
+            (9, 0, "a\nsrc/\nz"),
+            (9, 9, "a\nsrc/\nsrc/deep/\nsrc/deep/log\nsrc/read\nz"),
+        ] {
+            assert_eq!(
+                render_workspace_tree(root, max_entries, max_depth, &skip).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_preserves_normalized_path_skips_and_lossy_names() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::write(root.join("entry\\keep"), "").unwrap();
+        std::fs::write(root.join("entry\\skip"), "").unwrap();
+        std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"invalid_\xff")), "").unwrap();
+        symlink(root, root.join("link")).unwrap();
+        let skip = ["entry/skip".to_owned()];
+        assert_eq!(
+            render_workspace_tree(root, 2, 3, &skip).unwrap(),
+            "entry/keep\ninvalid_�"
+        );
+        assert_eq!(
+            render_workspace_tree(root, 6, 3, &skip).unwrap(),
+            "entry/keep\ninvalid_�"
+        );
+    }
 
     #[test]
     fn shared_reader_preserves_distinct_text_decoding_and_raw_cost() {
