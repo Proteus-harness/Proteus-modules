@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{fmt::Write as _, path::Path};
 
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
@@ -51,40 +51,42 @@ impl DiagnosticReport {
             self.diagnostic_count
         );
         let mut rendered = 0usize;
+        // One reusable candidate line keeps the whole-line output bound.
+        let mut line = String::new();
         for diagnostic in &self.diagnostics {
-            let code = diagnostic
-                .code
-                .as_deref()
-                .map(|code| format!("[{code}]"))
-                .unwrap_or_default();
-            let source = diagnostic
-                .source
-                .as_deref()
-                .map(|source| format!(" ({source})"))
-                .unwrap_or_default();
-            let line = format!(
-                "{}{} {}:{}:{}-{}:{}{}: {}\n",
-                diagnostic.severity,
-                code,
+            line.clear();
+            line.push_str(&diagnostic.severity);
+            if let Some(code) = &diagnostic.code {
+                write!(line, "[{code}]").expect("writing to a String");
+            }
+            write!(
+                line,
+                " {}:{}:{}-{}:{}",
                 path.display(),
                 diagnostic.range.start.line + 1,
                 diagnostic.range.start.character + 1,
                 diagnostic.range.end.line + 1,
                 diagnostic.range.end.character + 1,
-                source,
-                diagnostic.message
-            );
+            )
+            .expect("writing to a String");
+            if let Some(source) = &diagnostic.source {
+                write!(line, " ({source})").expect("writing to a String");
+            }
+            writeln!(line, ": {}", diagnostic.message).expect("writing to a String");
             if output.len().saturating_add(line.len()) > MAX_OUTPUT_BYTES {
                 break;
             }
             output.push_str(&line);
             rendered += 1;
         }
+        drop(line);
         let omitted = self.diagnostic_count.saturating_sub(rendered);
         if omitted > 0 {
-            output.push_str(&format!(
-                "... {omitted} diagnostic(s) omitted by output bounds.\n"
-            ));
+            writeln!(
+                output,
+                "... {omitted} diagnostic(s) omitted by output bounds."
+            )
+            .expect("writing to a String");
         }
         output.trim_end().to_owned()
     }
@@ -290,6 +292,46 @@ mod tests {
             report
                 .render(Path::new("src/lib.rs"))
                 .contains("error[E0308] src/lib.rs:2:3-2:6 (rustc): mismatched types")
+        );
+    }
+
+    #[test]
+    fn rendered_line_is_kept_only_when_the_whole_utf8_row_fits() {
+        let path = Path::new("src/界.rs");
+        let header = "Rust diagnostics for src/界.rs (1):";
+        let base = "error[E0001] src/界.rs:1:1-1:2 (é): detail";
+        let padding = "x".repeat(MAX_OUTPUT_BYTES - header.len() - base.len() - 2);
+        let mut diagnostic = json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 1 }
+            },
+            "severity": 1, "code": "E0001", "source": format!("é{padding}"),
+            "message": "detail",
+        });
+        let parsed = |diagnostic: &Value| {
+            parse_publish_diagnostics(
+                &json!({
+                    "method": "textDocument/publishDiagnostics",
+                    "params": { "uri": "doc", "diagnostics": [diagnostic] },
+                }),
+                "doc",
+                1,
+            )
+            .unwrap()
+            .unwrap()
+            .render(path)
+        };
+        let exact = parsed(&diagnostic);
+        assert_eq!(exact.len(), MAX_OUTPUT_BYTES - 1);
+        assert_eq!(
+            exact,
+            format!("{header}\nerror[E0001] src/界.rs:1:1-1:2 (é{padding}): detail")
+        );
+        diagnostic["source"] = json!(format!("é{padding}x"));
+        assert_eq!(
+            parsed(&diagnostic),
+            format!("{header}\n... 1 diagnostic(s) omitted by output bounds.")
         );
     }
 
