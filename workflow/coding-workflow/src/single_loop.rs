@@ -60,17 +60,11 @@ fn run_loop(
 
         turn.model_messages
             .extend(response.messages.iter().cloned());
-        turn.persistent_messages
-            .extend(response.messages.iter().cloned());
-        if let Some(usage) = response.usage.clone() {
-            last_usage = Some(LastModelUsage {
-                usage,
-                message_count: turn.model_messages.len(),
-            });
-        }
         let should_run_tools =
             response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
         if !should_run_tools {
+            turn.persistent_messages
+                .extend(response.messages.iter().cloned());
             turn.checkpoint(host, &[])?;
             let output_message = response_output_message("single_loop", &response)?;
             let text = output_text(
@@ -87,6 +81,14 @@ fn run_loop(
             return turn.finish(host, text, metadata);
         }
 
+        // Tool rounds no longer need the original response messages.
+        turn.persistent_messages.extend(response.messages);
+        if let Some(usage) = response.usage {
+            last_usage = Some(LastModelUsage {
+                usage,
+                message_count: turn.model_messages.len(),
+            });
+        }
         turn.checkpoint_tools(host, input, &response.tool_calls, "single_loop")?;
         let results = execute_tools(host, input, &response.tool_calls, "single_loop")?;
         turn.append_tool_results(results)?;
