@@ -53,8 +53,12 @@ pub(super) fn source_stamp(dir: &Path, kind: BackendKind) -> Result<SourceStamp>
     Ok(source_stamp_items(dir, kind)?.into())
 }
 
-pub(super) fn source_matches(dir: &Path, kind: BackendKind, stamps: &SourceStamp) -> Result<bool> {
-    Ok(source_stamp_items(dir, kind)?.as_slice() == stamps.as_slice())
+pub(super) fn source_matches(
+    dir: &Path,
+    kind: BackendKind,
+    stamps: &[Option<FileStamp>],
+) -> Result<bool> {
+    Ok(source_stamp_items(dir, kind)?.as_slice() == stamps)
 }
 
 fn source_stamp_items(dir: &Path, kind: BackendKind) -> Result<[Option<FileStamp>; 3]> {
@@ -169,10 +173,10 @@ impl State {
         &mut self,
         dir: &Path,
         descriptor: StorageSessionDescriptor,
-        stamps: &SourceStamp,
+        stamps: &[Option<FileStamp>],
     ) -> std::result::Result<StorageSessionSummary, StorageSessionDescriptor> {
         if let Some(cached) = self.catalog.get(&descriptor.session)
-            && &cached.stamps == stamps
+            && cached.stamps == stamps
             && self
                 .prefixes
                 .get(&descriptor.session)
@@ -188,7 +192,7 @@ impl State {
             return Err(descriptor);
         };
         self.prefixes.remember(descriptor.session.clone(), prefix);
-        self.remember_summary(stamps.clone(), summary.clone());
+        self.remember_summary(stamps.to_vec(), summary.clone());
         Ok(summary)
     }
 
@@ -349,7 +353,8 @@ impl StorageService {
             .local_path
             .clone()
             .context("session has no local path")?;
-        let stamps = source_stamp(&dir, self.kind)?;
+        // Ordinary resident hits only compare these three stamps.
+        let stamps = source_stamp_items(&dir, self.kind)?;
         if !audit {
             descriptor = match state.cached_summary(&dir, descriptor, &stamps) {
                 Ok(hit) => return Ok(hit),
@@ -358,7 +363,7 @@ impl StorageService {
         }
         let read = CatalogRead {
             descriptor,
-            stamps,
+            stamps: stamps.into(),
             blobs: durable::blob_stamps(&dir),
         };
         if read.blobs.is_none() {

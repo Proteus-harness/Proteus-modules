@@ -10,8 +10,8 @@ pub(super) struct PrefixCache {
 }
 
 impl PrefixCache {
-    pub fn valid_at(&self, dir: &Path, stamps: &catalog::SourceStamp) -> bool {
-        &self.stamps == stamps
+    pub fn valid_at(&self, dir: &Path, stamps: &[Option<catalog::FileStamp>]) -> bool {
+        self.stamps == stamps
             && self.blob_digest.is_some_and(|digest| {
                 catalog::durable::blob_stamps(dir)
                     .as_ref()

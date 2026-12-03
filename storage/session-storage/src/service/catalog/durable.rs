@@ -235,7 +235,7 @@ pub(super) fn load(
     kind: BackendKind,
     dir: &Path,
     descriptor: &StorageSessionDescriptor,
-    stamps: &SourceStamp,
+    stamps: &[Option<FileStamp>],
 ) -> Option<(StorageSessionSummary, super::super::views::PrefixCache)> {
     let bytes = crate::io::bounded_read(&dir.join(FILE), MAX_BYTES).ok()?;
     let Envelope {
@@ -245,7 +245,7 @@ pub(super) fn load(
     // Never re-encode an index that already disagrees with the live identity
     // or source stamp. A usable index must still pass the same checksum first.
     if index.summary.descriptor.session != descriptor.session
-        || &index.stamps != stamps
+        || index.stamps != stamps
         || expected != checksum(bytes, &index)?
         || !matches_blob_stamps(dir, &index.blobs)?
         || !source_matches(dir, kind, stamps).ok()?
