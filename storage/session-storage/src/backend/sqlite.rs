@@ -30,14 +30,14 @@ fn open_read(dir: &Path) -> Result<Option<Connection>> {
     Ok(Some(conn))
 }
 
-fn validate_identity(conn: &Connection, id: SessionId) -> Result<()> {
+fn validate_identity(conn: &Connection, expected: &str) -> Result<()> {
     let (schema, session): (u32, String) = conn.query_row(
         "SELECT schema_version, session_id FROM journal_identity WHERE singleton=1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     ensure!(
-        schema == JOURNAL_SCHEMA_VERSION && session == id.to_string(),
+        schema == JOURNAL_SCHEMA_VERSION && session == expected,
         "SQLite journal identity/schema mismatch"
     );
     Ok(())
@@ -54,7 +54,10 @@ fn payload_bytes<'r>(row: &'r rusqlite::Row<'_>, column: usize) -> rusqlite::Res
 fn open_source(dir: &Path, id: SessionId) -> Result<(Option<Connection>, u64)> {
     let conn = open_read(dir)?;
     let end = if let Some(conn) = &conn {
-        validate_identity(conn, id)?;
+        validate_identity(
+            conn,
+            id.hyphenated().encode_lower(&mut uuid::Uuid::encode_buffer()),
+        )?;
         u64::try_from(conn.query_row(
             "SELECT coalesce(max(sequence),0) FROM journal",
             [],
@@ -264,9 +267,11 @@ impl JournalBackend for Sqlite {
             ); CREATE TABLE IF NOT EXISTS journal (
                 sequence INTEGER PRIMARY KEY CHECK(sequence>0), record_id TEXT UNIQUE NOT NULL, payload BLOB NOT NULL
             );")?;
+            let mut session_buf = uuid::Uuid::encode_buffer();
+            let session_id: &str = id.hyphenated().encode_lower(&mut session_buf);
             conn.execute("INSERT OR IGNORE INTO journal_identity(singleton,schema_version,session_id) VALUES(1,?1,?2)",
-                params![JOURNAL_SCHEMA_VERSION, id.to_string()])?;
-            validate_identity(&conn, id)?;
+                params![JOURNAL_SCHEMA_VERSION, session_id])?;
+            validate_identity(&conn, session_id)?;
             self.writer = Some(conn);
         }
         let conn = self.writer.as_ref().expect("writer opened");
@@ -284,9 +289,12 @@ impl JournalBackend for Sqlite {
             .context("SQLite writer must recover before append")?;
         let payload = record::encode(record)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Reuse the same canonical SQLite TEXT spelling for insert and check.
+        let mut session_buf = uuid::Uuid::encode_buffer();
+        let session_id: &str = record.session_id.hyphenated().encode_lower(&mut session_buf);
         tx.execute("INSERT OR IGNORE INTO journal_identity(singleton,schema_version,session_id) VALUES(1,?1,?2)",
-            params![JOURNAL_SCHEMA_VERSION, record.session_id.to_string()])?;
-        validate_identity(&tx, record.session_id)?;
+            params![JOURNAL_SCHEMA_VERSION, session_id])?;
+        validate_identity(&tx, session_id)?;
         let actual = u64::try_from(tx.query_row(
             "SELECT coalesce(max(sequence),0) FROM journal",
             [],
@@ -296,11 +304,13 @@ impl JournalBackend for Sqlite {
             record.session_seq == actual + 1,
             "SQLite append sequence conflict"
         );
+        let mut record_buf = uuid::Uuid::encode_buffer();
+        let record_id: &str = record.record_id.hyphenated().encode_lower(&mut record_buf);
         tx.execute(
             "INSERT INTO journal(sequence,record_id,payload) VALUES(?1,?2,?3)",
             params![
                 i64::try_from(record.session_seq)?,
-                record.record_id.to_string(),
+                record_id,
                 payload
             ],
         )?;
