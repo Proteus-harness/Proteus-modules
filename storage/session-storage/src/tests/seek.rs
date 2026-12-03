@@ -18,6 +18,127 @@ fn read(
     Ok(page)
 }
 
+fn cold_sqlite_session(f: &Fixture) -> SessionStorageRequest {
+    // Do not let a durable writer head hide the cold reader path.
+    let index = f
+        .descriptor
+        .local_path
+        .as_ref()
+        .unwrap()
+        .join(".storage-catalog-v1.json");
+    match std::fs::remove_file(index) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("{error}"),
+    }
+    SessionStorageRequest::OpenSnapshot {
+        session: f.descriptor.session.clone(),
+    }
+}
+
+#[test]
+fn cold_sqlite_snapshot_fuses_only_stock_rows_and_pins_the_same_pages() {
+    use crate::backend::{JournalBackend, Sqlite};
+
+    for stock in [true, false] {
+        let mut f = Fixture::new(BackendKind::Sqlite);
+        let tail = "x".repeat(1024);
+        for n in 0..96 {
+            f.append(vec![text(&format!("{n}: {tail}"))]);
+        }
+        let path = f.descriptor.record_location.as_ref().unwrap();
+        if !stock {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE journal RENAME TO legacy;
+                 CREATE TABLE journal(sequence INTEGER PRIMARY KEY, record_id TEXT UNIQUE NOT NULL, payload BLOB NOT NULL);
+                 INSERT INTO journal SELECT * FROM legacy;
+                 DROP TABLE legacy;
+                 COMMIT;",
+            ).unwrap();
+        }
+
+        let dir = f.descriptor.local_path.as_ref().unwrap();
+        let session = f.descriptor.session.session_id;
+        crate::diagnostics::reset();
+        let mut oracle = Sqlite::default().snapshot(dir, session).unwrap();
+        let bytes = crate::diagnostics::get().fingerprint_bytes;
+        assert!(bytes > 96 * 1024);
+        let expected_hash = oracle.fingerprint().to_owned();
+        let mut expected = Vec::new();
+        while let Some(record) = oracle.next().unwrap() {
+            expected.push(record);
+        }
+        drop(oracle);
+        let request = cold_sqlite_session(&f);
+        let cold = StorageService::new(BackendKind::Sqlite);
+        crate::diagnostics::reset();
+        let response = cold.execute(request.clone()).unwrap();
+        request.validate_response(&response).unwrap();
+        let SessionStorageResponse::Snapshot { snapshot } = response else {
+            panic!("missing snapshot");
+        };
+        assert_eq!(snapshot.revision, f.revision);
+        assert_eq!(snapshot.content_sha256, expected_hash);
+        assert_eq!(crate::diagnostics::get().decoded, 96);
+        assert_eq!(
+            crate::diagnostics::get().fingerprint_bytes,
+            if stock { 0 } else { bytes }
+        );
+
+        if stock {
+            f.append(vec![text("new suffix after the pinned transaction")]);
+        }
+        for (after_seq, limit, next, records) in [
+            (0, 64, Some(64), &expected[..64]),
+            (64, 64, None, &expected[64..]),
+            (0, 1, Some(1), &expected[..1]),
+        ] {
+            let request = SessionStorageRequest::ReadRecords {
+                snapshot: snapshot.clone(),
+                after_seq,
+                limit,
+            };
+            let response = cold.execute(request.clone()).unwrap();
+            request.validate_response(&response).unwrap();
+            let SessionStorageResponse::Records { page } = response else {
+                panic!("missing page");
+            };
+            assert_eq!(page.records, records);
+            assert_eq!(page.next_after_seq, next);
+        }
+    }
+}
+
+#[test]
+fn cold_sqlite_snapshot_keeps_fingerprint_error_priority_on_stock_corruption() {
+    use crate::backend::{JournalBackend, Sqlite};
+
+    let mut f = Fixture::new(BackendKind::Sqlite);
+    f.append(vec![text("first")]);
+    f.append(vec![text("second")]);
+    let conn = rusqlite::Connection::open(f.descriptor.record_location.as_ref().unwrap()).unwrap();
+    conn.execute_batch(
+        "UPDATE journal SET payload=x'00' WHERE sequence=1;
+         UPDATE journal SET payload='not a blob' WHERE sequence=2;",
+    )
+    .unwrap();
+    let dir = f.descriptor.local_path.as_ref().unwrap();
+    let session = f.descriptor.session.session_id;
+    let expected = Sqlite::default()
+        .snapshot(dir, session)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(expected.contains("payload"));
+    let actual = StorageService::new(BackendKind::Sqlite)
+        .execute(cold_sqlite_session(&f))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn known_jsonl_boundary_resumes_line_hash_but_unknown_and_warm_cuts_replay() {
     let mut f = Fixture::new(BackendKind::Jsonl);

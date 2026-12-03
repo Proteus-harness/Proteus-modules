@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::{PrefixHint, replay_records};
+use crate::backend::PrefixHint;
 
 #[derive(Clone)]
 pub(super) struct PrefixCache {
@@ -87,10 +87,10 @@ impl State {
                 };
             let (source, (state, boundary)) = match self.kind {
                 BackendKind::Jsonl => Jsonl::replay_snapshot(&dir, session.session_id, cut, apply)?,
+                // Reuse the transaction-pinned replay that hashes and validates
+                // stock rows together, without constructing any display stage.
                 BackendKind::Sqlite => {
-                    let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
-                    let fold = replay_records(source.as_mut(), cut, &apply)?;
-                    (source, fold)
+                    Sqlite::replay_snapshot(&dir, session_id, cut, Default::default, apply)?
                 }
             };
             previous_boundary = boundary.or_else(|| {

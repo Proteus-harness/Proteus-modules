@@ -84,7 +84,7 @@ impl State {
                 |extent| initialize(DisplayWriter::for_jsonl(budget, extent)),
                 |fold, record, hash, source| apply(fold, record, hash, Some(source)),
             )?,
-            BackendKind::Sqlite => Sqlite::replay_display(
+            BackendKind::Sqlite => Sqlite::replay_snapshot(
                 &dir,
                 session.session_id,
                 cut,

@@ -107,7 +107,7 @@ fn snapshot_source(
 }
 
 impl Sqlite {
-    pub(crate) fn replay_display<T>(
+    pub(crate) fn replay_snapshot<T>(
         dir: &Path,
         id: SessionId,
         cut: Option<u64>,
