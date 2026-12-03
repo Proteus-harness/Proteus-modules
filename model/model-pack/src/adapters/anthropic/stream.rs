@@ -84,22 +84,12 @@ impl AnthropicStreamState {
                 let Some(block) = parsed.get_mut("content_block") else {
                     return Vec::new();
                 };
-                let block_type = block
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
                 let is_text = block_type == "text";
                 let new_block = match block_type {
                     "thinking" => Some(AnthropicBlock::Thinking {
-                        text: block
-                            .get("thinking")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        signature: block
-                            .get("signature")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
+                        text: take_string(block, "thinking").unwrap_or_default(),
+                        signature: take_string(block, "signature"),
                     }),
                     "redacted_thinking" => {
                         if block.get("data").and_then(Value::as_str).is_none() {
@@ -109,33 +99,20 @@ impl AnthropicStreamState {
                                 ),
                             }];
                         }
-                        Some(AnthropicBlock::Opaque {
-                            data: block.take(),
-                        })
+                        Some(AnthropicBlock::Opaque { data: block.take() })
                     }
                     "text" => Some(AnthropicBlock::Text {
                         text: String::new(),
                         filter: DsmlStreamFilter::default(),
                     }),
                     "tool_use" => {
-                        let id = block
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let name = block
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
+                        let id = take_string(block, "id").unwrap_or_default();
+                        let name = take_string(block, "name").unwrap_or_default();
                         Some(AnthropicBlock::ToolUse {
                             id,
                             name,
                             // SSE без JSON-байтов сохраняет input стартового блока.
-                            initial_input: block
-                                .get("input")
-                                .cloned()
-                                .unwrap_or(Value::Null),
+                            initial_input: block.get_mut("input").map_or(Value::Null, Value::take),
                             input_json: String::new(),
                         })
                     }
@@ -154,10 +131,7 @@ impl AnthropicStreamState {
                     self.blocks[index] = block;
                 }
                 if is_text {
-                    let text = block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                     if !text.is_empty() {
                         return self.append_text(index, text);
                     }
@@ -166,18 +140,17 @@ impl AnthropicStreamState {
             }
             "content_block_delta" => {
                 let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let delta = parsed.get("delta");
+                let delta = parsed.get_mut("delta");
                 let delta_type = delta
+                    .as_deref()
                     .and_then(|d| d.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 match delta_type {
                     "thinking_delta" => {
                         let text = delta
-                            .and_then(|d| d.get("thinking"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
+                            .and_then(|d| take_string(d, "thinking"))
+                            .unwrap_or_default();
                         if let Some(AnthropicBlock::Thinking { text: buf, .. }) =
                             self.blocks.get_mut(index)
                         {
@@ -191,6 +164,7 @@ impl AnthropicStreamState {
                     }
                     "signature_delta" => {
                         let partial = delta
+                            .as_deref()
                             .and_then(|d| d.get("signature"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
@@ -209,16 +183,14 @@ impl AnthropicStreamState {
                     }
                     "text_delta" => {
                         let text = delta
+                            .as_deref()
                             .and_then(|d| d.get("text"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         self.append_text(index, text)
                     }
                     "input_json_delta" => {
-                        let Some(Value::String(partial)) = parsed
-                            .get_mut("delta")
-                            .and_then(|d| d.get_mut("partial_json"))
-                            .map(Value::take)
+                        let Some(partial) = delta.and_then(|d| take_string(d, "partial_json"))
                         else {
                             return Vec::new();
                         };
@@ -387,6 +359,14 @@ impl AnthropicStreamState {
             resp = resp.with_usage(u);
         }
         ModelStreamEvent::Response { response: resp }
+    }
+}
+
+// The parsed event is local to translate(); these fields have no second owner.
+fn take_string(value: &mut Value, key: &str) -> Option<String> {
+    match value.get_mut(key)?.take() {
+        Value::String(text) => Some(text),
+        _ => None,
     }
 }
 
