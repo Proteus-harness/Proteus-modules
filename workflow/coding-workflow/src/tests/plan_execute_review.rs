@@ -5,6 +5,16 @@ fn plan_execute_review_runs_plan_execute_and_review_requests() {
     let mut input = workflow_input("change code");
     input.runtime.reasoning = ReasoningConfig::new(Some("high".to_owned()), true);
     let run_input = input.clone();
+    let review_messages = vec![
+        CanonicalMessage::text(MessageRole::Assistant, "intermediate commentary"),
+        CanonicalMessage::text(MessageRole::Assistant, "final"),
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ReasoningSummary {
+                text: "trailing non-answer".into(),
+            }],
+        ),
+    ];
     let mut host = FakeHost::with_responses(vec![
         CanonicalModelResponse::new(
             CanonicalMessage::text(MessageRole::Assistant, "plan"),
@@ -18,8 +28,8 @@ fn plan_execute_review_runs_plan_execute_and_review_requests() {
             FinishReason::Stop,
         )
         .with_usage(TokenUsage::new(6000, 100)),
-        CanonicalModelResponse::new(
-            CanonicalMessage::text(MessageRole::Assistant, "final"),
+        CanonicalModelResponse::from_messages(
+            review_messages.clone(),
             Vec::new(),
             FinishReason::Stop,
         ),
@@ -39,15 +49,7 @@ fn plan_execute_review_runs_plan_execute_and_review_requests() {
         output.output.metadata["phases"],
         json!(["plan", "execute", "review"])
     );
-    let persisted = output
-        .new_messages
-        .iter()
-        .map(|message| (message.role.clone(), message_text(message)))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        persisted,
-        vec![(MessageRole::Assistant, "final".to_owned())]
-    );
+    assert_eq!(output.new_messages, review_messages);
     assert!(
         output
             .new_messages

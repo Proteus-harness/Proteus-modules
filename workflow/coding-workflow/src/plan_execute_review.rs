@@ -172,14 +172,15 @@ fn run_loop(
         },
     )?;
 
-    let final_message = response_output_message("review", &final_response)?;
+    // The response text still comes from the provider item after checkpoint,
+    // while the other response items can move into the durable projection.
+    let final_message = response_output_message("review", &final_response)?.clone();
     turn.model_messages
         .extend(final_response.messages.iter().cloned());
-    turn.persistent_messages
-        .extend(final_response.messages.iter().cloned());
+    turn.persistent_messages.extend(final_response.messages);
     turn.checkpoint(host, &[])?;
     let text = output_text(
-        final_message,
+        &final_message,
         &turn.model_messages[turn.current_turn_messages_start..],
     );
     let metadata = output_metadata_with_extra(
