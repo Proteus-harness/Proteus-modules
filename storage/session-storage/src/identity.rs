@@ -161,10 +161,23 @@ fn read_required_metadata(session_dir: &Path) -> Result<SessionMetadata> {
 fn read_optional_metadata(session_dir: &Path) -> Result<Option<SessionMetadata>> {
     let path = metadata_path(session_dir);
     match std::fs::read_to_string(&path) {
-        Ok(content) => parse_metadata(&path, &content).map(Some),
+        Ok(content) => parse_read_metadata(&path, &content).map(Some),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
     }
+}
+
+fn parse_read_metadata(path: &Path, content: &str) -> Result<SessionMetadata> {
+    // serde can decode structs from positional arrays too; the persisted
+    // format has always required an object with a named schema_version.
+    if content.trim_start().starts_with('{')
+        && let Ok(metadata) = serde_json::from_str::<SessionMetadata>(content)
+        && metadata.schema_version == SESSION_SCHEMA_VERSION
+    {
+        return validate_metadata(path, metadata);
+    }
+    // Keep legacy duplicate-key handling and schema/error precedence.
+    parse_metadata(path, content)
 }
 
 fn parse_metadata(path: &Path, content: &str) -> Result<SessionMetadata> {
@@ -187,8 +200,12 @@ fn parse_metadata(path: &Path, content: &str) -> Result<SessionMetadata> {
             SESSION_SCHEMA_VERSION
         );
     }
-    let metadata: SessionMetadata = serde_json::from_value(value)
+    let metadata = serde_json::from_value(value)
         .with_context(|| format!("failed to parse {}", path.display()))?;
+    validate_metadata(path, metadata)
+}
+
+fn validate_metadata(path: &Path, metadata: SessionMetadata) -> Result<SessionMetadata> {
     anyhow::ensure!(
         metadata.parent_session_id != Some(metadata.session_id),
         "session cannot be its own parent"
@@ -231,4 +248,82 @@ fn write_metadata(
     let mut content = serde_json::to_vec_pretty(&metadata)?;
     content.push(b'\n');
     std::fs::write(&path, content).with_context(|| format!("failed to write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proteus_contracts::domain::new_session_id;
+    use serde_json::json;
+
+    #[test]
+    fn direct_metadata_read_preserves_values_and_legacy_errors() {
+        let id = new_session_id();
+        let parent = new_session_id();
+        let path = Path::new("session.json");
+        let workspace_path = PathBuf::from(r#"/tmp/проект"\tab"#);
+        let good = serde_json::to_string_pretty(&SessionMetadata {
+            schema_version: SESSION_SCHEMA_VERSION,
+            session_id: id,
+            parent_session_id: Some(parent),
+            workspace_path: workspace_path.clone(),
+            journal_schema_version: JOURNAL_SCHEMA_VERSION,
+        })
+        .unwrap();
+        let with_field = |name: &str, value: serde_json::Value| {
+            let mut input: serde_json::Value = serde_json::from_str(&good).unwrap();
+            input
+                .as_object_mut()
+                .unwrap()
+                .insert(name.to_owned(), value);
+            input.to_string()
+        };
+        let without_field = |name: &str| {
+            let mut input: serde_json::Value = serde_json::from_str(&good).unwrap();
+            input.as_object_mut().unwrap().remove(name);
+            input.to_string()
+        };
+        let wrong_version = with_field("schema_version", json!(5));
+        let inputs = [
+            format!("\n\t{good}"),
+            without_field("parent_session_id"),
+            without_field("schema_version"),
+            with_field("parent_session_id", json!(null)),
+            with_field("parent_session_id", json!(id)),
+            with_field("journal_schema_version", json!(0)),
+            with_field("unexpected", json!(null)),
+            wrong_version.clone(),
+            with_field("schema_version", json!(4294967296_u64)),
+            with_field("schema_version", json!(-0.0)),
+            with_field("schema_version", json!(4.0)),
+            with_field("schema_version", json!("4")),
+            format!(r#"{{"schema_version":5,{}"#, &good[1..]),
+            format!(r#"{{"schema_version":4,{}"#, &wrong_version[1..]),
+            format!(r#"{{"session_id":null,{}"#, &good[1..]),
+            format!(r#"{{"unexpected":null,{}"#, &wrong_version[1..]),
+            json!([
+                SESSION_SCHEMA_VERSION,
+                id,
+                parent,
+                workspace_path,
+                JOURNAL_SCHEMA_VERSION
+            ])
+            .to_string(),
+            format!("{good} null"),
+        ];
+        let normalized = |result: Result<SessionMetadata>| {
+            result
+                .map(|metadata| serde_json::to_string(&metadata).unwrap())
+                .map_err(|error| format!("{error:#}"))
+        };
+        for input in &inputs {
+            assert_eq!(
+                normalized(parse_read_metadata(path, input)),
+                normalized(parse_metadata(path, input)),
+                "{input}"
+            );
+        }
+        assert!(parse_read_metadata(path, &good).is_ok());
+        assert!(parse_read_metadata(path, &inputs[1]).is_ok());
+    }
 }
