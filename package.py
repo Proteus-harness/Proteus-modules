@@ -43,17 +43,26 @@ def artifact_record(package, executable):
 
 
 def cargo_lines(text):
-    """Split ordinary Cargo messages in batches without splitting a line."""
+    """Split LF-delimited Cargo JSON without splitting Unicode string data."""
     batch = 64 * 1024
     start = 0
-    while len(text) - start > batch:
-        newline = text.find("\n", start + batch, start + 2 * batch)
-        if newline < 0:
-            break
-        end = newline + 1
-        yield from text[start:end].splitlines()
-        start = end
-    yield from text[start:].splitlines()
+    size = len(text)
+    while start < size:
+        limit = min(start + batch, size)
+        end = text.rfind("\n", start, limit)
+        if end != -1:
+            for line in text[start:end].split("\n"):
+                yield line.removesuffix("\r")
+            start = end + 1
+            continue
+        # Oversized events still need only one complete-line copy.
+        end = text.find("\n", limit)
+        if end == -1:
+            yield text[start:]
+            return
+        line_end = end - 1 if text[end - 1] == "\r" else end
+        yield text[start:line_end]
+        start = end + 1
 
 
 def _collect_cargo_artifacts(stdout, selected, root, diagnostics):

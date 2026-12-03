@@ -93,6 +93,28 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(diagnostics.getvalue(), "first diagnostic\nmalformed Cargo output\n")
         self.assertFalse(package.index_path("release", self.root).exists())
 
+    def test_cargo_records_keep_unicode_separators_inside_json(self):
+        item = self.packages["one"]
+        name = self.root / "generated\u2028on\u2029build"
+        name.write_bytes(b"valid fixture")
+        # The first event exceeds two batching windows. The artifact after it
+        # must still be recognized and the rendered diagnostic left intact.
+        rendered = "warning\u2028here\u2029" + "x" * (3 * 64 * 1024) + "\n"
+        records = [
+            {"reason": "compiler-message", "message": {"rendered": rendered}},
+            {"reason": "compiler-artifact", "manifest_path": str(item.manifest),
+             "target": {"name": item.binary, "kind": ["bin"]}, "profile": {"test": False},
+             "executable": str(name)},
+            {"reason": "build-finished", "success": True},
+        ]
+        diagnostics = StringIO()
+        wire = "\r\n".join(json.dumps(event, ensure_ascii=False) for event in records)
+        self.assertEqual(
+            package._collect_cargo_artifacts(wire, [item], self.root, diagnostics),
+            ({"one": [name]}, [True], {item.binary}, False),
+        )
+        self.assertEqual(diagnostics.getvalue(), rendered)
+
     def test_failed_build_never_replaces_recorded_outputs(self):
         self.build(["one"])
         path = package.index_path("release", self.root)
