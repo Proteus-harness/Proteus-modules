@@ -172,21 +172,26 @@ pub(super) fn budgets(bytes: &[u8]) -> Result<Vec<ModelQuotaBucket>> {
                 )?;
             }
         } else {
-            let names = rule
+            let all_models = rule.coverage == "all";
+            let mut names = rule
                 .models
                 .iter()
                 .map(|m| m.name.as_str())
-                .chain(rule.vendors.iter().map(|v| v.name.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let coverage = if rule.coverage == "all" {
+                .chain(rule.vendors.iter().map(|v| v.name.as_str()));
+            let first = if all_models {
                 "все платные модели и сервисы"
-            } else if names.is_empty() {
-                "выбранные модели"
             } else {
-                &names
+                names.next().unwrap_or("выбранные модели")
             };
-            let mut label = format!("{scope} · {coverage}");
+            let mut label = format!("{scope} · {first}");
+            if !all_models {
+                // Reserve only the displayed suffix, with no joined copy.
+                label.reserve_exact(names.clone().map(|name| ", ".len() + name.len()).sum());
+                for name in names {
+                    label.push_str(", ");
+                    label.push_str(name);
+                }
+            }
             if let Some(price) = rule.input_price_at_least {
                 label.push_str(&format!(" · вход от ${price}/млн"));
             }
