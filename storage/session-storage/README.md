@@ -27,7 +27,9 @@ ACK возвращается только после durable commit. После 
 
 Отдельные writer handles имеют разные tokens и разделяют одну OS-lease сессии.
 Последний release освобождает lease; hibernate сбрасывает декодированное состояние,
-сохраняя lease. Lock inode остаётся вне удаляемой папки. Generation и durable
+сохраняя lease. Lock inode остаётся вне удаляемой папки. PID в нём служит
+для сообщения о занятой сессии; новый владелец обновляет его после захвата OS-lease.
+Generation и durable
 receipts удаления не позволяют старому handle удалить или изменить новую сессию.
 Opaque locator также хранит incarnation: после удаления только новый явный Create
 может зарезервировать следующую incarnation; старый pre-create handle не может

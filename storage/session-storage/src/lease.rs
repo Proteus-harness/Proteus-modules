@@ -88,8 +88,8 @@ impl SessionWriteOwnership {
             .with_context(|| format!("failed to reset session writer lock {}", path.display()))?;
         writeln!(file, "pid={}", ownership.owner_pid)
             .with_context(|| format!("failed to identify session writer in {}", path.display()))?;
-        file.sync_data()
-            .with_context(|| format!("failed to sync session writer lock {}", path.display()))?;
+        // Contending writers read this PID while the kernel lock is held.
+        // The next owner replaces it before using the slot.
         Ok(ownership)
     }
 }
