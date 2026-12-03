@@ -46,6 +46,15 @@ impl State {
             .map(|display| display.bytes)
             .sum();
         let budget = MAX_STAGING_BYTES.saturating_sub(staged);
+        let initialize = |writer| {
+            // Only the final context leaves this fold. Before-turn queries
+            // replay the pinned source, not this temporary display state.
+            let state = Fold {
+                model_context: proteus_session_semantics::ModelContextProjection::current_only(),
+                ..Fold::default()
+            };
+            (state, None, writer)
+        };
         let apply = |(state, previous_boundary, display): &mut (Fold, Option<_>, Option<DisplayWriter>),
                      record: &JournalRecord,
                      boundary,
@@ -72,21 +81,21 @@ impl State {
                 &dir,
                 session.session_id,
                 cut,
-                |extent| (Fold::default(), None, DisplayWriter::for_jsonl(budget, extent)),
+                |extent| initialize(DisplayWriter::for_jsonl(budget, extent)),
                 |fold, record, hash, source| apply(fold, record, hash, Some(source)),
             )?,
             BackendKind::Sqlite => Sqlite::replay_display(
                 &dir,
                 session.session_id,
                 cut,
-                || (Fold::default(), None, DisplayWriter::new(budget)),
+                || initialize(DisplayWriter::new(budget)),
                 |fold, record, hash| apply(fold, record, hash, None),
             )?,
             BackendKind::Jsonl => {
                 let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
                 let version = source.source_version()?;
                 let writer = DisplayWriter::for_jsonl(budget, source.extent());
-                let mut staged = (Fold::default(), None, writer);
+                let mut staged = initialize(writer);
                 if !source.try_visit_display_rows(cut, &mut |record, hash| {
                     apply(&mut staged, record, hash, None)
                 })? {
