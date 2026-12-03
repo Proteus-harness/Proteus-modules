@@ -221,8 +221,12 @@ impl JsonlSnapshot {
         if let Some(file) = &mut file {
             file.seek(SeekFrom::Start(0))?;
         }
+        let file = file.map(|file| {
+            // Even after a rewind this reader cannot leave its pinned extent.
+            BufReader::with_capacity(length.min(64 * 1024) as usize, file.take(length))
+        });
         let source = Self {
-            file: file.map(|f| BufReader::with_capacity(64 * 1024, f.take(length))),
+            file,
             dir: dir.to_owned(),
             id,
             length,
@@ -486,4 +490,53 @@ impl RecordSnapshot for JsonlSnapshot {
         }
         Ok(found)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn buffer_capacity_tracks_the_pinned_extent_not_the_live_file() {
+    use crate::BackendKind;
+    use crate::tests::{Fixture, text};
+
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    let dir = f.descriptor.local_path.clone().unwrap();
+    let path = f.descriptor.record_location.clone().unwrap();
+    let id = f.descriptor.session.session_id;
+    let capacity = |snap: &JsonlSnapshot| snap.file.as_ref().unwrap().capacity();
+    std::fs::write(&path, []).unwrap();
+    let mut empty = JsonlSnapshot::open(&dir, id, None).unwrap();
+    assert_eq!(capacity(&empty), 0);
+
+    let first = f.append(vec![text(&"x".repeat(1024))]).entry;
+    let first_length = std::fs::metadata(&path).unwrap().len();
+    let cold = JsonlSnapshot::open(&dir, id, None).unwrap();
+    assert_eq!(capacity(&cold) as u64, first_length);
+    let hint = PrefixHint {
+        extent: first_length,
+        fingerprint: cold.fingerprint().into(),
+    };
+
+    for _ in 0..6 {
+        f.append(vec![text(&"y".repeat(16 * 1024))]);
+    }
+    assert!(empty.next().unwrap().is_none());
+    let mut warm = JsonlSnapshot::open(&dir, id, Some(&hint)).unwrap();
+    assert_eq!(capacity(&warm), capacity(&cold));
+    for _ in 0..2 {
+        assert_eq!(warm.next().unwrap().unwrap().entry, first);
+        assert!(warm.next().unwrap().is_none());
+        assert_eq!(warm.consumed_fingerprint(), hint.fingerprint);
+        warm.reset().unwrap();
+    }
+
+    let complete = std::fs::metadata(&path).unwrap().len();
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"torn")
+        .unwrap();
+    let long = JsonlSnapshot::open(&dir, id, None).unwrap();
+    assert_eq!(long.extent(), complete);
+    assert_eq!(capacity(&long), 64 * 1024);
 }
