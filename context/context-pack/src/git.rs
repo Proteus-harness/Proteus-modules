@@ -98,16 +98,55 @@ pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<
     if !status.success() && !interrupted && !exceeded.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let mut text = String::from_utf8_lossy(&bytes).trim().to_owned();
-    if interrupted || exceeded.load(Ordering::Relaxed) {
+    Ok(format_captured_output(
+        bytes,
+        interrupted || exceeded.load(Ordering::Relaxed),
+    ))
+}
+
+fn format_captured_output(bytes: Vec<u8>, truncated: bool) -> Option<String> {
+    let mut text = match String::from_utf8(bytes) {
+        Ok(mut text) => {
+            text.truncate(text.trim_end().len());
+            let leading_bytes = text.len() - text.trim_start().len();
+            if leading_bytes != 0 {
+                text.drain(..leading_bytes);
+            }
+            text
+        }
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).trim().to_owned(),
+    };
+    if truncated {
         text.push_str("\n[Git context truncated: output budget or deadline reached]");
     }
-    Ok((!text.is_empty()).then_some(text))
+    // Do not retain the capture buffer's capacity after trimming.
+    text.shrink_to_fit();
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_output_preserves_trim_lossy_and_truncation_order() {
+        for (bytes, expected) in [
+            (&b""[..], ""),
+            (" \t\n　 ".as_bytes(), ""),
+            ("　hello\nworld　\r\n".as_bytes(), "hello\nworld"),
+            (&b"\t\xff output \xf0\x9f\n"[..], "� output �"),
+        ] {
+            let mut buffer = Vec::with_capacity(8192);
+            buffer.extend_from_slice(bytes);
+            let plain = format_captured_output(buffer.clone(), false);
+            assert_eq!(plain.as_deref(), (!expected.is_empty()).then_some(expected));
+            let marked = format_captured_output(buffer, true).unwrap();
+            assert_eq!(
+                marked,
+                format!("{expected}\n[Git context truncated: output budget or deadline reached]")
+            );
+        }
+    }
 
     #[test]
     fn successful_empty_and_failed_commands_keep_their_output_semantics() {
