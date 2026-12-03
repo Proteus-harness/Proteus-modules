@@ -84,17 +84,14 @@ fn estimate_request_categories(request: &CanonicalModelRequest) -> Vec<TokenUsag
                         + json_value_bytes(&chunk.metadata);
                 }
                 ContentPart::FileRef { path, content } => {
-                    bytes.files += displayed_path_bytes(path)
-                        + content.as_deref().unwrap_or_default().len();
+                    bytes.files +=
+                        displayed_path_bytes(path) + content.as_deref().unwrap_or_default().len();
                 }
                 ContentPart::ToolCall { call } => {
-                    bytes.tool_calls += call.id.as_str().len()
-                        + call.name.len()
-                        + json_value_bytes(&call.args);
+                    bytes.tool_calls +=
+                        call.id.as_str().len() + call.name.len() + json_value_bytes(&call.args);
                 }
                 ContentPart::ToolResult { result } => {
-                    // The report needs only the selected byte count; keep the
-                    // canonical compound and status rendering as the fallback.
                     let text_bytes = tool_result_text_bytes(result);
                     bytes.tool_results += result.call_id.as_str().len()
                         + text_bytes
@@ -154,17 +151,17 @@ fn displayed_path_bytes(path: &std::path::Path) -> usize {
 }
 
 fn serialized_json_len(value: &impl serde::Serialize) -> serde_json::Result<usize> {
-    let mut counter = JsonByteCounter(0);
+    let mut counter = ByteCounter(0);
     serde_json::to_writer(&mut counter, value)?;
     Ok(counter.0)
 }
 
-struct JsonByteCounter(usize);
+struct ByteCounter(usize);
 
-impl std::io::Write for JsonByteCounter {
+impl std::io::Write for ByteCounter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        // Match the representable length of to_string's Vec<u8>, not a
-        // saturating estimate or a serialization error that would be skipped.
+        // Match the representable length of the rendered String, not a
+        // saturating estimate or an error the JSON estimator might skip.
         self.0 = self
             .0
             .checked_add(bytes.len())
@@ -186,7 +183,15 @@ fn tool_result_text_bytes(result: &ToolResult) -> usize {
     match result.error.as_deref().filter(|error| !error.is_empty()) {
         Some(error) => error.len(),
         None if !result.output.is_empty() => result.output.len(),
-        None => result.text_or_status().len(),
+        None => {
+            // Empty direct fields use the canonical joined text/status
+            // formatter, but accounting needs no owned rendering.
+            let mut bytes = ByteCounter(0);
+            result
+                .write_text_or_status(&mut bytes)
+                .expect("tool result text can always be counted");
+            bytes.0
+        }
     }
 }
 
@@ -414,5 +419,64 @@ mod effective_estimate_tests {
             effective_token_estimate(&messages, Some(&last)),
             estimate_message_tokens(&messages)
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_result_text_tests {
+    use super::*;
+    use proteus_contracts::domain::ToolContent;
+    use serde_json::json;
+
+    #[test]
+    fn counts_the_canonical_tool_result_text_without_changing_precedence() {
+        let mixed = vec![
+            ToolContent::Text {
+                text: String::new(),
+            },
+            ToolContent::Text {
+                text: "  hé界🙂\n ".into(),
+            },
+            ToolContent::Json {
+                value: json!({"escaped": "\"\n\u{0000}", "numbers": [null, -5, 1.5]}),
+            },
+            ToolContent::Image {
+                mime_type: "image/png".into(),
+                data: "private image payload".into(),
+            },
+            ToolContent::Binary {
+                mime_type: "application/octet-stream".into(),
+                data: "private binary payload".into(),
+            },
+        ];
+        for (ok, output, error, content) in [
+            (true, "", None, vec![]),
+            (false, "", None, vec![]),
+            (
+                true,
+                "",
+                None,
+                vec![ToolContent::Text {
+                    text: String::new(),
+                }],
+            ),
+            (true, "", Some(""), mixed.clone()),
+            (true, "ordinary output", Some(""), mixed.clone()),
+            (false, "ordinary output", Some("  specific error\n"), mixed),
+        ] {
+            let result = ToolResult::new(
+                "fixture".into(),
+                ok,
+                output.into(),
+                vec![],
+                error.map(str::to_owned),
+                json!({}),
+            )
+            .with_content(content);
+            assert_eq!(
+                tool_result_text_bytes(&result),
+                result.text_or_status().len()
+            );
+        }
     }
 }
