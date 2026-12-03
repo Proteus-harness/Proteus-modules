@@ -2,7 +2,7 @@ use crate::{
     budget::truncate_to_tokens,
     message_text::{SUMMARY_PREFIX, message_text},
 };
-use proteus_contracts::domain::{CompactionUserMessageReplacement, new_message_id};
+use proteus_contracts::domain::CompactionUserMessageReplacement;
 use proteus_contracts::model_standard::{
     CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
 };
@@ -136,8 +136,11 @@ pub(crate) fn select_recent_user_messages(
             // remain in durable source history/store, outside this working
             // replacement. Even an image-only user keeps an explicit mapping
             // to its empty textual replacement so the active anchor survives.
-            let mut replacement = message.clone();
-            replacement.id = new_message_id();
+            let mut replacement = CanonicalMessage::from_parts(message.role.clone(), Vec::new());
+            replacement.phase = message.phase;
+            replacement.name = message.name.clone();
+            replacement.tool_call_id = message.tool_call_id.clone();
+            replacement.metadata = message.metadata.clone();
             replacement.parts = vec![CanonicalPart::new(
                 PartProvenance::Compactor,
                 PartScope::Conversation,

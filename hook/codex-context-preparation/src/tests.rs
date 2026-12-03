@@ -62,7 +62,11 @@ fn compacted_image_users_match_upstream_text_only_reconstruction() {
                 text: "A lengthy question about the photograph".into(),
             },
         ],
-    );
+    )
+    .with_phase(proteus_contracts::model_standard::MessagePhase::FinalAnswer)
+    .with_name("fixture user")
+    .with_tool_call_id("fixture call".into())
+    .with_metadata(json!({"anchor":"preserve"}));
     let selected = select_recent_user_messages(&[with_text.clone()], 1);
     assert_eq!(selected.messages.len(), 1);
     assert!(!selected.messages[0].display_text().is_empty());
@@ -71,6 +75,17 @@ fn compacted_image_users_match_upstream_text_only_reconstruction() {
             .parts
             .iter()
             .all(|part| matches!(part.payload, ContentPart::Text { .. }))
+    );
+    let replacement = &selected.messages[0];
+    assert_eq!(replacement.role, with_text.role);
+    assert_eq!(replacement.phase, with_text.phase);
+    assert_eq!(replacement.name, with_text.name);
+    assert_eq!(replacement.tool_call_id, with_text.tool_call_id);
+    assert_eq!(replacement.metadata, with_text.metadata);
+    assert_ne!(replacement.id, with_text.id);
+    assert_eq!(
+        selected.replacements[0].replacement_message_id,
+        replacement.id
     );
     assert_eq!(selected.replacements[0].source_message_id, with_text.id);
 }
