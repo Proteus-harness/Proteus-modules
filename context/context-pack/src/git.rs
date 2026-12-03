@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod exit_wait;
+use exit_wait::ChildExitWait;
+
 pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<Option<String>> {
     let mut command = Command::new("git");
     command
@@ -63,6 +66,7 @@ pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut interrupted = false;
     let mut reader_done = false;
+    let mut exit_wait = None;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -76,9 +80,11 @@ pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(10));
         if reader_done {
-            // A process may close stdout before it exits. Keep bounded
-            // polling once the channel can no longer provide a wakeup.
-            std::thread::sleep(pause);
+            // A process may close stdout before it exits. After the pipe
+            // reader finishes, wait for child readiness within the deadline.
+            exit_wait
+                .get_or_insert_with(|| ChildExitWait::new(child.id()))
+                .wait(pause);
         } else {
             reader_done = matches!(
                 wake.recv_timeout(pause),
@@ -102,6 +108,43 @@ pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_empty_and_failed_commands_keep_their_output_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            output(dir.path(), &["proteus-nonexistent-git-subcommand"], 1024)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            output(dir.path(), &["status", "--short"], 1024)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(dir.path().join("new.txt"), "new file\n").unwrap();
+        assert_eq!(
+            output(dir.path(), &["status", "--short"], 1024)
+                .unwrap()
+                .as_deref(),
+            Some("?? new.txt")
+        );
+        assert_eq!(
+            output(dir.path(), &["status", "--short"], 0)
+                .unwrap()
+                .as_deref(),
+            Some("\n[Git context truncated: output budget or deadline reached]")
+        );
+    }
+
     #[test]
     fn git_diff_is_bounded_and_filters_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
