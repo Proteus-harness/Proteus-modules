@@ -84,15 +84,7 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
                 })?;
             let limit = call.args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
             let items = self.store.recall(&MemoryQuery::new(query, limit))?;
-            let output = if items.is_empty() {
-                "(no memories)".into()
-            } else {
-                items
-                    .iter()
-                    .map(|item| format!("{}: {}", item.kind, item.content))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
+            let output = format_recalled_items(&items);
             ToolResult::new(
                 call.id,
                 true,
@@ -106,6 +98,52 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
     }
 }
 
+fn format_recalled_items(items: &[MemoryItem]) -> String {
+    if items.is_empty() {
+        return "(no memories)".into();
+    }
+
+    // Reserve the final output from byte lengths, then write each item once.
+    let bytes = items
+        .iter()
+        .try_fold(items.len() - 1, |total, item| {
+            total
+                .checked_add(item.kind.len())?
+                .checked_add(2)?
+                .checked_add(item.content.len())
+        })
+        .expect("memory recall output capacity overflow");
+    let mut output = String::with_capacity(bytes);
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 {
+            output.push('\n');
+        }
+        output.push_str(&item.kind);
+        output.push_str(": ");
+        output.push_str(&item.content);
+    }
+    output
+}
+
 fn error(error: serde_json::Error) -> ProcessModuleError {
     ProcessModuleError::new(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recall_preserves_item_order_and_verbatim_text() {
+        let items = [
+            MemoryItem::new("факт", "  first\nline  ", Value::Null),
+            MemoryItem::new("", "", json!({"tag": "ignored in text"})),
+            MemoryItem::new("second", "中文🙂", Value::Null),
+        ];
+        assert_eq!(
+            format_recalled_items(&items),
+            "факт:   first\nline  \n: \nsecond: 中文🙂"
+        );
+        assert_eq!(format_recalled_items(&[]), "(no memories)");
+    }
 }
