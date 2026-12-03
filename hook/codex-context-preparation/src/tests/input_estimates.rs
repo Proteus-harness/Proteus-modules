@@ -218,6 +218,28 @@ fn preceding_changed_hook_invalidates_observed_floor_and_preserves_map() {
 }
 
 #[test]
+fn duplicate_opaque_part_id_is_rejected_before_estimation() {
+    let checkpoint = opaque();
+    let mut duplicate = opaque();
+    duplicate.parts[0].part_id = checkpoint.parts[0].part_id;
+    let ignored = CanonicalMessage::text(MessageRole::User, "not sent for estimation");
+    let mut host = TestHost::default();
+    let error = crate::input_estimates::for_messages(
+        &ModelRef::new("fixture", "model"),
+        &[checkpoint, ignored, duplicate],
+        &mut host,
+    )
+    .unwrap_err();
+
+    assert_eq!(
+        error.message,
+        "input estimate requires unique canonical opaque parts"
+    );
+    assert!(host.estimate_requests.lock().unwrap().is_empty());
+    assert!(host.requests.lock().unwrap().is_empty());
+}
+
+#[test]
 fn malformed_or_foreign_estimates_fail_without_a_compaction_call() {
     struct InvalidHost(serde_json::Value);
     impl HookModuleHost for InvalidHost {

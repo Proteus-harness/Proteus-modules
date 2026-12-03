@@ -27,13 +27,17 @@ pub(crate) fn for_messages(
         model: model.clone(),
         parts,
     };
-    request.validate().map_err(super::error)?;
-    let result =
-        host.estimate_model_input_json(serde_json::to_string(&request).map_err(super::error)?)?;
+    let validation = request.validation_context().map_err(super::error)?;
+    let request_json = serde_json::to_string(&request).map_err(super::error)?;
+    // The response only needs the validated identities, not the copied payloads.
+    drop(request);
+    let result = host.estimate_model_input_json(request_json)?;
     crate::host_call::ensure_not_cancelled(host)?;
     let estimate: Option<ModelInputEstimate> =
         serde_json::from_str(&result).map_err(super::error)?;
     let estimate = estimate.unwrap_or_default();
-    estimate.validate(&request).map_err(super::error)?;
+    validation
+        .validate_response(&estimate)
+        .map_err(super::error)?;
     Ok(estimate)
 }
