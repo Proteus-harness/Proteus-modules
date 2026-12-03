@@ -13,6 +13,40 @@ fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
     Ok(dir.join("images").join(sha256))
 }
 
+const BASE64_REUSE_MIN: usize = 256 * 1024;
+const BASE64_INPUT_BLOCK: usize = 3 * 4096;
+
+fn encode_verified_blob(mut bytes: Vec<u8>) -> String {
+    let len = bytes.len();
+    if len < BASE64_REUSE_MIN {
+        return STANDARD.encode(bytes);
+    }
+
+    let encoded_len = base64::encoded_len(len, true).expect("bounded blob's Base64 length");
+    bytes.reserve_exact(encoded_len - len);
+    bytes.resize(encoded_len, 0);
+    let mut scratch = [0; BASE64_INPUT_BLOCK];
+    let mut end = len;
+    while end != 0 {
+        // Aligned input blocks begin on a 3-to-4 boundary. Walk backward so
+        // expanding a block never overwrites the remaining input.
+        let start = (end - 1) / BASE64_INPUT_BLOCK * BASE64_INPUT_BLOCK;
+        let output = start / 3 * 4;
+        let encoded = if end <= output {
+            let (input, output) = bytes.split_at_mut(output);
+            STANDARD.encode_slice(&input[start..end], output)
+        } else {
+            // Only the overlapping blocks near the beginning need a copy.
+            let scratch = &mut scratch[..end - start];
+            scratch.copy_from_slice(&bytes[start..end]);
+            STANDARD.encode_slice(scratch, &mut bytes[output..])
+        };
+        encoded.expect("computed padded Base64 output fits");
+        end = start;
+    }
+    String::from_utf8(bytes.into_boxed_slice().into_vec()).expect("standard Base64 emits ASCII")
+}
+
 fn delete_completion(
     control: &control::Control,
     lease: &StorageWriterLease,
@@ -97,7 +131,7 @@ impl State {
         );
         Ok(SessionStorageResponse::BlobData {
             blob,
-            data_base64: STANDARD.encode(bytes),
+            data_base64: encode_verified_blob(bytes),
         })
     }
     pub(super) fn read_blob_by_hash(
@@ -122,7 +156,7 @@ impl State {
                 sha256,
                 bytes: bytes.len() as u64,
             },
-            data_base64: STANDARD.encode(bytes),
+            data_base64: encode_verified_blob(bytes),
         })
     }
     pub(super) fn delete(
@@ -203,6 +237,30 @@ impl State {
 mod tests {
     use super::*;
     use crate::tests::Fixture;
+
+    #[test]
+    fn reused_base64_matches_standard_across_padding_and_block_boundaries() {
+        for len in [
+            0,
+            1,
+            2,
+            BASE64_REUSE_MIN - 1,
+            BASE64_REUSE_MIN,
+            BASE64_REUSE_MIN + 1,
+            24 * BASE64_INPUT_BLOCK - 1,
+            24 * BASE64_INPUT_BLOCK,
+            24 * BASE64_INPUT_BLOCK + 1,
+        ] {
+            let mut bytes = Vec::with_capacity(2 * len);
+            bytes.extend((0..len).map(|index| (index.wrapping_mul(31) % 251) as u8));
+            let expected = STANDARD.encode(&bytes);
+            let actual = encode_verified_blob(bytes);
+            assert_eq!(actual, expected);
+            if len >= BASE64_REUSE_MIN {
+                assert_eq!(actual.capacity(), actual.len());
+            }
+        }
+    }
 
     #[test]
     fn pending_delete_recovery_rechecks_the_ledger_after_acquiring_ownership() {
