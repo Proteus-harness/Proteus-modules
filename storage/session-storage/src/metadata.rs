@@ -23,15 +23,15 @@ struct Envelope<Receipts = BTreeMap<Uuid, Receipt>> {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredDocument {
-    etag: String,
-    object_sha256: String,
+struct StoredDocument<Text = String> {
+    etag: Text,
+    object_sha256: Text,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt {
-    request_sha256: String,
-    document: Option<StoredDocument>,
+struct Receipt<Text = String> {
+    request_sha256: Text,
+    document: Option<StoredDocument<Text>>,
 }
 // Reads still validate every receipt, but do not need an operation index.
 #[derive(Default)]
@@ -53,12 +53,24 @@ impl<'de> Deserialize<'de> for CheckedReceipts {
                 self,
                 mut map: M,
             ) -> std::result::Result<Self::Value, M::Error> {
-                while map.next_entry::<Uuid, Receipt>()?.is_some() {}
+                while map
+                    .next_entry::<Uuid, Receipt<BorrowedReceiptText<'de>>>()?
+                    .is_some()
+                {}
                 Ok(CheckedReceipts)
             }
         }
         deserializer.deserialize_map(CheckMap)
     }
+}
+
+// Borrow ordinary receipt strings from the envelope; escaped spellings are
+// still accepted through Serde's owning fallback. The writer still uses String.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct BorrowedReceiptText<'a> {
+    #[serde(borrow)]
+    _text: std::borrow::Cow<'a, str>,
 }
 
 fn missing(error: &anyhow::Error) -> bool {
@@ -269,6 +281,61 @@ mod tests {
             read(dir.path(), "settings").unwrap().unwrap().etag,
             document.etag
         );
+    }
+
+    #[test]
+    fn metadata_read_preserves_receipt_errors_and_accepts_escaped_strings() {
+        use crate::tests::{Fixture, backends};
+        use proteus_contracts::contracts::{SessionStorageRequest, SessionStorageResponse};
+
+        for kind in backends() {
+            let fixture = Fixture::new(kind);
+            let session = fixture.descriptor.session.clone();
+            let dir = fixture.descriptor.local_path.as_deref().unwrap();
+            let path = dir.join(FILE);
+            for (op, setting) in [(1, "fixture"), (2, "second"), (3, "third")] {
+                let lease = fixture.lease.clone();
+                fixture
+                    .service
+                    .execute(SessionStorageRequest::CompareExchangeMetadata {
+                        lease,
+                        operation_id: Uuid::from_u128(op),
+                        key: setting.into(),
+                        expected_etag: None,
+                        value: Some(serde_json::json!({"value": setting})),
+                    })
+                    .unwrap();
+            }
+            let request = SessionStorageRequest::ReadMetadata {
+                session,
+                key: "fixture".into(),
+            };
+            let expected = fixture.service.execute(request.clone()).unwrap();
+            assert!(matches!(
+                &expected,
+                SessionStorageResponse::Metadata { document: Some(_) }
+            ));
+
+            let stored = std::fs::read_to_string(&path).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+            let uuid = Uuid::from_u128(3).to_string();
+            let digest = value["receipts"][&uuid]["request_sha256"].as_str().unwrap();
+            let literal = format!("\"{digest}\"");
+            let escaped = format!("\"\\u{:04x}{}\"", digest.as_bytes()[0], &digest[1..]);
+            let changed = stored.replacen(&literal, &escaped, 1);
+            assert_ne!(stored, changed);
+            std::fs::write(&path, &changed).unwrap();
+            assert_eq!(fixture.service.execute(request.clone()).unwrap(), expected);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+
+            // Even an unused receipt must be validated before hydration.
+            let malformed = stored.replacen(&literal, "false", 1);
+            let owned_error = serde_json::from_str::<Envelope>(&malformed).err().unwrap();
+            std::fs::write(&path, &malformed).unwrap();
+            let actual = fixture.service.execute(request).unwrap_err();
+            assert_eq!(actual.to_string(), owned_error.to_string());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+        }
     }
 
     #[test]
