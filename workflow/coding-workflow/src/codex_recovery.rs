@@ -12,19 +12,20 @@ pub(crate) fn prepare_interrupted_turns(
     interruptions: &[WorkflowHistoryInterruption],
 ) {
     for interruption in interruptions {
-        if messages
-            .iter()
-            .any(|message| message.id == interruption.turn_id)
-        {
-            continue;
-        }
-        let Some(index) = messages
-            .iter()
-            .position(|message| message.id == interruption.after_message_id)
-        else {
+        let mut positions = messages.iter().enumerate();
+        let Some((index, first)) = positions.find(|(_, message)| {
+            message.id == interruption.turn_id || message.id == interruption.after_message_id
+        }) else {
             // A replacement/compaction has removed this conversation boundary.
             continue;
         };
+        // An existing marker takes precedence even if it follows the anchor.
+        // Everything preceding the matched anchor was already checked.
+        if first.id == interruption.turn_id
+            || positions.any(|(_, message)| message.id == interruption.turn_id)
+        {
+            continue;
+        }
         let mut marker = CanonicalMessage::text(
             MessageRole::User,
             format!("<turn_aborted>\n{INTERRUPTED_GUIDANCE}\n</turn_aborted>"),
@@ -71,5 +72,35 @@ mod tests {
         let mut compacted = vec![current.clone()];
         prepare_interrupted_turns(&mut compacted, &[fact]);
         assert_eq!(compacted, vec![current]);
+    }
+
+    #[test]
+    fn existing_late_marker_wins_and_new_markers_can_anchor_later_interruptions() {
+        let anchor = CanonicalMessage::text(MessageRole::Assistant, "partial progress");
+        let current = CanonicalMessage::text(MessageRole::User, "continue");
+        let late = CanonicalMessage::text(MessageRole::User, "already supplied");
+        let existing = WorkflowHistoryInterruption {
+            turn_id: late.id,
+            after_message_id: anchor.id,
+        };
+        let first = WorkflowHistoryInterruption {
+            turn_id: new_turn_id(),
+            after_message_id: anchor.id,
+        };
+        let second = WorkflowHistoryInterruption {
+            turn_id: new_turn_id(),
+            after_message_id: first.turn_id,
+        };
+        let mut messages = vec![
+            anchor.clone(),
+            anchor.clone(),
+            current.clone(),
+            late.clone(),
+        ];
+        prepare_interrupted_turns(&mut messages, &[existing, first, second]);
+        assert_eq!(messages[0], anchor);
+        assert_eq!(messages[1].id, first.turn_id);
+        assert_eq!(messages[2].id, second.turn_id);
+        assert_eq!(messages[3..], [anchor, current, late]);
     }
 }
