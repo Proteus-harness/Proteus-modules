@@ -54,7 +54,7 @@ fn validate_model_response_impl(
 ) -> Result<(), ProcessModuleError> {
     validate_model_response_against_request(request, response)
         .map_err(|error| ProcessModuleError::new(format!("{workflow} {error}")))?;
-    if require_request_visible_tools {
+    if require_request_visible_tools && !response.tool_calls.is_empty() {
         validate_tool_calls_are_request_visible(workflow, &request.tools, &response.tool_calls)?;
     }
     Ok(())
@@ -78,4 +78,86 @@ fn validate_tool_calls_are_request_visible(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proteus_contracts::{
+        domain::{ModelRef, ToolSafety},
+        model_standard::{FinishReason, MessageRole},
+    };
+    use serde_json::json;
+
+    #[test]
+    fn responses_without_calls_still_require_valid_assistant_messages() {
+        let mut request = CanonicalModelRequest::new(
+            ModelRef::new("fixture", "test"),
+            vec![CanonicalMessage::text(MessageRole::User, "one answer")],
+        );
+        for tool_count in [0, 256] {
+            request.tools = (0..tool_count)
+                .map(|i| {
+                    ToolSpec::new(
+                        format!("visible_{i}"),
+                        "fixture",
+                        json!({"type": "object"}),
+                        ToolSafety::ReadOnly,
+                    )
+                })
+                .collect();
+            let mut response = CanonicalModelResponse::new(
+                CanonicalMessage::text(MessageRole::Assistant, "answered"),
+                vec![],
+                FinishReason::Stop,
+            );
+            assert!(validate_model_response("fixture", &request, &response).is_ok());
+
+            response.finish_reason = FinishReason::ToolCalls;
+            assert_eq!(
+                validate_model_response("fixture", &request, &response)
+                    .unwrap_err()
+                    .message,
+                "fixture model response used finish_reason=ToolCalls without tool calls",
+            );
+            response.messages.clear();
+            assert_eq!(
+                validate_model_response("fixture", &request, &response)
+                    .unwrap_err()
+                    .message,
+                "fixture model response must contain at least one message",
+            );
+        }
+    }
+
+    #[test]
+    fn visibility_checks_follow_structure_for_nonempty_calls() {
+        let request = CanonicalModelRequest::new(
+            ModelRef::new("fixture", "test"),
+            vec![CanonicalMessage::text(MessageRole::User, "one answer")],
+        );
+        let call = ToolCall::new("id", "fixture_not_visible", json!({}));
+        let mut response = CanonicalModelResponse::new(
+            CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::ToolCall { call: call.clone() }],
+            ),
+            vec![call],
+            FinishReason::Stop,
+        );
+        assert_eq!(
+            validate_model_response("fixture", &request, &response)
+                .unwrap_err()
+                .message,
+            "fixture model response included tool calls with finish_reason=Stop",
+        );
+        response.finish_reason = FinishReason::ToolCalls;
+        assert_eq!(
+            validate_model_response("fixture", &request, &response)
+                .unwrap_err()
+                .message,
+            "fixture model requested tool 'fixture_not_visible' that was not present in the model request",
+        );
+        assert!(validate_codex_model_response("fixture", &request, &response).is_ok());
+    }
 }
