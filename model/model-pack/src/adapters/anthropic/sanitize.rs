@@ -1,4 +1,8 @@
 pub(super) fn sanitize_provider_text(text: &str) -> String {
+    // Both block and loose-tag delimiters contain this literal in full.
+    if !text.contains("｜｜DSML｜｜") {
+        return text.trim().to_owned();
+    }
     strip_dsml_tags(&strip_dsml_tool_blocks(text))
         .trim()
         .to_owned()
