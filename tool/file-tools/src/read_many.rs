@@ -1,6 +1,10 @@
 //! `read_many_files` tool: пакетное чтение нескольких UTF-8 файлов.
 
-use std::{fmt::Write, io::Read, path::Path};
+use std::{
+    fmt::{self, Write},
+    io::Read,
+    path::Path,
+};
 
 use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut};
 use serde_json::{Value, json};
@@ -160,29 +164,21 @@ impl ToolModule for ReadManyFilesTool {
                 Ok(read) => read,
                 Err(e) => return err_result(&call.id, &call.name, e),
             };
-            let numbered;
-            let mut rendered = if line_numbers {
-                numbered = add_line_numbers(file_read.text, content_budget);
-                numbered.as_str()
+            output.push_str(&header);
+            let start = output.len();
+            let rendered_truncated_by_budget = if line_numbers {
+                append_line_numbers(&mut output, file_read.text, content_budget)
             } else {
-                file_read.text
+                // The raw read is already bounded by content_budget.
+                output.push_str(file_read.text);
+                false
             };
-            let rendered_truncated_by_budget = rendered.len() > content_budget;
-            if rendered_truncated_by_budget {
-                let mut end = content_budget;
-                while !rendered.is_char_boundary(end) {
-                    end -= 1;
-                }
-                rendered = &rendered[..end];
-            }
-            let returned_bytes = rendered.len();
+            let returned_bytes = output.len() - start;
             let file_truncated = file_read.truncated || rendered_truncated_by_budget;
             any_file_truncated |= file_truncated;
             total_original_bytes += file_read.original_bytes;
             remaining -= header.len() + returned_bytes;
 
-            output.push_str(&header);
-            output.push_str(rendered);
             files.push(json!({
                 "path": requested_path,
                 "original_bytes": file_read.original_bytes,
@@ -196,6 +192,10 @@ impl ToolModule for ReadManyFilesTool {
         }
 
         drop(scratch);
+        if line_numbers {
+            // Incremental formatting can grow the String past the byte budget.
+            output.shrink_to(max_bytes_total);
+        }
         let total_returned_bytes = output.len();
         ok_result(
             &call.id,
@@ -273,19 +273,38 @@ fn read_text_prefix<'a>(
     })
 }
 
-fn add_line_numbers(text: &str, budget: usize) -> String {
-    let mut rendered = String::new();
-    for (index, line) in text.lines().enumerate() {
-        if index > 0 {
-            rendered.push('\n');
-        }
-        write!(rendered, "{}\t{line}", index + 1).expect("writing to a String cannot fail");
-        // Leave the first overflow visible to the caller's UTF-8 truncation policy.
-        if rendered.len() > budget {
-            break;
+/// Appends at most budget UTF-8 bytes and reports a cut in the numbered output.
+fn append_line_numbers(output: &mut String, text: &str, budget: usize) -> bool {
+    struct Bounded<'a> {
+        output: &'a mut String,
+        remaining: usize,
+    }
+
+    impl Write for Bounded<'_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            if text.len() <= self.remaining {
+                self.output.push_str(text);
+                self.remaining -= text.len();
+                return Ok(());
+            }
+            let end = text.floor_char_boundary(self.remaining);
+            self.output.push_str(&text[..end]);
+            Err(fmt::Error)
         }
     }
-    rendered
+
+    let mut bounded = Bounded {
+        output,
+        remaining: budget,
+    };
+    for (index, line) in text.lines().enumerate() {
+        if (index > 0 && bounded.write_char('\n').is_err())
+            || write!(bounded, "{}\t{line}", index + 1).is_err()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
