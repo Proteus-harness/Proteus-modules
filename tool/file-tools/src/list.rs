@@ -91,8 +91,7 @@ impl ToolModule for ListDirTool {
             }
         };
 
-        let mut lines = Vec::new();
-        let mut count = 0usize;
+        let mut rows = Vec::new();
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -107,19 +106,36 @@ impl ToolModule for ListDirTool {
                     );
                 }
             };
-            count += 1;
-            let name = entry.file_name();
+            let name = entry
+                .file_name()
+                .into_string()
+                .unwrap_or_else(|name| name.to_string_lossy().into_owned());
             let kind = match entry.file_type() {
                 Ok(ft) if ft.is_dir() => "dir",
                 Ok(ft) if ft.is_symlink() => "symlink",
                 Ok(_) => "file",
                 Err(_) => "unknown",
             };
-            lines.push([kind, "\t", name.to_string_lossy().as_ref()].concat());
+            rows.push((kind, name));
         }
-        lines.sort();
-
-        let output = lines.join("\n");
+        // Kinds are distinct fixed tokens, so (kind, name) has the same
+        // ordering as the formatted rows. Equal rows have identical text.
+        rows.sort_unstable();
+        let count = rows.len();
+        let bytes = rows
+            .iter()
+            .map(|(kind, name)| kind.len() + 1 + name.len())
+            .sum::<usize>()
+            + count.saturating_sub(1);
+        let mut output = String::with_capacity(bytes);
+        for (index, (kind, name)) in rows.into_iter().enumerate() {
+            if index > 0 {
+                output.push('\n');
+            }
+            output.push_str(kind);
+            output.push('\t');
+            output.push_str(&name);
+        }
         let result_metadata = json!({
             "path": target_path.display().to_string(),
             "entry_count": count,
