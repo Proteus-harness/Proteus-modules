@@ -316,7 +316,12 @@ fn output(
         .iter()
         .map(|tool| tool.name.clone())
         .collect::<Vec<_>>();
-    let after = estimate_tool_schema_tokens(&tools);
+    // Selection only removes candidates; if none were removed, the total is unchanged.
+    let after = if tools.len() == candidate_count {
+        before
+    } else {
+        estimate_tool_schema_tokens(&tools)
+    };
     let mut reason_map = Map::new();
     for name in &selected_tools {
         let reason = selected_reasons

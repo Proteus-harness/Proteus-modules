@@ -191,6 +191,10 @@ fn dynamic_selector_never_invents_tools_when_all_candidates_fit() {
         "all_candidates_fit"
     );
     assert_eq!(output.metadata["hidden_count"], 0);
+    let expected = json!(estimate_tool_schema_tokens(&output.tools));
+    assert_eq!(output.metadata["estimated_schema_tokens_before"], expected);
+    assert_eq!(output.metadata["estimated_schema_tokens_after"], expected);
+    assert_eq!(output.metadata["estimated_schema_tokens_saved"], 0);
     let preceding = vec![spec("grep", "Search files", ToolSafety::ReadOnly)];
     let input = ToolSelectionInput::new(
         ToolSelectionRequest::new(AgentTask::new("read", std::env::current_dir().unwrap())),
@@ -340,6 +344,16 @@ fn plan_phase_filters_writes_even_when_all_candidates_fit() {
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>(),
         ["read_file"]
+    );
+    assert_eq!(
+        output.metadata["estimated_schema_tokens_after"],
+        json!(estimate_tool_schema_tokens(&output.tools))
+    );
+    assert!(
+        output.metadata["estimated_schema_tokens_saved"]
+            .as_u64()
+            .unwrap()
+            > 0
     );
 }
 
