@@ -148,67 +148,80 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
     }
 
     let query_terms = tokenize(&query);
-    let mut selected = Vec::new();
+    let mut selected_indices = Vec::new();
     let mut selected_names = HashSet::new();
     let mut selected_reasons = HashMap::new();
 
     for name in &config.always_include {
-        if selected.len() >= max_tools {
+        if selected_indices.len() >= max_tools {
             break;
         }
-        if let Some(tool) = candidates.iter().find(|tool| tool.name == name.as_str())
+        if let Some((index, tool)) = candidates
+            .iter()
+            .enumerate()
+            .find(|(_, tool)| tool.name == name.as_str())
             && selected_names.insert(tool.name.clone())
         {
             selected_reasons.insert(tool.name.clone(), "always_include".to_owned());
-            selected.push(tool.clone());
+            selected_indices.push(index);
         }
     }
 
-    for tool in candidates
+    for (index, tool) in candidates
         .iter()
-        .filter(|tool| matches!(tool.surface, ToolSurface::ProviderHosted { .. }))
+        .enumerate()
+        .filter(|(_, tool)| matches!(tool.surface, ToolSurface::ProviderHosted { .. }))
     {
         if selected_names.insert(tool.name.clone()) {
             selected_reasons.insert(tool.name.clone(), "provider_hosted_direct".to_owned());
-            selected.push(tool.clone());
+            selected_indices.push(index);
         }
     }
 
-    for tool in candidates
+    for (index, tool) in candidates
         .iter()
-        .filter(|tool| metadata_category(&tool.metadata) == Some("proteus_agent_control"))
+        .enumerate()
+        .filter(|(_, tool)| metadata_category(&tool.metadata) == Some("proteus_agent_control"))
     {
         if selected_names.insert(tool.name.clone()) {
             selected_reasons.insert(tool.name.clone(), "control_group".to_owned());
-            selected.push(tool.clone());
+            selected_indices.push(index);
         }
     }
 
     let mut ranked = candidates
         .iter()
-        .filter(|tool| !selected_names.contains(&tool.name))
-        .map(|tool| {
+        .enumerate()
+        .filter(|(_, tool)| !selected_names.contains(&tool.name))
+        .map(|(index, tool)| {
             let scored = score_tool(tool, &query_terms);
-            (scored.score, scored.reason, tool)
+            (scored.score, scored.reason, index)
         })
         .filter(|(score, _, _)| *score > 0.0)
         .collect::<Vec<_>>();
 
-    ranked.sort_by(|(left_score, _, left_tool), (right_score, _, right_tool)| {
+    ranked.sort_by(|(left_score, _, left), (right_score, _, right)| {
         right_score
             .partial_cmp(left_score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left_tool.name.cmp(&right_tool.name))
+            .then_with(|| candidates[*left].name.cmp(&candidates[*right].name))
     });
 
-    for (_, reason, tool) in ranked {
-        if selected.len() >= max_tools {
+    for (_, reason, index) in ranked {
+        if selected_indices.len() >= max_tools {
             break;
         }
-        selected_names.insert(tool.name.clone());
-        selected_reasons.insert(tool.name.clone(), reason.to_owned());
-        selected.push(tool.clone());
+        selected_reasons.insert(candidates[index].name.clone(), reason.to_owned());
+        selected_indices.push(index);
     }
+
+    // Keep the ranking read-only, then move the chosen schemas in rank order.
+    let mut slots = candidates.into_iter().map(Some).collect::<Vec<_>>();
+    let selected = selected_indices
+        .into_iter()
+        .map(|index| slots[index].take().expect("candidate selected only once"))
+        .collect();
+    drop(slots);
 
     output(
         selected,
