@@ -157,14 +157,8 @@ fn request_from_state_with_instruction_blocks_and_options(
     if phase == "plan" {
         tools.retain(|tool| matches!(tool.safety, proteus_contracts::domain::ToolSafety::ReadOnly));
     }
-    let dynamic_tools_enabled = if options.include_dynamic_meta_tools {
-        dynamic_tools::has_hidden_tools(&tools, &selected.candidates, phase)
-    } else {
-        false
-    };
-    if dynamic_tools_enabled {
-        dynamic_tools::append_meta_tools(&mut tools, phase);
-    }
+    let dynamic_tools_enabled = options.include_dynamic_meta_tools
+        && dynamic_tools::append_meta_tools_if_hidden(&mut tools, &selected.candidates, phase);
     if let Some(developer_instructions) = developer_instructions {
         instructions.push(InstructionBlock::new(
             InstructionKind::Developer,

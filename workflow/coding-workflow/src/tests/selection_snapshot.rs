@@ -60,6 +60,38 @@ fn plan_hidden_detection_filters_candidate_safety_before_adding_meta_tools() {
 }
 
 #[test]
+fn dynamic_tools_preserve_selected_specs_and_order_when_names_collide() {
+    let selected = |name| test_tool(name, "selected schema", ToolSafety::ReadOnly);
+    let search = selected(dynamic_tools::TOOL_SEARCH);
+    let read = selected("read_file");
+    let hidden = selected("hidden_read");
+    let call = test_tool(
+        dynamic_tools::TOOL_CALL,
+        "selected mutating schema",
+        ToolSafety::WritesFiles,
+    );
+    let mut host = FakeHost::default().with_tools(
+        vec![search.clone(), read.clone(), call.clone(), hidden],
+        vec![search.clone(), call.clone(), read.clone()],
+    );
+    CodingPlanExecuteReviewWorkflow
+        .run(workflow_input("answer"), &mut host)
+        .unwrap();
+
+    let describe = dynamic_tools::meta_tool_specs_for_phase("plan")
+        .into_iter()
+        .find(|tool| tool.name == dynamic_tools::TOOL_DESCRIBE)
+        .unwrap();
+    let requests = host.requests.lock().unwrap();
+    assert_eq!(
+        requests[0].tools,
+        [search.clone(), read.clone(), describe.clone()]
+    );
+    assert_eq!(requests[1].tools, [search, call, read, describe]);
+    assert!(requests[2].tools.is_empty());
+}
+
+#[test]
 fn no_hidden_candidates_omit_meta_tools_but_explicit_discovery_remains_fresh() {
     let read = test_tool("read_file", "read", ToolSafety::ReadOnly);
     let mut host = FakeHost::default().with_tools(vec![read.clone()], vec![read]);

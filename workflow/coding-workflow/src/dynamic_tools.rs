@@ -27,8 +27,8 @@ pub fn is_meta_tool(name: &str) -> bool {
     matches!(name, TOOL_SEARCH | TOOL_DESCRIBE | TOOL_CALL)
 }
 
-pub fn has_hidden_tools(
-    selected: &[ToolSpec],
+pub fn append_meta_tools_if_hidden(
+    selected: &mut Vec<ToolSpec>,
     all_candidates: &[ToolSelectionCandidate],
     phase: &str,
 ) -> bool {
@@ -36,22 +36,18 @@ pub fn has_hidden_tools(
         .iter()
         .map(|tool| tool.name.as_str())
         .collect::<HashSet<_>>();
-    all_candidates
+    let has_hidden = all_candidates
         .iter()
         .filter(|tool| phase != "plan" || matches!(tool.safety, ToolSafety::ReadOnly))
-        .any(|tool| !selected_names.contains(tool.name.as_str()))
-}
-
-pub fn append_meta_tools(tools: &mut Vec<ToolSpec>, phase: &str) {
-    let existing = tools
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect::<HashSet<_>>();
-    for tool in meta_tool_specs_for_phase(phase) {
-        if !existing.contains(&tool.name) {
-            tools.push(tool);
-        }
+        .any(|tool| !selected_names.contains(tool.name.as_str()));
+    if !has_hidden {
+        return false;
     }
+
+    let mut missing = meta_tool_specs_for_phase(phase);
+    missing.retain(|tool| !selected_names.contains(tool.name.as_str()));
+    selected.extend(missing);
+    true
 }
 
 pub fn meta_tool_specs_for_phase(phase: &str) -> Vec<ToolSpec> {
