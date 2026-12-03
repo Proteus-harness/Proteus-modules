@@ -278,14 +278,23 @@ fn run_tool(
 }
 
 fn detect_project(listing: &str) -> Option<ProjectDefinition> {
-    PROJECTS.iter().copied().find(|project| {
-        listing.lines().any(|line| {
-            let Some((kind, name)) = line.split_once('\t') else {
-                return false;
-            };
-            matches!(kind, "file" | "symlink") && name == project.marker
-        })
-    })
+    let mut best = PROJECTS.len();
+    for line in listing.lines() {
+        let Some(name) = line
+            .strip_prefix("file\t")
+            .or_else(|| line.strip_prefix("symlink\t"))
+        else {
+            continue;
+        };
+        // Only markers with higher priority can replace the current match.
+        if let Some(priority) = PROJECTS.iter().position(|project| name == project.marker) {
+            if priority == 0 {
+                return Some(PROJECTS[0]);
+            }
+            best = best.min(priority);
+        }
+    }
+    PROJECTS.get(best).copied()
 }
 
 fn git_status_is_dirty(output: &str) -> bool {
@@ -430,6 +439,19 @@ mod tests {
     #[test]
     fn project_detection_requires_an_exact_root_entry() {
         assert!(detect_project("file\tCargo.toml.backup\ndir\tCargo.toml\n").is_none());
+    }
+
+    #[test]
+    fn project_detection_upgrades_only_to_an_earlier_marker() {
+        let listing = concat!(
+            "file\tgo.mod\r\n",
+            "symlink\tpyproject.toml\r\n",
+            "dir\tCargo.toml\r\n",
+            "file\tCargo.toml.backup\r\n",
+            "file\tgo.mod\r\n",
+            "malformed\r\n",
+        );
+        assert_eq!(detect_project(listing).unwrap().kind, "python");
     }
 
     #[test]
