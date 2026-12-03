@@ -73,30 +73,40 @@ async fn openai_transport_fallback_preserves_the_owned_request() {
 async fn anthropic_stream_failure_does_not_start_another_inference() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
+    let server = async {
         let (mut socket, _) = listener.accept().await.unwrap();
         test_http::read(&mut socket).await;
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\nConnection: close\r\n\r\nevent: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n").await.unwrap();
         drop(socket);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
-                .await
-                .is_err()
-        );
-    });
+        listener.accept().await.unwrap();
+    };
     let client = AnthropicMessagesClient::from_provider_config(
         json!({"base_url":endpoint,"api_key":"fixture","http1_only":true,"stream":true}),
     )
     .unwrap();
-    let events = client
-        .stream(CanonicalModelRequest::new(
-            ModelRef::new("fixture", "model"),
-            vec![CanonicalMessage::text(MessageRole::User, "hello")],
-        ))
-        .await
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await;
+    let inference = async {
+        client
+            .stream(CanonicalModelRequest::new(
+                ModelRef::new("fixture", "model"),
+                vec![CanonicalMessage::text(MessageRole::User, "hello")],
+            ))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+    };
+    // A fallback belongs to this stream. Observe the listener until the
+    // stream is drained, and reject a second connection even if it is ready
+    // on the same poll as stream completion.
+    let events = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            () = server => panic!("unexpected second inference request"),
+            events = inference => events,
+        }
+    })
+    .await
+    .expect("local stream fixture timed out");
     assert!(
         events
             .iter()
@@ -107,5 +117,4 @@ async fn anthropic_stream_failure_does_not_start_another_inference() {
             .iter()
             .any(|event| matches!(event, Ok(ModelStreamEvent::Response { .. })))
     );
-    server.await.unwrap();
 }
