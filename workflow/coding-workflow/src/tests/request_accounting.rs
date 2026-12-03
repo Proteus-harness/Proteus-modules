@@ -23,6 +23,42 @@ fn insert_request_metadata_u32_wraps_non_object_metadata() {
 }
 
 #[test]
+fn request_metadata_moves_telemetry_and_keeps_legacy_wrap_precedence() {
+    use crate::metadata::insert_request_metadata_value;
+
+    let mut request = CanonicalModelRequest::new(ModelRef::new("fake", "model"), Vec::new());
+    let telemetry = json!({ "selected_tools": ["read_workspace"] });
+    let tool_name = telemetry["selected_tools"][0].as_str().unwrap().as_ptr();
+    insert_request_metadata_value(&mut request, "tool_selection", telemetry);
+    assert_eq!(
+        request.metadata,
+        json!({ "tool_selection": { "selected_tools": ["read_workspace"] } })
+    );
+    assert_eq!(
+        request.metadata["tool_selection"]["selected_tools"][0]
+            .as_str()
+            .unwrap()
+            .as_ptr(),
+        tool_name
+    );
+
+    request.metadata = json!(["existing metadata"]);
+    let previous_text = request.metadata[0].as_str().unwrap().as_ptr();
+    insert_request_metadata_value(&mut request, "previous_metadata", json!("new field"));
+    assert_eq!(
+        request.metadata,
+        json!({ "previous_metadata": ["existing metadata"] })
+    );
+    assert_eq!(
+        request.metadata["previous_metadata"][0]
+            .as_str()
+            .unwrap()
+            .as_ptr(),
+        previous_text
+    );
+}
+
+#[test]
 fn token_usage_snapshot_reads_compaction_trigger_metadata() {
     let mut request = CanonicalModelRequest::new(ModelRef::new("fake", "model"), Vec::new())
         .with_metadata(json!({ "compaction_trigger_tokens": 12_800 }));

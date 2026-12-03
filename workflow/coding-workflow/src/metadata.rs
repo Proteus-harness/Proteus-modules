@@ -2,7 +2,7 @@ use proteus_contracts::{
     model_standard::{CanonicalMessage, CanonicalModelRequest},
     process_module::WorkflowModuleInput,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::token_accounting::estimate_message_tokens;
 
@@ -102,21 +102,20 @@ pub(crate) fn insert_request_metadata_value(
     key: &str,
     value: Value,
 ) {
-    match &mut request.metadata {
-        Value::Object(metadata) => {
-            metadata.insert(key.to_owned(), value);
-        }
-        Value::Null => {
-            request.metadata = json!({ key: value });
-        }
-        other => {
-            let previous = std::mem::replace(other, Value::Null);
-            request.metadata = json!({
-                key: value,
-                "previous_metadata": previous,
-            });
-        }
+    if let Value::Object(metadata) = &mut request.metadata {
+        metadata.insert(key.to_owned(), value);
+        return;
     }
+
+    let mut metadata = Map::new();
+    metadata.insert(key.to_owned(), value);
+    if !request.metadata.is_null() {
+        metadata.insert(
+            "previous_metadata".to_owned(),
+            std::mem::take(&mut request.metadata),
+        );
+    }
+    request.metadata = Value::Object(metadata);
 }
 
 /// Стабильный cache routing key для одной durable session.
