@@ -126,6 +126,30 @@ fn missing_outputs_preserve_real_results_order_and_are_idempotent() {
 }
 
 #[test]
+fn normalization_keeps_completed_calls_when_the_result_precedes_the_first_call() {
+    let mut messages = vec![
+        CanonicalMessage::text(MessageRole::User, "prior chat"),
+        crate::history::tool_result_message(ToolResult::ok("already_done".into(), "real")),
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            ["already_done", "missing"]
+                .map(|id| ContentPart::ToolCall {
+                    call: ToolCall::new(id, "fixture_tool", json!({})),
+                })
+                .to_vec(),
+        ),
+        CanonicalMessage::text(MessageRole::User, "continue"),
+    ];
+    let original = messages.clone();
+    normalize_missing_tool_outputs(&mut messages);
+    assert_eq!(messages[..3], original[..3]);
+    assert_eq!(messages[4], original[3]);
+    assert_eq!(results_for(&messages, "already_done").len(), 1);
+    assert_eq!(results_for(&messages[3..4], "missing").len(), 1);
+    assert_eq!(messages[3].parts[0].scope, PartScope::Request);
+}
+
+#[test]
 fn codex_interruption_marker_follows_the_synthetic_result() {
     let mut input = resumed_input(None);
     let boundary = input.history[1].id;
