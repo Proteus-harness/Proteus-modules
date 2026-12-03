@@ -115,11 +115,13 @@ fn merge_request_context(
     let mut groups = std::collections::HashMap::<MessageId, Vec<CanonicalMessage>>::new();
     let mut trailing = Vec::new();
     let mut next_anchor = None;
-    let capacity = model.len().max(canonical.len());
+    let mut capacity = canonical.len();
     // Walking backwards finds each context's first retained non-request
     // message without rescanning its suffix or the full canonical history.
     for message in model.into_iter().skip(first_context).rev() {
         if ephemeral(&message) {
+            // These are the only messages added alongside the canonical ACK.
+            capacity += 1;
             match next_anchor {
                 Some(id) => groups.entry(id).or_default().push(message),
                 None => trailing.push(message),
