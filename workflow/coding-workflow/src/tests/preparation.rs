@@ -1,7 +1,7 @@
 use super::*;
 use crate::scaffold::{PersistentRepair, TurnScaffold};
 use proteus_contracts::contracts::{
-    ContextPreparationTarget, WorkflowCheckpointAck, WorkflowHistoryUpdate,
+    ContextPreparationTarget, WorkflowCheckpointAck, WorkflowContinuation, WorkflowHistoryUpdate,
 };
 
 fn candidate(
@@ -176,6 +176,60 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
         "completed ACK binding cannot be declared again"
     );
     turn.finish(&mut host, "done".into(), json!({})).unwrap();
+}
+
+#[test]
+fn continuation_adopts_candidate_and_keeps_boundary_after_releasing_duplicate_payloads() {
+    for boundary in [None, Some(0), Some(1), Some(3)] {
+        let mut input = workflow_input("continue");
+        let current_user_message_id = input.history[0].id;
+        let progress = CanonicalMessage::text(MessageRole::Assistant, "accepted progress");
+        input.history.push(progress.clone());
+        let original = input.history.clone();
+        let (_, report) = candidate(&input);
+        let mut history = WorkflowHistoryUpdate::new(vec![progress.clone()])
+            .with_compactions(vec![report.clone()]);
+        history.history_replacement =
+            boundary.map(|len| original.iter().cycle().take(len).cloned().collect());
+        input.runtime.continuation = Some(WorkflowContinuation {
+            attempt: 1,
+            reason: "continue candidate".into(),
+            current_user_message_id,
+            history,
+        });
+        let mut host = FakeHost::default();
+        let turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
+        let continuation = input.runtime.continuation.as_ref().unwrap();
+        assert_eq!(
+            continuation.current_user_message_id,
+            current_user_message_id
+        );
+        assert_eq!(continuation.attempt, 1);
+        assert_eq!(continuation.reason, "continue candidate");
+        assert_eq!(continuation.history.new_messages.capacity(), 0);
+        assert!(continuation.history.history_replacement.is_none());
+        assert_eq!(continuation.history.compactions, [report.clone()]);
+        assert_eq!(turn.persistent_messages, original);
+        assert_eq!(turn.model_messages, original);
+
+        let actual = turn.history_update();
+        match boundary {
+            None => assert_eq!(
+                actual.unwrap().unwrap(),
+                WorkflowHistoryUpdate::new(vec![progress]).with_compactions(vec![report])
+            ),
+            Some(len) if len <= original.len() => assert_eq!(
+                actual.unwrap().unwrap(),
+                WorkflowHistoryUpdate::new(original[len..].to_vec())
+                    .with_history_replacement(original[..len].to_vec())
+                    .with_compactions(vec![report])
+            ),
+            Some(_) => assert_eq!(
+                actual.unwrap_err().message,
+                "workflow history replacement boundary is beyond persistent history"
+            ),
+        }
+    }
 }
 
 #[test]

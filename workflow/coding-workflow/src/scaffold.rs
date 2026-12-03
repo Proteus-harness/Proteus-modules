@@ -121,6 +121,23 @@ impl TurnScaffold {
         }
         let current_user_message_id = current_user_message.id;
 
+        // The host has already composed the candidate into input.history.
+        // Keep its split point and compaction evidence, not the second payload.
+        let (compactions, history_replacement_len) = input
+            .runtime
+            .continuation
+            .as_mut()
+            .map(|continuation| {
+                let history = &mut continuation.history;
+                history.new_messages = Vec::new();
+                let replacement_len = history
+                    .history_replacement
+                    .take()
+                    .map(|messages| messages.len());
+                (history.compactions.clone(), replacement_len)
+            })
+            .unwrap_or_default();
+
         // Reuse the decoded history for persistence. Request-only changes
         // still need their own model projection.
         let persistent_messages = std::mem::take(&mut input.history);
@@ -134,17 +151,8 @@ impl TurnScaffold {
             current_turn_messages_start,
             context_chunks: 0,
             context_token_estimate: None,
-            compactions: input
-                .runtime
-                .continuation
-                .as_ref()
-                .map(|c| c.history.compactions.clone())
-                .unwrap_or_default(),
-            history_replacement_len: input
-                .runtime
-                .continuation
-                .as_ref()
-                .and_then(|c| c.history.history_replacement.as_ref().map(Vec::len)),
+            compactions,
+            history_replacement_len,
             pending_preparation: None,
             result_bindings: Default::default(),
         })
