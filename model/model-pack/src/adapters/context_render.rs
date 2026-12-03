@@ -5,11 +5,15 @@ use crate::{
     model_standard::InstructionBlock,
 };
 
-/// Move the rendered context into its final block rather than copying it through json!.
 pub(super) fn context_text_block(kind: &str, chunk: &ContextChunk) -> Value {
+    text_block(kind, context_text(chunk))
+}
+
+/// Move rendered text into its final block rather than copying it through json!.
+pub(super) fn text_block(kind: &str, text: String) -> Value {
     let mut block = Map::with_capacity(2);
     block.insert("type".to_owned(), Value::String(kind.to_owned()));
-    block.insert("text".to_owned(), Value::String(context_text(chunk)));
+    block.insert("text".to_owned(), Value::String(text));
     Value::Object(block)
 }
 

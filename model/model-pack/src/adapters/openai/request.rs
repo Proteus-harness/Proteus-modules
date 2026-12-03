@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::{OpenAiPromptCacheConfig, model_profile::OpenAiModelProfile};
 use crate::{
-    adapters::context_render::{context_text_block, instruction_text},
+    adapters::context_render::{context_text_block, instruction_text, text_block},
     domain::{
         FileSearchHostedToolConfig, HostedToolConfig, ResponseFormat, ToolCall, ToolCallSurface,
         ToolChoice, ToolContent, ToolSpec, ToolSurface, WebSearchHostedToolConfig,
@@ -404,12 +404,7 @@ fn to_openai_input(
                     }
                 }
                 ContentPart::Context { chunk } => {
-                    let mut message = json!({ "type": "message", "role": "user", "content": [] });
-                    *message
-                        .get_mut("content")
-                        .expect("context message has a content slot") =
-                        Value::Array(vec![context_text_block("input_text", chunk)]);
-                    input.push(message);
+                    input.push(user_input_message(context_text_block("input_text", chunk)));
                 }
                 ContentPart::ToolCall { call } => {
                     tool_call_surfaces.insert(call.id.as_str(), call.surface);
@@ -490,14 +485,14 @@ fn to_openai_input(
                         input.push(item);
                     }
                 },
-                ContentPart::FileRef { path, content } => input.push(json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": [{
-                        "type": "input_text",
-                        "text": format!("File reference: {}\n{}", path.display(), content.as_deref().unwrap_or_default())
-                    }]
-                })),
+                ContentPart::FileRef { path, content } => {
+                    let text = format!(
+                        "File reference: {}\n{}",
+                        path.display(),
+                        content.as_deref().unwrap_or_default()
+                    );
+                    input.push(user_input_message(text_block("input_text", text)));
+                }
                 ContentPart::Patch { patch } => input.push(json!({
                     "type": "message",
                     "role": "assistant",
@@ -508,6 +503,14 @@ fn to_openai_input(
         }
     }
     Ok(input)
+}
+
+fn user_input_message(block: Value) -> Value {
+    let mut message = json!({ "type": "message", "role": "user", "content": [] });
+    *message
+        .get_mut("content")
+        .expect("context message has a content slot") = Value::Array(vec![block]);
+    message
 }
 
 fn openai_tool_output(
