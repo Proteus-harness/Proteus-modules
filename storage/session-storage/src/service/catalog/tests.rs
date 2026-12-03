@@ -256,8 +256,14 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
     for i in 0..MAX_CATALOG_ENTRIES {
         remember(&mut state, i, 0);
     }
+    let first_key_buffer = state.prefixes.order.front().unwrap().key.as_ptr();
     remember(&mut state, 0, 1);
     remember(&mut state, 0, 2);
+    assert_eq!(
+        state.prefixes.order.back().unwrap().key.as_ptr(),
+        first_key_buffer,
+        "refresh preserves the resident queue key's allocation"
+    );
     assert_eq!(
         (state.catalog.entries.len(), state.prefixes.entries.len()),
         (MAX_CATALOG_ENTRIES, MAX_CATALOG_ENTRIES),

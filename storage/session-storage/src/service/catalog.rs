@@ -1,6 +1,6 @@
 //! Metadata-invalidated bounded catalog cache; never used to authorize execution.
 use super::*;
-use std::{fs::Metadata, time::UNIX_EPOCH};
+use std::{collections::hash_map::Entry, fs::Metadata, time::UNIX_EPOCH};
 pub(super) mod durable;
 #[cfg(test)]
 mod replay_tests;
@@ -231,15 +231,30 @@ impl<V> CatalogCache<V> {
     }
 
     pub(super) fn remember(&mut self, session: SessionLocator, value: V) {
-        if self.entries.insert(session.clone(), value).is_some() {
-            if self.order.back() == Some(&session) {
-                return;
+        let session = match self.entries.entry(session) {
+            Entry::Occupied(mut entry) => {
+                entry.insert(value);
+                let key = entry.key();
+                if self.order.back() == Some(key) {
+                    return;
+                }
+                // Reuse the existing queue key; moving it maintains the
+                // ordering of all other residents.
+                let current = self.order.iter().position(|old| old == key);
+                current
+                    .and_then(|index| self.order.remove(index))
+                    .unwrap_or_else(|| key.clone())
             }
-            self.order.retain(|old| old != &session);
-        } else if self.order.len() == MAX_CATALOG_ENTRIES {
-            let oldest = self.order.pop_front().expect("full catalog queue");
-            self.entries.remove(&oldest);
-        }
+            Entry::Vacant(entry) => {
+                let key = entry.key().clone();
+                entry.insert(value);
+                if self.order.len() == MAX_CATALOG_ENTRIES {
+                    let oldest = self.order.pop_front().expect("full catalog queue");
+                    self.entries.remove(&oldest);
+                }
+                key
+            }
+        };
         self.order.push_back(session);
     }
 }
