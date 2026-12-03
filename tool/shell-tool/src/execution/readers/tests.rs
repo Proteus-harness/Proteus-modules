@@ -97,8 +97,8 @@ fn idle_readers_wait_for_readiness_and_both_wake_on_stop_or_owner_drop() {
             started.elapsed() < Duration::from_secs(1),
             "wake did not stop both readers"
         );
-        assert_eq!(stdout.to_text(), "stdout-tail");
-        assert_eq!(stderr.to_text(), "stderr-tail");
+        assert_eq!(stdout.into_text(), "stdout-tail");
+        assert_eq!(stderr.into_text(), "stderr-tail");
     }
 }
 
@@ -136,8 +136,8 @@ fn completion_wait_retains_both_output_tails_and_handles_already_finished_reader
     assert!(readers.is_finished());
     readers.wait_for(Duration::from_secs(2));
     let (stdout, stderr) = readers.join();
-    assert_eq!(stdout.unwrap().to_text(), "first stream");
-    assert_eq!(stderr.unwrap().to_text(), "second stream");
+    assert_eq!(stdout.unwrap().into_text(), "first stream");
+    assert_eq!(stderr.unwrap().into_text(), "second stream");
 }
 
 struct FailedPipe {
@@ -179,6 +179,6 @@ fn completion_wait_is_not_lost_on_reader_error_or_panic() {
                 "fixture read error"
             }
         );
-        assert_eq!(stderr.unwrap().to_text(), "");
+        assert_eq!(stderr.unwrap().into_text(), "");
     }
 }

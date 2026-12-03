@@ -118,8 +118,8 @@ fn completion_is_atomic_and_waits_for_both_output_drains() {
     child.wait().unwrap();
     assert!(!timed_out);
     assert_eq!(output.status.code(), Some(7));
-    assert_eq!(output.stdout.to_text(), "out-marker");
-    assert_eq!(output.stderr.to_text(), "err-marker");
+    assert_eq!(output.stdout.into_text(), "out-marker");
+    assert_eq!(output.stderr.into_text(), "err-marker");
 }
 
 #[cfg(unix)]

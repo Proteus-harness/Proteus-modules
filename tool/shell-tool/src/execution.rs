@@ -50,30 +50,42 @@ impl BoundedBuffer {
         self.original_len > self.head.len() + self.tail.len()
     }
 
-    pub(super) fn to_text(&self) -> String {
-        let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
-        if !self.truncated() {
-            let mut bytes = self.head.clone();
-            bytes.extend_from_slice(&tail_bytes);
-            return String::from_utf8_lossy(&bytes).into_owned();
+    pub(super) fn into_text(self) -> String {
+        let truncated = self.truncated();
+        let Self {
+            mut head,
+            tail,
+            original_len,
+        } = self;
+        if !truncated {
+            // Decode the whole stream at once, including a scalar straddling
+            // the split. Valid UTF-8 can take ownership of the byte buffer.
+            let (first, second) = tail.as_slices();
+            head.reserve(tail.len());
+            head.extend_from_slice(first);
+            head.extend_from_slice(second);
+            drop(tail);
+            return String::from_utf8(head)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
         }
         // A byte limit may split a valid scalar. Trim only the incomplete
         // boundary fragments, keeping genuine malformed bytes lossy-visible.
-        let head_end = match std::str::from_utf8(&self.head) {
+        let tail_bytes = Vec::from(tail);
+        let head_end = match std::str::from_utf8(&head) {
             Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            _ => self.head.len(),
+            _ => head.len(),
         };
         let tail_start = tail_bytes
             .iter()
             .take(3)
             .take_while(|byte| **byte & 0xc0 == 0x80)
             .count();
-        let head = String::from_utf8_lossy(&self.head[..head_end]);
+        let head = String::from_utf8_lossy(&head[..head_end]);
         let tail = String::from_utf8_lossy(&tail_bytes[tail_start..]);
-        let omitted = self.original_len - head_end - (tail_bytes.len() - tail_start);
+        let omitted = original_len - head_end - (tail_bytes.len() - tail_start);
         format!(
             "{head}\n{}\n{tail}",
-            omitted_marker(omitted, self.original_len)
+            omitted_marker(omitted, original_len)
         )
     }
 }

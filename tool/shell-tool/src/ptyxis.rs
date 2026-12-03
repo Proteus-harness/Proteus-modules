@@ -320,11 +320,12 @@ mod bounded_preview_tests {
         file.write_all(b"tail sentinel").unwrap();
         let output = super::read_bounded_file(file.path()).unwrap();
         assert!(output.truncated());
-        assert!(output.to_text().starts_with("head sentinel"));
-        assert!(output.to_text().ends_with("tail sentinel"));
         assert!(
             output.head.len() + output.tail.len()
                 <= crate::HEAD_LIMIT_BYTES + crate::TAIL_LIMIT_BYTES
         );
+        let text = output.into_text();
+        assert!(text.starts_with("head sentinel"));
+        assert!(text.ends_with("tail sentinel"));
     }
 }

@@ -9,8 +9,33 @@ fn complete_utf8_is_decoded_across_head_and_input_chunk_boundaries() {
             buffer.push(chunk);
         }
         assert!(!buffer.truncated());
-        assert_eq!(buffer.to_text(), input);
+        assert_eq!(buffer.into_text(), input);
     }
+}
+
+#[test]
+fn complete_buffer_preserves_lossy_rendering_of_malformed_utf8() {
+    let mut bytes = vec![b'x'; HEAD_LIMIT_BYTES - 1];
+    bytes.extend_from_slice(&[0xD0, 0x96, b'-', 0xFF, b'-', 0xE2, 0x82]);
+    let expected = String::from_utf8_lossy(&bytes);
+    for chunk_size in [1, HEAD_LIMIT_BYTES, bytes.len()] {
+        let mut buffer = BoundedBuffer::new();
+        for chunk in bytes.chunks(chunk_size) {
+            buffer.push(chunk);
+        }
+        assert!(!buffer.truncated());
+        assert_eq!(buffer.into_text(), expected);
+    }
+}
+
+#[test]
+fn a_capture_that_grew_after_its_size_check_is_not_truncated() {
+    let mut buffer = BoundedBuffer::new();
+    buffer.push(b"capture grew");
+    // Ptyxis records file size before reading bounded head and tail bytes.
+    buffer.original_len -= 1;
+    assert!(!buffer.truncated());
+    assert_eq!(buffer.into_text(), "capture grew");
 }
 
 #[test]
@@ -26,8 +51,8 @@ fn truncated_utf8_omits_boundary_fragments_without_replacements() {
         for chunk in input.as_bytes().chunks(chunk_size) {
             buffer.push(chunk);
         }
-        let text = buffer.to_text();
         assert!(buffer.truncated());
+        let text = buffer.into_text();
         assert!(!text.contains('�'), "{text}");
         assert!(text.starts_with(&"x".repeat(HEAD_LIMIT_BYTES - 1)));
         assert!(text.ends_with(&"z".repeat(TAIL_LIMIT_BYTES - 1)));
@@ -127,8 +152,8 @@ fn timeout_joins_readers_while_a_detached_descendant_keeps_pipes_open() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(timed_out);
     assert_eq!(output.status.code(), Some(111));
-    assert_eq!(output.stdout.to_text(), "leader-finished");
-    assert_eq!(output.stderr.to_text(), "error-tail");
+    assert_eq!(output.stdout.into_text(), "leader-finished");
+    assert_eq!(output.stderr.into_text(), "error-tail");
     assert!(crate::process_test::state(cleanup.0[0].0).is_some_and(|(_, running)| running));
 }
 

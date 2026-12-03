@@ -9,15 +9,24 @@ pub(super) fn render_output(
     timeout_ms: u64,
     mut metadata: Value,
 ) -> String {
-    let stdout = output.stdout.to_text();
-    let stderr = output.stderr.to_text();
-    let status = output.status.code();
-    let success = output.status.success() && !timed_out;
-    let mut rendered = stdout;
-    if !stderr.is_empty() {
-        if !rendered.is_empty() {
-            rendered.push('\n');
-        }
+    let ShellOutput {
+        status,
+        stdout,
+        stderr,
+    } = output;
+    let success = status.success() && !timed_out;
+    let status = status.code();
+    metadata["exit_code"] = json!(status);
+    metadata["stdout_bytes"] = json!(stdout.original_len);
+    metadata["stderr_bytes"] = json!(stderr.original_len);
+    metadata["stdout_truncated"] = json!(stdout.truncated());
+    metadata["stderr_truncated"] = json!(stderr.truncated());
+    let mut rendered = stdout.into_text();
+    let stderr = stderr.into_text();
+    if rendered.is_empty() {
+        rendered = stderr;
+    } else if !stderr.is_empty() {
+        rendered.push('\n');
         rendered.push_str(&stderr);
     }
     let error_msg = if timed_out {
@@ -30,11 +39,6 @@ pub(super) fn render_output(
     } else {
         None
     };
-    metadata["exit_code"] = json!(status);
-    metadata["stdout_bytes"] = json!(output.stdout.original_len);
-    metadata["stderr_bytes"] = json!(output.stderr.original_len);
-    metadata["stdout_truncated"] = json!(output.stdout.truncated());
-    metadata["stderr_truncated"] = json!(output.stderr.truncated());
     metadata["timed_out"] = json!(timed_out);
     metadata["timeout_ms"] = json!(timeout_ms);
     json!({
