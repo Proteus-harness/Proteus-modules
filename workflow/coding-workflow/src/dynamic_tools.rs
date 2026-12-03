@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use proteus_contracts::{
     contracts::ToolSelectionCandidate,
@@ -147,7 +147,7 @@ pub fn all_policy_visible_tools(
         .map_err(|error| ProcessModuleError::new(error.message))
 }
 
-fn normalized_meta_call(call: &ToolCall, phase: &str) -> Result<ToolCall, ToolResult> {
+fn validated_meta_args<'a>(call: &'a ToolCall, phase: &str) -> Result<Cow<'a, Value>, ToolResult> {
     let spec = meta_tool_specs_for_phase(phase)
         .into_iter()
         .find(|spec| spec.name == call.name)
@@ -161,16 +161,15 @@ fn normalized_meta_call(call: &ToolCall, phase: &str) -> Result<ToolCall, ToolRe
         return Err(ToolResult::error(call.id.clone(), error)
             .with_metadata(json!({"validation_error":true})));
     }
-    let mut effective = call.clone();
-    if let Some(raw) = &call.raw_arguments {
-        effective.args = serde_json::from_str(raw).map_err(|error| {
+    match call.raw_arguments.as_deref() {
+        Some(raw) => serde_json::from_str(raw).map(Cow::Owned).map_err(|error| {
             ToolResult::error(
                 call.id.clone(),
                 format!("failed to parse function arguments: {error}"),
             )
-        })?;
+        }),
+        None => Ok(Cow::Borrowed(&call.args)),
     }
-    Ok(effective)
 }
 
 pub fn handle_meta_tool_call(
@@ -183,14 +182,13 @@ pub fn handle_meta_tool_call(
     if call.name == TOOL_CALL {
         return handle_deferred_call(host, input, call, phase);
     }
-    let effective = match normalized_meta_call(call, phase) {
-        Ok(call) => call,
+    let args = match validated_meta_args(call, phase) {
+        Ok(args) => args,
         Err(result) => return Ok(result),
     };
-    let call = &effective;
     match call.name.as_str() {
-        TOOL_SEARCH => handle_search(host, input, call),
-        TOOL_DESCRIBE => handle_describe(host, input, call),
+        TOOL_SEARCH => handle_search(host, input, call, &args),
+        TOOL_DESCRIBE => handle_describe(host, input, call, &args),
         _ => Ok(ToolResult::error(
             call.id.clone(),
             format!("unknown Proteus meta-tool '{}'", call.name),
@@ -202,8 +200,9 @@ fn handle_search(
     host: &WorkflowModuleHostMut<'_>,
     input: &WorkflowModuleInput,
     call: &ToolCall,
+    args: &Value,
 ) -> Result<ToolResult, ProcessModuleError> {
-    let Some(args) = call.args.as_object() else {
+    let Some(args) = args.as_object() else {
         return Ok(ToolResult::error(
             call.id.clone(),
             "proteus_tool_search args must be an object",
@@ -266,8 +265,9 @@ fn handle_describe(
     host: &WorkflowModuleHostMut<'_>,
     input: &WorkflowModuleInput,
     call: &ToolCall,
+    args: &Value,
 ) -> Result<ToolResult, ProcessModuleError> {
-    let Some(args) = call.args.as_object() else {
+    let Some(args) = args.as_object() else {
         return Ok(ToolResult::error(
             call.id.clone(),
             "proteus_tool_describe args must be an object",
@@ -334,12 +334,11 @@ pub(crate) fn prepare_deferred_call(
     outer_call: &ToolCall,
     phase: &str,
 ) -> Result<DeferredCall, ProcessModuleError> {
-    let effective = match normalized_meta_call(outer_call, phase) {
-        Ok(call) => call,
+    let effective_args = match validated_meta_args(outer_call, phase) {
+        Ok(args) => args,
         Err(result) => return Ok(DeferredCall::Rejected(result)),
     };
-    let outer_call = &effective;
-    let Some(args) = outer_call.args.as_object() else {
+    let Some(args) = effective_args.as_object() else {
         return Ok(DeferredCall::Rejected(ToolResult::error(
             outer_call.id.clone(),
             "proteus_tool_call args must be an object",
