@@ -101,3 +101,84 @@ fn idle_readers_wait_for_readiness_and_both_wake_on_stop_or_owner_drop() {
         assert_eq!(stderr.to_text(), "stderr-tail");
     }
 }
+
+#[test]
+fn completion_wait_retains_both_output_tails_and_handles_already_finished_readers() {
+    let control = DrainControl::new().unwrap();
+    let (stdout, mut stdout_writer) = UnixStream::pair().unwrap();
+    let (stderr, mut stderr_writer) = UnixStream::pair().unwrap();
+    crate::pipe_io::set_nonblocking(&stdout).unwrap();
+    crate::pipe_io::set_nonblocking(&stderr).unwrap();
+    let readers = OutputReaders {
+        stdout: spawn_reader(Some(stdout), control.state.clone()),
+        stderr: spawn_reader(Some(stderr), control.state.clone()),
+        control,
+    };
+    stdout_writer.write_all(b"first stream").unwrap();
+    drop(stdout_writer);
+    let state = &readers.control.state;
+    let (completed, _) = state
+        .completion
+        .wait_timeout_while(
+            state.completed.lock().unwrap(),
+            Duration::from_secs(2),
+            |completed| *completed == 0,
+        )
+        .unwrap();
+    assert_eq!(*completed, 1);
+    drop(completed);
+    assert!(!readers.is_finished());
+    readers.wait_for(Duration::from_millis(1));
+    assert!(!readers.is_finished());
+    stderr_writer.write_all(b"second stream").unwrap();
+    drop(stderr_writer);
+    readers.wait_for(Duration::from_secs(2));
+    assert!(readers.is_finished());
+    readers.wait_for(Duration::from_secs(2));
+    let (stdout, stderr) = readers.join();
+    assert_eq!(stdout.unwrap().to_text(), "first stream");
+    assert_eq!(stderr.unwrap().to_text(), "second stream");
+}
+
+struct FailedPipe {
+    pipe: UnixStream,
+    panic: bool,
+}
+
+impl Read for FailedPipe {
+    fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+        assert!(!self.panic, "fixture read panic");
+        Err(io::Error::other("fixture read error"))
+    }
+}
+
+impl AsRawFd for FailedPipe {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.pipe.as_raw_fd()
+    }
+}
+
+#[test]
+fn completion_wait_is_not_lost_on_reader_error_or_panic() {
+    for panic in [false, true] {
+        let control = DrainControl::new().unwrap();
+        let (pipe, _writer) = UnixStream::pair().unwrap();
+        let readers = OutputReaders {
+            stdout: spawn_reader(Some(FailedPipe { pipe, panic }), control.state.clone()),
+            stderr: spawn_reader::<UnixStream>(None, control.state.clone()),
+            control,
+        };
+        readers.wait_for(Duration::from_secs(2));
+        assert!(readers.is_finished());
+        let (stdout, stderr) = readers.join();
+        assert_eq!(
+            stdout.err().unwrap().to_string(),
+            if panic {
+                "shell output reader thread panicked"
+            } else {
+                "fixture read error"
+            }
+        );
+        assert_eq!(stderr.unwrap().to_text(), "");
+    }
+}

@@ -3,7 +3,7 @@
 use std::{
     io::{self, Read},
     process::{ChildStderr, ChildStdout},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -20,6 +20,8 @@ const STOP_GRACE: Duration = Duration::from_millis(50);
 
 struct DrainState {
     deadline: OnceLock<Instant>,
+    completed: Mutex<usize>,
+    completion: Condvar,
     #[cfg(unix)]
     wake: UnixStream,
 }
@@ -39,6 +41,8 @@ impl DrainControl {
         Ok(Self {
             state: Arc::new(DrainState {
                 deadline: OnceLock::new(),
+                completed: Mutex::new(0),
+                completion: Condvar::new(),
                 #[cfg(unix)]
                 wake: receiver,
             }),
@@ -94,7 +98,22 @@ impl OutputReaders {
     }
 
     pub(super) fn is_finished(&self) -> bool {
-        self.stdout.is_finished() && self.stderr.is_finished()
+        *self
+            .control
+            .state
+            .completed
+            .lock()
+            .expect("reader completion")
+            == 2
+    }
+
+    pub(super) fn wait_for(&self, remaining: Duration) {
+        let state = &self.control.state;
+        let completed = state.completed.lock().expect("reader completion");
+        let _finished = state
+            .completion
+            .wait_timeout_while(completed, remaining, |completed| *completed < 2)
+            .expect("reader completion wait");
     }
 
     pub(super) fn stop_after_grace(&self) {
@@ -129,6 +148,11 @@ fn spawn_reader<R: OutputPipe + Send + 'static>(
     drain: Arc<DrainState>,
 ) -> JoinHandle<io::Result<BoundedBuffer>> {
     std::thread::spawn(move || {
+        // Publish completion after the pipe/body locals are dropped, including
+        // errors and unwinding. Joining a completed body cannot wait on I/O.
+        // A JoinHandle::is_finished check after an early notification could
+        // miss the last wake between this body and std's thread bookkeeping.
+        let _completion = ReaderCompletion(&drain);
         let mut buffer = BoundedBuffer::new();
         let Some(mut reader) = reader else {
             return Ok(buffer);
@@ -155,6 +179,16 @@ fn spawn_reader<R: OutputPipe + Send + 'static>(
         }
         Ok(buffer)
     })
+}
+
+struct ReaderCompletion<'a>(&'a DrainState);
+
+impl Drop for ReaderCompletion<'_> {
+    fn drop(&mut self) {
+        let mut completed = self.0.completed.lock().expect("reader completion");
+        *completed += 1;
+        self.0.completion.notify_one();
+    }
 }
 
 #[cfg(unix)]

@@ -113,6 +113,7 @@ pub(super) fn wait_with_timeout_and_cancel(
             return Err(error);
         }
     };
+    let exit_wake = crate::child_exit_wake::ChildExitWake::new(Some(child.id()));
     let started = Instant::now();
 
     let mut exited = None;
@@ -165,7 +166,17 @@ pub(super) fn wait_with_timeout_and_cancel(
             can_signal = false;
             break child.wait().map(|status| (exited.unwrap_or(status), true));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let pause = timeout
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_millis(10));
+        if exited.is_none() {
+            exit_wake.wait_for(pause);
+        } else {
+            // An exited pidfd stays readable. After observing exit, wait for
+            // the actual pipe readers instead, while retaining the original
+            // cancellation cadence and unreaped process-group identity.
+            readers.wait_for(pause);
+        }
     };
 
     if result.is_err() && can_signal {
