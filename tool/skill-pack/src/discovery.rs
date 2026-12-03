@@ -195,8 +195,9 @@ fn insert_root(
     let canonical_root = root
         .canonicalize()
         .map_err(|error| format!("failed to resolve skills root {}: {error}", root.display()))?;
+    // The sort only needs each child name; keep the shared root once.
     let mut candidates = entries
-        .map(|entry| entry.map(|entry| entry.path()))
+        .map(|entry| entry.map(|entry| PathBuf::from(entry.file_name())))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| {
             format!(
@@ -206,7 +207,11 @@ fn insert_root(
         })?;
     candidates.sort();
 
-    for directory in candidates {
+    let mut directory = PathBuf::new();
+    for name in candidates {
+        directory.clear();
+        directory.push(root);
+        directory.push(name);
         if !directory.is_dir() {
             continue;
         }
