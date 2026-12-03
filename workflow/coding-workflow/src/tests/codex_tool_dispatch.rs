@@ -125,12 +125,8 @@ fn codex_batch_preserves_rejections_between_checkpointed_calls() {
     let mut host =
         FakeHost::with_responses(vec![reply]).with_tools(vec![visible.clone()], vec![visible]);
     let output = CodingCodexLoopWorkflow
-        .run_json(
-            serde_json::to_string(&workflow_input("record inert fixture")).unwrap(),
-            &mut host,
-        )
+        .run(workflow_input("record inert fixture"), &mut host)
         .unwrap();
-    let output: WorkflowModuleOutput = serde_json::from_str(&output).unwrap();
     let checkpoints = host.checkpoints.lock().unwrap();
     let bound = checkpoints[0]
         .tool_results
