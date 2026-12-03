@@ -6,6 +6,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
@@ -39,7 +40,10 @@ pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<
     let mut stdout = child.stdout.take().unwrap();
     let exceeded = Arc::new(AtomicBool::new(false));
     let signal = exceeded.clone();
+    let (finished, wake) = mpsc::sync_channel::<()>(0);
     let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        // Closing the sender wakes the owner on EOF, budget or read error.
+        let _notify_finished = finished;
         let mut bytes = Vec::new();
         let mut chunk = [0; 4096];
         loop {
@@ -58,6 +62,7 @@ pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<
     });
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut interrupted = false;
+    let mut reader_done = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -67,7 +72,19 @@ pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<
             let _ = child.kill();
             break child.wait()?;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let pause = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(10));
+        if reader_done {
+            // A process may close stdout before it exits. Keep bounded
+            // polling once the channel can no longer provide a wakeup.
+            std::thread::sleep(pause);
+        } else {
+            reader_done = matches!(
+                wake.recv_timeout(pause),
+                Err(RecvTimeoutError::Disconnected)
+            );
+        }
     };
     let bytes = reader
         .join()
