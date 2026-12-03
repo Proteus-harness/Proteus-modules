@@ -165,10 +165,17 @@ pub(super) fn update_blobs(
     stamps: &mut BlobStamps,
     touched: Vec<PathBuf>,
 ) -> Option<()> {
+    if touched.is_empty() {
+        return Some(());
+    }
     let root = dir.join("blobs");
+    let mut absolute = PathBuf::new();
     for file in touched {
         for path in file.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            let meta = std::fs::symlink_metadata(root.join(path)).ok()?;
+            absolute.clear();
+            absolute.push(&root);
+            absolute.push(path);
+            let meta = std::fs::symlink_metadata(&absolute).ok()?;
             let expected_type = if path == file {
                 meta.is_file()
             } else {
@@ -177,7 +184,13 @@ pub(super) fn update_blobs(
             if !expected_type {
                 return None;
             }
-            stamps.insert(path.to_owned(), file_stamp(&meta).ok()?);
+            let stamp = file_stamp(&meta).ok()?;
+            // Recheck every path, but keep the key already owned by the map.
+            if let Some(current) = stamps.get_mut(path) {
+                *current = stamp;
+            } else {
+                stamps.insert(path.to_owned(), stamp);
+            }
         }
         if stamps.len() > MAX_BLOBS {
             return None;
