@@ -75,24 +75,46 @@ impl Go {
         self.catalog_from(MODELS).await
     }
 
+    pub(crate) async fn refresh_catalog(&self) {
+        let catalog = {
+            let mut refresh_after = self.refresh_after.lock().await;
+            self.refresh_if_due(MODELS, &mut refresh_after).await
+        };
+        drop(catalog);
+    }
+
     async fn catalog_from(&self, url: &str) -> Result<ModelCatalog> {
         let mut refresh_after = self.refresh_after.lock().await;
-        if refresh_after.is_none_or(|deadline| Instant::now() >= deadline) {
-            let fresh = bytes(
-                self.http.get(url).timeout(Duration::from_secs(3)),
-                2 * 1024 * 1024,
-            )
-            .await
-            .and_then(|raw| Models::parse_with_catalog(&raw));
-            if let Ok((models, catalog)) = fresh {
-                *self.models.write().unwrap() = models;
-                *refresh_after = Some(Instant::now() + Duration::from_secs(300));
-                return Ok(catalog);
-            }
-            // Keep the last valid list or the packaged offline snapshot. Retry in 15 seconds.
-            *refresh_after = Some(Instant::now() + Duration::from_secs(15));
+        Ok(match self.refresh_if_due(url, &mut refresh_after).await {
+            Some(catalog) => catalog,
+            None => self.models.read().unwrap().catalog(),
+        })
+    }
+
+    // A newly fetched list still needs a validated public projection. At a
+    // warm/backoff hit, only a caller actually requesting the list needs it.
+    async fn refresh_if_due(
+        &self,
+        url: &str,
+        refresh_after: &mut Option<Instant>,
+    ) -> Option<ModelCatalog> {
+        if refresh_after.is_some_and(|deadline| Instant::now() < deadline) {
+            return None;
         }
-        Ok(self.models.read().unwrap().catalog())
+        let fresh = bytes(
+            self.http.get(url).timeout(Duration::from_secs(3)),
+            2 * 1024 * 1024,
+        )
+        .await
+        .and_then(|raw| Models::parse_with_catalog(&raw));
+        if let Ok((models, catalog)) = fresh {
+            *self.models.write().unwrap() = models;
+            *refresh_after = Some(Instant::now() + Duration::from_secs(300));
+            return Some(catalog);
+        }
+        // Keep the last valid list or the packaged offline snapshot. Retry in 15 seconds.
+        *refresh_after = Some(Instant::now() + Duration::from_secs(15));
+        None
     }
     pub(super) async fn quota(&self, config: &Value) -> Result<ModelQuotaSnapshot> {
         self.quota_from(config, USAGE, BUDGETS).await

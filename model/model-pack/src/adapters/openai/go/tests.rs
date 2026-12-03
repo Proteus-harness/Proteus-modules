@@ -184,6 +184,29 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
 }
 
 #[tokio::test]
+async fn refresh_only_updates_models_and_warm_reads_need_no_refresh() {
+    let mut go = Go::new().unwrap();
+    Arc::get_mut(&mut go).unwrap().http = Client::builder().no_proxy().build().unwrap();
+    let fixture = json!({"data":[{"id":"refreshed","type":"chat","limit":{"input":1234}}]});
+    let (url, server) =
+        test_http::server(vec![(200, "application/json", fixture.to_string())]).await;
+    {
+        let mut refresh_after = go.refresh_after.lock().await;
+        assert!(go.refresh_if_due(&url, &mut refresh_after).await.is_some());
+        assert!(go.refresh_if_due(&url, &mut refresh_after).await.is_none());
+    }
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        go.capabilities("refreshed").unwrap().max_input_tokens,
+        Some(1234)
+    );
+    let catalog = go.catalog_from(&url).await.unwrap();
+    assert_eq!(catalog.models.len(), 1);
+    assert_eq!(catalog.models[0].id, "refreshed");
+}
+
+#[tokio::test]
 async fn denied_optional_budgets_preserve_usage_and_cache_is_key_scoped() {
     let mut go = Go::new().unwrap();
     Arc::get_mut(&mut go).unwrap().http = Client::builder().no_proxy().build().unwrap();
