@@ -309,7 +309,7 @@ impl OpenAiResponsesClient {
         let body = self.request_body(&request, false)?;
         let identity_headers = self.request_identity_headers(&request)?;
         drop(request);
-        let response = self.send_response(&body, &identity_headers).await?;
+        let response = self.send_response(body, &identity_headers).await?;
         let response: Value = response.json().await?;
 
         from_openai_response(response)
@@ -322,7 +322,7 @@ impl OpenAiResponsesClient {
         // Only diagnostic fallback needs the canonical request after encoding.
         // Drop it before network waits when replay is disabled (including Codex).
         let fallback_request = (self.stream_error_fallback && !compact).then_some(request);
-        let response = self.send_response(&body, &identity_headers).await?;
+        let response = self.send_response(body, &identity_headers).await?;
 
         // reqwest bytes_stream → eventsource-stream Event → наши ModelStreamEvent.
         // State-parser хранит накопленные text parts / tool_calls / usage и

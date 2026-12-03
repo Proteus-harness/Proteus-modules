@@ -204,7 +204,12 @@ async fn codex_identity_headers_survive_auth_refresh() {
         }
         let requests = server.await.unwrap();
         assert_eq!(requests[1].target, "POST /oauth/token HTTP/1.1");
+        assert_eq!(requests[0].body, requests[2].body);
+        assert_ne!(requests[0].headers["authorization"], "Bearer rotated");
+        assert_eq!(requests[2].headers["authorization"], "Bearer rotated");
         for index in [0, 2] {
+            assert_eq!(requests[index].headers["accept"], "text/event-stream");
+            assert_eq!(requests[index].headers["content-type"], "application/json");
             assert_eq!(requests[index].headers["session-id"], "session-a");
             assert_eq!(requests[index].headers["thread-id"], "thread-a");
         }

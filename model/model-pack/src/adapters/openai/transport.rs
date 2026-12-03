@@ -206,11 +206,14 @@ impl OpenAiResponsesClient {
 
     pub(super) async fn send_response(
         &self,
-        body: &Value,
+        body: Value,
         identity_headers: &HeaderMap,
     ) -> Result<reqwest::Response> {
         let url = format!("{}/responses", self.base_url);
-        let Some(auth) = &self.codex_auth else {
+        let (headers, refresh) = if let Some(auth) = &self.codex_auth {
+            let access = auth.access(None).await?;
+            (access.headers, Some((auth, access.token)))
+        } else {
             let key = match &self.go {
                 Some(go) => go.key(&self.secret_config)?,
                 None => read_secret_from_config(
@@ -223,57 +226,40 @@ impl OpenAiResponsesClient {
             bearer.set_sensitive(true);
             let mut headers = HeaderMap::new();
             headers.insert(AUTHORIZATION, bearer);
-            return ensure_success(
-                self.request_retry
-                    .send(|| {
-                        self.request_builder(&url, body, &headers)
-                            .headers(identity_headers.clone())
-                    })
-                    .await?,
-            )
-            .await;
+            (headers, None)
         };
-        let access = auth.access(None).await?;
-        let mut response = self
-            .request_retry
-            .send(|| {
-                self.request_builder(&url, body, &access.headers)
-                    .headers(identity_headers.clone())
-            })
-            .await?;
-        // A rejected request has no accepted model output. Refresh once; all
-        // 429s and other 4xx retain the ordinary error path, without API fallback.
-        if response.status() == StatusCode::UNAUTHORIZED {
-            drop(response);
-            let access = auth.access(Some(access.token)).await?;
-            response = self
-                .request_retry
-                .send(|| {
-                    self.request_builder(&url, body, &access.headers)
-                        .headers(identity_headers.clone())
-                })
-                .await?;
-        }
-        ensure_success(response).await
-    }
-
-    fn request_builder(
-        &self,
-        url: &str,
-        body: &Value,
-        headers: &HeaderMap,
-    ) -> reqwest::RequestBuilder {
-        let request = self
+        let mut request = self
             .http
             .post(url)
-            .headers(headers.clone())
             .header(CONTENT_TYPE, "application/json")
-            .json(body);
+            .json(&body);
         if body.get("stream").and_then(Value::as_bool) == Some(true) {
-            request.header(ACCEPT, "text/event-stream")
-        } else {
-            request
+            request = request.header(ACCEPT, "text/event-stream");
         }
+        let request = request.build()?;
+        // Reuse the encoded bytes across both credential phases, rather than
+        // keeping the rendered Value alive during network waits and backoff.
+        drop(body);
+        let send = |headers: HeaderMap| {
+            let request = &request;
+            self.request_retry.send(move || {
+                let request = request.try_clone().expect("JSON request body is reusable");
+                reqwest::RequestBuilder::from_parts(self.http.clone(), request)
+                    .headers(headers.clone())
+                    .headers(identity_headers.clone())
+            })
+        };
+        let mut response = send(headers).await?;
+        // A rejected request has no accepted model output. Refresh once; all
+        // 429s and other 4xx retain the ordinary error path, without API fallback.
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let Some((auth, token)) = refresh
+        {
+            drop(response);
+            let access = auth.access(Some(token)).await?;
+            response = send(access.headers).await?;
+        }
+        ensure_success(response).await
     }
 
     pub(super) async fn collect_codex_response(
