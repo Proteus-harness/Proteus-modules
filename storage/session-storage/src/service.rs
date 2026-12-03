@@ -257,8 +257,9 @@ impl State {
             }),
             ReadUsage { snapshot } => {
                 let id = snapshot.session.session_id;
+                let usage = self.get_snapshot(&snapshot)?.fold_usage()?;
                 Ok(SessionStorageResponse::Usage {
-                    usage: self.get_snapshot(&snapshot)?.fold_usage()?.snapshot(id),
+                    usage: usage.into_snapshot(id),
                 })
             }
             Resume { lease } => {
