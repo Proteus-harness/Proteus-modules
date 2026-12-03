@@ -205,7 +205,7 @@ fn codex_stream_emits_one_usage_snapshot_only_for_successful_terminal_request() 
                 )),
             );
         CodingCodexLoopWorkflow
-            .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+            .run(input.clone(), &mut host)
             .unwrap();
         let events = host.events.lock().unwrap();
         let snapshots = events
@@ -235,7 +235,7 @@ fn codex_stream_emits_one_usage_snapshot_only_for_successful_terminal_request() 
         )),
     );
     CodingCodexLoopWorkflow
-        .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+        .run(input.clone(), &mut host)
         .unwrap_err();
     assert!(
         !host
@@ -269,7 +269,7 @@ fn structured_only_tool_result_growth_reaches_preflight_compaction() {
                 ToolResult::ok("fixture".into(), "").with_content(vec![content]),
             ]);
         CodingCodexLoopWorkflow
-            .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+            .run(input.clone(), &mut host)
             .unwrap();
         let compactions = host.compactions.lock().unwrap();
         compactions[1].token_estimate.unwrap()
@@ -357,12 +357,9 @@ fn image_only_current_user_survives_first_request_and_mid_turn_text_only_replace
         proteus_contracts::contracts::ContextPreparationOutput::unchanged(vec![]),
         compacted,
     ]);
-    let output: WorkflowModuleOutput = serde_json::from_str(
-        &CodingCodexLoopWorkflow
-            .run_json(serde_json::to_string(&input).unwrap(), &mut host)
-            .unwrap(),
-    )
-    .unwrap();
+    let output: WorkflowModuleOutput = CodingCodexLoopWorkflow
+        .run(input.clone(), &mut host)
+        .unwrap();
     let requests = host.requests.lock().unwrap();
     assert!(
         requests[0]

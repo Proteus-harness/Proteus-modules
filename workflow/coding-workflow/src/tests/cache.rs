@@ -22,14 +22,13 @@ fn stable_context_keeps_the_next_turn_wire_input_append_only() {
         .as_ref()
         .unwrap()
         .session_id;
-    let first_input_json = serde_json::to_string(&first_input).expect("first input json");
+    let first_run_input = first_input.clone();
     let mut first_host = FakeHost::default().with_context_text("stable workspace context");
 
-    let first_output_json = CodingSingleLoopWorkflow::default()
-        .run_json(first_input_json, &mut first_host)
+    let first_run_output = CodingSingleLoopWorkflow::default()
+        .run(first_run_input, &mut first_host)
         .expect("first workflow turn succeeds");
-    let first_output: WorkflowModuleOutput =
-        serde_json::from_str(first_output_json.as_str()).expect("first output json");
+    let first_output: WorkflowModuleOutput = first_run_output;
     let first_request = first_host.requests.lock().expect("first requests")[0].clone();
 
     let mut second_input = workflow_input("second question");
@@ -44,11 +43,11 @@ fn stable_context_keeps_the_next_turn_wire_input_append_only() {
         .as_mut()
         .unwrap()
         .session_id = session_id;
-    let second_input_json = serde_json::to_string(&second_input).expect("second input json");
+    let second_run_input = second_input.clone();
     let mut second_host = FakeHost::default().with_context_text("stable workspace context");
 
     CodingSingleLoopWorkflow::default()
-        .run_json(second_input_json, &mut second_host)
+        .run(second_run_input, &mut second_host)
         .expect("second workflow turn succeeds");
     let second_request = second_host.requests.lock().expect("second requests")[0].clone();
 

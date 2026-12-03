@@ -10,7 +10,7 @@ use proteus_contracts::{
         ProcessHookResponse, ProcessPolicyEvaluateInput, ProcessPolicyResponse,
         ProcessToolInvokeInput, ProcessToolInvokeResponse, ProcessToolListResponse,
         ProcessWorkflowInput, ProcessWorkflowResponse, ProcessWorkflowRuntimeInfo,
-        ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest,
+        ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest, ToolSelectionSnapshot,
         WORKFLOW_HOST_BUILD_CONTEXT_METHOD, WORKFLOW_HOST_COMPLETE_MODEL_METHOD,
         WORKFLOW_HOST_EMIT_EVENT_METHOD, WORKFLOW_HOST_PREPARE_CONTEXT_METHOD,
         WORKFLOW_HOST_RUNTIME_STATUS_METHOD, WORKFLOW_HOST_SELECT_TOOLS_METHOD,
@@ -859,7 +859,10 @@ fn dispatch_workflow_callback(
                 .map_err(|error| ProcessModuleRpcError::new(-32602, error.to_string()))?;
             encode_callback(ContextBundle::new(Vec::new()))
         }
-        WORKFLOW_HOST_SELECT_TOOLS_METHOD => encode_callback(ToolSelectionOutput::new(Vec::new())),
+        WORKFLOW_HOST_SELECT_TOOLS_METHOD => encode_callback(ToolSelectionSnapshot::new(
+            ToolSelectionOutput::new(Vec::new()),
+            Vec::new(),
+        )),
         WORKFLOW_HOST_VISIBLE_TOOLS_METHOD => encode_callback(Vec::<ToolSpec>::new()),
         WORKFLOW_HOST_PREPARE_CONTEXT_METHOD => {
             let input: WorkflowPrepareContextRequest = serde_json::from_value(request.params)

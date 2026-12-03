@@ -3,7 +3,7 @@ import { preparation, preparationFromJsonLine } from "./compaction.mjs";
 import { context } from "./context.mjs";
 
 const slots = {
-    workflow: { id: "pi_loop", version: "v22", method: "run", handle: workflow },
+    workflow: { id: "pi_loop", version: "v23", method: "run", handle: workflow },
     hook: { id: "pi_compact", version: "v8", method: "hook.invoke" },
     context: { id: "pi_context", version: "v3", method: "build", handle: context },
 };

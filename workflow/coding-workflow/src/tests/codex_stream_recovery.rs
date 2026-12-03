@@ -27,12 +27,9 @@ fn codex_stream_retry_budget_is_per_sampling_request_and_preserves_progress() {
             (3, sample_failure(kind, second.clone())),
         ]);
 
-        let output: WorkflowModuleOutput = serde_json::from_str(
-            &CodingCodexLoopWorkflow
-                .run_json(serde_json::to_string(&input).unwrap(), &mut host)
-                .expect("each successful sampling request resets the stream budget"),
-        )
-        .unwrap();
+        let output: WorkflowModuleOutput = CodingCodexLoopWorkflow
+            .run(input.clone(), &mut host)
+            .expect("each successful sampling request resets the stream budget");
         let requests = host.requests.lock().unwrap();
         assert_eq!(requests.len(), 4);
         assert_eq!(requests[1].messages.last(), Some(&first));
@@ -87,7 +84,7 @@ fn codex_stream_completed_items_do_not_reset_the_retry_budget() {
     *host.model_failures.lock().unwrap() =
         VecDeque::from([(1, disconnected(first.clone())), (2, terminal.clone())]);
     let failure = CodingCodexLoopWorkflow
-        .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+        .run(input.clone(), &mut host)
         .expect_err("completed messages must not grant another retry");
     assert_eq!(host.requests.lock().unwrap().len(), 2);
     assert_eq!(failure.model_failure, terminal.model_failure);
@@ -115,7 +112,7 @@ fn codex_stream_retry_requires_the_typed_cause_and_can_be_disabled() {
         let mut host = FakeHost::default()
             .with_model_failure(1, ProcessModuleError::from_model_failure(expected.clone()));
         let failure = CodingCodexLoopWorkflow
-            .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+            .run(input.clone(), &mut host)
             .expect_err("no retry");
         assert_eq!(host.requests.lock().unwrap().len(), 1);
         assert_eq!(failure.model_failure, Some(expected));
@@ -152,7 +149,7 @@ fn completed_tools_are_drained_before_terminal_model_failure() {
             .with_tools(vec![read.clone()], vec![read])
             .with_model_failure(1, ProcessModuleError::from_model_failure(expected.clone()));
         let failure = CodingCodexLoopWorkflow
-            .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+            .run(input.clone(), &mut host)
             .unwrap_err();
         assert_eq!(failure.model_failure, Some(expected));
         assert_eq!(

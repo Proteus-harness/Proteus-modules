@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 
 use proteus_contracts::{
+    contracts::ToolSelectionCandidate,
     domain::{ToolCall, ToolResult, ToolSafety, ToolSpec, ToolSurface},
     process_module::{ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput},
 };
 use serde_json::{Value, json};
 
-use crate::host::{execute_tool, from_json_string, to_json_string};
+use crate::host::execute_tool;
 
 pub const TOOL_SEARCH: &str = "proteus_tool_search";
 pub const TOOL_DESCRIBE: &str = "proteus_tool_describe";
@@ -26,13 +27,18 @@ pub fn is_meta_tool(name: &str) -> bool {
     matches!(name, TOOL_SEARCH | TOOL_DESCRIBE | TOOL_CALL)
 }
 
-pub fn has_hidden_tools(selected: &[ToolSpec], all_candidates: &[ToolSpec]) -> bool {
+pub fn has_hidden_tools(
+    selected: &[ToolSpec],
+    all_candidates: &[ToolSelectionCandidate],
+    phase: &str,
+) -> bool {
     let selected_names = selected
         .iter()
         .map(|tool| tool.name.as_str())
         .collect::<HashSet<_>>();
     all_candidates
         .iter()
+        .filter(|tool| phase != "plan" || matches!(tool.safety, ToolSafety::ReadOnly))
         .any(|tool| !selected_names.contains(tool.name.as_str()))
 }
 
@@ -137,12 +143,8 @@ pub fn all_policy_visible_tools(
     host: &WorkflowModuleHostMut<'_>,
     input: &WorkflowModuleInput,
 ) -> Result<Vec<ToolSpec>, ProcessModuleError> {
-    let tools_json =
-        match host.visible_tools_json(String::from(input.task.cwd.display().to_string())) {
-            Ok(json) => json,
-            Err(error) => return Err(ProcessModuleError::new(error.message)),
-        };
-    from_json_string(tools_json.as_str())
+    host.visible_tools(&input.task.cwd)
+        .map_err(|error| ProcessModuleError::new(error.message))
 }
 
 fn normalized_meta_call(call: &ToolCall, phase: &str) -> Result<ToolCall, ToolResult> {
@@ -390,11 +392,14 @@ pub(crate) fn prepare_deferred_call(
 }
 
 fn json_result(call: &ToolCall, value: Value) -> Result<ToolResult, ProcessModuleError> {
-    Ok(
-        ToolResult::ok(call.id.clone(), to_json_string(&value)?).with_metadata(json!({
-            "tool": call.name,
-        })),
+    Ok(ToolResult::ok(
+        call.id.clone(),
+        serde_json::to_string(&value)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?,
     )
+    .with_metadata(json!({
+        "tool": call.name,
+    })))
 }
 
 fn safety_matches(tool: &ToolSpec, safety: Option<&str>) -> bool {

@@ -24,7 +24,7 @@ async function run(mode = "success") {
     const invocation = { signal: controller.signal, async hostCall(method, params) {
         if (method === "host.events.emit") return {};
         if (method === "host.context.build") return { chunks: [], token_estimate: null };
-        if (method === "host.tools.select") return { tools: [tool] };
+        if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
         if (method === "host.context.prepare") {
             assert.deepEqual(params.input.request.messages, params.input.messages,
                 "preparation must receive canonical history, not request-only context projection");

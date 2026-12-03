@@ -4,7 +4,7 @@ import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
 import { Schema } from "effect";
 import { Input as NativeReadInput } from "@opencode/core/tool/plugin/read";
 import { definition } from "@opencode/core/tool/runtime";
-import { workflow } from "../workflow.mjs";
+import { workflow, createWorkflowExport } from "../workflow.mjs";
 const request = {
     model: { provider: "openai_codex", model: "gpt-6.1-sol" },
     reasoning: { effort: "high", summary: true },
@@ -15,6 +15,11 @@ const reply = (text) => ({
     tool_calls: [],
     finish_reason: "Stop",
     usage: { input_tokens: 100, output_tokens: 8 },
+});
+test("workflow binds the selection snapshot contract and rejects the older response shape", () => {
+    const binding = { slot: "workflow", module_id: "opencode_loop", contract_version: "v23", composition: "select_one", module_config: {} };
+    assert.equal(createWorkflowExport(binding).manifest.contract_version, "v23");
+    assert.throws(() => createWorkflowExport({ ...binding, contract_version: "v22" }), /Invalid/);
 });
 test("upstream loop dispatches the model call once through the bound registry and checkpoints before it", async () => {
     const history = [message("User", "read the file")],
@@ -54,7 +59,7 @@ test("upstream loop dispatches the model call once through the bound registry an
                             },
                         ],
                     };
-                if (method === "host.tools.select") return { tools: [tool] };
+                if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
                 if (method === "host.context.prepare")
                     return { output: { messages: p.input.messages, changed: false }, target: null };
                 if (method === "host.model.stream.start") {
@@ -122,7 +127,7 @@ test("native step fan-out respects serial specs and pre-effect checkpoint identi
         async hostCall(method,p) {
             if(method==="host.events.emit") return {};
             if(method==="host.context.build") return {chunks:[],token_estimate:null};
-            if(method==="host.tools.select") return {tools:[tool]};
+            if(method==="host.tools.select") return {output:{tools:[tool],metadata:null},candidates:[{name:tool.name,safety:"ReadOnly"}]};
             if(method==="host.context.prepare") return {output:{messages:p.input.messages,changed:false},target:null};
             if(method==="host.model.stream.start") {
                 sampled=++steps===1 ? {...reply(""),messages:[{...message("Assistant",""),parts:calls.map(call=>({part_id:call.id,provenance:"model",scope:"conversation",payload:{ToolCall:{call}}}))}],tool_calls:calls,finish_reason:"ToolCalls"} : reply("done");
@@ -217,7 +222,7 @@ test("reconnecting after a confirmed action retains its result and never dispatc
             async hostCall(method, p) {
                 if (method === "host.events.emit") return {};
                 if (method === "host.context.build") return { chunks: [], token_estimate: null };
-                if (method === "host.tools.select") return { tools: [tool] };
+                if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
                 if (method === "host.context.prepare")
                     return { output: { messages: p.input.messages, changed: false }, target: null };
                 if (method === "host.model.stream.start") {
@@ -280,7 +285,7 @@ for (const compactor of ["absent", "auto:false"]) {
         let steps = 0, executions = 0, sampled;
         const invocation = { signal: new AbortController().signal, async hostCall(method, params) {
             if (method === "host.context.build") return { chunks: [], token_estimate: null };
-            if (method === "host.tools.select") return { tools: [tool] };
+            if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
             if (method === "host.context.prepare") {
                 const output = { messages: params.input.messages, changed: false };
                 if (compactor === "auto:false") {

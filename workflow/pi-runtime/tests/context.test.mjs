@@ -74,7 +74,7 @@ test("Pi sampling uses native custom/append prompt sections once and keeps AGENT
         async hostCall(method, params) {
             if (method === "host.events.emit") return {};
             if (method === "host.context.build") return (await context(params)).result;
-            if (method === "host.tools.select") return { tools: [] };
+            if (method === "host.tools.select") return { output: { tools: [], metadata: null }, candidates: [] };
             if (method === "host.context.prepare") return { output: { messages: params.input.messages, changed: false }, target: null };
             if (method === "host.model.stream.start") { sampled = params.request; return { stream_id: "prompt" }; }
             if (method === "host.model.stream.next") return { type: "response", response: {

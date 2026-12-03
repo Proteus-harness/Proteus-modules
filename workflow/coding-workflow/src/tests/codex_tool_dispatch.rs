@@ -28,10 +28,7 @@ fn codex_keeps_model_call_and_declares_the_adapted_execution_once() {
         vec![test_tool("shell", "Shell", ToolSafety::RunsCommands)],
     );
     CodingCodexLoopWorkflow
-        .run_json(
-            serde_json::to_string(&workflow_input("patch")).unwrap(),
-            &mut host,
-        )
+        .run(workflow_input("patch"), &mut host)
         .unwrap();
     let executed = host.executed_calls.lock().unwrap();
     assert_eq!(executed.len(), 1);
@@ -60,10 +57,7 @@ fn hidden_shell_is_not_adapted_into_a_visible_patch_tool() {
         vec![test_tool("apply_patch", "Patch", ToolSafety::WritesFiles)],
     );
     CodingCodexLoopWorkflow
-        .run_json(
-            serde_json::to_string(&workflow_input("patch")).unwrap(),
-            &mut host,
-        )
+        .run(workflow_input("patch"), &mut host)
         .unwrap();
     assert!(host.executed_calls.lock().unwrap().is_empty());
     assert!(host.checkpoints.lock().unwrap()[0].tool_results.is_empty());
@@ -83,10 +77,7 @@ fn ordinary_workflow_does_not_apply_codex_command_adaptation() {
         ],
     );
     CodingSingleLoopWorkflow::default()
-        .run_json(
-            serde_json::to_string(&workflow_input("patch")).unwrap(),
-            &mut host,
-        )
+        .run(workflow_input("patch"), &mut host)
         .unwrap();
     assert_eq!(*host.executed_calls.lock().unwrap(), vec![call]);
 }
@@ -99,10 +90,7 @@ fn invalid_raw_shell_arguments_are_not_repaired_by_patch_adaptation() {
         vec![test_tool("shell", "Shell", ToolSafety::RunsCommands)],
     );
     CodingCodexLoopWorkflow
-        .run_json(
-            serde_json::to_string(&workflow_input("patch")).unwrap(),
-            &mut host,
-        )
+        .run(workflow_input("patch"), &mut host)
         .unwrap();
     assert_eq!(*host.executed_calls.lock().unwrap(), vec![call]);
 }

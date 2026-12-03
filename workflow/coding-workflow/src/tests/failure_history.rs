@@ -31,10 +31,7 @@ fn regression_workflows_preserve_completed_tool_after_model_failure() {
                 .with_tool_results(vec![result.clone()])
                 .with_model_failure(2, ProcessModuleError::new("next request failed"));
             let failure = workflow
-                .run_json(
-                    serde_json::to_string(&workflow_input("read and explain")).unwrap(),
-                    &mut host,
-                )
+                .run(workflow_input("read and explain"), &mut host)
                 .unwrap_err();
             assert_eq!(host.executed_calls.lock().unwrap().as_slice(), &[call]);
             let history = failure

@@ -16,7 +16,7 @@ use proteus_contracts::{
         ModelModule, ModelModuleObject, ModuleRegistry, PolicyModule,
         PolicyModuleInvocationContext, PolicyModuleObject, PolicyModuleVisibilityContext,
         ToolModuleInvocationContext, ToolModuleObject, WorkflowModule, WorkflowModuleInput,
-        WorkflowModuleObject, WorkflowModuleOutput,
+        WorkflowModuleObject,
     },
 };
 use proteus_module_sdk::{
@@ -408,13 +408,10 @@ impl ModuleExport {
             runtime: input.runtime,
         };
         let mut host = WorkflowHostBridge(bridge.clone());
-        let input_json = serde_json::to_string(&module_input)?;
-        drop(module_input);
-        let output = match workflow.run_json(input_json, &mut host) {
+        let output = match workflow.run(module_input, &mut host) {
             Ok(output) => output,
             Err(failure) => return encode(ProcessWorkflowResponse::failed(failure)),
         };
-        let output: WorkflowModuleOutput = serde_json::from_str(output.as_str())?;
         let mut result = WorkflowOutput::new(output.output, output.new_messages)
             .with_compactions(output.compactions);
         if let Some(messages) = output.history_replacement {

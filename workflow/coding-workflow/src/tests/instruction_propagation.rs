@@ -73,7 +73,7 @@ fn assert_legacy_requests(
 ) {
     let mut host = FakeHost::default();
     workflow
-        .run_json(serde_json::to_string(input).unwrap(), &mut host)
+        .run(input.clone(), &mut host)
         .expect("workflow succeeds");
     let requests = host.requests.lock().unwrap();
     assert_eq!(requests.len(), phases.len());
@@ -150,7 +150,7 @@ fn codex_first_and_follow_up_requests_keep_runtime_blocks_exactly_once() {
             .with_end_turn(false),
         ]);
         CodingCodexLoopWorkflow
-            .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+            .run(input.clone(), &mut host)
             .expect("workflow succeeds");
         let requests = host.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);

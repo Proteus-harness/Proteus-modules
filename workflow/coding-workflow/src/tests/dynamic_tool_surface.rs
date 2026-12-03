@@ -62,7 +62,7 @@ fn proteus_tool_call_preserves_execution_identity_and_actual_result() {
     )
     .with_raw_arguments(r#"{"name":"hidden_echo","args":{"path":"README.md"}}"#);
     let input = workflow_input("call hidden tool");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let hidden_echo = test_tool("hidden_echo", "Echo hidden file", ToolSafety::ReadOnly);
     let mut host = FakeHost::with_responses(vec![
         tool_call_response(outer_call.clone()),
@@ -74,11 +74,10 @@ fn proteus_tool_call_preserves_execution_identity_and_actual_result() {
     ])
     .with_tools(vec![hidden_echo], Vec::new());
 
-    let output_json = CodingSingleLoopWorkflow::default()
-        .run_json(input_json, &mut host)
+    let run_output = CodingSingleLoopWorkflow::default()
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     let executed_calls = host.executed_calls.lock().expect("executed calls");
     assert_eq!(executed_calls.len(), 1);

@@ -73,9 +73,9 @@ fn terminal_plan_and_draft_project_every_message_and_part() {
         text_response(final_message.clone()),
     ]);
     let result = CodingPlanExecuteReviewWorkflow
-        .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+        .run(input.clone(), &mut host)
         .unwrap();
-    let output: WorkflowModuleOutput = serde_json::from_str(&result).unwrap();
+    let output: WorkflowModuleOutput = result;
     assert_eq!(output.new_messages, vec![final_message]);
 
     let requests = host.requests.lock().unwrap();
@@ -143,10 +143,7 @@ fn private_draft_preserves_all_metadata_shapes_without_phase_tagging() {
             text_response(CanonicalMessage::text(MessageRole::Assistant, "final")),
         ]);
         CodingPlanExecuteReviewWorkflow
-            .run_json(
-                serde_json::to_string(&workflow_input("answer")).unwrap(),
-                &mut host,
-            )
+            .run(workflow_input("answer"), &mut host)
             .unwrap();
         let requests = host.requests.lock().unwrap();
         let projected = requests[2].messages.last().unwrap();
@@ -190,12 +187,9 @@ fn private_projection_leaves_tool_bearing_responses_and_final_canonical() {
     ])
     .with_tools(vec![tool.clone()], vec![tool]);
     let result = CodingPlanExecuteReviewWorkflow
-        .run_json(
-            serde_json::to_string(&workflow_input("answer")).unwrap(),
-            &mut host,
-        )
+        .run(workflow_input("answer"), &mut host)
         .unwrap();
-    let output: WorkflowModuleOutput = serde_json::from_str(&result).unwrap();
+    let output: WorkflowModuleOutput = result;
     let plan_source = &plan_tool.messages[0];
     let saved_plan = output
         .new_messages

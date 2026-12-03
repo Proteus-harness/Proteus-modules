@@ -1,11 +1,9 @@
 use proteus_contracts::{
     contracts::{
-        ContextPreparationInput, ContextPreparationResult, ContextPreparationTarget,
-        ToolSelectionRequest,
+        ContextPreparationInput, ContextPreparationTarget, ToolSelectionRequest,
+        ToolSelectionSnapshot,
     },
-    domain::{
-        CacheHints, ContextBundle, Event, HistoryCompactionReport, ToolCall, ToolResult, ToolSpec,
-    },
+    domain::{CacheHints, ContextBundle, Event, HistoryCompactionReport, ToolCall, ToolResult},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart,
         InstructionBlock, InstructionKind, TokenUsage,
@@ -154,20 +152,14 @@ fn request_from_state_with_instruction_blocks_and_options(
     if let Some(text) = super::intents::instructions(input)? {
         instructions.push(InstructionBlock::new(InstructionKind::Developer, text, 95));
     }
-    let selected = visible_tools(host, input, phase)?;
-    let selection_metadata = selected.metadata;
-    let mut tools = selected.tools;
+    let selected = select_tools(host, input, phase)?;
+    let selection_metadata = selected.output.metadata;
+    let mut tools = selected.output.tools;
     if phase == "plan" {
         tools.retain(|tool| matches!(tool.safety, proteus_contracts::domain::ToolSafety::ReadOnly));
     }
     let dynamic_tools_enabled = if options.include_dynamic_meta_tools {
-        let mut all_candidate_tools = dynamic_tools::all_policy_visible_tools(host, input)?;
-        if phase == "plan" {
-            all_candidate_tools.retain(|tool| {
-                matches!(tool.safety, proteus_contracts::domain::ToolSafety::ReadOnly)
-            });
-        }
-        dynamic_tools::has_hidden_tools(&tools, &all_candidate_tools)
+        dynamic_tools::has_hidden_tools(&tools, &selected.candidates, phase)
     } else {
         false
     };
@@ -326,12 +318,7 @@ fn compact_messages(
         .with_reason(reason)
         .with_token_estimate(token_estimate)
         .with_window_tokens(input.runtime.max_input_tokens);
-    let input_json = to_json_string(&compaction_input)?;
-    let output_json = match host.prepare_context_json(String::from(input_json)) {
-        Ok(json) => json,
-        Err(error) => return Err(error),
-    };
-    let result: ContextPreparationResult = from_json_string(output_json.as_str())?;
+    let result = host.prepare_context(&compaction_input)?;
     let output = result.output;
     proteus_contracts::contracts::validate_context_preparation_output(&compaction_input, &output)
         .map_err(|error| ProcessModuleError::new(error.to_string()))?;
@@ -357,12 +344,8 @@ pub(super) fn build_context(
     input: &WorkflowModuleInput,
 ) -> Result<ContextBundle, ProcessModuleError> {
     ensure_not_cancelled(host)?;
-    let task_json = to_json_string(&input.task)?;
-    let bundle_json = match host.build_context_json(String::from(task_json)) {
-        Ok(json) => json,
-        Err(error) => return Err(ProcessModuleError::new(error.message)),
-    };
-    from_json_string(bundle_json.as_str())
+    host.build_context(&input.task)
+        .map_err(|error| ProcessModuleError::new(error.message))
 }
 
 pub(super) fn complete_model(
@@ -371,41 +354,22 @@ pub(super) fn complete_model(
     phase: &str,
 ) -> Result<CanonicalModelResponse, ProcessModuleError> {
     ensure_not_cancelled(host)?;
-    let request_json = to_json_string(request)?;
-    let response_json = match host.complete_model_json(String::from(request_json)) {
-        Ok(json) => json,
-        Err(error) => return Err(error),
-    };
-    let response: CanonicalModelResponse = from_json_string(response_json.as_str())?;
+    let response = host.complete_model(request)?;
     emit_token_usage(host, request, response.usage.clone(), phase)?;
     Ok(response)
 }
 
-pub(super) struct SelectedTools {
-    pub(super) tools: Vec<ToolSpec>,
-    pub(super) metadata: serde_json::Value,
-}
-
-fn visible_tools(
+fn select_tools(
     host: &WorkflowModuleHostMut<'_>,
     input: &WorkflowModuleInput,
     phase: &str,
-) -> Result<SelectedTools, ProcessModuleError> {
+) -> Result<ToolSelectionSnapshot, ProcessModuleError> {
     ensure_not_cancelled(host)?;
     let request = ToolSelectionRequest::new(input.task.clone())
         .with_reason("before_model_request")
         .with_phase(phase);
-    let request_json = to_json_string(&request)?;
-    let tools_json = match host.select_tools_json(String::from(request_json)) {
-        Ok(json) => json,
-        Err(error) => return Err(ProcessModuleError::new(error.message)),
-    };
-    let output: proteus_contracts::contracts::ToolSelectionOutput =
-        from_json_string(tools_json.as_str())?;
-    Ok(SelectedTools {
-        tools: output.tools,
-        metadata: output.metadata,
-    })
+    host.select_tools(&request)
+        .map_err(|error| ProcessModuleError::new(error.message))
 }
 
 /// Выполняет батч tool calls одного ответа модели. Workflow-owned meta-tools
@@ -429,14 +393,8 @@ pub(super) fn execute_tools(
             .collect();
     }
     ensure_not_cancelled(host)?;
-    let task_json = to_json_string(&input.task)?;
-    let calls_json = to_json_string(&calls)?;
-    let results_json =
-        match host.execute_tools_json(String::from(task_json), String::from(calls_json)) {
-            Ok(json) => json,
-            Err(error) => return Err(ProcessModuleError::new(error.message)),
-        };
-    from_json_string(results_json.as_str())
+    host.execute_tools(&input.task, calls)
+        .map_err(|error| ProcessModuleError::new(error.message))
 }
 
 pub(super) fn execute_tool(
@@ -445,14 +403,8 @@ pub(super) fn execute_tool(
     call: &ToolCall,
 ) -> Result<ToolResult, ProcessModuleError> {
     ensure_not_cancelled(host)?;
-    let task_json = to_json_string(&input.task)?;
-    let call_json = to_json_string(call)?;
-    let result_json = match host.execute_tool_json(String::from(task_json), String::from(call_json))
-    {
-        Ok(json) => json,
-        Err(error) => return Err(ProcessModuleError::new(error.message)),
-    };
-    from_json_string(result_json.as_str())
+    host.execute_tool(&input.task, call)
+        .map_err(|error| ProcessModuleError::new(error.message))
 }
 
 pub(super) fn ensure_not_cancelled(
@@ -469,21 +421,8 @@ pub(super) fn emit_event(
     host: &WorkflowModuleHostMut<'_>,
     event: &Event,
 ) -> Result<(), ProcessModuleError> {
-    let event_json = to_json_string(event)?;
-    match host.emit_event_json(String::from(event_json)) {
-        Ok(()) => Ok(()),
-        Err(error) => Err(ProcessModuleError::new(error.message)),
-    }
-}
-
-pub(super) fn to_json_string<T: serde::Serialize>(value: &T) -> Result<String, ProcessModuleError> {
-    serde_json::to_string(value).map_err(|error| ProcessModuleError::new(error.to_string()))
-}
-
-pub(super) fn from_json_string<T: serde::de::DeserializeOwned>(
-    value: &str,
-) -> Result<T, ProcessModuleError> {
-    serde_json::from_str(value).map_err(|error| ProcessModuleError::new(error.to_string()))
+    host.emit_event(event)
+        .map_err(|error| ProcessModuleError::new(error.message))
 }
 
 pub(super) fn emit_token_usage(

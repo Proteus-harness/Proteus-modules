@@ -1,5 +1,11 @@
 use super::*;
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 mod cache;
 mod codex_loop;
@@ -16,6 +22,7 @@ mod private_projection;
 mod project_check_workflow;
 mod request_accounting;
 mod resumed_history;
+mod selection_snapshot;
 mod single_loop;
 
 use serde_json::Value;
@@ -40,7 +47,9 @@ struct FakeHost {
     context_text: Mutex<Option<String>>,
     context_builds: Mutex<Vec<AgentTask>>,
     visible_tools: Mutex<Vec<ToolSpec>>,
+    visible_tool_requests: AtomicUsize,
     selected_tools: Mutex<Vec<ToolSpec>>,
+    selection_metadata: Value,
     tool_selections: Mutex<Vec<proteus_contracts::contracts::ToolSelectionRequest>>,
     executed_calls: Mutex<Vec<ToolCall>>,
     tool_results: Mutex<VecDeque<ToolResult>>,
@@ -91,12 +100,10 @@ impl FakeHost {
 }
 
 impl WorkflowModuleHost for FakeHost {
-    fn checkpoint_history_json(
+    fn checkpoint_history(
         &self,
-        checkpoint_json: String,
-    ) -> Result<String, ProcessModuleError> {
-        let checkpoint: proteus_contracts::contracts::WorkflowHistoryCheckpoint =
-            serde_json::from_str(&checkpoint_json).unwrap();
+        checkpoint: &proteus_contracts::contracts::WorkflowHistoryCheckpoint,
+    ) -> Result<proteus_contracts::contracts::WorkflowCheckpointAck, ProcessModuleError> {
         self.checkpoints.lock().unwrap().push(checkpoint.clone());
         if let Some(error) = &self.checkpoint_failure {
             return Err(error.clone());
@@ -114,12 +121,12 @@ impl WorkflowModuleHost for FakeHost {
                     .unwrap_or_default();
                 messages.extend(checkpoint.history.new_messages.clone());
                 proteus_contracts::contracts::WorkflowCheckpointAck {
-                    history: checkpoint.history,
+                    history: checkpoint.history.clone(),
                     messages,
                     revision: None,
                 }
             });
-        Ok(serde_json::to_string(&ack).unwrap())
+        Ok(ack)
     }
     fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
         Ok(false)
@@ -129,8 +136,7 @@ impl WorkflowModuleHost for FakeHost {
         Ok(0)
     }
 
-    fn build_context_json(&self, task_json: String) -> Result<String, ProcessModuleError> {
-        let task: AgentTask = serde_json::from_str(task_json.as_str()).expect("task json");
+    fn build_context(&self, task: &AgentTask) -> Result<ContextBundle, ProcessModuleError> {
         self.context_builds
             .lock()
             .expect("context builds")
@@ -143,39 +149,41 @@ impl WorkflowModuleHost for FakeHost {
             .unwrap_or_else(|| format!("context for {}", task.text));
         let bundle =
             ContextBundle::new(vec![ContextChunk::new("test", context)]).with_token_estimate(7);
-        Ok(String::from(
-            serde_json::to_string(&bundle).expect("bundle json"),
-        ))
+        Ok(bundle)
     }
 
-    fn start_model_stream_json(&self, request_json: String) -> Result<String, ProcessModuleError> {
+    fn start_model_stream(
+        &self,
+        request: &CanonicalModelRequest,
+    ) -> Result<proteus_contracts::contracts::WorkflowModelStreamCursor, ProcessModuleError> {
         use proteus_contracts::contracts::WorkflowModelStreamItem;
-        let item = match self.complete_model_json(request_json) {
-            Ok(json) => WorkflowModelStreamItem::Response {
-                response: serde_json::from_str(&json).unwrap(),
-            },
+        let item = match self.complete_model(request) {
+            Ok(response) => WorkflowModelStreamItem::Response { response },
             Err(error) => match error.model_failure {
                 Some(failure) => WorkflowModelStreamItem::Error { failure },
                 None => return Err(error),
             },
         };
         self.stream_items.lock().unwrap().push_back(item);
-        Ok(
-            serde_json::json!({"stream_id": proteus_contracts::domain::new_message_id()})
-                .to_string(),
-        )
+        Ok(proteus_contracts::contracts::WorkflowModelStreamCursor {
+            stream_id: proteus_contracts::domain::new_message_id(),
+        })
     }
 
-    fn next_model_stream_json(&self, _cursor_json: String) -> Result<String, ProcessModuleError> {
-        Ok(serde_json::to_string(&self.stream_items.lock().unwrap().pop_front().unwrap()).unwrap())
+    fn next_model_stream(
+        &self,
+        _cursor: &proteus_contracts::contracts::WorkflowModelStreamCursor,
+    ) -> Result<proteus_contracts::contracts::WorkflowModelStreamItem, ProcessModuleError> {
+        Ok(self.stream_items.lock().unwrap().pop_front().unwrap())
     }
 
-    fn complete_model_json(&self, request_json: String) -> Result<String, ProcessModuleError> {
-        let request: CanonicalModelRequest =
-            serde_json::from_str(request_json.as_str()).expect("request json");
+    fn complete_model(
+        &self,
+        request: &CanonicalModelRequest,
+    ) -> Result<CanonicalModelResponse, ProcessModuleError> {
         let call_number = {
             let mut requests = self.requests.lock().expect("requests");
-            requests.push(request);
+            requests.push(request.clone());
             requests.len()
         };
         let mut failures = self.model_failures.lock().expect("model failures");
@@ -199,17 +207,16 @@ impl WorkflowModuleHost for FakeHost {
                     FinishReason::Stop,
                 )
             });
-        Ok(String::from(
-            serde_json::to_string(&response).expect("response json"),
-        ))
+        Ok(response)
     }
 
-    fn prepare_context_json(&self, input_json: String) -> Result<String, ProcessModuleError> {
+    fn prepare_context(
+        &self,
+        input: &ContextPreparationInput,
+    ) -> Result<proteus_contracts::contracts::ContextPreparationResult, ProcessModuleError> {
         if let Some(error) = &self.compaction_failure {
             return Err(error.clone());
         }
-        let input: ContextPreparationInput =
-            serde_json::from_str(input_json.as_str()).expect("compaction input json");
         self.compactions
             .lock()
             .expect("compactions")
@@ -220,66 +227,63 @@ impl WorkflowModuleHost for FakeHost {
             .expect("compaction outputs")
             .pop_front()
             .unwrap_or_else(|| {
-                proteus_contracts::contracts::ContextPreparationOutput::unchanged(input.messages)
+                proteus_contracts::contracts::ContextPreparationOutput::unchanged(
+                    input.messages.clone(),
+                )
             });
-        Ok(String::from(
-            serde_json::to_string(&proteus_contracts::contracts::ContextPreparationResult {
-                output,
-                target: self.preparation_target.clone(),
-            })
-            .expect("preparation result json"),
-        ))
+        Ok(proteus_contracts::contracts::ContextPreparationResult {
+            output,
+            target: self.preparation_target.clone(),
+        })
     }
 
-    fn visible_tools_json(&self, _cwd: String) -> Result<String, ProcessModuleError> {
-        Ok(String::from(
-            serde_json::to_string(&*self.visible_tools.lock().expect("visible tools"))
-                .expect("visible tools json"),
-        ))
+    fn visible_tools(&self, _cwd: &std::path::Path) -> Result<Vec<ToolSpec>, ProcessModuleError> {
+        self.visible_tool_requests.fetch_add(1, Ordering::SeqCst);
+        Ok(self.visible_tools.lock().expect("visible tools").clone())
     }
 
-    fn select_tools_json(&self, request_json: String) -> Result<String, ProcessModuleError> {
-        self.tool_selections
-            .lock()
-            .unwrap()
-            .push(serde_json::from_str(&request_json).unwrap());
-        let output = proteus_contracts::contracts::ToolSelectionOutput::new(
+    fn select_tools(
+        &self,
+        request: &proteus_contracts::contracts::ToolSelectionRequest,
+    ) -> Result<proteus_contracts::contracts::ToolSelectionSnapshot, ProcessModuleError> {
+        self.tool_selections.lock().unwrap().push(request.clone());
+        let mut output = proteus_contracts::contracts::ToolSelectionOutput::new(
             self.selected_tools.lock().expect("selected tools").clone(),
         );
-        Ok(String::from(
-            serde_json::to_string(&output).expect("tool selection output json"),
+        output.metadata = self.selection_metadata.clone();
+        let candidates = self
+            .visible_tools
+            .lock()
+            .expect("visible tools")
+            .iter()
+            .map(|tool| {
+                proteus_contracts::contracts::ToolSelectionCandidate::new(
+                    tool.name.clone(),
+                    tool.safety.clone(),
+                )
+            })
+            .collect();
+        Ok(proteus_contracts::contracts::ToolSelectionSnapshot::new(
+            output, candidates,
         ))
     }
 
-    fn execute_tools_json(
+    fn execute_tools(
         &self,
-        task_json: String,
-        calls_json: String,
-    ) -> Result<String, ProcessModuleError> {
-        let calls: Vec<ToolCall> =
-            serde_json::from_str(calls_json.as_str()).expect("tool calls json");
-        let mut results = Vec::new();
-        for call in calls {
-            let call_json = serde_json::to_string(&call).expect("tool call json");
-            match self.execute_tool_json(task_json.clone(), String::from(call_json)) {
-                Ok(result_json) => results.push(
-                    serde_json::from_str::<ToolResult>(result_json.as_str())
-                        .expect("tool result json"),
-                ),
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(String::from(
-            serde_json::to_string(&results).expect("tool results json"),
-        ))
+        task: &AgentTask,
+        calls: &[ToolCall],
+    ) -> Result<Vec<ToolResult>, ProcessModuleError> {
+        calls
+            .iter()
+            .map(|call| self.execute_tool(task, call))
+            .collect()
     }
 
-    fn execute_tool_json(
+    fn execute_tool(
         &self,
-        _task_json: String,
-        call_json: String,
-    ) -> Result<String, ProcessModuleError> {
-        let call: ToolCall = serde_json::from_str(call_json.as_str()).expect("tool call json");
+        _task: &AgentTask,
+        call: &ToolCall,
+    ) -> Result<ToolResult, ProcessModuleError> {
         self.executed_calls
             .lock()
             .expect("executed calls")
@@ -297,14 +301,11 @@ impl WorkflowModuleHost for FakeHost {
                 ToolResult::ok(call.id.clone(), format!("{} ok", call.name))
                     .with_metadata(json!({ "inner": true }))
             });
-        Ok(String::from(
-            serde_json::to_string(&result).expect("tool result json"),
-        ))
+        Ok(result)
     }
 
-    fn emit_event_json(&self, event_json: String) -> Result<(), ProcessModuleError> {
-        let event: Event = serde_json::from_str(event_json.as_str()).expect("event json");
-        self.events.lock().expect("events").push(event);
+    fn emit_event(&self, event: &Event) -> Result<(), ProcessModuleError> {
+        self.events.lock().expect("events").push(event.clone());
         Ok(())
     }
 }

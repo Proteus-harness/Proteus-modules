@@ -48,12 +48,7 @@ fn assert_resumed(workflow: &dyn WorkflowModule, expected_requests: usize) {
     ] {
         let input = resumed_input(real_result.clone());
         let mut host = FakeHost::default();
-        let output: WorkflowModuleOutput = serde_json::from_str(
-            &workflow
-                .run_json(serde_json::to_string(&input).unwrap(), &mut host)
-                .unwrap(),
-        )
-        .unwrap();
+        let output: WorkflowModuleOutput = workflow.run(input.clone(), &mut host).unwrap();
         let requests = host.requests.lock().unwrap();
         assert_eq!(requests.len(), expected_requests);
         for request in requests.iter() {
@@ -144,7 +139,7 @@ fn codex_interruption_marker_follows_the_synthetic_result() {
         });
     let mut host = FakeHost::default();
     CodingCodexLoopWorkflow
-        .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+        .run(input.clone(), &mut host)
         .unwrap();
     let requests = host.requests.lock().unwrap();
     let messages = &requests[0].messages;

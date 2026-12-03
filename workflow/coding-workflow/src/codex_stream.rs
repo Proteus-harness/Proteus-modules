@@ -41,13 +41,10 @@ pub(crate) fn sample(
             )
         };
         let outcome = (|| {
-            let cursor =
-                host.start_model_stream_json(serde_json::to_string(request).map_err(json_error)?)?;
+            let cursor = host.start_model_stream(request)?;
             loop {
                 crate::host::ensure_not_cancelled(host)?;
-                let item: WorkflowModelStreamItem =
-                    serde_json::from_str(&host.next_model_stream_json(cursor.clone())?)
-                        .map_err(json_error)?;
+                let item = host.next_model_stream(&cursor)?;
                 match item {
                     WorkflowModelStreamItem::MessageCompleted { message } => {
                         accept(&[], Some(message))?;
@@ -131,8 +128,4 @@ impl SampleProgress {
         }
         Ok(())
     }
-}
-
-fn json_error(error: serde_json::Error) -> ProcessModuleError {
-    ProcessModuleError::new(format!("invalid model stream payload: {error}"))
 }

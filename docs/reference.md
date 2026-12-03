@@ -180,7 +180,7 @@ Hook и workflow используют оценку в пороге сжатия,
 checkpoint. Это совпадение эвристики encrypted item, а не точного tokenizer
 всего запроса.
 
-Контрактный переход согласованный: `model/v14`, `hook/v8`, `workflow/v22`,
+Контрактный переход согласованный: `model/v14`, `hook/v8`, `workflow/v23`,
 `tool/v7`. Операция обычного запроса — `Complete`; поддержка compaction по
 умолчанию выключена. Core, SDK и process exports обновляются вместе.
 Подробности происхождения и ограничений оценки токенов — в
@@ -570,6 +570,16 @@ readable immutable prefix, не fsync durability или гарантирован
   его. После OAuth refresh начинается отдельная фаза со свежими headers.
   Non-cloneable streaming body по-прежнему строится для каждой попытки;
   число повторов, ошибки, backoff и принятый response/SSE не меняются.
+  Workflow implementations получают owned `WorkflowModuleInput` и возвращают
+  `WorkflowModuleOutput` напрямую. Их host callbacks принимают borrowed typed
+  DTO; SDK создаёт request `Value` без промежуточной JSON строки. Ответный JSON
+  decoder сохранён в SDK ради numbers/depth/error semantics arbitrary metadata.
+  Перед sampling один `select_tools` возвращает принятый output и компактный
+  snapshot policy-visible candidate name/safety; workflow определяет наличие
+  скрытых tools из этого же отбора с прежним read-only filter фазы plan.
+  Отдельный повторный `visible_tools` для этого решения больше не нужен.
+  Явные search/describe/deferred call продолжают запрашивать свежую видимость,
+  а execution всегда проходит актуальный host policy/approval путь.
 - Token estimates, context projections и другие derived данные обновляйте
   по изменившемуся срезу. Переиспользование prefix требует доказанного
   append-only состояния; edit/truncate/reset или смена config/revision

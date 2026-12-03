@@ -21,11 +21,11 @@ fn planning_intents_are_workflow_instructions_and_preserve_user_text() {
             input.runtime.intent = Some(intent.into());
             input.runtime.permission_mode = mode;
             let mut host = FakeHost::default();
-            let json = serde_json::to_string(&input).unwrap();
+            let run_input = input.clone();
             let result = if codex {
-                CodingCodexLoopWorkflow.run_json(json, &mut host)
+                CodingCodexLoopWorkflow.run(run_input, &mut host)
             } else {
-                CodingSingleLoopWorkflow::default().run_json(json, &mut host)
+                CodingSingleLoopWorkflow::default().run(run_input, &mut host)
             };
             result.unwrap();
             let requests = host.requests.lock().unwrap();
@@ -59,7 +59,7 @@ fn invalid_or_unsupported_intents_fail_before_context_model_or_tools() {
         let mut host = FakeHost::default();
         assert!(
             CodingCodexLoopWorkflow
-                .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+                .run(input.clone(), &mut host)
                 .is_err()
         );
         assert!(host.context_builds.lock().unwrap().is_empty());
@@ -70,15 +70,15 @@ fn invalid_or_unsupported_intents_fail_before_context_model_or_tools() {
     input.runtime.intent = Some("planning.start".into());
     input.runtime.permission_mode = PermissionMode::Plan;
     let mut host = FakeHost::default();
-    let json = serde_json::to_string(&input).unwrap();
+    let run_input = input.clone();
     assert!(
         CodingProjectCheckWorkflow
-            .run_json(json.clone(), &mut host)
+            .run(run_input.clone(), &mut host)
             .is_err()
     );
     assert!(
         CodingPlanExecuteReviewWorkflow
-            .run_json(json, &mut host)
+            .run(run_input, &mut host)
             .is_err()
     );
     assert!(host.executed_calls.lock().unwrap().is_empty());

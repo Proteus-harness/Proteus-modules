@@ -83,7 +83,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
         await emit({
             ContextBuilt: { chunks: context.chunks.length, token_estimate: context.token_estimate },
         });
-        const selection = await hostCall("host.tools.select", {
+        const { output: selection } = await hostCall("host.tools.select", {
             request: {
                 task,
                 cwd: task.cwd,

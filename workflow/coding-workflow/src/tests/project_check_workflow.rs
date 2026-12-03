@@ -1,11 +1,11 @@
 use super::*;
 
 fn run_project_check(input: WorkflowModuleInput, host: &mut FakeHost) -> WorkflowModuleOutput {
-    let input_json = serde_json::to_string(&input).expect("workflow input json");
-    let output_json = CodingProjectCheckWorkflow
-        .run_json(input_json, host)
+    let run_input = input.clone();
+    let run_output = CodingProjectCheckWorkflow
+        .run(run_input, host)
         .unwrap_or_else(|error| panic!("project check failed: {}", error.message));
-    serde_json::from_str(&output_json).expect("workflow output json")
+    run_output
 }
 
 fn successful_tool(output: &str, metadata: Value) -> ToolResult {

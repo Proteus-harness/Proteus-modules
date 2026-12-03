@@ -3,14 +3,13 @@ use super::*;
 #[test]
 fn single_loop_calls_host_and_returns_new_messages() {
     let input = workflow_input("hello");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let mut host = FakeHost::default();
 
-    let output_json = CodingSingleLoopWorkflow::default()
-        .run_json(input_json, &mut host)
+    let run_output = CodingSingleLoopWorkflow::default()
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     assert_eq!(output.output.text, "done");
     assert_eq!(
@@ -66,17 +65,16 @@ fn single_loop_calls_host_and_returns_new_messages() {
 #[test]
 fn single_loop_adds_dynamic_meta_tools_when_tool_selection_hides_candidates() {
     let input = workflow_input("inspect history");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let git_log = test_tool("git_log", "Show commit history", ToolSafety::ReadOnly);
     let mut host =
         FakeHost::default().with_tools(vec![read_file.clone(), git_log], vec![read_file]);
 
-    let output_json = CodingSingleLoopWorkflow::default()
-        .run_json(input_json, &mut host)
+    let run_output = CodingSingleLoopWorkflow::default()
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let _output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let _output: WorkflowModuleOutput = run_output;
 
     let requests = host.requests.lock().expect("requests");
     let tool_names = requests[0]
@@ -104,7 +102,7 @@ fn single_loop_adds_dynamic_meta_tools_when_tool_selection_hides_candidates() {
 #[test]
 fn single_loop_errors_when_model_calls_unrequested_tool() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let apply_patch = test_tool("apply_patch", "Apply patch", ToolSafety::WritesFiles);
     let call = ToolCall::new(
@@ -116,7 +114,7 @@ fn single_loop_errors_when_model_calls_unrequested_tool() {
         .with_tools(vec![read_file.clone(), apply_patch], vec![read_file]);
 
     let error = CodingSingleLoopWorkflow::default()
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(

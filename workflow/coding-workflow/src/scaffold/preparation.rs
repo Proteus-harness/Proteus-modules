@@ -1,6 +1,5 @@
 //! Preparation candidates are separate from acknowledged working history.
 use super::*;
-use proteus_contracts::contracts::WorkflowCheckpointAck;
 
 pub(super) struct HistoryState {
     pub(super) history: Option<WorkflowHistoryUpdate>,
@@ -60,12 +59,7 @@ impl TurnScaffold {
         checkpoint: WorkflowHistoryCheckpoint,
     ) -> Result<(), ProcessModuleError> {
         let result = (|| {
-            let json = host.checkpoint_history_json(
-                serde_json::to_string(&checkpoint)
-                    .map_err(|error| ProcessModuleError::new(error.to_string()))?,
-            )?;
-            let ack: WorkflowCheckpointAck = serde_json::from_str(&json)
-                .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+            let ack = host.checkpoint_history(&checkpoint)?;
             if ack.revision.is_some() {
                 if current_user_index(&ack.messages, self.current_user_message_id).is_none() {
                     return Err(ProcessModuleError::new(

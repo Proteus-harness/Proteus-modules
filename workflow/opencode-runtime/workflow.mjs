@@ -173,7 +173,7 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
         let recoverOverflow = true;
         for (;;) {
             signal.throwIfAborted();
-            const selection = await hostCall("host.tools.select", {
+            const { output: selection } = await hostCall("host.tools.select", {
                 request: {
                     task,
                     cwd: task.cwd,
@@ -357,7 +357,7 @@ function createExport(binding, ownership) {
     if (
         binding.module_id !== "opencode_loop" ||
         binding.slot !== "workflow" ||
-        binding.contract_version !== "v22" ||
+        binding.contract_version !== "v23" ||
         binding.composition !== "select_one" ||
         Object.keys(binding.module_config).length
     )
@@ -366,7 +366,7 @@ function createExport(binding, ownership) {
         manifest: {
             module_id: binding.module_id,
             slot: binding.slot,
-            contract_version: "v22",
+            contract_version: "v23",
             composition: "select_one",
             module_features: [],
             config_schema: null,

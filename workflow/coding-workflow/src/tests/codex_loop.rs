@@ -33,7 +33,7 @@ fn pre_turn_compaction_and_first_sampling_share_one_selected_freeform_tool_surfa
         .with_tools(vec![apply_patch.clone(), hidden], vec![apply_patch.clone()])
         .with_compaction_outputs(vec![prepared]);
     CodingCodexLoopWorkflow
-        .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+        .run(input.clone(), &mut host)
         .unwrap();
 
     let compactions = host.compactions.lock().unwrap();
@@ -112,7 +112,7 @@ fn codex_loop_carries_overflow_estimate_until_provider_reports_usage() {
     ];
     let mut host = FakeHost::with_responses(responses);
     CodingCodexLoopWorkflow
-        .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+        .run(input.clone(), &mut host)
         .expect("workflow succeeds");
 
     let compactions = host.compactions.lock().expect("compactions");
@@ -136,7 +136,7 @@ fn repeated_overflow_does_not_force_compaction_estimate() {
     ];
     let mut host = FakeHost::default();
     CodingCodexLoopWorkflow
-        .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+        .run(input.clone(), &mut host)
         .expect("workflow succeeds");
 
     let compactions = host.compactions.lock().expect("compactions");
@@ -155,7 +155,7 @@ fn codex_loop_runs_tool_round_then_stops_on_non_tool_response() {
         "runtime codex base instructions",
         100,
     )];
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let apply_patch = test_tool("apply_patch", "Apply patch", ToolSafety::WritesFiles);
     let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
@@ -169,11 +169,10 @@ fn codex_loop_runs_tool_round_then_stops_on_non_tool_response() {
     ])
     .with_tools(vec![read_file.clone(), apply_patch], vec![read_file]);
 
-    let output_json = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+    let run_output = CodingCodexLoopWorkflow
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     assert_eq!(output.output.text, "final answer");
     assert_eq!(
@@ -256,7 +255,7 @@ fn codex_loop_runs_tool_round_then_stops_on_non_tool_response() {
 #[test]
 fn codex_loop_returns_completed_tool_progress_when_the_next_model_call_fails() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
     let completed = CanonicalMessage::text(MessageRole::Assistant, "finished commentary")
@@ -271,7 +270,7 @@ fn codex_loop_returns_completed_tool_progress_when_the_next_model_call_fails() {
         );
 
     let failure = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("second model call must fail");
 
     assert_eq!(failure.model_failure, Some(model_failure));
@@ -303,7 +302,7 @@ fn codex_loop_returns_completed_tool_progress_when_the_next_model_call_fails() {
 #[test]
 fn codex_loop_omits_history_when_the_first_model_call_fails() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let mut host = FakeHost::default().with_model_failure(
         1,
         ProcessModuleError::from_model_failure(
@@ -312,7 +311,7 @@ fn codex_loop_omits_history_when_the_first_model_call_fails() {
     );
 
     let failure = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("first model call must fail");
 
     assert!(failure.history.is_none());
@@ -321,7 +320,7 @@ fn codex_loop_omits_history_when_the_first_model_call_fails() {
 
 #[test]
 fn codex_loop_does_not_preserve_summary_output_from_a_failed_compactor() {
-    let input_json = serde_json::to_string(&workflow_input("change code")).unwrap();
+    let run_input = workflow_input("change code");
     let summary = CanonicalMessage::text(MessageRole::Assistant, "internal summary");
     let summary_tool = tool_call_response(ToolCall::new("summary_call", "read_file", json!({})))
         .messages
@@ -335,7 +334,7 @@ fn codex_loop_does_not_preserve_summary_output_from_a_failed_compactor() {
     };
 
     let failure = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .unwrap_err();
     assert!(
         failure.history.is_none(),
@@ -359,13 +358,13 @@ fn codex_loop_returns_applied_compaction_when_model_call_fails() {
         vec![generated_summary],
         Some("compacted summary".to_owned()),
     );
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let mut host = FakeHost::default()
         .with_compaction_outputs(vec![compacted_output])
         .with_model_failure(1, ProcessModuleError::new("provider failed"));
 
     let failure = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("model call must fail");
 
     let history = failure.history.expect("applied compaction state");
@@ -378,7 +377,7 @@ fn codex_loop_returns_applied_compaction_when_model_call_fails() {
 #[test]
 fn codex_loop_continues_when_provider_sets_end_turn_false() {
     let input = workflow_input("continue until the provider ends the turn");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let mut host = FakeHost::with_responses(vec![
         CanonicalModelResponse::new(
             CanonicalMessage::text(MessageRole::Assistant, "intermediate"),
@@ -394,11 +393,10 @@ fn codex_loop_continues_when_provider_sets_end_turn_false() {
         .with_end_turn(true),
     ]);
 
-    let output_json = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+    let run_output = CodingCodexLoopWorkflow
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     assert_eq!(output.output.text, "final answer");
     assert_eq!(host.requests.lock().expect("requests").len(), 2);
@@ -415,7 +413,7 @@ fn codex_loop_continues_when_provider_sets_end_turn_false() {
 #[test]
 fn codex_loop_preserves_commentary_and_uses_the_last_message_as_final_output() {
     let input = workflow_input("preserve Codex response item phases");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let response = CanonicalModelResponse::from_messages(
         vec![
             CanonicalMessage::text(MessageRole::Assistant, "checking files")
@@ -428,11 +426,10 @@ fn codex_loop_preserves_commentary_and_uses_the_last_message_as_final_output() {
     );
     let mut host = FakeHost::with_responses(vec![response]);
 
-    let output_json = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+    let run_output = CodingCodexLoopWorkflow
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(&output_json).expect("workflow output json");
+    let output: WorkflowModuleOutput = run_output;
 
     assert_eq!(output.output.text, "done");
     let assistant_messages = output
@@ -448,7 +445,7 @@ fn codex_loop_preserves_commentary_and_uses_the_last_message_as_final_output() {
 #[test]
 fn codex_loop_empty_final_response_stays_strict_by_default() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
     let mut host = FakeHost::with_responses(vec![
@@ -461,11 +458,10 @@ fn codex_loop_empty_final_response_stays_strict_by_default() {
     ])
     .with_tools(vec![read_file.clone()], vec![read_file]);
 
-    let output_json = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+    let run_output = CodingCodexLoopWorkflow
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     assert_eq!(output.output.text, "<empty model response>");
     assert!(!output.output.text.contains("read_file ok"));
@@ -482,7 +478,7 @@ fn codex_loop_empty_final_response_stays_strict_by_default() {
 #[test]
 fn codex_loop_errors_on_tool_finish_without_tool_calls() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let mut host = FakeHost::with_responses(vec![CanonicalModelResponse::new(
         CanonicalMessage::text(MessageRole::Assistant, ""),
         Vec::new(),
@@ -490,7 +486,7 @@ fn codex_loop_errors_on_tool_finish_without_tool_calls() {
     )]);
 
     let error = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(
@@ -517,7 +513,7 @@ fn codex_loop_errors_on_tool_finish_without_tool_calls() {
 #[test]
 fn codex_loop_errors_on_length_response() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let mut host = FakeHost::with_responses(vec![CanonicalModelResponse::new(
         CanonicalMessage::text(MessageRole::Assistant, "partial"),
         Vec::new(),
@@ -525,7 +521,7 @@ fn codex_loop_errors_on_length_response() {
     )]);
 
     let error = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(error.message.as_str().contains("length limit"));
@@ -540,7 +536,7 @@ fn codex_loop_errors_on_length_response() {
 #[test]
 fn codex_loop_errors_when_tool_calls_do_not_match_message_parts() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
     let mut host = FakeHost::with_responses(vec![CanonicalModelResponse::new(
@@ -551,7 +547,7 @@ fn codex_loop_errors_when_tool_calls_do_not_match_message_parts() {
     .with_tools(vec![read_file.clone()], vec![read_file]);
 
     let error = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(
@@ -571,7 +567,7 @@ fn codex_loop_errors_when_tool_calls_do_not_match_message_parts() {
 #[test]
 fn codex_loop_rejects_message_only_tool_call_before_finishing() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let hidden_call = ToolCall::new(
         new_call_id(),
         "hidden_write",
@@ -587,7 +583,7 @@ fn codex_loop_rejects_message_only_tool_call_before_finishing() {
     )]);
 
     let error = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(
@@ -602,7 +598,7 @@ fn codex_loop_rejects_message_only_tool_call_before_finishing() {
 #[test]
 fn codex_loop_returns_unrequested_tool_error_to_model_without_execution() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let apply_patch = test_tool("apply_patch", "Apply patch", ToolSafety::WritesFiles);
     let call = ToolCall::new(
@@ -620,11 +616,10 @@ fn codex_loop_returns_unrequested_tool_error_to_model_without_execution() {
     ])
     .with_tools(vec![read_file.clone(), apply_patch], vec![read_file]);
 
-    let output_json = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+    let run_output = CodingCodexLoopWorkflow
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     assert_eq!(output.output.text, "recovered final");
     assert!(
@@ -654,7 +649,7 @@ fn codex_loop_returns_unrequested_tool_error_to_model_without_execution() {
 #[test]
 fn codex_loop_errors_when_changed_compaction_drops_current_user_message() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let mut bad_output = proteus_contracts::contracts::ContextPreparationOutput::changed(
         vec![CanonicalMessage::text(MessageRole::User, "summary only")],
         Some("summary only".to_owned()),
@@ -675,7 +670,7 @@ fn codex_loop_errors_when_changed_compaction_drops_current_user_message() {
     ]);
 
     let error = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(
@@ -712,14 +707,13 @@ fn codex_loop_separates_compacted_history_from_new_turn_messages() {
         vec![generated_summary],
         Some("compacted summary".to_owned()),
     );
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let mut host = FakeHost::default().with_compaction_outputs(vec![compacted_output]);
 
-    let output_json = CodingCodexLoopWorkflow
-        .run_json(input_json, &mut host)
+    let run_output = CodingCodexLoopWorkflow
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     let compactions = host.compactions.lock().unwrap();
     assert_eq!(

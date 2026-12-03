@@ -4,7 +4,7 @@ use super::*;
 fn plan_execute_review_runs_plan_execute_and_review_requests() {
     let mut input = workflow_input("change code");
     input.runtime.reasoning = ReasoningConfig::new(Some("high".to_owned()), true);
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let mut host = FakeHost::with_responses(vec![
         CanonicalModelResponse::new(
             CanonicalMessage::text(MessageRole::Assistant, "plan"),
@@ -25,11 +25,10 @@ fn plan_execute_review_runs_plan_execute_and_review_requests() {
         ),
     ]);
 
-    let output_json = CodingPlanExecuteReviewWorkflow
-        .run_json(input_json, &mut host)
+    let run_output = CodingPlanExecuteReviewWorkflow
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     assert_eq!(output.output.text, "final");
     assert_eq!(
@@ -89,7 +88,7 @@ fn plan_execute_review_runs_plan_execute_and_review_requests() {
 #[test]
 fn plan_execute_review_executes_read_only_plan_tool_calls_before_execute() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let plan_call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
     let mut host = FakeHost::with_responses(vec![
@@ -112,11 +111,10 @@ fn plan_execute_review_executes_read_only_plan_tool_calls_before_execute() {
     ])
     .with_tools(vec![read_file.clone()], vec![read_file]);
 
-    let output_json = CodingPlanExecuteReviewWorkflow
-        .run_json(input_json, &mut host)
+    let run_output = CodingPlanExecuteReviewWorkflow
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     let executed = host.executed_calls.lock().expect("executed calls");
     assert_eq!(executed.len(), 1);
@@ -154,7 +152,7 @@ fn plan_execute_review_executes_read_only_plan_tool_calls_before_execute() {
 #[test]
 fn plan_execute_review_errors_when_plan_calls_non_readonly_tool() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let apply_patch = test_tool("apply_patch", "Apply patch", ToolSafety::WritesFiles);
     let call = ToolCall::new(
@@ -166,7 +164,7 @@ fn plan_execute_review_errors_when_plan_calls_non_readonly_tool() {
         .with_tools(vec![read_file, apply_patch.clone()], vec![apply_patch]);
 
     let error = CodingPlanExecuteReviewWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(
@@ -181,7 +179,7 @@ fn plan_execute_review_errors_when_plan_calls_non_readonly_tool() {
 #[test]
 fn plan_execute_review_errors_when_execute_calls_unrequested_tool() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let apply_patch = test_tool("apply_patch", "Apply patch", ToolSafety::WritesFiles);
     let call = ToolCall::new(
@@ -200,7 +198,7 @@ fn plan_execute_review_errors_when_execute_calls_unrequested_tool() {
     .with_tools(vec![read_file.clone(), apply_patch], vec![read_file]);
 
     let error = CodingPlanExecuteReviewWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(
@@ -215,7 +213,7 @@ fn plan_execute_review_errors_when_execute_calls_unrequested_tool() {
 #[test]
 fn plan_execute_review_errors_when_review_calls_tool() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
     let mut host = FakeHost::with_responses(vec![
@@ -234,7 +232,7 @@ fn plan_execute_review_errors_when_review_calls_tool() {
     .with_tools(vec![read_file.clone()], vec![read_file]);
 
     let error = CodingPlanExecuteReviewWorkflow
-        .run_json(input_json, &mut host)
+        .run(run_input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(
@@ -249,7 +247,7 @@ fn plan_execute_review_errors_when_review_calls_tool() {
 #[test]
 fn plan_execute_review_stops_plan_tool_loop_at_round_limit() {
     let input = workflow_input("change code");
-    let input_json = serde_json::to_string(&input).expect("input json");
+    let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let mut responses = Vec::new();
     for _ in 0..3 {
@@ -277,11 +275,10 @@ fn plan_execute_review_stops_plan_tool_loop_at_round_limit() {
     let mut host =
         FakeHost::with_responses(responses).with_tools(vec![read_file.clone()], vec![read_file]);
 
-    let output_json = CodingPlanExecuteReviewWorkflow
-        .run_json(input_json, &mut host)
+    let run_output = CodingPlanExecuteReviewWorkflow
+        .run(run_input, &mut host)
         .expect("workflow succeeds");
-    let output: WorkflowModuleOutput =
-        serde_json::from_str(output_json.as_str()).expect("output json");
+    let output: WorkflowModuleOutput = run_output;
 
     // Максимум 3 tool-раунда в plan-фазе; последний plan-запрос идёт без tools.
     let executed = host.executed_calls.lock().expect("executed calls");
@@ -334,7 +331,7 @@ fn private_plan_survives_a_durable_tool_checkpoint() {
         revision: Some(1),
     });
     CodingPlanExecuteReviewWorkflow
-        .run_json(serde_json::to_string(&input).unwrap(), &mut host)
+        .run(input.clone(), &mut host)
         .unwrap();
     let requests = host.requests.lock().unwrap();
     assert!(

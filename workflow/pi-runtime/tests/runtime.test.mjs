@@ -73,7 +73,7 @@ test("upstream loop dispatches the model call once through the bound registry an
             async hostCall(method, p) {
                 trace.push(method);
                 if (method === "host.context.build") return { chunks: [] };
-                if (method === "host.tools.select") return { tools: [tool] };
+                if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
                 if (method === "host.context.prepare")
                     return { output: { messages: p.input.messages, changed: false }, target: null };
                 if (method === "host.model.stream.start") {
