@@ -127,26 +127,26 @@ fn run_loop(
             },
         )?;
 
-        let finish_reason = response.finish_reason.clone();
-        turn.model_messages
-            .extend(response.messages.iter().cloned());
-        if let Some(usage) = response.usage.clone() {
+        let should_run_tools =
+            response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
+        let start = turn.model_messages.len();
+        if should_run_tools {
+            turn.model_messages
+                .extend(response.messages.iter().cloned());
+            turn.persistent_messages.extend(response.messages);
+        } else {
+            turn.model_messages.extend(response.messages);
+        }
+        if let Some(usage) = response.usage {
             last_usage = Some(LastModelUsage {
                 usage,
                 message_count: turn.model_messages.len(),
             });
         }
-        let should_run_tools =
-            response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
-        if should_run_tools {
-            turn.persistent_messages
-                .extend(response.messages.iter().cloned());
-        }
         if !should_run_tools {
             // The draft is also request-only, not a durable steering anchor.
-            let start = turn.model_messages.len() - response.messages.len();
             make_private_projection(&mut turn.model_messages[start..]);
-            draft_finish_reason = Some(finish_reason);
+            draft_finish_reason = Some(response.finish_reason);
             tool_round_limit_reached = false;
             break;
         }
