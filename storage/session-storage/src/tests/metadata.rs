@@ -605,13 +605,30 @@ fn catalog_cache_invalidates_after_committed_history_changes() {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].message_count, 1);
         assert_eq!(sessions[0].preview.as_deref(), Some("first title"));
+        let catalog = f
+            .descriptor
+            .local_path
+            .as_ref()
+            .unwrap()
+            .join(".storage-catalog-v1.json");
+        let stale_index = std::fs::read(&catalog).unwrap();
         f.append(vec![text("later conversation")]);
-        let SessionStorageResponse::Sessions { sessions } = f.service.execute(request).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(sessions[0].message_count, 2);
-        assert_eq!(sessions[0].preview.as_deref(), Some("first title"));
+        // A restart can see the previous index, a partial replacement, or no
+        // index at all. Each case must still list the current durable history.
+        for index in [Some(stale_index.as_slice()), Some(b"{".as_slice()), None] {
+            match index {
+                Some(bytes) => std::fs::write(&catalog, bytes).unwrap(),
+                None => std::fs::remove_file(&catalog).unwrap(),
+            }
+            let SessionStorageResponse::Sessions { sessions } =
+                StorageService::new(kind).execute(request.clone()).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].message_count, 2);
+            assert_eq!(sessions[0].preview.as_deref(), Some("first title"));
+        }
         let record_path = f.descriptor.record_location.as_ref().unwrap();
         let SessionStorageResponse::Session { descriptor } = f
             .service

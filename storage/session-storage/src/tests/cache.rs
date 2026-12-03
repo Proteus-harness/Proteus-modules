@@ -1,4 +1,5 @@
 use super::*;
+use proteus_contracts::contracts::StorageMetadataDocument;
 
 #[test]
 fn cache_file_bytes_and_failed_replacement_are_stable() {
@@ -10,12 +11,17 @@ fn cache_file_bytes_and_failed_replacement_are_stable() {
         source.snapshot_id = "\n".repeat(530_000);
         source.snapshot_id.push('x');
         let value = serde_json::json!({"parts":["\u{0000}","юникод", {"text":"Z".repeat(24_000)}]});
+        let etag = storage_value_etag(&value).unwrap();
+        let source_json = serde_json::to_string(&source).unwrap();
+        let value_json = serde_json::to_string(&value).unwrap();
         let key = "display.pages";
-        let expected = format!(
-            r#"{{"source":{},"value":{}}}"#,
-            serde_json::to_string(&source).unwrap(),
-            serde_json::to_string(&value).unwrap()
-        );
+        let expected =
+            format!(r#"{{"etag":"{etag}","source":{source_json},"value":{value_json}}}"#);
+        let read = SessionStorageRequest::ReadCache {
+            session: source.session.clone(),
+            key: key.into(),
+            source: Some(source.clone()),
+        };
         let request = SessionStorageRequest::WriteCache {
             session: source.session.clone(),
             key: key.into(),
@@ -29,10 +35,25 @@ fn cache_file_bytes_and_failed_replacement_are_stable() {
         assert_eq!(
             f.service.execute(request.clone()).unwrap(),
             SessionStorageResponse::CacheWritten {
-                etag: Some(storage_value_etag(&value).unwrap())
+                etag: Some(etag.clone())
             }
         );
         assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+        let mut damaged: serde_json::Value = serde_json::from_str(&expected).unwrap();
+        damaged["value"]["parts"][1] = serde_json::json!("changed");
+        std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+        assert_eq!(
+            f.service.execute(read.clone()).unwrap(),
+            SessionStorageResponse::Metadata { document: None }
+        );
+        let legacy = format!(r#"{{"source":{source_json},"value":{value_json}}}"#);
+        std::fs::write(&path, legacy).unwrap();
+        assert_eq!(
+            f.service.execute(read).unwrap(),
+            SessionStorageResponse::Metadata {
+                document: Some(StorageMetadataDocument { etag, value })
+            }
+        );
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap(); // force rename failure
         assert_eq!(

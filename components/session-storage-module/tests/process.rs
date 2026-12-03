@@ -287,7 +287,7 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
             .collect();
         assert_eq!(files.len(), 1);
         let saved = format!(
-            r#"{{"source":{},"value":{}}}"#,
+            r#"{{"etag":"{etag}","source":{},"value":{}}}"#,
             serde_json::to_string(&snapshot).unwrap(),
             serde_json::to_string(&value).unwrap()
         );

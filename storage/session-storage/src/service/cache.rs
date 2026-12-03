@@ -12,7 +12,9 @@ const MAX_CACHE_FILE_BYTES: usize = SESSION_STORAGE_MAX_CACHE_BYTES + CACHE_ENVE
 const CACHE_READ_HINT_MAX_BYTES: usize = 64 * 1024;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Cache<S = StorageSnapshot, V = serde_json::Value> {
+struct Cache<'a, S = StorageSnapshot, V = serde_json::Value> {
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    etag: Option<&'a str>,
     source: S,
     value: V,
 }
@@ -45,27 +47,31 @@ pub(super) fn read_cache(
         Ok(bytes) => bytes,
         Err(_) => return Ok(SessionStorageResponse::Metadata { document: None }),
     };
-    let cache: Cache = match serde_json::from_slice(&bytes) {
+    let Cache {
+        etag: expected,
+        source: cached_source,
+        value,
+    }: Cache = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(_) => return Ok(SessionStorageResponse::Metadata { document: None }),
     };
-    drop(bytes);
-    if cache.source.session != session
+    if cached_source.session != session
         || source
             .as_ref()
-            .is_some_and(|source| !same_prefix(source, &cache.source))
+            .is_some_and(|source| !same_prefix(source, &cached_source))
     {
         return Ok(SessionStorageResponse::Metadata { document: None });
     }
-    let etag = storage_value_etag(&cache.value)?;
+    let etag = storage_value_etag(&value)?;
+    if expected.is_some_and(|expected| expected != etag) {
+        return Ok(SessionStorageResponse::Metadata { document: None });
+    }
+    drop(bytes);
     // Cache values are published by atomic rename. Recheck the locator after
     // reading so a retired incarnation cannot cross a concurrent replacement.
     checked_path(&session)?;
     Ok(SessionStorageResponse::Metadata {
-        document: Some(StorageMetadataDocument {
-            etag,
-            value: cache.value,
-        }),
+        document: Some(StorageMetadataDocument { etag, value }),
     })
 }
 
@@ -90,11 +96,17 @@ impl State {
         if !same_prefix(&current, &source) {
             return Ok(SessionStorageResponse::CacheWritten { etag: None });
         }
-        let cache = Cache { source, value };
+        let etag = storage_value_etag(&value)?;
+        let cache = Cache {
+            etag: Some(&etag),
+            source,
+            value,
+        };
         // execute() has already checked the compact value against the contract limit.
         // A small header therefore proves the whole file fits. For unusual snapshot
         // IDs count the exact envelope, still before opening the temporary file.
         let header = Cache {
+            etag: cache.etag,
             source: &cache.source,
             value: (),
         };
@@ -117,7 +129,8 @@ impl State {
                 serde_json::to_writer(&mut writer, &cache)?;
                 writer.flush()?;
             }
-            file.sync_data()?;
+            // Publish the complete value for live readers. A crash may lose
+            // this derived file and the client can rebuild it from the journal.
             ensure!(
                 identity::resolve_session_identity(&dir)?.session_id == session_id,
                 "cache target identity changed"
@@ -134,9 +147,7 @@ impl State {
             }
         };
         evict(&dir, &destination)?;
-        Ok(SessionStorageResponse::CacheWritten {
-            etag: Some(storage_value_etag(&cache.value)?),
-        })
+        Ok(SessionStorageResponse::CacheWritten { etag: Some(etag) })
     }
 }
 

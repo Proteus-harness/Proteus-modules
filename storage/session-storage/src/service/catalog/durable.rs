@@ -306,9 +306,9 @@ pub(super) fn save(
                 .write(true)
                 .open(&temporary)?;
             file.write_all(&bytes)?;
-            file.sync_data()?;
+            // Missing, partial, and stale indexes all fall back to journal
+            // replay. Publishing the cache does not need a durability barrier.
             std::fs::rename(&temporary, dir.join(FILE))?;
-            crate::io::sync_directory(dir)?;
             Ok(())
         })();
         if write.is_err() {
