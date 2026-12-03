@@ -80,14 +80,14 @@ fn run_loop(
             .messages
             .into_iter()
             .map(|message| with_workflow_phase(message, PLAN_EXECUTE_REVIEW_MODULE_ID, "plan"));
-        let persistent_plan = if persist_plan {
-            let messages = tagged.collect::<Vec<_>>();
-            turn.model_messages.extend(messages.iter().cloned());
-            Some(messages)
+        if persist_plan {
+            let persistent_start = turn.persistent_messages.len();
+            turn.persistent_messages.extend(tagged);
+            turn.model_messages
+                .extend_from_slice(&turn.persistent_messages[persistent_start..]);
         } else {
             turn.model_messages.extend(tagged);
-            None
-        };
+        }
         if let Some(usage) = plan_response.usage.clone() {
             last_usage = Some(LastModelUsage {
                 usage,
@@ -95,14 +95,13 @@ fn run_loop(
             });
         }
 
-        let Some(plan_messages) = persistent_plan else {
+        if !persist_plan {
             // The private plan must survive canonical durable ACK replacement,
             // without becoming public conversation history.
             make_private_projection(&mut turn.model_messages[start..]);
             break;
-        };
+        }
         plan_tool_rounds_used += 1;
-        turn.persistent_messages.extend(plan_messages);
         turn.checkpoint_tools(host, input, &plan_response.tool_calls, "plan")?;
         for call in plan_response.tool_calls {
             let result = execute_or_handle_tool(host, input, &call, "plan")?;

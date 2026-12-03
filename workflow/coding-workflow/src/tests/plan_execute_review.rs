@@ -93,8 +93,23 @@ fn plan_execute_review_executes_read_only_plan_tool_calls_before_execute() {
     let run_input = input.clone();
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let plan_call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
+    let mut plan_reply = tool_call_response(plan_call.clone());
+    plan_reply.messages.insert(
+        0,
+        CanonicalMessage::text(MessageRole::Assistant, "inspect before deciding")
+            .with_phase(MessagePhase::Commentary)
+            .with_metadata(json!({ "provider": "fixture" })),
+    );
+    let expected_plan = plan_reply
+        .messages
+        .iter()
+        .cloned()
+        .map(|message| {
+            crate::metadata::with_workflow_phase(message, PLAN_EXECUTE_REVIEW_MODULE_ID, "plan")
+        })
+        .collect::<Vec<_>>();
     let mut host = FakeHost::with_responses(vec![
-        tool_call_response(plan_call),
+        plan_reply,
         CanonicalModelResponse::new(
             CanonicalMessage::text(MessageRole::Assistant, "plan"),
             Vec::new(),
@@ -125,11 +140,21 @@ fn plan_execute_review_executes_read_only_plan_tool_calls_before_execute() {
 
     assert_eq!(output.output.text, "final");
     assert_eq!(output.output.metadata["plan_tool_rounds_used"], json!(1));
+    let checkpoints = host.checkpoints.lock().expect("checkpoints");
+    assert_eq!(checkpoints[0].history.new_messages, expected_plan);
+    assert_eq!(checkpoints[0].tool_results[0].execution_call, plan_call);
+    assert_eq!(output.new_messages[..expected_plan.len()], expected_plan);
 
     // Tool result plan-фазы виден execute-фазе в следующем model request.
     let requests = host.requests.lock().expect("requests");
     assert_eq!(requests.len(), 4);
     let execute_request = &requests[2];
+    assert!(
+        requests[1]
+            .messages
+            .windows(expected_plan.len())
+            .any(|messages| messages == expected_plan)
+    );
     assert!(
         execute_request.messages.iter().any(|message| {
             message.parts.iter().any(|part| {
