@@ -108,19 +108,33 @@ fn unescaped_workspace_char(ch: char) -> bool {
 }
 
 fn append_encoded_workspace_component(out: &mut String, input: &str) {
+    visit_encoded_workspace_chars(input, |ch| {
+        out.push(ch);
+        true
+    });
+}
+
+/// Emits the canonical spelling, or stops at the first consumer mismatch.
+fn visit_encoded_workspace_chars(input: &str, mut emit: impl FnMut(char) -> bool) -> bool {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for ch in input.chars() {
         if unescaped_workspace_char(ch) {
-            out.push(ch);
+            if !emit(ch) {
+                return false;
+            }
         } else {
             let mut bytes = [0_u8; 4];
             for byte in ch.encode_utf8(&mut bytes).as_bytes() {
-                out.push('%');
-                out.push(HEX[(byte >> 4) as usize] as char);
-                out.push(HEX[(byte & 0x0f) as usize] as char);
+                if !emit('%')
+                    || !emit(HEX[(byte >> 4) as usize] as char)
+                    || !emit(HEX[(byte & 0x0f) as usize] as char)
+                {
+                    return false;
+                }
             }
         }
     }
+    true
 }
 
 fn decode_workspace_component(encoded: &str) -> Result<Cow<'_, str>> {
@@ -156,9 +170,10 @@ fn decode_workspace_component(encoded: &str) -> Result<Cow<'_, str>> {
 
     let decoded = String::from_utf8(decoded)
         .with_context(|| format!("workspace component is not valid UTF-8: {encoded:?}"))?;
-    let mut canonical = String::new();
-    append_encoded_workspace_component(&mut canonical, &decoded);
-    if canonical != encoded {
+    let mut original = encoded.chars();
+    if !visit_encoded_workspace_chars(&decoded, |ch| original.next() == Some(ch))
+        || original.next().is_some()
+    {
         bail!("workspace component is not canonically encoded: {encoded:?}");
     }
     Ok(Cow::Owned(decoded))
@@ -199,5 +214,20 @@ mod tests {
         assert_eq!(encode_workspace_path(&alias).unwrap(), exact);
         assert_eq!(encode_workspace_path(Path::new("/")).unwrap(), "%2F");
         assert_eq!(decode_workspace_path("%2F").unwrap(), Path::new("/"));
+        for (name, reason) in [
+            ("%41", "workspace component is not canonically encoded:"),
+            ("%2f", "invalid percent escape in workspace component"),
+            ("%FF", "workspace component is not valid UTF-8:"),
+            ("%2F", "invalid encoded workspace path component"),
+            (".", "invalid encoded workspace path component"),
+            ("..", "invalid encoded workspace path component"),
+        ] {
+            assert_eq!(
+                decode_workspace_path(&format!("{base}|{name}"))
+                    .unwrap_err()
+                    .to_string(),
+                format!("{reason} {name:?}")
+            );
+        }
     }
 }
