@@ -100,7 +100,7 @@ impl Fold {
                 revision,
                 model_context: self.model_context.snapshot(),
             },
-            usage: self.usage.snapshot(id),
+            usage: self.usage.into_snapshot(id),
             last_history_turn,
             interrupted_turns,
         }
