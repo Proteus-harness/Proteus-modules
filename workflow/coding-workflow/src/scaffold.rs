@@ -286,7 +286,7 @@ impl TurnScaffold {
     }
 
     pub(crate) fn finish(
-        &self,
+        &mut self,
         host: &mut WorkflowModuleHostMut<'_>,
         output_text: String,
         metadata: Value,
@@ -315,7 +315,7 @@ impl TurnScaffold {
     pub(crate) fn history_update(
         &self,
     ) -> Result<Option<WorkflowHistoryUpdate>, ProcessModuleError> {
-        let history = self.history_update_parts()?;
+        let history = self.checkpoint_history_parts()?;
         if history.new_messages.is_empty() && history.history_replacement.is_none() {
             Ok(None)
         } else {
@@ -323,39 +323,56 @@ impl TurnScaffold {
         }
     }
 
-    fn history_update_parts(&self) -> Result<WorkflowHistoryUpdate, ProcessModuleError> {
-        let (history_replacement, new_messages) = match self.history_replacement_len {
-            Some(replacement_len) => {
-                if replacement_len > self.persistent_messages.len() {
-                    return Err(ProcessModuleError::new(
-                        "workflow history replacement boundary is beyond persistent history",
-                    ));
-                }
-                // Allocate the returned prefix for just the messages it keeps.
-                let (prefix, suffix) = self.persistent_messages.split_at(replacement_len);
-                (Some(prefix.to_vec()), suffix.to_vec())
-            }
-            None => {
-                let current_user_position =
-                    current_user_index(&self.persistent_messages, self.current_user_message_id)
-                        .ok_or_else(|| {
-                            ProcessModuleError::new(
-                                "workflow persistent history dropped the current user message",
-                            )
-                        })?;
-                // The host already owns the prefix on an ordinary checkpoint.
-                (
-                    None,
-                    self.persistent_messages[current_user_position + 1..].to_vec(),
-                )
-            }
-        };
-        let mut history =
-            WorkflowHistoryUpdate::new(new_messages).with_compactions(self.compactions.clone());
-        if let Some(history_replacement) = history_replacement {
-            history = history.with_history_replacement(history_replacement);
+    fn history_split_index(&self) -> Result<usize, ProcessModuleError> {
+        match self.history_replacement_len {
+            Some(boundary) if boundary <= self.persistent_messages.len() => Ok(boundary),
+            Some(_) => Err(ProcessModuleError::new(
+                "workflow history replacement boundary is beyond persistent history",
+            )),
+            None => current_user_index(&self.persistent_messages, self.current_user_message_id)
+                .map(|position| position + 1)
+                .ok_or_else(|| {
+                    ProcessModuleError::new(
+                        "workflow persistent history dropped the current user message",
+                    )
+                }),
         }
-        Ok(history)
+    }
+
+    fn checkpoint_history_parts(&self) -> Result<WorkflowHistoryUpdate, ProcessModuleError> {
+        let (prefix, suffix) = self
+            .persistent_messages
+            .split_at(self.history_split_index()?);
+        let history =
+            WorkflowHistoryUpdate::new(suffix.to_vec()).with_compactions(self.compactions.clone());
+        Ok(if self.history_replacement_len.is_some() {
+            history.with_history_replacement(prefix.to_vec())
+        } else {
+            history
+        })
+    }
+
+    fn history_update_parts(&mut self) -> Result<WorkflowHistoryUpdate, ProcessModuleError> {
+        // Validate before moving anything out of the turn: a failed finish
+        // still needs the original accepted history for its error envelope.
+        let index = self.history_split_index()?;
+        let suffix = if index == 0 {
+            let mut suffix = std::mem::take(&mut self.persistent_messages);
+            suffix.shrink_to_fit();
+            suffix
+        } else {
+            self.persistent_messages.split_off(index)
+        };
+        let mut compactions = std::mem::take(&mut self.compactions);
+        compactions.shrink_to_fit();
+        let history = WorkflowHistoryUpdate::new(suffix).with_compactions(compactions);
+        Ok(if self.history_replacement_len.is_some() {
+            let mut prefix = std::mem::take(&mut self.persistent_messages);
+            prefix.shrink_to_fit();
+            history.with_history_replacement(prefix)
+        } else {
+            history
+        })
     }
 }
 

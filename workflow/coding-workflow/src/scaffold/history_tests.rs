@@ -60,3 +60,30 @@ fn replacement_checkpoint_preserves_both_sides_and_validates_bounds() {
         "workflow persistent history dropped the current user message"
     );
 }
+
+#[test]
+fn terminal_projection_matches_borrowed_history_including_empty_replacement() {
+    for boundary in [None, Some(0), Some(2), Some(3)] {
+        let mut turn = turn();
+        turn.persistent_messages
+            .push(CanonicalMessage::text(MessageRole::Assistant, "result"));
+        turn.history_replacement_len = boundary;
+        let expected = turn.checkpoint_history_parts().unwrap();
+        assert_eq!(turn.history_update_parts().unwrap(), expected);
+    }
+}
+
+#[test]
+fn terminal_projection_keeps_original_history_if_validation_fails() {
+    let mut turn = turn();
+    let original = turn.persistent_messages.clone();
+    let reports = turn.compactions.clone();
+    for boundary in [Some(original.len() + 1), None] {
+        turn.history_replacement_len = boundary;
+        turn.current_user_message_id = proteus_contracts::domain::new_message_id();
+        let expected = turn.checkpoint_history_parts().unwrap_err().message;
+        assert_eq!(turn.history_update_parts().unwrap_err().message, expected);
+        assert_eq!(turn.persistent_messages, original);
+        assert_eq!(turn.compactions, reports);
+    }
+}
