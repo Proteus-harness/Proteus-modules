@@ -63,15 +63,18 @@ impl ToolModule for SearchTool {
         if let Some(use_case) = call.args.get("use_case").and_then(Value::as_str) {
             query = query.with_use_case(use_case);
         }
-        let chunks = super::run_rg(query).map_err(ProcessModuleError::new)?;
-        let result = ToolResult::new(
-            call.id,
-            true,
-            format_search_output(&chunks),
-            Vec::new(),
-            None,
-            json!({"results": chunks.len(), "chunks": chunks}),
-        );
+        // The metadata owns a JSON copy; release typed rows before encoding it.
+        let result = {
+            let chunks = super::run_rg(query).map_err(ProcessModuleError::new)?;
+            ToolResult::new(
+                call.id,
+                true,
+                format_search_output(&chunks),
+                Vec::new(),
+                None,
+                json!({"results": chunks.len(), "chunks": chunks}),
+            )
+        };
         serde_json::to_string(&result).map_err(error)
     }
 }
