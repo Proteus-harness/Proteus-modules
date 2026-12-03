@@ -7,6 +7,7 @@ use proteus_contracts::contracts::session_storage::{
 use proteus_contracts::domain::SessionId;
 use proteus_contracts::storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord};
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(crate) struct Fold {
@@ -35,10 +36,7 @@ impl Fold {
         id: SessionId,
         record: &JournalRecord,
     ) -> Result<()> {
-        let mut next = self
-            .session_seq
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("journal sequence overflow"))?;
+        let mut next = self.next_sequence()?;
         self.validation.apply_sequenced(id, record, &mut next)?;
         if MODEL_CONTEXT {
             self.model_context.apply(record);
@@ -49,6 +47,28 @@ impl Fold {
         self.session_seq = record.session_seq;
         Ok(())
     }
+    fn next_sequence(&self) -> Result<u64> {
+        self.session_seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("journal sequence overflow"))
+    }
+
+    fn apply_current_read(&mut self, id: SessionId, record: Cow<'_, JournalRecord>) -> Result<()> {
+        let Cow::Owned(record) = record else {
+            return self.apply_projected::<true, false>(id, &record);
+        };
+        let mut next = self.next_sequence()?;
+        let seq = record.session_seq;
+        // The temporary fold owns decoded messages. Validate them before
+        // transferring them into the conversation rather than cloning them.
+        self.validation
+            .apply_sequenced_for_read(id, record, &mut next, |record| {
+                self.model_context.apply(record);
+            })?;
+        self.session_seq = seq;
+        Ok(())
+    }
+
     pub fn revision(&self) -> StorageRevision {
         StorageRevision {
             session_seq: self.session_seq,
@@ -232,13 +252,15 @@ impl SnapshotState {
         &mut self,
         capture: bool,
     ) -> Result<(Fold, Option<Terminal>)> {
-        self.fold_snapshot(capture, Fold::apply_projected::<MODEL_CONTEXT, USAGE>)
+        self.fold_snapshot(capture, |state, id, record| {
+            state.apply_projected::<MODEL_CONTEXT, USAGE>(id, &record)
+        })
     }
 
     fn fold_snapshot(
         &mut self,
         capture: bool,
-        mut apply: impl FnMut(&mut Fold, SessionId, &JournalRecord) -> Result<()>,
+        mut apply: impl FnMut(&mut Fold, SessionId, Cow<'_, JournalRecord>) -> Result<()>,
     ) -> Result<(Fold, Option<Terminal>)> {
         self.reset_page_cursor();
         self.verified = false;
@@ -257,9 +279,12 @@ impl SnapshotState {
                 self.source.next_with_scratch(&mut line)?
             };
             let Some(record) = next else { break };
-            apply(&mut state, self.identity.session.session_id, &record)?;
+            let id = self.identity.session.session_id;
             if capture && record.session_seq == self.identity.revision.session_seq {
+                apply(&mut state, id, Cow::Borrowed(&record))?;
                 terminal = Some(Terminal { record, external });
+            } else {
+                apply(&mut state, id, Cow::Owned(record))?;
             }
         }
         drop(line);
@@ -440,7 +465,7 @@ impl SnapshotState {
     pub fn conversation_at(&mut self, point: StorageHistoryPoint) -> Result<StorageConversation> {
         if point == StorageHistoryPoint::Current {
             // The pinned conversation response needs model context, not usage.
-            let state = self.fold_with_terminal::<true, false>(false)?.0;
+            let state = self.fold_snapshot(false, Fold::apply_current_read)?.0;
             return Ok(StorageConversation {
                 revision: state.revision(),
                 model_context: state.model_context.snapshot(),
@@ -480,7 +505,7 @@ impl SnapshotState {
                     }
                 }
             }
-            state.apply_projected::<true, false>(id, record)?;
+            state.apply_projected::<true, false>(id, &record)?;
             if let StorageHistoryPoint::Revision { history_revision } = point {
                 if selected.is_none() && state.validation.history_revision() == history_revision {
                     selected = Some(state.conversation());
