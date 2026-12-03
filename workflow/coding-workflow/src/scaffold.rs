@@ -69,6 +69,14 @@ impl TurnScaffold {
         calls: &[proteus_contracts::domain::ToolCall],
         phase: &str,
     ) -> Result<(), ProcessModuleError> {
+        // Ordinary calls already are their own execution projection. Reuse
+        // the slice unless a dynamic meta-tool needs resolution or omission.
+        if calls
+            .iter()
+            .all(|call| !crate::dynamic_tools::is_meta_tool(&call.name))
+        {
+            return self.checkpoint(host, calls);
+        }
         let mut execution_calls = Vec::new();
         for call in calls {
             if call.name == crate::dynamic_tools::TOOL_CALL {
