@@ -313,6 +313,7 @@ fn cold_catalog_matches_strict_model_turn_history_and_audit() {
 fn historical_conversation_keeps_its_boundary_with_trailing_model_records() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
+        add_turn(&mut f, false);
         f.append(vec![text("message at the selected revision")]);
         let earlier = f.snapshot();
         let read = |f: &Fixture, snapshot, point| {
@@ -326,6 +327,7 @@ fn historical_conversation_keeps_its_boundary_with_trailing_model_records() {
             conversation
         };
         let prior = read(&f, earlier, StorageHistoryPoint::Current);
+        assert!(!prior.model_context.is_empty());
         add_turn(&mut f, false); // Adds model and lifecycle records, not history.
         let later = f.snapshot();
         let historical = read(
@@ -336,6 +338,7 @@ fn historical_conversation_keeps_its_boundary_with_trailing_model_records() {
             },
         );
         let current = read(&f, later.clone(), StorageHistoryPoint::Current);
+        assert_ne!(current.model_context, prior.model_context);
         assert_eq!(historical, prior);
         assert_eq!(current.messages, prior.messages);
         assert_eq!(current.revision, later.revision);

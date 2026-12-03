@@ -281,7 +281,12 @@ impl SnapshotState {
         self.verified = false;
         let version = self.source.source_version()?;
         self.source.reset()?;
-        let mut state = Fold::default();
+        // A temporary read only exports the current projection at a selected
+        // boundary. Before-turn reads take their own targeted observation.
+        let mut state = Fold {
+            model_context: ModelContextProjection::current_only(),
+            ..Fold::default()
+        };
         let mut terminal = None;
         let mut line = Vec::new();
         let singleton = capture && self.identity.revision.session_seq == 1;
