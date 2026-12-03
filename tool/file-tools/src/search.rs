@@ -100,25 +100,20 @@ impl ToolModule for GrepTool {
             .arg(&search_path)
             .stdin(std::process::Stdio::null());
 
-        let lines = match run_lines_limited(command, max_results, RG_TIMEOUT) {
-            Ok(lines) => lines,
-            Err(e) => {
-                return err_result(
-                    &call.id,
-                    &call.name,
-                    format!("failed to run ripgrep: {e} (is 'rg' installed?)"),
-                );
-            }
-        };
+        let (output_text, match_count) =
+            match run_lines_limited(command, max_results, RG_TIMEOUT, |line| line) {
+                Ok(result) => result,
+                Err(e) => {
+                    return err_result(
+                        &call.id,
+                        &call.name,
+                        format!("failed to run ripgrep: {e} (is 'rg' installed?)"),
+                    );
+                }
+            };
 
-        let match_count = lines.len();
         let truncated = match_count >= max_results;
 
-        let output_text = if lines.is_empty() {
-            "(no matches)".to_owned()
-        } else {
-            lines.join("\n")
-        };
         let metadata = json!({
             "pattern": pattern,
             "path": search_path.display().to_string(),

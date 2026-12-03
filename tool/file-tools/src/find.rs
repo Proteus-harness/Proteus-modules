@@ -122,18 +122,17 @@ impl ToolModule for FindFilesTool {
             .arg(&root_relative)
             .stdin(std::process::Stdio::null());
 
-        let lines = match run_lines_limited(command, max_results, FIND_TIMEOUT) {
-            Ok(lines) => lines,
-            Err(e) => {
-                return err_result(
-                    &call.id,
-                    &call.name,
-                    format!("failed to run ripgrep files search: {e} (is 'rg' installed?)"),
-                );
-            }
-        };
-        let match_count = lines.len();
-        let output = render_rg_file_paths(lines);
+        let (output, match_count) =
+            match run_lines_limited(command, max_results, FIND_TIMEOUT, normalize_rg_file_path) {
+                Ok(result) => result,
+                Err(e) => {
+                    return err_result(
+                        &call.id,
+                        &call.name,
+                        format!("failed to run ripgrep files search: {e} (is 'rg' installed?)"),
+                    );
+                }
+            };
         ok_result(
             &call.id,
             &call.name,
@@ -150,41 +149,20 @@ impl ToolModule for FindFilesTool {
     }
 }
 
-fn render_rg_file_paths(paths: Vec<String>) -> String {
-    if paths.is_empty() {
-        return "(no matches)".to_owned();
-    }
-
-    let path_bytes = paths
-        .iter()
-        .map(|path| normalize_rg_file_path(path).len())
-        .sum::<usize>();
-    let mut output = String::with_capacity(path_bytes + paths.len() - 1);
-    for (index, path) in paths.into_iter().enumerate() {
-        if index != 0 {
-            output.push('\n');
-        }
-        output.push_str(normalize_rg_file_path(&path));
-    }
-    output
-}
-
 fn normalize_rg_file_path(path: &str) -> &str {
     path.strip_prefix("./").unwrap_or(path)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::normalize_rg_file_path;
 
     #[test]
-    fn rendering_preserves_order_and_strips_exactly_one_leading_prefix() {
+    fn strips_exactly_one_leading_prefix() {
         let paths = [".//abs", "./путь.txt", "a/./b", "././a", "./", "", "tail"];
         assert_eq!(
-            render_rg_file_paths(paths.map(str::to_owned).into()),
-            "/abs\nпуть.txt\na/./b\n./a\n\n\ntail"
+            paths.map(normalize_rg_file_path),
+            ["/abs", "путь.txt", "a/./b", "./a", "", "", "tail"]
         );
-        assert_eq!(render_rg_file_paths(vec!["./".to_owned()]), "");
-        assert_eq!(render_rg_file_paths(Vec::new()), "(no matches)");
     }
 }

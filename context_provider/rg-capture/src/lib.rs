@@ -8,13 +8,13 @@ use std::{
 };
 
 /// Run the existing rg command with concurrent stderr draining (retain 8 KiB).
-/// The parser returns its rows and whether it reached its result cap.
+/// The parser returns its result and whether it reached its result cap.
 pub fn capture<T: Send + 'static>(
     mut command: Command,
     timeout: Duration,
     stdout_owner: &'static str,
-    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<(Vec<T>, bool)> + Send + 'static,
-) -> io::Result<Vec<T>> {
+    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<(T, bool)> + Send + 'static,
+) -> io::Result<T> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
