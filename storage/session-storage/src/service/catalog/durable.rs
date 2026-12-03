@@ -242,9 +242,11 @@ pub(super) fn load(
         checksum: expected,
         data: index,
     } = serde_json::from_slice(&bytes).ok()?;
-    if expected != checksum(bytes, &index)?
-        || index.summary.descriptor.session != descriptor.session
+    // Never re-encode an index that already disagrees with the live identity
+    // or source stamp. A usable index must still pass the same checksum first.
+    if index.summary.descriptor.session != descriptor.session
         || &index.stamps != stamps
+        || expected != checksum(bytes, &index)?
         || !matches_blob_stamps(dir, &index.blobs)?
         || !source_matches(dir, kind, stamps).ok()?
         || index.fingerprint.len() != 64
