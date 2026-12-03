@@ -124,3 +124,39 @@ fn stored_metadata_keeps_existing_recall_depth_boundary() {
             .unwrap();
     }
 }
+
+#[test]
+fn metadata_conversion_keeps_column_errors_for_invalid_text_and_types() {
+    use rusqlite::{Error, types::Type};
+    let conn = Connection::open_in_memory().unwrap();
+    let invalid_column = |value: &str| {
+        conn.query_row(
+            &format!("SELECT 'fact', 'fixture', {value} AS metadata"),
+            [],
+            row_to_item,
+        )
+        .unwrap_err()
+    };
+    assert!(matches!(
+        invalid_column("'broken-json'"),
+        Error::FromSqlConversionFailure(2, Type::Text, inner) if inner.is::<serde_json::Error>()
+    ));
+    assert!(matches!(
+        invalid_column("CAST(X'FF' AS TEXT)"),
+        Error::Utf8Error(2, _)
+    ));
+    for (value, expected_type) in [("X'6e756c6c'", Type::Blob), ("NULL", Type::Null)] {
+        assert!(matches!(
+            invalid_column(value),
+            Error::InvalidColumnType(2, column, ty) if column == "metadata" && ty == expected_type
+        ));
+    }
+    let item = conn
+        .query_row(
+            r#"SELECT 'fact', 'fixture', '{"tag":"контекст 🙂"}'"#,
+            [],
+            row_to_item,
+        )
+        .unwrap();
+    assert_eq!(item.metadata, serde_json::json!({"tag": "контекст 🙂"}));
+}

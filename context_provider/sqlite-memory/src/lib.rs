@@ -18,7 +18,10 @@ use proteus_contracts::{
     domain::{MemoryItem, MemoryQuery},
     process_module::{ModuleRegistry, ProcessModuleError},
 };
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{
+    Connection, OpenFlags, params,
+    types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -177,13 +180,21 @@ fn recall_impl(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<String> 
     Ok(serde_json::to_string(&items)?)
 }
 
+struct JsonMetadata(Value);
+
+impl FromSql for JsonMetadata {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        // Parse the borrowed SQLite text before the cursor advances.
+        serde_json::from_str(value.as_str()?)
+            .map(Self)
+            .map_err(FromSqlError::other)
+    }
+}
+
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
     let kind: String = row.get(0)?;
     let content: String = row.get(1)?;
-    let metadata_json: String = row.get(2)?;
-    let metadata: Value = serde_json::from_str(&metadata_json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
-    })?;
+    let JsonMetadata(metadata) = row.get(2)?;
     Ok(MemoryItem::new(kind, content, metadata))
 }
 
