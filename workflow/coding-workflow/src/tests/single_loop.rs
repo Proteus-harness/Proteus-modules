@@ -55,11 +55,10 @@ fn single_loop_calls_host_and_returns_new_messages() {
         event,
         Event::TokenUsageUpdated { usage } if usage.compaction_trigger_tokens.is_none()
     )));
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, Event::TurnFinished { .. }))
-    );
+    assert!(matches!(
+        events.last(),
+        Some(Event::TurnFinished { output: emitted }) if emitted == &output.output
+    ));
 }
 
 #[test]

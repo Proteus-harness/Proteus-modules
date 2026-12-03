@@ -296,14 +296,14 @@ impl TurnScaffold {
                 "context preparation has not been acknowledged",
             ));
         }
-        let output = AgentOutput::new(output_text, metadata);
-        emit_event(
-            host,
-            &Event::TurnFinished {
-                output: output.clone(),
-            },
-        )?;
+        let event = Event::TurnFinished {
+            output: AgentOutput::new(output_text, metadata),
+        };
+        emit_event(host, &event)?;
         let history = self.history_update_parts()?;
+        let Event::TurnFinished { output } = event else {
+            unreachable!("just constructed the terminal event");
+        };
         Ok(WorkflowModuleOutput {
             output,
             new_messages: history.new_messages,
