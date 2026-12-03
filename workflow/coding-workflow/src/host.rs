@@ -5,9 +5,8 @@ use proteus_contracts::{
     },
     domain::{CacheHints, ContextBundle, Event, HistoryCompactionReport, ToolCall, ToolResult},
     model_standard::{
-        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart,
-        InstructionBlock, InstructionKind, TokenUsage,
-        input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
+        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, InstructionBlock,
+        InstructionKind, TokenUsage, input_estimates::ModelInputEstimate,
     },
     process_module::{ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput},
 };
@@ -15,7 +14,7 @@ use proteus_contracts::{
 use super::{
     dynamic_tools,
     metadata::{cache_routing_key, insert_request_metadata_u32, insert_request_metadata_value},
-    token_accounting::{LastModelUsage, effective_token_estimate, request_token_usage_snapshot},
+    token_accounting::{LastModelUsage, preflight_token_estimate, request_token_usage_snapshot},
 };
 
 pub(super) struct PreparedRequest {
@@ -285,34 +284,12 @@ fn compact_messages(
     context_hint: Option<u32>,
 ) -> Result<PreparedRequest, ProcessModuleError> {
     ensure_not_cancelled(host)?;
-    let valid_usage = last_usage.is_some_and(|usage| usage.message_count <= request.messages.len());
-    let observed = context_hint.is_some() || valid_usage;
-    let usage_estimate = effective_token_estimate(&request.messages, last_usage);
-    let has_opaque = request
-        .messages
-        .iter()
-        .flat_map(|message| &message.parts)
-        .any(|part| matches!(part.payload, ContentPart::Opaque { .. }));
-    let token_estimate = if has_opaque && observed {
-        // A restored usage hint covers the checkpoint even when the generic
-        // canonical estimate cannot interpret it.
-        if valid_usage {
-            usage_estimate
-        } else {
-            context_hint
-        }
-    } else {
-        [usage_estimate, context_hint].into_iter().flatten().max()
-    };
+    let (token_estimate, source) =
+        preflight_token_estimate(&request.messages, last_usage, context_hint);
     // Move the model controls through preparation. Only metadata needs a copy
     // because the estimate source is private to the preparation request.
     let original_metadata = std::mem::take(&mut request.metadata);
     request.metadata = original_metadata.clone();
-    let source = if observed {
-        ContextTokenEstimateSource::Observed
-    } else {
-        ContextTokenEstimateSource::Estimated
-    };
     source.write_metadata(&mut request.metadata);
     let compaction_input = ContextPreparationInput::from_request(request)
         .with_reason(reason)
