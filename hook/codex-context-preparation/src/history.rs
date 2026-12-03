@@ -18,13 +18,11 @@ pub(crate) struct HistoryParts {
     pub(crate) compactable_message_count: usize,
 }
 
-pub(crate) fn split_history(messages: &[CanonicalMessage]) -> HistoryParts {
+pub(crate) fn split_history(messages: Vec<CanonicalMessage>) -> HistoryParts {
     let mut ephemeral_context = Vec::new();
-    let mut summary_history = Vec::new();
     let mut compactable_message_count = 0;
 
-    for message in messages {
-        summary_history.push(message.clone());
+    for message in &messages {
         if is_structured_ephemeral_context_message(message) {
             // Request scope alone does not make a message independent context.
             // Tool pairs belong in the summary input, but this replacement
@@ -44,7 +42,7 @@ pub(crate) fn split_history(messages: &[CanonicalMessage]) -> HistoryParts {
 
     HistoryParts {
         ephemeral_context,
-        summary_history,
+        summary_history: messages,
         compactable_message_count,
     }
 }
@@ -169,7 +167,7 @@ pub(crate) fn select_recent_user_messages(
 }
 
 pub(crate) fn replacement_messages(
-    ephemeral_context: &[CanonicalMessage],
+    ephemeral_context: Vec<CanonicalMessage>,
     mut replacement: Vec<CanonicalMessage>,
     summary: &str,
 ) -> Vec<CanonicalMessage> {
@@ -180,7 +178,7 @@ pub(crate) fn replacement_messages(
     let context_insertion_index = replacement.len().saturating_sub(1);
     replacement.splice(
         context_insertion_index..context_insertion_index,
-        ephemeral_context.iter().cloned(),
+        ephemeral_context,
     );
     replacement.push(CanonicalMessage::from_parts(
         MessageRole::User,

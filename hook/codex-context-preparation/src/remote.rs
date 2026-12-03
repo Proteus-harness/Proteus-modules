@@ -30,7 +30,7 @@ pub(crate) fn compact(
     estimates: &ModelInputEstimate,
     host: &mut dyn HookModuleHost,
 ) -> Result<ContextPreparationOutput, ProcessModuleError> {
-    let users = collect_user_messages(&input.messages);
+    let users = collect_user_messages(&history.summary_history);
     let retained = select_recent_users(&users, 64_000);
     let request = request(&input, history.summary_history, estimates)?;
     let checkpoint = complete_checkpoint(request, config, host)?;
@@ -39,10 +39,8 @@ pub(crate) fn compact(
     let retained_count = retained.messages.len();
     let mut messages = retained.messages;
     let insertion = messages.len().saturating_sub(1);
-    messages.splice(
-        insertion..insertion,
-        history.ephemeral_context.iter().cloned(),
-    );
+    let ephemeral_count = history.ephemeral_context.len();
+    messages.splice(insertion..insertion, history.ephemeral_context);
     messages.push(checkpoint);
     let estimates = crate::input_estimates::for_messages(
         &input
@@ -63,7 +61,7 @@ pub(crate) fn compact(
     output.metadata = json!({
         "compacted_messages": history.compactable_message_count,
         "preserved_user_messages": retained_count,
-        "ephemeral_context_messages": history.ephemeral_context.len(),
+        "ephemeral_context_messages": ephemeral_count,
         "remote_compaction": true,
     });
     estimates.write_metadata(&mut output.metadata);

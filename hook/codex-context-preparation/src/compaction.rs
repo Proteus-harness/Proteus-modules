@@ -15,7 +15,7 @@ use crate::{
 };
 
 pub(crate) fn compact(
-    input: ContextPreparationInput,
+    mut input: ContextPreparationInput,
     config: &crate::config::CompactorConfig,
     remote: bool,
     host: &mut dyn HookModuleHost,
@@ -81,10 +81,10 @@ pub(crate) fn compact(
         )));
     }
 
-    let history = split_history(&input.messages);
+    let history = split_history(std::mem::take(&mut input.messages));
     if history.compactable_message_count == 0 {
         return Ok(unchanged(unchanged_with_diagnostics(
-            input.messages,
+            history.summary_history,
             token_estimate,
             trigger_tokens,
             "no_persistent_history_to_compact",
@@ -105,11 +105,12 @@ pub(crate) fn compact(
 
     // Filter newest-first so exhausted budgets never classify or clone older users.
     let preserved_user_messages =
-        select_recent_user_messages(&input.messages, user_message_budget_tokens());
+        select_recent_user_messages(&history.summary_history, user_message_budget_tokens());
     let summary = complete_summary_with_recovery(&input, config, history.summary_history, host)?;
     let retained_count = preserved_user_messages.messages.len();
+    let ephemeral_count = history.ephemeral_context.len();
     let replacement = replacement_messages(
-        &history.ephemeral_context,
+        history.ephemeral_context,
         preserved_user_messages.messages,
         &summary,
     );
@@ -124,7 +125,7 @@ pub(crate) fn compact(
     output.metadata = json!({
         "compacted_messages": history.compactable_message_count,
         "preserved_user_messages": retained_count,
-        "ephemeral_context_messages": history.ephemeral_context.len(),
+        "ephemeral_context_messages": ephemeral_count,
     });
     Ok(output)
 }
