@@ -1,8 +1,10 @@
 //! Terminal summary failures keep the completed tool/history; no fake summary.
+use std::cell::Cell;
+
 use super::*;
 use proteus_contracts::{contracts::CancellationToken, model_standard::ModelFailureKind};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Failure {
     RetryExhausted,
     MinimalPrompt,
@@ -69,7 +71,32 @@ async fn reply(socket: &mut TcpStream, status: u16, body: Value) {
     socket.shutdown().await.unwrap();
 }
 
+struct FixtureTask(tokio::task::JoinHandle<Vec<Value>>);
+
+impl Drop for FixtureTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn check(failure: Failure, workflow: &str) {
+    let stage = Cell::new("fixture setup");
+    // The turn's existing deadline does not cover worker setup, the local
+    // HTTP server's first request, or opening the completed session again.
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        check_inner(failure, workflow, &stage),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "recovery {failure:?} ({workflow}) timed out during {}",
+            stage.get()
+        )
+    });
+}
+
+async fn check_inner(failure: Failure, workflow: &str, stage: &Cell<&'static str>) {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("probe.txt"),
@@ -99,20 +126,34 @@ async fn check(failure: Failure, workflow: &str) {
     let config_path = root.path().join("config.json");
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let cancel = CancellationToken::new();
-    let server = tokio::spawn(serve_failure(listener, failure, cancel.clone()));
+    let mut server = FixtureTask(tokio::spawn(serve_failure(
+        listener,
+        failure,
+        cancel.clone(),
+    )));
+    stage.set("runtime startup");
     let runtime = AgentRuntime::builder(config.clone(), root.path().to_owned())
         .with_config_path(Some(&config_path))
         .build_async()
         .await
         .unwrap();
+    stage.set("active turn");
     let result = tokio::time::timeout(
         Duration::from_secs(15),
         runtime.run_with_cancellation(USER_TASK.into(), cancel),
     )
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("recovery {failure:?} ({workflow}): active turn timed out"));
     let err = result.expect_err("fixture summary failure");
-    let requests = server.await.unwrap();
+    stage.set("loopback fixture completion");
+    let requests = tokio::time::timeout(Duration::from_secs(5), &mut server.0)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "recovery {failure:?} ({workflow}): loopback fixture did not finish after {err:#}"
+            )
+        })
+        .unwrap();
     match failure {
         Failure::RetryExhausted => {
             assert_eq!(requests.len(), 2);
@@ -133,6 +174,7 @@ async fn check(failure: Failure, workflow: &str) {
         }
         Failure::Cancel => assert_eq!(requests.len(), 1),
     }
+    stage.set("journal projection");
     let session = runtime.session_dir().unwrap().to_owned();
     let projection = crate::session_storage::open(session.clone())
         .unwrap()
@@ -185,9 +227,11 @@ async fn check(failure: Failure, workflow: &str) {
         assert!(projection.records.iter().any(|record| matches!(&record.entry,
             JournalEntry::ModelResponseRecorded(outcome) if matches!(&outcome.outcome, ModelResponseOutcome::Error { failure } if failure.kind == kind))));
     }
+    stage.set("runtime shutdown");
     drop(runtime);
     let journal = session.join(proteus_core::core::JOURNAL_FILE);
     let journal_before_resume = std::fs::read(&journal).unwrap();
+    stage.set("cold session launch");
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
         config.clone(),
         root.path().to_owned(),
@@ -196,11 +240,13 @@ async fn check(failure: Failure, workflow: &str) {
     )
     .await
     .unwrap();
+    stage.set("cold transcript");
     assert!(cold.transcript().await.unwrap().iter().any(|item| {
         item.tool
             .as_ref()
             .is_some_and(|tool| tool.call_id == "call_read" && tool.status == "done")
     }));
+    stage.set("cold session shutdown");
     drop(cold);
     assert_eq!(std::fs::read(journal).unwrap(), journal_before_resume);
 }
