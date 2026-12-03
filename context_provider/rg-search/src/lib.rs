@@ -137,7 +137,9 @@ fn run_rg_limited(
     if query.max_results == 0 {
         return Ok(Vec::new());
     }
-    rg_capture::capture(command, timeout, "rg", move |reader| read_rg_matches(reader, &query))
+    rg_capture::capture(command, timeout, "rg", move |reader| {
+        read_rg_matches(reader, &query)
+    })
 }
 
 fn read_rg_matches(
@@ -165,31 +167,28 @@ fn read_rg_matches(
                 line.pop();
             }
         }
-        let Some(chunk) = parse_rg_match(&line) else {
+        let Some(chunk) = parse_rg_match(&line, |path| query.matches_path(path)) else {
             continue;
         };
-        if chunk
-            .path
-            .as_ref()
-            .and_then(|path| path.to_str())
-            .is_some_and(|path| query.matches_path(path))
-        {
-            chunks.push(chunk);
-            if chunks.len() >= query.max_results {
-                return Ok((chunks, true));
-            }
+        chunks.push(chunk);
+        if chunks.len() >= query.max_results {
+            return Ok((chunks, true));
         }
     }
     Ok((chunks, false))
 }
 
-fn parse_rg_match(line: &str) -> Option<ContextChunk> {
+fn parse_rg_match(line: &str, matches_path: impl FnOnce(&str) -> bool) -> Option<ContextChunk> {
     let event: Value = serde_json::from_str(line).ok()?;
     if event.get("type")?.as_str()? != "match" {
         return None;
     }
     let data = event.get("data")?;
     let path = normalize_rg_path(data.get("path")?.get("text")?.as_str()?);
+    // Filter the normalized path before allocating any result fields.
+    if !matches_path(path) {
+        return None;
+    }
     let line_number = data.get("line_number")?.as_u64()?;
     let line = data
         .get("lines")?

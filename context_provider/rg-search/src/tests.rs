@@ -6,7 +6,7 @@ use std::{
 
 #[test]
 fn parse_rg_match_extracts_path_line_and_content() {
-    let chunk = parse_rg_match(r#"{"type":"match","data":{"path":{"text":"src/main.rs"},"lines":{"text":"let value = 1;\n"},"line_number":42}}"#).unwrap();
+    let chunk = parse_rg_match(r#"{"type":"match","data":{"path":{"text":"src/main.rs"},"lines":{"text":"let value = 1;\n"},"line_number":42}}"#, |_| true).unwrap();
 
     assert_eq!(chunk.source, "rg");
     assert_eq!(chunk.path.unwrap().display().to_string(), "src/main.rs");
@@ -16,7 +16,7 @@ fn parse_rg_match_extracts_path_line_and_content() {
 
 #[test]
 fn parse_rg_match_normalizes_current_dir_prefix() {
-    let chunk = parse_rg_match(r#"{"type":"match","data":{"path":{"text":"./src/main.rs"},"lines":{"text":"let value = 1;\n"},"line_number":42}}"#).unwrap();
+    let chunk = parse_rg_match(r#"{"type":"match","data":{"path":{"text":"./src/main.rs"},"lines":{"text":"let value = 1;\n"},"line_number":42}}"#, |path| path == "src/main.rs").unwrap();
 
     assert_eq!(chunk.path.unwrap().display().to_string(), "src/main.rs");
 }
@@ -409,7 +409,7 @@ fn double_parse_reference(input: &[u8], query: &SearchQuery) -> Vec<ContextChunk
     let mut accepted = Vec::new();
     for line in std::io::Cursor::new(input).lines() {
         let line = line.unwrap();
-        if parse_rg_match(&line).is_some_and(|chunk| {
+        if parse_rg_match(&line, |_| true).is_some_and(|chunk| {
             chunk
                 .path
                 .as_ref()
@@ -424,7 +424,7 @@ fn double_parse_reference(input: &[u8], query: &SearchQuery) -> Vec<ContextChunk
     }
     accepted
         .iter()
-        .filter_map(|line| parse_rg_match(line))
+        .filter_map(|line| parse_rg_match(line, |_| true))
         .collect()
 }
 
