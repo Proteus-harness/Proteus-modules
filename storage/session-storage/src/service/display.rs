@@ -2,7 +2,10 @@
 use super::*;
 use crate::backend::RecordSnapshot;
 use crate::display::{DisplayWriter, MAX_STAGING_BYTES, state_fits};
-use proteus_contracts::model_standard::ContentPart;
+use proteus_contracts::{
+    contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
+    model_standard::{CanonicalMessage, ContentPart},
+};
 
 fn text_reaches_page_budget(record: &JournalRecord) -> bool {
     let JournalEntry::HistoryMutated(change) = &record.entry else {
@@ -20,6 +23,22 @@ fn text_reaches_page_budget(record: &JournalRecord) -> bool {
         }
     }
     false
+}
+
+// Every canonical Text is serialized as UTF-8 or an escape at least as
+// long. Raw text alone can prove overflow, but never prove that state fits.
+fn history_text_exceeds_display_state_budget(messages: &[CanonicalMessage]) -> bool {
+    messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .try_fold(
+            SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
+            |remaining, part| match &part.payload {
+                ContentPart::Text { text } => remaining.checked_sub(text.len()),
+                _ => Some(remaining),
+            },
+        )
+        .is_none()
 }
 
 impl State {
@@ -148,6 +167,11 @@ impl State {
         else {
             return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
         };
+        if display.bytes >= SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64
+            && history_text_exceeds_display_state_budget(state.validation.history())
+        {
+            return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
+        }
         let state = state.into_resume(session.session_id);
         if !state_fits(&state) {
             return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
