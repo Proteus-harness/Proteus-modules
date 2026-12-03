@@ -566,6 +566,25 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
                 .parts
                 .is_empty()
         );
+
+        // A fresh explicit empty map is not missing: it takes precedence
+        // over the continuation's earlier estimate for the same checkpoint.
+        let empty = ModelInputEstimate::default();
+        let mut empty_output = ContextPreparationOutput::unchanged(vec![checkpoint.clone()]);
+        empty.write_metadata(&mut empty_output.metadata);
+        let mut empty_host = FakeHost::default().with_compaction_outputs(vec![empty_output]);
+        empty_host.selection_metadata = json!({"selector": "fixture", "hidden": 0});
+        let fresh =
+            crate::host::pre_turn_request(&resumed, &empty_host, &[checkpoint.clone()], hint)
+                .unwrap();
+        assert_eq!(
+            ModelInputEstimate::from_metadata(&fresh.request.metadata),
+            Some(empty)
+        );
+        assert_eq!(
+            fresh.request.metadata["tool_selection"],
+            empty_host.selection_metadata
+        );
     }
 }
 

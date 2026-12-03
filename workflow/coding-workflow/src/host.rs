@@ -230,7 +230,9 @@ fn request_from_state_with_instruction_blocks_and_options(
                 })
         });
     if let Some(mut estimates) = estimates {
-        estimates.retain_for(&request.messages);
+        if !estimates.parts.is_empty() {
+            estimates.retain_for(&request.messages);
+        }
         estimates.write_metadata(&mut request.metadata);
     }
     // Порог автокомпакта считает компактор (он владеет конфигом), а возвращает
