@@ -179,3 +179,110 @@ fn lease_bound_runtime_context_read_needs_no_snapshot_and_recovers_only_after_hi
         );
     }
 }
+
+#[test]
+fn cold_before_turn_keeps_prior_facts_and_only_the_latest_admitted_turn() {
+    use proteus_contracts::contracts::ModelContextObservation;
+
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        f.append(vec![text("original")]);
+        let fact = |f: &mut Fixture, turn_id, entry| {
+            let request = SessionStorageRequest::Commit {
+                commit: StorageCommit {
+                    lease: f.lease.clone(),
+                    operation_id: new_record_id(),
+                    expected: f.revision,
+                    timestamp_ms: 42,
+                    attribution: StorageRecordAttribution {
+                        execution_id: None,
+                        thread_id: Some(f.thread),
+                        turn_id,
+                    },
+                    entry,
+                },
+            };
+            let SessionStorageResponse::Committed { ack } = f.service.execute(request).unwrap()
+            else {
+                panic!("expected commit");
+            };
+            f.revision = ack.revision;
+        };
+        let replace = |f: &mut Fixture, message, compaction| {
+            let before = f.revision.history_revision;
+            fact(
+                f,
+                None,
+                JournalEntry::HistoryMutated(HistoryMutated {
+                    previous_revision: before,
+                    new_revision: before + 1,
+                    mutation: HistoryMutationKind::Replace,
+                    messages: vec![text(message)],
+                    compaction,
+                    tool_results: vec![],
+                }),
+            );
+        };
+        let mut report = HistoryCompactionReport::unchanged(1, None);
+        report.changed = true;
+        replace(&mut f, "compacted", Some(report));
+        let before_any_turn = f.snapshot();
+        let failed = admit(&mut f);
+        fact(
+            &mut f,
+            Some(failed),
+            JournalEntry::TurnSettled(TurnSettled {
+                status: TurnSettlementStatus::Error,
+                output: None,
+                error: Some("fixture failed".into()),
+            }),
+        );
+        // The current context is now empty; the context before the failed
+        // turn must still describe the preceding compaction.
+        replace(&mut f, "reset", None);
+        let after_failed = f.snapshot();
+        let no_model_call_yet = admit(&mut f);
+        let after_latest = f.snapshot();
+        f.service
+            .execute(SessionStorageRequest::ReleaseWriter {
+                lease: f.lease.clone(),
+            })
+            .unwrap();
+
+        for (snapshot, turn_id, expected) in [
+            (&before_any_turn, failed, None),
+            (
+                &after_failed,
+                failed,
+                Some(vec![ModelContextObservation::HistoryCompacted]),
+            ),
+            (&after_latest, failed, None),
+            (&after_latest, no_model_call_yet, Some(vec![])),
+            (&after_latest, new_turn_id(), None),
+        ] {
+            crate::diagnostics::reset();
+            let request = SessionStorageRequest::ReadModelContextBeforeTurn {
+                snapshot: snapshot.clone(),
+                turn_id,
+            };
+            let response = f.service.execute(request.clone());
+            if let Some(observations) = expected {
+                let response = response.unwrap();
+                request.validate_response(&response).unwrap();
+                assert_eq!(
+                    response,
+                    SessionStorageResponse::ModelContext { observations }
+                );
+            } else {
+                assert_eq!(
+                    response.unwrap_err().to_string(),
+                    "model context requested outside the latest admitted turn"
+                );
+            }
+            assert_eq!(
+                crate::diagnostics::get().decoded,
+                snapshot.revision.session_seq
+            );
+        }
+    }
+}

@@ -171,8 +171,7 @@ impl State {
             fold.model_context.before_turn(turn_id)
         } else {
             self.get_snapshot(&snapshot)?
-                .fold_model_context()?
-                .before_turn(turn_id)
+                .model_context_before_turn(turn_id)?
         }
         .context("model context requested outside the latest admitted turn")?;
         Ok(SessionStorageResponse::ModelContext { observations })

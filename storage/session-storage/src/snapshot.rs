@@ -235,11 +235,26 @@ impl SnapshotState {
         }
         Ok(matches)
     }
-    pub fn fold_model_context(&mut self) -> Result<ModelContextProjection> {
-        Ok(self
-            .fold_with_terminal::<true, false>(false)?
-            .0
-            .model_context)
+    pub(crate) fn model_context_before_turn(
+        &mut self,
+        turn_id: proteus_contracts::domain::TurnId,
+    ) -> Result<Option<Vec<proteus_contracts::contracts::ModelContextObservation>>> {
+        let mut context = ModelContextProjection::current_only();
+        let mut observations = None;
+        self.fold_snapshot(false, |state, id, record| {
+            let record: &JournalRecord = std::borrow::Borrow::borrow(&record);
+            state.apply_validated(id, record)?;
+            if let JournalEntry::TurnOpened(_) = &record.entry
+                && let Some(admitted) = record.turn_id
+            {
+                // Keep only the latest admitted turn's prior context, and
+                // only if it is the turn this reader actually requested.
+                observations = (admitted == turn_id).then(|| context.snapshot());
+            }
+            context.apply(record);
+            Ok(())
+        })?;
+        Ok(observations)
     }
 
     /// Usage has no dependency on the separate model-context projection.
