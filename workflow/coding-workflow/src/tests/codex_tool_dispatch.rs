@@ -94,3 +94,68 @@ fn invalid_raw_shell_arguments_are_not_repaired_by_patch_adaptation() {
         .unwrap();
     assert_eq!(*host.executed_calls.lock().unwrap(), vec![call]);
 }
+
+#[test]
+fn codex_batch_preserves_rejections_between_checkpointed_calls() {
+    let visible = test_tool("fixture_read", "Read-only fixture", ToolSafety::ReadOnly)
+        .with_parallel_tool_calls(true);
+    let calls: Vec<_> = [
+        ("rejected-first", "unlisted"),
+        ("accepted-a", "fixture_read"),
+        ("rejected-middle-a", "unlisted"),
+        ("rejected-middle-b", "unlisted"),
+        ("accepted-b", "fixture_read"),
+        ("rejected-last", "unlisted"),
+    ]
+    .into_iter()
+    .map(|(id, name)| ToolCall::new(id, name, json!({"path":"fixture.txt"})))
+    .collect();
+    let reply = CanonicalModelResponse::new(
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            calls
+                .iter()
+                .cloned()
+                .map(|call| ContentPart::ToolCall { call })
+                .collect(),
+        ),
+        calls.clone(),
+        FinishReason::ToolCalls,
+    );
+    let mut host =
+        FakeHost::with_responses(vec![reply]).with_tools(vec![visible.clone()], vec![visible]);
+    let output = CodingCodexLoopWorkflow
+        .run_json(
+            serde_json::to_string(&workflow_input("record inert fixture")).unwrap(),
+            &mut host,
+        )
+        .unwrap();
+    let output: WorkflowModuleOutput = serde_json::from_str(&output).unwrap();
+    let checkpoints = host.checkpoints.lock().unwrap();
+    let bound = checkpoints[0]
+        .tool_results
+        .iter()
+        .map(|b| &b.execution_call)
+        .collect::<Vec<_>>();
+    assert_eq!(bound, [&calls[1], &calls[4]]);
+    assert_eq!(
+        *host.executed_calls.lock().unwrap(),
+        [calls[1].clone(), calls[4].clone()]
+    );
+    let results: Vec<_> = output
+        .new_messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match &p.payload {
+            ContentPart::ToolResult { result } => Some((result.call_id.as_str(), result.ok)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.name == "fixture_read"))
+            .collect::<Vec<_>>()
+    );
+}
