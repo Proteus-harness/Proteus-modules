@@ -11,6 +11,9 @@ fn text_reaches_page_budget(record: &JournalRecord) -> bool {
     let JournalEntry::HistoryMutated(change) = &record.entry else {
         return false;
     };
+    if change.new_revision != 1 {
+        return false;
+    }
     let mut remaining = SESSION_STORAGE_PAGE_BYTE_BUDGET;
     // Every Text value here is serialized in the staged row. JSON escaping
     // can only increase its byte count, so this is a sufficient lower bound.
@@ -76,23 +79,23 @@ impl State {
         };
         let apply =
             |(state, previous_boundary, display): &mut (Fold, Option<_>, Option<DisplayWriter>),
-             record: &JournalRecord,
+             record: JournalRecord,
              boundary,
              replay_source: Option<&dyn RecordSnapshot>|
              -> Result<()> {
-                state.apply(session.session_id, record)?;
+                state.apply_display_read(session.session_id, record, |record| {
+                    if record.entry.kind().is_display_record()
+                        && let Some(writer) = display
+                        && ((record.session_seq == 1
+                            && replay_source.is_some_and(|source| source.at_pinned_end())
+                            && text_reaches_page_budget(record))
+                            || writer.push(record).is_err())
+                    {
+                        *display = None;
+                    }
+                })?;
                 if let Some(hash) = boundary {
                     *previous_boundary = Some((state.revision(), hash));
-                }
-                if record.entry.kind().is_display_record()
-                    && let Some(writer) = display
-                    && ((record.session_seq == 1
-                        && state.revision().history_revision == 1
-                        && replay_source.is_some_and(|source| source.at_pinned_end())
-                        && text_reaches_page_budget(record))
-                        || writer.push(record).is_err())
-                {
-                    *display = None;
                 }
                 Ok(())
             };
@@ -102,9 +105,9 @@ impl State {
                 session.session_id,
                 cut,
                 |extent| initialize(DisplayWriter::for_jsonl(budget, extent)),
-                |fold, record, hash, source| apply(fold, &record, hash, Some(source)),
+                |fold, record, hash, source| apply(fold, record, hash, Some(source)),
             )?,
-            BackendKind::Sqlite => Sqlite::replay_snapshot(
+            BackendKind::Sqlite => Sqlite::replay_snapshot_owned(
                 &dir,
                 session.session_id,
                 cut,
@@ -117,7 +120,7 @@ impl State {
                 let writer = DisplayWriter::for_jsonl(budget, source.extent());
                 let mut staged = initialize(writer);
                 if !source.try_visit_rows(cut, &mut |record, hash| {
-                    apply(&mut staged, &record, hash, None)
+                    apply(&mut staged, record, hash, None)
                 })? {
                     let mut line = Vec::new();
                     while let Some(record) = source.next_with_scratch(&mut line)? {
@@ -125,7 +128,7 @@ impl State {
                             source.remember_page_boundary(record.session_seq);
                             source.consumed_fingerprint()
                         });
-                        apply(&mut staged, &record, boundary, None)?;
+                        apply(&mut staged, record, boundary, None)?;
                     }
                 }
                 if source.source_version()? != version {

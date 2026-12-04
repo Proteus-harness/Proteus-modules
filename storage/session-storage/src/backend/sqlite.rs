@@ -118,6 +118,18 @@ impl Sqlite {
         initialize: impl Fn() -> T,
         apply: impl Fn(&mut T, &JournalRecord, Option<String>) -> Result<()>,
     ) -> Result<(Box<dyn RecordSnapshot>, T)> {
+        Self::replay_snapshot_owned(dir, id, cut, initialize, |state, record, boundary| {
+            apply(state, &record, boundary)
+        })
+    }
+
+    pub(crate) fn replay_snapshot_owned<T>(
+        dir: &Path,
+        id: SessionId,
+        cut: Option<u64>,
+        initialize: impl Fn() -> T,
+        apply: impl Fn(&mut T, JournalRecord, Option<String>) -> Result<()>,
+    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
         let (conn, end) = open_source(dir, id)?;
         if let Some(tx) = &conn
             && end > 0
@@ -128,7 +140,7 @@ impl Sqlite {
             // Use the complete stock fingerprint range. Any failure discards
             // this attempt and lets the legacy path preserve error precedence.
             let scanned = scan_display_rows(tx, id, end, cut, true, |record, boundary| {
-                apply(&mut folded, &record, boundary)
+                apply(&mut folded, record, boundary)
             });
             if let Ok((hash, after)) = scanned
                 && after == end
@@ -151,12 +163,12 @@ impl Sqlite {
         let mut source = snapshot_source(conn, id, end, None)?;
         let mut folded = initialize();
         if !source.try_visit_rows(cut, &mut |record, boundary| {
-            apply(&mut folded, &record, boundary)
+            apply(&mut folded, record, boundary)
         })? {
             while let Some(record) = source.next()? {
                 let boundary =
                     (cut == Some(record.session_seq)).then(|| source.consumed_fingerprint());
-                apply(&mut folded, &record, boundary)?;
+                apply(&mut folded, record, boundary)?;
             }
         }
         Ok((Box::new(source), folded))

@@ -100,6 +100,25 @@ impl Fold {
             history_revision: self.validation.history_revision(),
         }
     }
+    /// Stage the validated record before moving its owned messages.
+    pub fn apply_display_read(
+        &mut self,
+        id: SessionId,
+        record: JournalRecord,
+        observe: impl FnOnce(&JournalRecord),
+    ) -> Result<()> {
+        let mut next = self.next_sequence()?;
+        let sequence = record.session_seq;
+        self.validation
+            .apply_sequenced_for_read(id, record, &mut next, |record| {
+                self.model_context.apply(record);
+                self.usage.apply(record);
+                observe(record);
+            })?;
+        self.session_seq = sequence;
+        Ok(())
+    }
+
     pub fn conversation(&self) -> StorageConversation {
         StorageConversation {
             messages: self.validation.history().to_vec(),
