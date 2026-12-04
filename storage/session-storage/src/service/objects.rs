@@ -103,6 +103,8 @@ impl State {
         } else {
             crate::io::atomic_write(&path, &bytes)?;
         }
+        // The receipt only needs the validated descriptor, not the blob body.
+        drop(bytes);
         crate::metadata::compare_exchange(
             &dir,
             operation_id,
