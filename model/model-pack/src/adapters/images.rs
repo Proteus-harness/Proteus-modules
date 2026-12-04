@@ -1,37 +1,70 @@
 use crate::domain::{ImageRef, MAX_IMAGE_BYTES, image_mime_type};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{
+    fs::File,
+    io::{self, Read},
+};
 
-fn read_image(image: &ImageRef) -> Result<Vec<u8>> {
-    let metadata = std::fs::metadata(&image.path)
-        .with_context(|| format!("cannot read attached image '{}'", image.name))?;
-    ensure!(
-        metadata.len() <= MAX_IMAGE_BYTES as u64,
-        "image exceeds 5 MiB"
-    );
-    let bytes = std::fs::read(&image.path)
-        .with_context(|| format!("cannot read attached image '{}'", image.name))?;
-    ensure!(
-        image_mime_type(&bytes) == Some(image.mime_type.as_str()),
-        "invalid attached image format"
-    );
-    Ok(bytes)
+// Only the last block may need padding.
+const ENCODE_BLOCK: usize = 3 * 64 * 1024;
+
+fn encode_image(image: &ImageRef, data_url: bool) -> Result<String> {
+    let read_error = || format!("cannot read attached image '{}'", image.name);
+    let len = std::fs::metadata(&image.path)
+        .with_context(read_error)?
+        .len();
+    ensure!(len <= MAX_IMAGE_BYTES as u64, "image exceeds 5 MiB");
+
+    let mut file = File::open(&image.path).with_context(read_error)?;
+    let mut block = Vec::with_capacity((len as usize).min(ENCODE_BLOCK));
+    (&mut file)
+        .take(ENCODE_BLOCK as u64)
+        .read_to_end(&mut block)
+        .with_context(read_error)?;
+    // The MIME helper only probes the header of this first block. Even for
+    // an invalid header, preserve an I/O error from the rest of the input.
+    if image_mime_type(&block) != Some(image.mime_type.as_str()) {
+        io::copy(&mut file, &mut io::sink()).with_context(read_error)?;
+        anyhow::bail!("invalid attached image format");
+    }
+
+    let prefix_len = if data_url {
+        "data:".len() + image.mime_type.len() + ";base64,".len()
+    } else {
+        0
+    };
+    let len_hint = if block.len() < ENCODE_BLOCK {
+        block.len()
+    } else {
+        len as usize
+    };
+    let capacity = base64::encoded_len(len_hint, true)
+        .and_then(|encoded| encoded.checked_add(prefix_len))
+        .expect("integer overflow when calculating buffer size");
+    let mut output = String::with_capacity(capacity);
+    if data_url {
+        output.push_str("data:");
+        output.push_str(&image.mime_type);
+        output.push_str(";base64,");
+    }
+    loop {
+        STANDARD.encode_string(&block, &mut output);
+        if block.len() < ENCODE_BLOCK {
+            return Ok(output);
+        }
+        block.clear();
+        (&mut file)
+            .take(ENCODE_BLOCK as u64)
+            .read_to_end(&mut block)
+            .with_context(read_error)?;
+    }
 }
 
 pub(super) fn encoded(image: &ImageRef) -> Result<String> {
-    Ok(STANDARD.encode(read_image(image)?))
+    encode_image(image, false)
 }
 
 pub(super) fn data_url(image: &ImageRef) -> Result<String> {
-    let bytes = read_image(image)?;
-    let prefix_len = "data:".len() + image.mime_type.len() + ";base64,".len();
-    let capacity = base64::encoded_len(bytes.len(), true)
-        .and_then(|encoded| encoded.checked_add(prefix_len))
-        .expect("integer overflow when calculating buffer size");
-    let mut url = String::with_capacity(capacity);
-    url.push_str("data:");
-    url.push_str(&image.mime_type);
-    url.push_str(";base64,");
-    STANDARD.encode_string(bytes, &mut url);
-    Ok(url)
+    encode_image(image, true)
 }
