@@ -39,7 +39,7 @@ pub(crate) fn sample_step(
     if turn.apply_compaction_report(
         prepared.compaction.as_ref(),
         prepared.preparation_target.as_ref(),
-        &prepared.request.messages,
+        &mut prepared.request.messages,
         PersistentRepair::Rebuild,
     )? {
         *last_usage = None;

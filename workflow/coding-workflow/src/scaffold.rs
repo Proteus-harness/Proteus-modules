@@ -242,7 +242,7 @@ impl TurnScaffold {
         &mut self,
         report: Option<&HistoryCompactionReport>,
         target: Option<&ContextPreparationTarget>,
-        compacted_messages: &[CanonicalMessage],
+        compacted_messages: &mut Vec<CanonicalMessage>,
         repair: PersistentRepair,
     ) -> Result<bool, ProcessModuleError> {
         let Some(report) = report else {
@@ -266,7 +266,7 @@ impl TurnScaffold {
 
         match repair {
             PersistentRepair::Rebuild => {
-                self.model_messages = compacted_messages.to_vec();
+                self.model_messages = std::mem::take(compacted_messages);
                 self.persistent_messages =
                     persistent_messages_from_model_messages(&self.model_messages);
             }

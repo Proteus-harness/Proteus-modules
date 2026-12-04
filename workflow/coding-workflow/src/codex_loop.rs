@@ -84,7 +84,7 @@ fn run_loop(
         let changed = turn.apply_compaction_report(
             prepared.compaction.as_ref(),
             prepared.preparation_target.as_ref(),
-            &compacted,
+            &mut compacted,
             PersistentRepair::ReplaceAfter,
         )?;
         if changed {
@@ -133,7 +133,7 @@ fn run_loop(
         if turn.apply_compaction_report(
             prepared.compaction.as_ref(),
             prepared.preparation_target.as_ref(),
-            &prepared.request.messages,
+            &mut prepared.request.messages,
             PersistentRepair::ReplaceAfter,
         )? {
             last_usage = None;

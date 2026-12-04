@@ -188,7 +188,7 @@ fn canonical_ack_retains_request_result_without_persisting_it() {
     let mut host = FakeHost::default();
     let mut turn = crate::scaffold::TurnScaffold::begin(&mut host, &mut input).unwrap();
     assert_eq!(results_for(&turn.model_messages, "old-call").len(), 1);
-    let candidate = turn.model_messages.clone();
+    let mut candidate = turn.model_messages.clone();
     let material = ContextPreparationInput::new(candidate.clone(), None);
     let compacted = proteus_contracts::contracts::ContextPreparationOutput::changed(
         candidate.clone(),
@@ -201,7 +201,7 @@ fn canonical_ack_retains_request_result_without_persisting_it() {
     turn.apply_compaction_report(
         Some(&report),
         None,
-        &candidate,
+        &mut candidate,
         crate::scaffold::PersistentRepair::Rebuild,
     )
     .unwrap();

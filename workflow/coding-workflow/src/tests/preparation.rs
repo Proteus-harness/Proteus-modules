@@ -30,7 +30,7 @@ fn candidate(
 #[test]
 fn rejected_preparation_never_escapes_through_failure_or_terminal_output() {
     let mut input = workflow_input("continue");
-    let (messages, report) = candidate(&input);
+    let (mut messages, report) = candidate(&input);
     let mut host = FakeHost {
         checkpoint_failure: Some(ProcessModuleError::new("stale revision")),
         ..FakeHost::default()
@@ -49,7 +49,7 @@ fn rejected_preparation_never_escapes_through_failure_or_terminal_output() {
     turn.apply_compaction_report(
         Some(&report),
         Some(&target),
-        &messages,
+        &mut messages,
         PersistentRepair::Rebuild,
     )
     .unwrap();
@@ -102,24 +102,22 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
         messages: accepted.clone(),
         revision: Some(4),
     });
+    let expected_model = vec![
+        messages[0].clone(),
+        context,
+        messages[2].clone(),
+        accepted[2].clone(),
+    ];
     turn.apply_compaction_report(
         Some(&report),
         Some(&target),
-        &messages,
+        &mut messages,
         PersistentRepair::Rebuild,
     )
     .unwrap();
     turn.checkpoint(&host, &[]).unwrap();
     assert_eq!(turn.persistent_messages, accepted);
-    assert_eq!(
-        turn.model_messages,
-        vec![
-            messages[0].clone(),
-            context,
-            messages[2].clone(),
-            accepted[2].clone()
-        ]
-    );
+    assert_eq!(turn.model_messages, expected_model);
     assert_eq!(
         turn.history_update().unwrap().unwrap().history_replacement,
         Some(accepted[..2].to_vec())
