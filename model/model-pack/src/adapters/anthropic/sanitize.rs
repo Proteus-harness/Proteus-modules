@@ -1,11 +1,28 @@
+use std::borrow::Cow;
+
 pub(super) fn sanitize_provider_text(text: &str) -> String {
+    sanitized_provider_text(text).into_owned()
+}
+
+pub(super) fn sanitize_owned_provider_text(text: String) -> String {
+    match sanitized_provider_text(&text) {
+        Cow::Borrowed(trimmed) if trimmed.len() == text.len() => {
+            text.into_boxed_str().into_string()
+        }
+        sanitized => sanitized.into_owned(),
+    }
+}
+
+fn sanitized_provider_text(text: &str) -> Cow<'_, str> {
     // Both block and loose-tag delimiters contain this literal in full.
     if !text.contains("｜｜DSML｜｜") {
-        return text.trim().to_owned();
+        return Cow::Borrowed(text.trim());
     }
-    strip_dsml_tags(&strip_dsml_tool_blocks(text))
-        .trim()
-        .to_owned()
+    Cow::Owned(
+        strip_dsml_tags(&strip_dsml_tool_blocks(text))
+            .trim()
+            .to_owned(),
+    )
 }
 
 #[derive(Debug, Clone, Default)]

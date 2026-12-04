@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::sanitize::{DsmlStreamFilter, sanitize_provider_text};
+use super::sanitize::{DsmlStreamFilter, sanitize_owned_provider_text};
 use super::usage::AnthropicUsage;
 use crate::{
     domain::ToolCall,
@@ -304,7 +304,7 @@ impl AnthropicStreamState {
                 } => {
                     // Tolerate a missing block_stop without moving its suffix to another block.
                     text.push_str(&filter.finish());
-                    let text = sanitize_provider_text(&text);
+                    let text = sanitize_owned_provider_text(text);
                     if text.is_empty() {
                         continue;
                     }
