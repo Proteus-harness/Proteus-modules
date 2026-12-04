@@ -284,14 +284,17 @@ impl CatalogRead {
         let (fold, hint) = match kind {
             BackendKind::Sqlite => {
                 Sqlite::replay_catalog(dir, session, |fold: &mut Fold, record| {
-                    fold.apply_validated(session, record)
+                    fold.apply_validated_owned(session, record)
                 })?
             }
             BackendKind::Jsonl => {
-                let (source, fold) =
-                    Jsonl::replay_snapshot(dir, session, None, |fold: &mut Fold, record, _| {
-                        fold.apply_validated(session, record)
-                    })?;
+                let (source, fold) = Jsonl::replay_snapshot_with(
+                    dir,
+                    session,
+                    None,
+                    |_| Fold::default(),
+                    |fold, record, _, _| fold.apply_validated_owned(session, record),
+                )?;
                 let hint = crate::backend::PrefixHint {
                     extent: source.extent(),
                     fingerprint: source.fingerprint().to_owned(),

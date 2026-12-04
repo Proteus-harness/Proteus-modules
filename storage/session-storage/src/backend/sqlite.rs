@@ -166,7 +166,7 @@ impl Sqlite {
     pub(crate) fn replay_catalog<T: Default>(
         dir: &Path,
         id: SessionId,
-        apply: impl Fn(&mut T, &JournalRecord) -> Result<()>,
+        apply: impl Fn(&mut T, JournalRecord) -> Result<()>,
     ) -> Result<(T, PrefixHint)> {
         let (conn, end) = open_source(dir, id)?;
         if let Some(replayed) = replay_catalog_rows(conn.as_ref(), id, end, &apply)? {
@@ -178,7 +178,7 @@ impl Sqlite {
         let mut source = snapshot_source(conn, id, end, None)?;
         let mut folded = T::default();
         while let Some(record) = source.next()? {
-            apply(&mut folded, &record)?;
+            apply(&mut folded, record)?;
         }
         Ok((
             folded,
@@ -194,7 +194,7 @@ fn replay_catalog_rows<T: Default>(
     conn: Option<&Connection>,
     id: SessionId,
     end: u64,
-    apply: impl Fn(&mut T, &JournalRecord) -> Result<()>,
+    apply: impl Fn(&mut T, JournalRecord) -> Result<()>,
 ) -> Result<Option<(T, PrefixHint)>> {
     let mut folded = T::default();
     let mut hash = HashContext::new(&SHA256);
@@ -223,7 +223,7 @@ fn replay_catalog_rows<T: Default>(
             };
             let bytes = payload_bytes(row, 1)?;
             hash.update(bytes);
-            apply(&mut folded, &decode_record(id, sequence, bytes)?)?;
+            apply(&mut folded, decode_record(id, sequence, bytes)?)?;
         }
         if seen != end {
             return Ok(None);

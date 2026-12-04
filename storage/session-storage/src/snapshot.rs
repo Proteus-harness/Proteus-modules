@@ -26,6 +26,16 @@ impl Fold {
         self.apply_projected::<true, true>(id, record)
     }
 
+    /// Validate an already-decoded row without copying its owned messages.
+    pub fn apply_validated_owned(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
+        let mut next = self.next_sequence()?;
+        let sequence = record.session_seq;
+        self.validation
+            .apply_sequenced_for_read(id, record, &mut next, |_| {})?;
+        self.session_seq = sequence;
+        Ok(())
+    }
+
     /// Validate every journal fact without constructing unused query projections.
     pub fn apply_validated(&mut self, id: SessionId, record: &JournalRecord) -> Result<()> {
         self.apply_projected::<false, false>(id, record)

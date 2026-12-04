@@ -126,7 +126,7 @@ pub(crate) fn replay_records<T: Default>(
     apply: &impl Fn(&mut T, &JournalRecord, Option<String>) -> Result<()>,
 ) -> Result<T> {
     replay_records_with(source, cut, T::default(), &|fold, record, hash, _| {
-        apply(fold, record, hash)
+        apply(fold, &record, hash)
     })
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn replay_records_with<T>(
     source: &mut dyn RecordSnapshot,
     cut: Option<u64>,
     mut fold: T,
-    apply: &impl Fn(&mut T, &JournalRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
+    apply: &impl Fn(&mut T, JournalRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
 ) -> Result<T> {
     let mut line = Vec::new();
     while let Some(record) = source.next_with_scratch(&mut line)? {
@@ -142,7 +142,7 @@ pub(crate) fn replay_records_with<T>(
             source.remember_page_boundary(record.session_seq);
             source.consumed_fingerprint()
         });
-        apply(&mut fold, &record, boundary, source)?;
+        apply(&mut fold, record, boundary, source)?;
     }
     Ok(fold)
 }

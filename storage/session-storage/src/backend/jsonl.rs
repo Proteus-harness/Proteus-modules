@@ -35,7 +35,7 @@ impl Jsonl {
             id,
             cut,
             |_| T::default(),
-            |fold, record, hash, _| apply(fold, record, hash),
+            |fold, record, hash, _| apply(fold, &record, hash),
         )
     }
 
@@ -44,7 +44,7 @@ impl Jsonl {
         id: SessionId,
         cut: Option<u64>,
         initialize: impl Fn(u64) -> T,
-        apply: impl Fn(&mut T, &JournalRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
+        apply: impl Fn(&mut T, JournalRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
     ) -> Result<(Box<dyn RecordSnapshot>, T)> {
         ensure!(
             !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,

@@ -277,7 +277,7 @@ fn sqlite_catalog_transaction_keeps_its_exact_rows_across_a_live_commit() {
             f.borrow_mut()
                 .append(vec![text("new during the live read transaction")]);
         }
-        fold.apply(id, record)
+        fold.apply_validated_owned(id, record)
     })
     .unwrap();
     assert_eq!(fold.revision().session_seq, 3);
@@ -285,8 +285,10 @@ fn sqlite_catalog_transaction_keeps_its_exact_rows_across_a_live_commit() {
     assert_eq!(prefix.fingerprint, before);
     let (after, _) = raw_proof(&journal);
     assert_ne!(before, after);
-    let (fold, prefix) =
-        Sqlite::replay_catalog(&dir, id, |fold: &mut Fold, record| fold.apply(id, record)).unwrap();
+    let (fold, prefix) = Sqlite::replay_catalog(&dir, id, |fold: &mut Fold, record| {
+        fold.apply_validated_owned(id, record)
+    })
+    .unwrap();
     assert_eq!(fold.revision().session_seq, 4);
     assert_eq!(prefix.extent, 4);
     assert_eq!(prefix.fingerprint, after);
