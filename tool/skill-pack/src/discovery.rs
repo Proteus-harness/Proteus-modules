@@ -91,6 +91,7 @@ pub(crate) fn discover_skills(
     let user_root = user_skills_root();
     let mut skills = discover_from_roots(user_root.as_deref(), &project_root, body_mode)?;
     let mut warnings = Vec::new();
+    let mut bytes = Vec::new();
     for package in &settings.packages {
         let body_mode = body_mode.for_package(&package.id);
         let root = package.root.join("skills");
@@ -120,7 +121,8 @@ pub(crate) fn discover_skills(
                     .file_name()
                     .and_then(|name| name.to_str())
                     .ok_or_else(|| "skill directory name is not UTF-8".to_string())?;
-                let mut skill = parse_skill_file(&path, name, SkillSource::Plugin, body_mode)?;
+                let mut skill =
+                    parse_skill_file(&path, name, SkillSource::Plugin, body_mode, &mut bytes)?;
                 skill.id = format!("{}:{}", package.id, skill.name);
                 skill.enabled = package.enabled;
                 Ok(Some(skill))
@@ -162,10 +164,17 @@ pub(crate) fn discover_from_roots(
     body_mode: BodyMode<'_>,
 ) -> Result<Vec<SkillDocument>, String> {
     let mut skills = BTreeMap::new();
+    let mut bytes = Vec::new();
     if let Some(root) = user_root {
-        insert_root(&mut skills, root, SkillSource::User, body_mode)?;
+        insert_root(&mut skills, root, SkillSource::User, body_mode, &mut bytes)?;
     }
-    insert_root(&mut skills, project_root, SkillSource::Project, body_mode)?;
+    insert_root(
+        &mut skills,
+        project_root,
+        SkillSource::Project,
+        body_mode,
+        &mut bytes,
+    )?;
     if skills.len() > MAX_SKILLS {
         return Err(format!(
             "skill discovery found {} skills; maximum is {MAX_SKILLS}",
@@ -180,6 +189,7 @@ fn insert_root(
     root: &Path,
     source: SkillSource,
     body_mode: BodyMode<'_>,
+    bytes: &mut Vec<u8>,
 ) -> Result<(), String> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -233,7 +243,7 @@ fn insert_root(
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("skill directory name is not UTF-8: {}", directory.display()))?;
-        let document = parse_skill_file(&canonical_path, directory_name, source, body_mode)?;
+        let document = parse_skill_file(&canonical_path, directory_name, source, body_mode, bytes)?;
         // Each source is scanned once, user before project. The selected
         // document already records both the root identity and duplicate path.
         match skills.entry(document.name.clone()) {
@@ -261,13 +271,17 @@ fn parse_skill_file(
     directory_name: &str,
     source: SkillSource,
     body_mode: BodyMode<'_>,
+    bytes: &mut Vec<u8>,
 ) -> Result<SkillDocument, String> {
     let mut file = fs::File::open(path)
         .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
-    let mut bytes = Vec::new();
+    if bytes.capacity() > MAX_SKILL_FILE_BYTES as usize {
+        *bytes = Vec::new();
+    }
+    bytes.clear();
     file.by_ref()
         .take(MAX_SKILL_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
+        .read_to_end(bytes)
         .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
     if bytes.len() as u64 > MAX_SKILL_FILE_BYTES {
         return Err(format!(
@@ -275,9 +289,9 @@ fn parse_skill_file(
             path.display()
         ));
     }
-    let content = String::from_utf8(bytes)
+    let content = std::str::from_utf8(bytes)
         .map_err(|_| format!("skill file is not UTF-8: {}", path.display()))?;
-    let (yaml, body) = split_frontmatter(&content)
+    let (yaml, body) = split_frontmatter(content)
         .map_err(|error| format!("invalid {}: {error}", path.display()))?;
     let frontmatter: SkillFrontmatter = serde_yaml::from_str(yaml)
         .map_err(|error| format!("invalid YAML frontmatter in {}: {error}", path.display()))?;
@@ -543,14 +557,39 @@ mod tests {
                 "must not be empty",
             ),
         ];
+        let mut scratch = Vec::new();
         for (bytes, expected) in cases {
             fs::write(&path, bytes).expect("skill bytes");
-            let full = parse_skill_file(&path, "review", SkillSource::Project, BodyMode::Include)
-                .expect_err("full mode rejects invalid file");
-            let metadata = parse_skill_file(&path, "review", SkillSource::Project, BodyMode::Omit)
-                .expect_err("metadata mode rejects invalid file");
+            let full = parse_skill_file(
+                &path,
+                "review",
+                SkillSource::Project,
+                BodyMode::Include,
+                &mut scratch,
+            )
+            .expect_err("full mode rejects invalid file");
+            let metadata = parse_skill_file(
+                &path,
+                "review",
+                SkillSource::Project,
+                BodyMode::Omit,
+                &mut scratch,
+            )
+            .expect_err("metadata mode rejects invalid file");
             assert!(full.contains(expected), "{full}");
             assert_eq!(metadata, full);
+
+            fs::write(&path, format!("{valid_header}\nПример 🌍\n")).expect("short skill");
+            let next = parse_skill_file(
+                &path,
+                "review",
+                SkillSource::Project,
+                BodyMode::Selected("review"),
+                &mut scratch,
+            )
+            .expect("short selected skill after rejected input");
+            assert_eq!(next.body, "Пример 🌍");
+            assert!(scratch.capacity() <= MAX_SKILL_FILE_BYTES as usize);
         }
     }
 
