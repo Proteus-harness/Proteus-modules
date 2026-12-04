@@ -420,13 +420,25 @@ impl Writer {
             self.backend.recover(dir, id)?;
             let stamps = catalog::source_stamp(dir, kind)?;
             let blobs = catalog::durable::blob_stamps(dir);
-            let mut source = self.backend.snapshot(dir, id)?;
-            let fold = crate::backend::replay_records_with(
-                source.as_mut(),
-                None,
-                Fold::default(),
-                &|fold, record, _, _| fold.apply_owned(id, record),
-            )?;
+            let (source, fold) = match kind {
+                BackendKind::Sqlite => Sqlite::replay_snapshot_owned(
+                    dir,
+                    id,
+                    None,
+                    Fold::default,
+                    |fold, record, _| fold.apply_owned(id, record),
+                )?,
+                BackendKind::Jsonl => {
+                    let mut source = self.backend.snapshot(dir, id)?;
+                    let fold = crate::backend::replay_records_with(
+                        source.as_mut(),
+                        None,
+                        Fold::default(),
+                        &|fold, record, _, _| fold.apply_owned(id, record),
+                    )?;
+                    (source, fold)
+                }
+            };
             self.head = blobs
                 .filter(|blobs| {
                     catalog::source_stamp(dir, kind).ok().as_ref() == Some(&stamps)
