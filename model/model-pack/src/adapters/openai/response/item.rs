@@ -131,10 +131,9 @@ fn reasoning_summary(item: &Value) -> String {
     text
 }
 
-fn required_call_field(item: &Value, field: &str, kind: &str) -> Result<String> {
+fn required_call_field<'a>(item: &'a Value, field: &str, kind: &str) -> Result<&'a str> {
     item.get(field)
         .and_then(Value::as_str)
-        .map(str::to_owned)
         .ok_or_else(|| anyhow!("{kind} missing {field}"))
 }
 
