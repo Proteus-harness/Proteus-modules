@@ -6,7 +6,7 @@ use std::sync::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
 };
 
 #[test]
@@ -52,7 +52,8 @@ async fn http_fixture(
     (endpoint, count, server)
 }
 
-#[tokio::test]
+// No request deadline in these loopback cases; skip only the retry backoff.
+#[tokio::test(start_paused = true)]
 async fn retryable_statuses_reuse_the_request_and_preserve_the_final_response() {
     for (statuses, retries, expected_status, expected_count) in [
         (vec![500, 502, 503, 200], 4, 200, 4),
@@ -81,13 +82,14 @@ async fn retryable_statuses_reuse_the_request_and_preserve_the_final_response() 
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn noncloneable_transport_retries_are_bounded_and_invalid_requests_fail_before_retry() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    // Reserve a loopback port without listening; never race another test for it.
+    let reserved = TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", reserved.local_addr().unwrap());
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    for (url, expected_count) in [(url.as_str(), 3), ("not a URL", 1)] {
+    for (url, expected_count, connect) in [(url.as_str(), 3, true), ("not a URL", 1, false)] {
         let mut attempts = 0;
         let error = RequestRetry { max_retries: 2 }
             .send(|| {
@@ -102,7 +104,10 @@ async fn noncloneable_transport_retries_are_bounded_and_invalid_requests_fail_be
             .await
             .unwrap_err();
         assert_eq!(attempts, expected_count);
-        assert!(error.is_connect() || error.is_builder());
+        assert_eq!(
+            (error.is_connect(), error.is_builder()),
+            (connect, !connect)
+        );
     }
 }
 
