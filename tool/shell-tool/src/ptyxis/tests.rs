@@ -30,7 +30,11 @@ fn ptyxis_execute_command_restores_desktop_bus_and_quotes_command() {
 }
 
 #[cfg(unix)]
-fn wrapper_fixture(command: &str, drain: &str) -> (TempDir, PtyxisCapturePaths, WrapperProcess) {
+fn wrapper_fixture(
+    command: &str,
+    drain: &str,
+    stderr: Stdio,
+) -> (TempDir, PtyxisCapturePaths, WrapperProcess) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let paths = PtyxisCapturePaths::new(dir.path());
@@ -49,7 +53,7 @@ fn wrapper_fixture(command: &str, drain: &str) -> (TempDir, PtyxisCapturePaths, 
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .unwrap();
     let process = WrapperProcess {
@@ -99,6 +103,7 @@ fn completion_is_atomic_and_waits_for_both_output_drains() {
     let (dir, paths, mut child) = wrapper_fixture(
         "printf out-marker; printf err-marker >&2; exit 7",
         "#!/usr/bin/env bash\nprintf ready > \"$1.ready\"\nwhile [ ! -e \"$1.release\" ]; do /usr/bin/sleep 0.01; done\nexec /usr/bin/tee \"$@\"\n",
+        Stdio::null(),
     );
     let stdout_ready = paths.stdout.with_extension("log.ready");
     let stderr_ready = paths.stderr.with_extension("log.ready");
@@ -128,6 +133,7 @@ fn failed_drain_is_distinguished_from_command_success() {
     let (dir, paths, mut child) = wrapper_fixture(
         "printf small; exit 0",
         "#!/usr/bin/env bash\n/usr/bin/tee \"$@\"\nexit 9\n",
+        Stdio::null(),
     );
     let error = wait_for_ptyxis_result(dir, paths, Duration::from_secs(3), &mut || Ok(false))
         .err()
@@ -143,9 +149,15 @@ fn failed_drain_is_distinguished_from_command_success() {
 #[cfg(unix)]
 #[test]
 fn cancellation_during_delayed_capture_stops_owned_group_without_a_pid_file() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let (mut receipt, writer) = UnixStream::pair().unwrap();
+    receipt
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let (dir, paths, mut child) = wrapper_fixture(
         "printf finished; exit 0",
         "#!/usr/bin/env bash\nprintf ready > \"$1.ready\"\n/usr/bin/sleep 1\nprintf stale-drain > \"$1.late\"\nexec /usr/bin/tee \"$@\"\n",
+        OwnedFd::from(writer).into(),
     );
     let stdout_ready = paths.stdout.with_extension("log.ready");
     let stderr_ready = paths.stderr.with_extension("log.ready");
@@ -155,7 +167,9 @@ fn cancellation_during_delayed_capture_stops_owned_group_without_a_pid_file() {
         "live wrapper must acknowledge group stop"
     );
     child.wait().unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
+    // Both drain scripts inherit stderr through the real supervisor. EOF
+    // witnesses their exit; a survivor still writes its late marker first.
+    std::io::copy(&mut receipt, &mut std::io::sink()).expect("capture group kept stderr open");
     assert!(!paths.stdout.with_extension("log.late").exists());
     assert!(!paths.stderr.with_extension("log.late").exists());
     assert!(!dir.path().join("pid").exists());
