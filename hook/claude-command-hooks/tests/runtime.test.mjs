@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { cp, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -169,12 +170,21 @@ sdkTest("strict unsupported output and command failures never silently allow", a
 sdkTest("parent cancellation cleans up commands before their delayed side effect", async () => {
   const directory = await mkdtemp(join(tmpdir(), "proteus-cancel-"));
   const marker = join(directory, "marker");
-  const port = await prepare(document(command("delayed-marker", marker)));
+  const port = await prepare(document(command("delayed-marker", directory)));
   const controller = new AbortController();
   const pending = port.invoke(before(), { signal: controller.signal });
-  setTimeout(() => controller.abort(new Error("test owner cancellation")), 40);
-  await assert.rejects(pending, /cancel/i);
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  // The command publishes its PID only after consuming the real hook input.
+  const startup = AbortSignal.timeout(5_000);
+  let pid;
+  try {
+    while (!(pid = (await readdir(directory)).find((name) => /^\d+$/.test(name)))) {
+      await delay(5, undefined, { signal: startup });
+    }
+  } finally {
+    controller.abort(new Error("test owner cancellation"));
+    await assert.rejects(pending, /cancel/i);
+  }
+  assert.throws(() => process.kill(Number(pid), 0), { code: "ESRCH" });
   await assert.rejects(readFile(marker), { code: "ENOENT" });
 });
 

@@ -1,4 +1,5 @@
 // Original fixture: no copied or downloaded upstream hook code is executed.
+import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
 
 let text = "";
@@ -33,7 +34,11 @@ switch (mode) {
   case "raw": console.log(value); break;
   case "marker": await writeFile(value, "executed"); break;
   case "sleep": await new Promise((resolve) => setTimeout(resolve, Number(value))); break;
-  case "delayed-marker": await new Promise((resolve) => setTimeout(resolve, 250)); await writeFile(value, "late"); break;
+  case "delayed-marker":
+    await writeFile(join(value, String(process.pid)), "");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await writeFile(join(value, "marker"), "late");
+    break;
   case "overflow": process.stdout.write("x".repeat(1_048_577)); break;
   case "error": process.stderr.write("fixture failure"); process.exitCode = 1; break;
   default: throw new Error(`Unknown fixture mode: ${mode}`);
