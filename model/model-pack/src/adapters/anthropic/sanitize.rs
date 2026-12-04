@@ -37,8 +37,12 @@ pub(super) struct DsmlStreamFilter {
 
 impl DsmlStreamFilter {
     pub(super) fn filter(&mut self, text: String) -> String {
-        // All markers (including a prefix held for the next delta) start with '<'.
-        if self.pending.is_empty() && !text.contains('<') {
+        // Markers need a fullwidth bar. Without one, only a trailing '<'
+        // or '</' can join a marker in the next delta.
+        if self.pending.is_empty()
+            && (!text.contains('<')
+                || (!text.ends_with('<') && !text.ends_with("</") && !text.contains('｜')))
+        {
             return if self.in_tool_block {
                 String::new()
             } else {
