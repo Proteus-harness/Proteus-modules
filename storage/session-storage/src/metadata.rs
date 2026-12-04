@@ -7,6 +7,7 @@ use proteus_contracts::contracts::session_storage::{
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize, de};
 use std::{
+    borrow::{Borrow, Cow},
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
@@ -15,10 +16,13 @@ const FILE: &str = ".storage-metadata.json";
 const MAX_ENVELOPE: usize = 16 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Envelope<Receipts = BTreeMap<Uuid, Receipt>> {
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "Receipts: Deserialize<'de>, Text: Deserialize<'de> + Ord")
+)]
+struct Envelope<Receipts = BTreeMap<Uuid, Receipt>, Text = String> {
     // None is a durable tombstone: an old standalone file may not reappear.
-    documents: BTreeMap<String, Option<StoredDocument>>,
+    documents: BTreeMap<Text, Option<StoredDocument<Text>>>,
     receipts: Receipts,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -54,7 +58,7 @@ impl<'de> Deserialize<'de> for CheckedReceipts {
                 mut map: M,
             ) -> std::result::Result<Self::Value, M::Error> {
                 while map
-                    .next_entry::<Uuid, Receipt<BorrowedReceiptText<'de>>>()?
+                    .next_entry::<Uuid, Receipt<BorrowedText<'de>>>()?
                     .is_some()
                 {}
                 Ok(CheckedReceipts)
@@ -64,13 +68,16 @@ impl<'de> Deserialize<'de> for CheckedReceipts {
     }
 }
 
-// Borrow ordinary receipt strings from the envelope; escaped spellings are
-// still accepted through Serde's owning fallback. The writer still uses String.
-#[derive(Deserialize)]
+// Read-only envelope fields usually borrow the JSON input. Escaped keys and
+// values still use Serde's owning fallback. The writer still uses String.
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(transparent)]
-struct BorrowedReceiptText<'a> {
-    #[serde(borrow)]
-    _text: std::borrow::Cow<'a, str>,
+struct BorrowedText<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl Borrow<str> for BorrowedText<'_> {
+    fn borrow(&self) -> &str {
+        self.0.as_ref()
+    }
 }
 
 fn missing(error: &anyhow::Error) -> bool {
@@ -78,12 +85,34 @@ fn missing(error: &anyhow::Error) -> bool {
         .downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
-fn load<R: de::DeserializeOwned + Default>(dir: &Path) -> Result<Envelope<R>> {
+fn envelope_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
     match bounded_read(&dir.join(FILE), MAX_ENVELOPE) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if missing(&error) => Ok(Envelope::default()),
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if missing(&error) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn load(dir: &Path) -> Result<Envelope> {
+    match envelope_bytes(dir)? {
+        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        None => Ok(Envelope::default()),
+    }
+}
+
+fn lookup_document(dir: &Path, key: &str) -> Result<Option<Option<StoredDocument>>> {
+    let Some(bytes) = envelope_bytes(dir)? else {
+        return Ok(None);
+    };
+    let mut envelope: Envelope<CheckedReceipts, BorrowedText<'_>> = serde_json::from_slice(&bytes)?;
+    // Retain only the selected entry (including its tombstone) before dropping
+    // the index and JSON input. Hydration need not hold either allocation.
+    Ok(envelope.documents.remove(key).map(|document| {
+        document.map(|stored| StoredDocument {
+            etag: stored.etag.0.into_owned(),
+            object_sha256: stored.object_sha256.0.into_owned(),
+        })
+    }))
 }
 // Both callers supply a single ASCII hex component.
 fn metadata_object_path(dir: &Path, hash: &str) -> PathBuf {
@@ -172,9 +201,7 @@ fn legacy(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
     }
 }
 pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
-    // Release the index of other documents before reading the selected object.
-    let document = load::<CheckedReceipts>(dir)?.documents.remove(key);
-    if let Some(document) = document {
+    if let Some(document) = lookup_document(dir, key)? {
         hydrate(dir, document.as_ref())
     } else {
         legacy(dir, key)
@@ -275,7 +302,7 @@ mod tests {
             damaged["receipts"] = invalid;
             std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
             assert!(read(dir.path(), "settings").is_err());
-            assert!(load::<BTreeMap<Uuid, Receipt>>(dir.path()).is_err());
+            assert!(load(dir.path()).is_err());
         }
         std::fs::write(&path, original).unwrap();
         assert_eq!(
