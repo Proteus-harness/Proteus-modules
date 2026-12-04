@@ -65,9 +65,6 @@ export function budgetBuckets(body) {
         if (rule.inputPriceAtLeast !== undefined && !nonnegative(rule.inputPriceAtLeast))
             throw new Error("Invalid OpenCode budget price threshold");
         const scope = rule.scope === "combined" ? "Общий бюджет" : "Личный бюджет";
-        const coverage = rule.coverage === "all" ? "все платные модели и сервисы"
-            : [...rule.models.map(m => m.name), ...rule.vendors.map(v => v.name)].join(", ") || "выбранные модели";
-        const label = `${scope} · ${coverage}` + (rule.inputPriceAtLeast === undefined ? "" : ` · вход от $${rule.inputPriceAtLeast}/млн`);
         if (rule.per === "model") {
             // A per-model rule has independent counters. Never use the rule's
             // aggregate spend as the spend of each individual model.
@@ -76,7 +73,13 @@ export function budgetBuckets(body) {
                 buckets.push(budgetBucket(`budget:${rule.ruleID}:${model.providerID}/${model.modelID}`,
                     `${scope} · ${model.name}`, model.spentDollars, rule.limitDollars, reset));
             }
-        } else buckets.push(budgetBucket(`budget:${rule.ruleID}`, label, rule.spentDollars, rule.limitDollars, reset));
+            continue;
+        }
+        // Only a set-level bucket displays the aggregate coverage and price label.
+        const coverage = rule.coverage === "all" ? "все платные модели и сервисы"
+            : [...rule.models.map(m => m.name), ...rule.vendors.map(v => v.name)].join(", ") || "выбранные модели";
+        const label = `${scope} · ${coverage}` + (rule.inputPriceAtLeast === undefined ? "" : ` · вход от $${rule.inputPriceAtLeast}/млн`);
+        buckets.push(budgetBucket(`budget:${rule.ruleID}`, label, rule.spentDollars, rule.limitDollars, reset));
     }
     return buckets;
 }
