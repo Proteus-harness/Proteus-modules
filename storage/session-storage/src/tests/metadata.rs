@@ -1,5 +1,9 @@
 use super::*;
 
+fn append_owned_text(fixture: &mut Fixture, text: String) {
+    fixture.append_owned(vec![CanonicalMessage::text(MessageRole::User, text)]);
+}
+
 #[test]
 fn catalog_preview_trims_before_cutting_at_a_unicode_scalar_boundary() {
     let prefix = "🦀".repeat(160);
@@ -333,7 +337,7 @@ fn metadata_imports_old_filename_once_and_deletion_does_not_resurrect_it() {
 fn durable_catalog_reopens_without_decoding_and_canonical_reads_remain_strict() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
-        f.append(vec![text(&"long history ".repeat(30_000))]);
+        append_owned_text(&mut f, "long history ".repeat(30_000));
         let request = SessionStorageRequest::List {
             config_root: f.root.path().into(),
             workspace_path: None,
@@ -372,12 +376,12 @@ fn durable_catalog_reopens_without_decoding_and_canonical_reads_remain_strict() 
 fn committed_snapshot_head_survives_writer_release_and_direct_reopen() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
-        f.append(vec![text(&"first large message ".repeat(20_000))]);
+        append_owned_text(&mut f, "first large message ".repeat(20_000));
         let initial = f.snapshot();
         f.service
             .execute(SessionStorageRequest::ReleaseSnapshot { snapshot: initial })
             .unwrap();
-        f.append(vec![text(&"second large message ".repeat(20_000))]);
+        append_owned_text(&mut f, "second large message ".repeat(20_000));
         crate::diagnostics::reset();
         let head = f.snapshot();
         assert_eq!(head.revision, f.revision);
@@ -442,7 +446,7 @@ fn committed_snapshot_head_survives_writer_release_and_direct_reopen() {
 fn direct_open_of_legacy_head_seeds_the_next_open_and_rejects_blob_corruption() {
     let kind = BackendKind::Jsonl;
     let mut f = Fixture::new(kind);
-    f.append(vec![text(&"large journal message ".repeat(20_000))]);
+    append_owned_text(&mut f, "large journal message ".repeat(20_000));
     let open = SessionStorageRequest::OpenSnapshot {
         session: f.descriptor.session.clone(),
     };
@@ -516,7 +520,7 @@ fn durable_catalog_discards_damaged_index_and_rechecks_audit() {
 #[test]
 fn compacted_catalog_reopens_and_invalidates_when_a_shared_chunk_is_corrupt() {
     let mut f = Fixture::new(BackendKind::Jsonl);
-    f.append(vec![text(&"shared history ".repeat(30_000))]);
+    append_owned_text(&mut f, "shared history ".repeat(30_000));
     let dir = f.descriptor.local_path.as_ref().unwrap().clone();
     f.service
         .execute(SessionStorageRequest::ReleaseWriter {
@@ -558,7 +562,7 @@ fn compacted_catalog_reopens_and_invalidates_when_a_shared_chunk_is_corrupt() {
 #[test]
 fn durable_catalog_rejects_rewritten_blob_even_with_unchanged_size_and_mtime() {
     let mut f = Fixture::new(BackendKind::Jsonl);
-    f.append(vec![text(&"large payload ".repeat(30_000))]);
+    append_owned_text(&mut f, "large payload ".repeat(30_000));
     let list = SessionStorageRequest::List {
         config_root: f.root.path().into(),
         workspace_path: None,
