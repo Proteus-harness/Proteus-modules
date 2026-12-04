@@ -53,7 +53,11 @@ impl Fold {
             .ok_or_else(|| anyhow::anyhow!("journal sequence overflow"))
     }
 
-    fn apply_current_read(&mut self, id: SessionId, record: Cow<'_, JournalRecord>) -> Result<()> {
+    fn apply_conversation_read(
+        &mut self,
+        id: SessionId,
+        record: Cow<'_, JournalRecord>,
+    ) -> Result<()> {
         let Cow::Owned(record) = record else {
             return self.apply_projected::<true, false>(id, &record);
         };
@@ -485,7 +489,7 @@ impl SnapshotState {
     pub fn conversation_at(&mut self, point: StorageHistoryPoint) -> Result<StorageConversation> {
         if point == StorageHistoryPoint::Current {
             // The pinned conversation response needs model context, not usage.
-            let state = self.fold_snapshot(false, Fold::apply_current_read)?.0;
+            let state = self.fold_snapshot(false, Fold::apply_conversation_read)?.0;
             return Ok(StorageConversation {
                 revision: state.revision(),
                 model_context: state.model_context.snapshot(),
@@ -525,7 +529,7 @@ impl SnapshotState {
                     }
                 }
             }
-            state.apply_projected::<true, false>(id, &record)?;
+            state.apply_conversation_read(id, record)?;
             if let StorageHistoryPoint::Revision { history_revision } = point {
                 if selected.is_none() && state.validation.history_revision() == history_revision {
                     selected = Some(state.conversation());
