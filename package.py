@@ -175,6 +175,18 @@ def reuse(selected, profile="release", root=ROOT, *, digests=None):
     return outputs
 
 
+def provenance_files(root):
+    """Look for shipped notices, without building paths for unrelated source files."""
+    names = {"LICENSE", "NOTICE", "UPSTREAM.md", "PROVENANCE.md"}
+    if not hasattr(Path, "walk"):
+        yield from (path for path in root.rglob("*") if path.name in names)
+        return
+    for directory, _, files in root.walk():
+        for name in files:
+            if name in names:
+                yield directory / name
+
+
 def _stage_module(package, binary, destination, root, allocate, expected_sha256):
     """Prepare the same checked payload for a live install or an archive."""
     module = destination / "share/modules" / package.identity
@@ -182,9 +194,7 @@ def _stage_module(package, binary, destination, root, allocate, expected_sha256)
     metadata = module / "module.json"
     sources = {module / "licenses/LICENSE": root / "LICENSE"}
     # Preserve upstream provenance beside the exact implementation being shipped.
-    provenance = (source for source in package.implementation.rglob("*")
-                  if source.name in ("LICENSE", "NOTICE", "UPSTREAM.md", "PROVENANCE.md"))
-    for source in sorted(provenance):
+    for source in sorted(provenance_files(package.implementation)):
         if source.is_file():
             sources[module / "licenses" / source.relative_to(package.implementation)] = source
     sources[executable] = binary
