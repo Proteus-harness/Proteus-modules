@@ -203,17 +203,33 @@ impl OpenAiStreamState {
                             ),
                         }];
                     }
-                    response["output"] = json!([checkpoint]);
+                    response["output"] = Value::Array(vec![checkpoint]);
                     return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
                 }
                 let streamed_items = || {
-                    self.streamed_items.values().map(|(key, parts)| json!({
-                    "id": key, "type": "message", "role": "assistant",
-                    "phase": self.phases.get(key).copied().flatten(),
-                    "content": parts.values().map(|(text, refusal)| if *refusal {
-                        json!({"type": "refusal", "refusal": text})
-                    } else { json!({"type": "output_text", "text": text}) }).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>()
+                    self.streamed_items
+                        .values()
+                        .map(|(key, parts)| {
+                            let mut item = json!({
+                                "id": key, "type": "message", "role": "assistant",
+                                "phase": self.phases.get(key).copied().flatten(),
+                                "content": [],
+                            });
+                            item["content"] = Value::Array(
+                                parts
+                                    .values()
+                                    .map(|(text, refusal)| {
+                                        if *refusal {
+                                            json!({"type": "refusal", "refusal": text})
+                                        } else {
+                                            json!({"type": "output_text", "text": text})
+                                        }
+                                    })
+                                    .collect(),
+                            );
+                            item
+                        })
+                        .collect::<Vec<_>>()
                 };
                 let completed_items = std::mem::take(&mut self.completed_items);
                 finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
