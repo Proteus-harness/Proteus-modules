@@ -10,7 +10,7 @@ use crate::{
 };
 use proteus_contracts::{
     contracts::WorkflowFailure,
-    model_standard::FinishReason,
+    model_standard::{CanonicalModelResponse, FinishReason},
     process_module::{
         ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput, WorkflowModuleOutput,
     },
@@ -63,14 +63,7 @@ fn run_loop(
         let should_run_tools =
             response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
         if !should_run_tools {
-            turn.persistent_messages
-                .extend(response.messages.iter().cloned());
-            turn.checkpoint(host, &[])?;
-            let output_message = response_output_message("single_loop", &response)?;
-            let text = output_text(
-                output_message,
-                &turn.model_messages[turn.current_turn_messages_start..],
-            );
+            let text = checkpoint_output_text(turn, host, "single_loop", response)?;
             let metadata = output_metadata(
                 SINGLE_LOOP_MODULE_ID,
                 input,
@@ -110,14 +103,7 @@ fn run_loop(
 
     turn.model_messages
         .extend(response.messages.iter().cloned());
-    turn.persistent_messages
-        .extend(response.messages.iter().cloned());
-    turn.checkpoint(host, &[])?;
-    let output_message = response_output_message("single_loop_final", &response)?;
-    let text = output_text(
-        output_message,
-        &turn.model_messages[turn.current_turn_messages_start..],
-    );
+    let text = checkpoint_output_text(turn, host, "single_loop_final", response)?;
     let metadata = output_metadata_with_extra(
         SINGLE_LOOP_MODULE_ID,
         input,
@@ -130,4 +116,21 @@ fn run_loop(
         }),
     );
     turn.finish(host, text, metadata)
+}
+
+fn checkpoint_output_text(
+    turn: &mut TurnScaffold,
+    host: &WorkflowModuleHostMut<'_>,
+    phase: &str,
+    response: CanonicalModelResponse,
+) -> Result<String, ProcessModuleError> {
+    // Only the selected provider item is needed after the checkpoint. Keep
+    // rendering and selection errors after it, with fallback from its ACK.
+    let provider_message = response_output_message(phase, &response).cloned();
+    turn.persistent_messages.extend(response.messages);
+    turn.checkpoint(host, &[])?;
+    Ok(output_text(
+        &provider_message?,
+        &turn.model_messages[turn.current_turn_messages_start..],
+    ))
 }
