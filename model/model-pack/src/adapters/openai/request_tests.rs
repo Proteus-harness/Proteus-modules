@@ -183,19 +183,29 @@ fn rendered_tool_calls_keep_argument_bytes_and_wire_key_order() {
             )],
         )
     };
+    let large = json!({"text": format!(" {}\n🦀\t", "x".repeat(512 * 1024))});
+    let encoded_large = large.to_string();
     let request = req(vec![
         ToolCall::new("call_raw", "fixture_fn", json!({})).with_raw_arguments(raw),
         ToolCall::new("call_json", "fixture_fn", args),
+        ToolCall::new("call_large", "fixture_fn", large),
         ToolCall::new("call_note", "fixture_note", json!({"input":freeform}))
             .with_surface(ToolCallSurface::Freeform),
     ]);
     let expected = json!([
         {"type":"function_call","call_id":"call_raw","name":"fixture_fn","arguments":raw},
         {"type":"function_call","call_id":"call_json","name":"fixture_fn","arguments":encoded},
+        {"type":"function_call","call_id":"call_large","name":"fixture_fn","arguments":encoded_large},
         {"type":"custom_tool_call","call_id":"call_note","name":"fixture_note","input":freeform},
     ]);
-    let body = to_openai_request(&request).unwrap();
-    assert_eq!(body["input"].to_string(), expected.to_string());
+    let body = OpenAiResponsesClient::from_provider_config(json!({}))
+        .unwrap()
+        .request_body(&request, false)
+        .unwrap();
+    assert!(
+        body["input"].to_string() == expected.to_string(),
+        "tool argument bytes or wire order changed"
+    );
 
     let invalid = req(vec![
         ToolCall::new("bad", "fixture_note", json!({"input":42}))

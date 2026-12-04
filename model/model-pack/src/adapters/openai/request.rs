@@ -1,7 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{BTreeSet, HashMap},
-};
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -409,16 +406,20 @@ fn to_openai_input(
                 ContentPart::ToolCall { call } => {
                     tool_call_surfaces.insert(call.id.as_str(), call.surface);
                     match call.surface {
-                        ToolCallSurface::Function => input.push(json!({
-                            "type": "function_call",
-                            "call_id": call.id,
-                            "name": call.name,
-                            "arguments": match call.raw_arguments.as_deref() {
-                                // json! already copies this string into the wire value.
-                                Some(raw) => Cow::Borrowed(raw),
-                                None => Cow::Owned(serde_json::to_string(&call.args)?),
-                            },
-                        })),
+                        ToolCallSurface::Function => {
+                            let mut item = json!({
+                                "type": "function_call",
+                                "call_id": call.id,
+                                "name": call.name,
+                                "arguments": null,
+                            });
+                            let arguments = match &call.raw_arguments {
+                                Some(raw) => raw.clone(),
+                                None => serde_json::to_string(&call.args)?,
+                            };
+                            item["arguments"] = Value::String(arguments);
+                            input.push(item);
+                        }
                         ToolCallSurface::Freeform => input.push(json!({
                             "type": "custom_tool_call",
                             "call_id": call.id,
