@@ -351,7 +351,7 @@ fn display_reuses_page_scratch_without_reordering_pending_rows() {
         let mut f = Fixture::new(kind);
         f.append(vec![text("first small row")]);
         for letter in ['А', 'Б', 'В'] {
-            f.append(vec![text(&letter.to_string().repeat(1024 * 1024))]);
+            f.append_owned(vec![text(&letter.to_string().repeat(1024 * 1024))]);
         }
         f.append(vec![text("last small row")]);
         append_hook(&mut f);

@@ -37,7 +37,7 @@ fn exact_verified_resident_context_lookup_avoids_decoding_and_preserves_old_snap
     for kind in backends() {
         let mut f = Fixture::new(kind);
         for _ in 0..8 {
-            f.append(vec![text(&"H".repeat(256 * 1024))]);
+            f.append_owned(vec![text(&"H".repeat(256 * 1024))]);
         }
         let first_turn = admit(&mut f);
         let old = f.snapshot();
@@ -125,7 +125,7 @@ fn lease_bound_runtime_context_read_needs_no_snapshot_and_recovers_only_after_hi
     for kind in backends() {
         let mut f = Fixture::new(kind);
         for _ in 0..8 {
-            f.append(vec![text(&"H".repeat(256 * 1024))]);
+            f.append_owned(vec![text(&"H".repeat(256 * 1024))]);
         }
         let turn_id = admit(&mut f);
         let request = SessionStorageRequest::ReadWriterModelContextBeforeTurn {

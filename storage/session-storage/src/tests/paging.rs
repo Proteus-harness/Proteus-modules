@@ -5,7 +5,7 @@ fn record_pages_obey_byte_budget_without_truncating_records() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
         for ch in ['A', 'B', 'C'] {
-            f.append(vec![text(&ch.to_string().repeat(2 * 1024 * 1024))]);
+            f.append_owned(vec![text(&ch.to_string().repeat(2 * 1024 * 1024))]);
         }
         let snapshot = f.snapshot();
         let mut after = 0;
@@ -40,7 +40,7 @@ fn lone_snapshot_can_continue_an_oversized_boundary_without_another_decode() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
         f.append(vec![text("head")]);
-        f.append(vec![text(&"q".repeat(4 * 1024 * 1024))]);
+        f.append_owned(vec![text(&"q".repeat(4 * 1024 * 1024))]);
         let snapshot = f.snapshot();
         let read = |after_seq, limit| {
             let SessionStorageResponse::Records { page } = f

@@ -66,7 +66,17 @@ impl Fixture {
         }
     }
     pub(crate) fn append(&mut self, messages: Vec<CanonicalMessage>) -> StorageCommit {
-        let commit = StorageCommit {
+        let commit = self.append_record(messages);
+        self.submit_append(commit.clone());
+        commit
+    }
+    // Bulk test data does not need to retain the request after it is written.
+    fn append_owned(&mut self, messages: Vec<CanonicalMessage>) {
+        let commit = self.append_record(messages);
+        self.submit_append(commit);
+    }
+    fn append_record(&self, messages: Vec<CanonicalMessage>) -> StorageCommit {
+        StorageCommit {
             lease: self.lease.clone(),
             operation_id: new_record_id(),
             expected: self.revision,
@@ -84,18 +94,17 @@ impl Fixture {
                 compaction: None,
                 tool_results: vec![],
             }),
-        };
+        }
+    }
+    fn submit_append(&mut self, commit: StorageCommit) {
         let SessionStorageResponse::Committed { ack } = self
             .service
-            .execute(SessionStorageRequest::Commit {
-                commit: commit.clone(),
-            })
+            .execute(SessionStorageRequest::Commit { commit })
             .unwrap()
         else {
             panic!()
         };
         self.revision = ack.revision;
-        commit
     }
     fn snapshot(&self) -> StorageSnapshot {
         let SessionStorageResponse::Snapshot { snapshot } = self
