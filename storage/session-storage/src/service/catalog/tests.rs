@@ -391,3 +391,34 @@ fn sidecar_load_limit_still_covers_the_original_wire_bytes() {
         assert!(durable::load(kind, dir, &descriptor, &stamps).is_none());
     }
 }
+
+#[test]
+fn blob_only_change_replays_the_candidate_once_before_catalog_publication() {
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        f.append(vec![text("ordinary retained message")]);
+        let dir = f.descriptor.local_path.as_ref().unwrap();
+        let blobs = dir.join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let present = blobs.join("existing");
+        std::fs::write(&present, b"old").unwrap();
+        let (dir, read, previous) = pending(&f);
+        let journal = f.descriptor.record_location.as_ref().unwrap();
+        let bytes = std::fs::read(journal).unwrap();
+
+        std::fs::write(&present, b"updated fixture").unwrap();
+        std::fs::write(blobs.join("new"), b"new").unwrap();
+        crate::diagnostics::reset();
+        let result = f
+            .service
+            .finish_catalog(&dir, read, Ok(previous), false)
+            .unwrap();
+        assert_eq!(result.message_count, 1);
+        assert_eq!(crate::diagnostics::get().decoded, 1);
+        assert_eq!(std::fs::read(journal).unwrap(), bytes);
+        let restarted = StorageService::new(kind);
+        crate::diagnostics::reset();
+        assert_eq!(restarted.catalog_summary(&dir, false).unwrap(), result);
+        assert_eq!(crate::diagnostics::get().decoded, 0);
+    }
+}

@@ -1,7 +1,7 @@
 //! A disposable catalog index over a previously validated journal and blobs.
 use super::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::OpenOptions,
     io::{self, BufWriter, Write},
 };
@@ -135,6 +135,83 @@ pub(in crate::service) fn matches_blob_stamps(dir: &Path, expected: &BlobStamps)
     let mut seen = BlobStampMatch::new(expected);
     walk_blob_stamps(dir, |name, stamp| seen.observe(name, stamp))?;
     Some(seen.matches())
+}
+
+/// A second observation borrows all unchanged keys and stores only differences.
+struct BlobRefresh<'a> {
+    known: HashMap<&'a Path, (&'a FileStamp, Option<bool>)>,
+    changed: BlobStamps,
+    seen: usize,
+    extra: usize,
+}
+
+impl<'a> BlobRefresh<'a> {
+    fn new(previous: &'a BlobStamps) -> Self {
+        Self {
+            known: previous
+                .iter()
+                .map(|(p, s)| (p.as_path(), (s, None)))
+                .collect(),
+            changed: BlobStamps::new(),
+            seen: 0,
+            extra: 0,
+        }
+    }
+
+    fn observe(&mut self, path: &Path, stamp: FileStamp) -> usize {
+        if let Some((expected, last)) = self.known.get_mut(path) {
+            self.seen += usize::from(last.is_none());
+            let equal = **expected == stamp;
+            if equal {
+                if *last == Some(false) {
+                    self.changed.remove(path);
+                }
+            } else if let Some(previous) = self.changed.get_mut(path) {
+                *previous = stamp;
+            } else {
+                self.changed.insert(path.to_owned(), stamp);
+            }
+            *last = Some(equal);
+        } else if let Some(previous) = self.changed.get_mut(path) {
+            *previous = stamp;
+        } else {
+            self.extra += 1;
+            self.changed.insert(path.to_owned(), stamp);
+        }
+        self.seen + self.extra
+    }
+
+    fn finish(self) -> Option<(Vec<PathBuf>, BlobStamps)> {
+        if self.seen == self.known.len() && self.changed.is_empty() {
+            return None;
+        }
+        let missing = if self.seen == self.known.len() {
+            Vec::new()
+        } else {
+            self.known
+                .into_iter()
+                .filter(|(_, (_, last))| last.is_none())
+                .map(|(path, _)| path.to_owned())
+                .collect()
+        };
+        Some((missing, self.changed))
+    }
+}
+
+/// Reuse the owned inventory on a complete walk. A failed scan leaves it intact.
+pub(super) fn refresh_blob_stamps(dir: &Path, previous: &mut BlobStamps) -> Option<bool> {
+    let mut refresh = BlobRefresh::new(previous);
+    walk_blob_stamps(dir, |path, stamp| refresh.observe(path, stamp))?;
+    let Some((missing, changed)) = refresh.finish() else {
+        return Some(true);
+    };
+    for path in missing {
+        previous.remove(&path);
+    }
+    for (path, stamp) in changed {
+        previous.insert(path, stamp);
+    }
+    Some(false)
 }
 
 /// Keep only a fixed-size proof in the in-process catalog, including for
@@ -515,5 +592,87 @@ mod tests {
         // the comparison; save declines with the old file still present.
         std::fs::write(&root, b"not a directory").unwrap();
         check_rejected(None);
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    fn stamp(n: u64) -> FileStamp {
+        FileStamp {
+            len: n,
+            modified: u128::from(n),
+            device: 0,
+            inode: n,
+            changed: (0, 0),
+        }
+    }
+
+    #[test]
+    fn refresh_tracks_the_last_observation_and_distinct_inventory() {
+        let previous: BlobStamps = [("a", 1), ("b", 2), ("c", 3)]
+            .into_iter()
+            .map(|(path, n)| (path.into(), stamp(n)))
+            .collect();
+        for (observations, distinct, unchanged) in [
+            (
+                vec![("a", 9), ("b", 2), ("a", 1), ("c", 3), ("c", 3)],
+                vec![1, 2, 2, 3, 3],
+                true,
+            ),
+            (
+                vec![("a", 1), ("b", 9), ("x", 7), ("x", 8), ("a", 4), ("b", 2)],
+                vec![1, 2, 3, 3, 3, 3],
+                false,
+            ),
+        ] {
+            let mut refresh = BlobRefresh::new(&previous);
+            let mut expected = BlobStamps::new();
+            for ((path, n), count) in observations.into_iter().zip(distinct) {
+                assert_eq!(refresh.observe(Path::new(path), stamp(n)), count);
+                expected.insert(path.into(), stamp(n));
+                assert_eq!(expected.len(), count);
+            }
+            let mut updated = previous.clone();
+            let delta = refresh.finish();
+            assert_eq!(delta.is_none(), unchanged);
+            if let Some((missing, changed)) = delta {
+                for path in missing {
+                    updated.remove(&path);
+                }
+                for (p, s) in changed {
+                    updated.insert(p, s);
+                }
+            }
+            assert!(updated == expected);
+            assert_eq!(blob_stamp_digest(&updated), blob_stamp_digest(&expected));
+        }
+    }
+
+    #[test]
+    fn refresh_handles_changed_files_and_failed_inventory_without_touching_old_map() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("blobs");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["keep", "change", "remove"] {
+            std::fs::write(root.join(name), b"original").unwrap();
+        }
+        let mut previous = blob_stamps(t.path()).unwrap();
+        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(true));
+        std::fs::write(root.join("change"), b"updated longer").unwrap();
+        std::fs::remove_file(root.join("remove")).unwrap();
+        std::fs::write(root.join("insert"), b"new").unwrap();
+        let expected = blob_stamps(t.path()).unwrap();
+        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(false));
+        assert!(previous == expected);
+        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(true));
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&root, b"not a directory").unwrap();
+        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), None);
+        assert!(previous == expected);
+        std::fs::remove_file(&root).unwrap();
+        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(false));
+        assert!(previous.is_empty());
     }
 }

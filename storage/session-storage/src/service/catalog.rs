@@ -390,14 +390,31 @@ impl StorageService {
             "catalog session incarnation changed"
         );
         let stamps = source_stamp(dir, self.kind)?;
-        let blobs = durable::blob_stamps(dir);
-        if stamps != read.stamps || blobs != read.blobs {
+        let unchanged = if stamps == read.stamps {
+            match read.blobs.as_mut() {
+                Some(previous) => match durable::refresh_blob_stamps(dir, previous) {
+                    Some(unchanged) => unchanged,
+                    None => {
+                        read.blobs = None;
+                        false
+                    }
+                },
+                None => {
+                    read.blobs = durable::blob_stamps(dir);
+                    read.blobs.is_none()
+                }
+            }
+        } else {
+            read.blobs = durable::blob_stamps(dir);
+            false
+        };
+        if !unchanged {
             // The same session changed during replay. Re-read this candidate
             // once under the ordinary writer fence, never the entire catalog.
             let current = CatalogRead {
                 descriptor,
                 stamps,
-                blobs,
+                blobs: read.blobs,
             };
             let result = current.replay(self.kind, dir)?;
             return Ok(current.publish(&mut state, dir, result, audit));
