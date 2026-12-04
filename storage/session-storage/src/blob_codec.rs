@@ -318,7 +318,7 @@ pub(crate) fn verify_expected(session: &Path, stored: &[u8], hash: &str, bytes: 
         last.insert(chunk.sha256.as_ref(), i);
     }
     let mut repeating: HashMap<&str, Vec<u8>> = HashMap::new();
-    let mut scratch = vec![0; MAX_CHUNK];
+    let mut scratch = Vec::new();
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut used = 0;
     let mut path = chunk_directory(session);
@@ -338,13 +338,20 @@ pub(crate) fn verify_expected(session: &Path, stored: &[u8], hash: &str, bytes: 
                     entry.remove();
                 }
             }
-            Entry::Vacant(entry) => {
+            Entry::Vacant(entry) if later => {
+                // Retain exactly the bytes filled by the verification read.
+                let mut content = vec![0; chunk.bytes];
+                read_verified_chunk(&mut path, chunk, &mut content)?;
+                digest.update(&content);
+                entry.insert(content);
+            }
+            Entry::Vacant(_) => {
+                if scratch.is_empty() {
+                    scratch.resize(MAX_CHUNK, 0);
+                }
                 let content = &mut scratch[..chunk.bytes];
                 read_verified_chunk(&mut path, chunk, content)?;
                 digest.update(content);
-                if later {
-                    entry.insert(content.to_vec());
-                }
             }
         }
     }
@@ -535,6 +542,47 @@ mod tests {
             remaining = &remaining[expected..];
         }
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn verification_of_repeated_and_unique_chunks_matches_unpack() {
+        for layout in [[0, 1, 0, 1], [0, 1, 0, 2], [0, 1, 2, 3]] {
+            let dir = tempfile::tempdir().unwrap();
+            let bytes = layout.map(|byte| vec![byte; MAX_CHUNK]).concat();
+            let packed = pack(dir.path(), &bytes).unwrap();
+            let hash = sha256_hex(&bytes);
+            let length = bytes.len() as u64;
+            let verify = |stored: &[u8]| verify_expected(dir.path(), stored, &hash, length);
+            let unpack = |stored: &[u8]| {
+                unpack_expected(dir.path(), stored, &hash, length).map(|bytes| bytes.into_owned())
+            };
+            assert_eq!(unpack(&packed).unwrap(), bytes);
+            verify(&packed).unwrap();
+            let mut manifest: Manifest<'_> =
+                serde_json::from_slice(&packed[MAGIC.len()..]).unwrap();
+            assert_eq!(manifest.chunks.len(), layout.len());
+            if layout[0] == layout[2] {
+                assert_eq!(manifest.chunks[0].sha256, manifest.chunks[2].sha256);
+                manifest.chunks[2].bytes -= 1;
+                let mut invalid = MAGIC.to_vec();
+                serde_json::to_writer(&mut invalid, &manifest).unwrap();
+                assert_eq!(
+                    verify(&invalid).unwrap_err().to_string(),
+                    unpack(&invalid).unwrap_err().to_string()
+                );
+            }
+            let path = dir
+                .path()
+                .join("blobs")
+                .join(chunk_file(&manifest.chunks[1].sha256).unwrap());
+            for length in [MAX_CHUNK, MAX_CHUNK - 1] {
+                std::fs::write(&path, vec![42; length]).unwrap();
+                assert_eq!(
+                    verify(&packed).unwrap_err().to_string(),
+                    unpack(&packed).unwrap_err().to_string()
+                );
+            }
+        }
     }
 
     #[test]
