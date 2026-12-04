@@ -94,25 +94,27 @@ impl SqliteMemoryStore {
     }
 }
 
+fn flat_metadata(metadata: &Value) -> bool {
+    metadata.is_null() || metadata.as_object().is_some_and(|object| object.is_empty())
+}
+
 impl memory_adapter::MemoryStore for SqliteMemoryStore {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
-        let payload = serde_json::to_string(item)
-            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-        remember_impl(&self.conn, &payload)
-            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
+        let saved = if flat_metadata(&item.metadata) {
+            remember_item(&self.conn, item)
+        } else {
+            let payload = serde_json::to_string(item)
+                .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+            remember_impl(&self.conn, &payload)
+        };
+        saved.map_err(|error| ProcessModuleError::new(format!("{error:#}")))
     }
     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
         let items = recall_rows(&self.conn, query)
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
         // These two shapes cannot hit the outer JSON recursion limit. Return
         // the typed rows directly rather than copying their text through JSON.
-        if items.iter().all(|item| {
-            item.metadata.is_null()
-                || item
-                    .metadata
-                    .as_object()
-                    .is_some_and(|object| object.is_empty())
-        }) {
+        if items.iter().all(|item| flat_metadata(&item.metadata)) {
             return Ok(items);
         }
         let body = serde_json::to_string(&items)
@@ -125,6 +127,10 @@ impl memory_adapter::MemoryStore for SqliteMemoryStore {
 fn remember_impl(conn: &Mutex<Connection>, payload: &str) -> Result<()> {
     let item: MemoryItem =
         serde_json::from_str(payload).with_context(|| "failed to deserialize MemoryItem JSON")?;
+    remember_item(conn, &item)
+}
+
+fn remember_item(conn: &Mutex<Connection>, item: &MemoryItem) -> Result<()> {
     let created_at = chrono::Utc::now().timestamp_millis();
     let c = conn.lock().map_err(|_| anyhow!("sqlite mutex poisoned"))?;
     c.prepare_cached(
@@ -361,6 +367,72 @@ mod tests {
         assert_eq!(
             fts_match_expression("React Router!!! v6"),
             "\"React\"* AND \"Router!!!\"* AND \"v6\"*"
+        );
+    }
+    #[test]
+    fn typed_remember_matches_serialized_write_and_error_sequence() {
+        use serde_json::json;
+        let store = SqliteMemoryStore { conn: fresh_conn() };
+        let reference = fresh_conn();
+        for conn in [&store.conn, &reference] {
+            conn.lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER fixture_guard BEFORE INSERT ON memory_items
+                 WHEN NEW.kind = 'rejected' BEGIN SELECT RAISE(ABORT, 'fixture rejected'); END;",
+                )
+                .unwrap();
+        }
+        for metadata in [
+            Value::Null,
+            json!({}),
+            json!([null, true]),
+            json!({"z":1,"a":"🦀"}),
+            json!(-0.0),
+        ] {
+            let item = MemoryItem::new("fixture\0é", "escaped quote \"/🦀\n\t\0", metadata.clone());
+            store.remember(&item).unwrap();
+            remember_impl(&reference, &serde_json::to_string(&item).unwrap()).unwrap();
+            let invalid = MemoryItem::new("rejected", "ignored", metadata);
+            assert_eq!(
+                store.remember(&invalid).unwrap_err().message,
+                format!(
+                    "{:#}",
+                    remember_impl(&reference, &serde_json::to_string(&invalid).unwrap())
+                        .unwrap_err()
+                )
+            );
+        }
+        let last = MemoryItem::new("fact", "lookup fixture phrase", Value::Null);
+        store.remember(&last).unwrap();
+        remember_impl(&reference, &serde_json::to_string(&last).unwrap()).unwrap();
+        for term in ["", "lookup fixture"] {
+            let q = MemoryQuery::new(term, 20);
+            assert_eq!(
+                store.recall(&q).unwrap(),
+                recall_rows(&reference, &q).unwrap()
+            );
+        }
+        let mut metadata = Value::Null;
+        for _ in 0..150 {
+            metadata = json!([metadata]);
+        }
+        let nested = MemoryItem::new("fact", "deep", metadata);
+        let reference_error =
+            remember_impl(&reference, &serde_json::to_string(&nested).unwrap()).unwrap_err();
+        assert!(format!("{reference_error:#}").contains("recursion limit exceeded"));
+        assert_eq!(
+            store.remember(&nested).unwrap_err().message,
+            format!("{reference_error:#}")
+        );
+        let poisoned = SqliteMemoryStore { conn: fresh_conn() };
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = poisoned.conn.lock().unwrap();
+            panic!("fixture poison");
+        });
+        assert_eq!(
+            poisoned.remember(&last).unwrap_err().message,
+            "sqlite mutex poisoned"
         );
     }
 }
