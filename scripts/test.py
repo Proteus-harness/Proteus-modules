@@ -21,8 +21,7 @@ def explicit_packages(args):
     selectors = {"--workspace", "--all", "--exclude", "--manifest-path"}
     packages = set()
     broad = False
-    boundary = args.index("--") if "--" in args else len(args)
-    cargo_args = iter(args[:boundary])
+    cargo_args = iter(args)
     for arg in cargo_args:
         if arg.split("=", 1)[0] in selectors:
             broad = True
@@ -42,6 +41,33 @@ def explicit_packages(args):
     return packages, broad
 
 
+def reference_own_fixture_target(cargo_args):
+    """Return a sole known target that uses Cargo's Reference executable."""
+    pending = {f"--package={REFERENCE_MODULE}", "--test"}
+    targets = {"patch_transaction", "model_exports", "context_preparation_interop",
+               "project_check_workflow"}
+    target = None
+    flags = {"--locked", "--offline", "--frozen", "--release", "-r",
+             "--no-fail-fast", "-q", "--quiet", "-v", "-vv", "--verbose"}
+    args = iter(cargo_args)
+    for arg in args:
+        if arg in ("-p", "--package"):
+            arg = "--package=" + next(args, "")
+        elif arg.startswith("-p"):
+            arg = "--package=" + arg[2:]
+        elif arg == "--test":
+            arg = "--test=" + next(args, "")
+        if arg in flags:
+            continue
+        option, _, value = arg.partition("=")
+        if option == "--test" and value in targets:
+            target, arg = value, option
+        if arg not in pending:
+            return None
+        pending.remove(arg)
+    return target if not pending else None
+
+
 def main(args):
     if not args or args == ["--help"]:
         print("Usage: scripts/test.py full [Cargo options]\n       scripts/test.py -p PACKAGE [Cargo options]")
@@ -56,9 +82,29 @@ def main(args):
     for key in ("NO_PROXY", "no_proxy"):
         values = [value for value in env.get(key, "").split(",") if value]
         env[key] = ",".join(dict.fromkeys([*values, "localhost", "127.0.0.1", "::1"]))
-    packages, broad = explicit_packages(args)
-    reference = full or REFERENCE_MODULE in packages
-    model = MODEL_PACK in packages
+    cargo_args = args[:args.index("--")] if "--" in args else args
+    packages, broad = explicit_packages(cargo_args)
+    command = ["cargo", "test", "--locked", *args]
+    if packages and not broad and "--no-run" in cargo_args:
+        # These fixtures are consumed by running tests, not by rustc.
+        return subprocess.call(command, cwd=ROOT, env=env)
+    reference_target = reference_own_fixture_target(cargo_args)
+    auxiliary_overrides = (
+        "PROTEUS_TEST_HARNESS_ROOT", "PROTEUS_TEST_MODULE_ARTIFACTS",
+        "PROTEUS_TEST_SESSION_STORAGE_MODULE", "PROTEUS_HOOK_SDK_ROOT",
+    )
+    explicit_auxiliary = any(key in env for key in auxiliary_overrides)
+    if reference_target == "patch_transaction" or (
+        reference_target == "model_exports" and not explicit_auxiliary
+    ):
+        # These tests use the Reference binary that Cargo already supplies.
+        return subprocess.call(command, cwd=ROOT, env=env)
+    # Both example-based targets need the pinned Core checkout. Only the
+    # project check also needs the independent Storage executable.
+    core_example = reference_target in {"context_preparation_interop", "project_check_workflow"} \
+        and not explicit_auxiliary
+    reference = (full or REFERENCE_MODULE in packages) and not core_example
+    needs_storage = MODEL_PACK in packages or (core_example and reference_target == "project_check_workflow")
     if broad or not packages or packages & CORE_SOURCE_FIXTURES:
         metadata = json.loads(subprocess.check_output(
             ["cargo", "metadata", "--locked", "--format-version=1"],
@@ -85,15 +131,14 @@ def main(args):
         env["PROTEUS_HOOK_SDK_ROOT"] = str(harness / "examples/modules/hook-process")
         hook_tests = sorted((ROOT / "hook/claude-command-hooks/tests").glob("*.test.mjs"))
         subprocess.run(["node", "--test", *map(str, hook_tests)], cwd=ROOT, env=env, check=True)
-    elif model:
-        if not env.get("PROTEUS_TEST_SESSION_STORAGE_MODULE"):
-            binaries = json.loads(subprocess.check_output(
-                [sys.executable, str(ROOT / "package.py"), "--profile", "dev",
-                 "--package", "session-storage", "--print-artifacts"],
-                cwd=ROOT, env=env, text=True,
-            ))
-            env["PROTEUS_TEST_SESSION_STORAGE_MODULE"] = binaries["session-storage"]
-    return subprocess.call(["cargo", "test", "--locked", *args], cwd=ROOT, env=env)
+    elif needs_storage and not env.get("PROTEUS_TEST_SESSION_STORAGE_MODULE"):
+        binaries = json.loads(subprocess.check_output(
+            [sys.executable, str(ROOT / "package.py"), "--profile", "dev",
+             "--package", "session-storage", "--print-artifacts"],
+            cwd=ROOT, env=env, text=True,
+        ))
+        env["PROTEUS_TEST_SESSION_STORAGE_MODULE"] = binaries["session-storage"]
+    return subprocess.call(command, cwd=ROOT, env=env)
 
 
 if __name__ == "__main__":
