@@ -67,9 +67,11 @@ fn lone_snapshot_can_continue_an_oversized_boundary_without_another_decode() {
 
 #[test]
 fn paged_reads_decode_once_per_monotonic_pass_and_support_retries_and_interleaving() {
+    // Keep distinct external records and cross the 4 MiB served-byte threshold.
+    const RECORDS: usize = 16;
     for kind in backends() {
         let mut f = Fixture::new(kind);
-        for index in 0..24 {
+        for index in 0..RECORDS {
             f.append(vec![text(&format!("{index}:{}", "H".repeat(256 * 1024)))]);
         }
         let snapshot = f.snapshot();
@@ -94,10 +96,10 @@ fn paged_reads_decode_once_per_monotonic_pass_and_support_retries_and_interleavi
                 None => break,
             }
         }
-        assert_eq!(read, 24);
+        assert_eq!(read, RECORDS);
         assert_eq!(
             crate::diagnostics::get().decoded,
-            24,
+            RECORDS as u64,
             "one source decode per record, no rescanned tail"
         );
         let request = SessionStorageRequest::ReadRecords {
@@ -106,6 +108,16 @@ fn paged_reads_decode_once_per_monotonic_pass_and_support_retries_and_interleavi
             limit: 2,
         };
         let expected = f.service.execute(request.clone()).unwrap();
+        let SessionStorageResponse::Records { page } = &expected else {
+            panic!("expected records at the retry cursor")
+        };
+        let [fifth, sixth] = page.records.as_slice() else {
+            panic!("expected a full retry page")
+        };
+        assert_eq!(
+            (fifth.session_seq, sixth.session_seq, page.next_after_seq),
+            (5, 6, Some(6))
+        );
         assert_eq!(
             f.service.execute(request.clone()).unwrap(),
             expected,
@@ -138,7 +150,7 @@ fn paged_reads_decode_once_per_monotonic_pass_and_support_retries_and_interleavi
         assert_eq!(page.records.len(), 2);
         assert_eq!(
             crate::diagnostics::get().decoded,
-            26,
+            RECORDS as u64 + 2,
             "warm canonical exposure validates prefix once then streams first page"
         );
     }
