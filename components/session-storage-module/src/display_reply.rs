@@ -14,7 +14,7 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
         SessionStorageResponse::Metadata {
             document: Some(document),
         } => {
-            // ReadCache already hydrated this Value and checked its source.
+            // The service has already hydrated and validated this Value.
             // Serialize the small envelope, not a second copy of the tree.
             let payload = mem::take(&mut document.value);
             let mut result = serde_json::to_value(response)?;
