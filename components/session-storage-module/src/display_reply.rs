@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use proteus_module_sdk::contracts::{
     contracts::SessionStorageResponse,
-    domain::ToolResult,
+    domain::{ToolContent, ToolResult},
     model_standard::{CanonicalMessage, ContentPart},
     storage::journal::JournalEntry,
 };
@@ -135,18 +135,31 @@ fn take_compact_opaque_leaf(format: &str, data: &mut Value) -> Option<(&'static 
     take_compact_string(text).map(|text| (field, text))
 }
 
-struct ToolResultStrings([Option<String>; 2]);
+struct ToolResultStrings([Option<String>; 2], Vec<(usize, String)>);
 
 impl ToolResultStrings {
     fn take(result: &mut ToolResult) -> Self {
-        Self([
-            take_compact_string(&mut result.output),
-            result.error.as_mut().and_then(take_compact_string),
-        ])
+        Self(
+            [
+                take_compact_string(&mut result.output),
+                result.error.as_mut().and_then(take_compact_string),
+            ],
+            result
+                .content
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(index, item)| match item {
+                    ToolContent::Image { data, .. } | ToolContent::Binary { data, .. } => {
+                        take_compact_string(data).map(|data| (index, data))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )
     }
 
     fn restore(self, envelope: &mut Value, path: &[&str]) -> Result<()> {
-        if self.0.iter().all(Option::is_none) {
+        if self.0.iter().all(Option::is_none) && self.1.is_empty() {
             return Ok(());
         }
         let mut result = envelope;
@@ -165,6 +178,23 @@ impl ToolResultStrings {
                     "serialized display tool result string slot changed"
                 );
                 *slot = Value::String(text);
+            }
+        }
+        if !self.1.is_empty() {
+            let content = result
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+                .context("serialized display tool result omitted its content array")?;
+            for (index, data) in self.1 {
+                let slot = content
+                    .get_mut(index)
+                    .and_then(|item| item.get_mut("data"))
+                    .context("serialized display tool content omitted its data slot")?;
+                ensure!(
+                    slot.as_str() == Some(""),
+                    "serialized display tool content data slot changed"
+                );
+                *slot = Value::String(data);
             }
         }
         Ok(())

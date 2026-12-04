@@ -54,10 +54,58 @@ fn transfers_only_owned_compact_tool_leaves_on_existing_reply_routes() {
         history_output.as_ptr(),
         history_error.as_ptr(),
     ];
+    // The typed DTO already owns these large, compact media strings.
+    let image = "QUJD".repeat(128 * 1024).into_boxed_str().into_string();
+    let binary = "REVG".repeat(64 * 1024).into_boxed_str().into_string();
+    let media_only = "TU5P".repeat(16 * 1024).into_boxed_str().into_string();
+    assert!(
+        [&image, &binary, &media_only]
+            .iter()
+            .all(|s| s.capacity() == s.len())
+    );
+    let mut spare = "R0hJ".repeat(1024);
+    spare.reserve_exact(4096);
+    let short_media = "SktM".repeat(1023);
+    let media_pointers = [
+        image.as_ptr(),
+        binary.as_ptr(),
+        media_only.as_ptr(),
+        spare.as_ptr(),
+        short_media.as_ptr(),
+    ];
+    let mut media = tool("sample-one", compact_output, None);
+    media.content.extend([
+        ToolContent::Image {
+            mime_type: "image/png".into(),
+            data: image,
+        },
+        ToolContent::Json {
+            value: json!({"z":0,"a":[null,"é"]}),
+        },
+        ToolContent::Binary {
+            mime_type: "application/octet-stream".into(),
+            data: short_media,
+        },
+        ToolContent::Image {
+            mime_type: "image/png".into(),
+            data: spare,
+        },
+        ToolContent::Binary {
+            mime_type: "application/octet-stream".into(),
+            data: String::new(),
+        },
+        ToolContent::Binary {
+            mime_type: "application/octet-stream".into(),
+            data: binary,
+        },
+    ]);
+    let mut nested = tool("sample-three", short, Some(String::new()));
+    nested.content.push(ToolContent::Binary {
+        mime_type: "application/octet-stream".into(),
+        data: media_only,
+    });
     let entries = [
-        JournalEntry::ToolResultRecorded(ToolResultRecorded {
-            result: tool("sample-one", compact_output, None),
-        }),
+        JournalEntry::ToolResultRecorded(ToolResultRecorded { result: media }),
         JournalEntry::ToolEffectRecorded(ToolResultRecorded {
             result: tool("sample-two", spare_output, Some(compact_error)),
         }),
@@ -68,9 +116,7 @@ fn transfers_only_owned_compact_tool_leaves_on_existing_reply_routes() {
             messages: vec![
                 CanonicalMessage::new(
                     MessageRole::Tool,
-                    vec![ContentPart::ToolResult {
-                        result: tool("sample-three", short, Some(String::new())),
-                    }],
+                    vec![ContentPart::ToolResult { result: nested }],
                 ),
                 CanonicalMessage::new(
                     MessageRole::Tool,
@@ -131,6 +177,17 @@ fn transfers_only_owned_compact_tool_leaves_on_existing_reply_routes() {
     let long_result = &messages[1]["parts"][0]["payload"]["ToolResult"]["result"];
     assert!(first["error"].is_null());
     assert_eq!(short_result["error"], "");
+    assert_eq!(first["content"][5]["data"], "");
+    let media_leaves = [
+        (&first["content"][1]["data"], true),
+        (&first["content"][6]["data"], true),
+        (&short_result["content"][1]["data"], true),
+        (&first["content"][4]["data"], false),
+        (&first["content"][3]["data"], false),
+    ];
+    for ((leaf, moved), original) in media_leaves.into_iter().zip(media_pointers) {
+        assert_eq!(leaf.as_str().unwrap().as_ptr() == original, moved);
+    }
     let leaves = [
         (&first["output"], true),
         (&second["error"], true),
