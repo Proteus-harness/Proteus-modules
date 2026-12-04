@@ -135,3 +135,89 @@ async fn diagnostic_fallback_replays_the_request_without_streaming() {
 async fn diagnostic_fallback_preserves_both_transport_and_completion_errors() {
     exercise_transport_failure(true, true).await;
 }
+
+#[tokio::test]
+async fn completed_stream_moves_saved_items_only_when_terminal_output_is_empty() {
+    use crate::adapters::test_http::server;
+
+    let unknown = json!({"id":"provider-only", "type":"provider_only",
+        "data":{"payload":"ж".repeat(64 * 1024)}});
+    let message = json!({"id":"saved", "type":"message", "role":"assistant",
+        "content":[{"type":"output_text", "text":"сохранено"}]});
+    let authoritative = json!({"id":"actual", "type":"message", "role":"assistant",
+        "content":[{"type":"output_text", "text":"из терминала"}]});
+    for (output, fails) in [
+        (json!([]), false),
+        (json!([authoritative]), false),
+        (json!([]), true),
+    ] {
+        let mut terminal = json!({"status":"completed","output":output,"end_turn":false,
+            "usage":{"input_tokens":17,"output_tokens":9}});
+        if fails {
+            terminal["error"] = json!("fixture rejected");
+        }
+        let events = [
+            json!({"type":"response.output_item.done","item":unknown,"output_index":0}),
+            json!({"type":"response.output_item.done","item":message,"output_index":1}),
+            json!({"type":"response.completed","response":terminal}),
+            json!({"type":"response.error","error":{"message":"unreachable sentinel"}}),
+        ];
+        let sse = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        let (endpoint, requests) = server(vec![(200, "text/event-stream", sse)]).await;
+        let mut client = OpenAiResponsesClient::from_provider_config(json!({
+            "base_url":endpoint,"api_key":"local-fixture-only","http1_only":true,
+            "request_max_retries":0
+        }))
+        .unwrap();
+        client.http = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .build()
+            .unwrap();
+        let request = CanonicalModelRequest::new(
+            ModelRef::new("openai", "fixture"),
+            vec![CanonicalMessage::text(MessageRole::User, "hello")],
+        );
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            client
+                .stream_response(request)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        assert_eq!(requests.await.unwrap().len(), 1);
+        let [
+            ModelStreamEvent::MessageCompleted { message: completed },
+            last,
+        ] = events.as_slice()
+        else {
+            panic!("expected one completed item and one terminal result");
+        };
+        match last {
+            ModelStreamEvent::Response { response } if !fails => {
+                if output.as_array().unwrap().is_empty() {
+                    assert_eq!(response.messages[0].id, completed.id);
+                    terminal["output"] = json!([unknown, message]);
+                }
+                assert_eq!(response.provider_metadata, terminal);
+                assert_eq!(response.end_turn, Some(false));
+                let usage = response.usage.as_ref().unwrap();
+                assert_eq!((usage.input_tokens, usage.output_tokens), (17, 9));
+            }
+            ModelStreamEvent::Error { failure } if fails => assert_eq!(
+                failure.message,
+                "failed to parse final response: OpenAI API error: \"fixture rejected\""
+            ),
+            _ => panic!("unexpected terminal result"),
+        }
+    }
+}

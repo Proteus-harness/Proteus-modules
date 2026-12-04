@@ -61,7 +61,7 @@ fn authoritative_terminal_or_completed_items_do_not_build_streamed_items() {
             let ids = HashMap::from([("item".to_owned(), id)]);
             let events = finalize_completed_event(
                 parsed,
-                &fallback,
+                fallback,
                 || panic!("authoritative output must not reconstruct streamed items"),
                 &ids,
             );
@@ -177,7 +177,7 @@ fn missing_or_nonemittable_output_builds_streamed_items_once() {
         let mut calls = 0;
         let events = finalize_completed_event(
             parsed,
-            &[],
+            Vec::new(),
             || {
                 calls += 1;
                 vec![recovered]
@@ -223,7 +223,7 @@ fn streamed_repair_preserves_first_same_id_replacement_and_append_order() {
         let mut calls = 0;
         let events = finalize_completed_event(
             parsed,
-            &fallback,
+            fallback,
             || {
                 calls += 1;
                 vec![first.clone(), appended.clone(), last.clone()]
@@ -266,7 +266,7 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
             .extend(fields.as_object().unwrap().clone());
         let events = finalize_completed_event(
             parsed,
-            &[],
+            Vec::new(),
             || panic!("the unchanged emittable guard wins before parsing errors"),
             &HashMap::new(),
         );
@@ -284,7 +284,7 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
     let mut calls = 0;
     let events = finalize_completed_event(
         parsed,
-        &[],
+        Vec::new(),
         || {
             calls += 1;
             Vec::new()

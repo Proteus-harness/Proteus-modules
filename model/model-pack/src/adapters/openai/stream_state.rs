@@ -204,7 +204,7 @@ impl OpenAiStreamState {
                         }];
                     }
                     response["output"] = json!([checkpoint]);
-                    return finalize_completed_event(parsed, &[], Vec::new, &self.ids);
+                    return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
                 }
                 let streamed_items = || {
                     self.streamed_items.values().map(|(key, parts)| json!({
@@ -215,7 +215,8 @@ impl OpenAiStreamState {
                     } else { json!({"type": "output_text", "text": text}) }).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>()
                 };
-                finalize_completed_event(parsed, &self.completed_items, streamed_items, &self.ids)
+                let completed_items = std::mem::take(&mut self.completed_items);
+                finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
             }
             _ => {
                 let event_type = event_type.to_owned();

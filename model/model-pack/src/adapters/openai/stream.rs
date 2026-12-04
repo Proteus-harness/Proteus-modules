@@ -70,7 +70,7 @@ pub(super) fn translate_non_message_event(
 /// поэтому generic ModelService получает полный canonical Response.
 pub(super) fn finalize_completed_event(
     mut parsed: Value,
-    fallback_items: &[Value],
+    fallback_items: Vec<Value>,
     streamed_items: impl FnOnce() -> Vec<Value>,
     ids: &std::collections::HashMap<String, crate::domain::MessageId>,
 ) -> Vec<ModelStreamEvent> {
@@ -84,7 +84,9 @@ pub(super) fn finalize_completed_event(
         .map(std::mem::take)
         .unwrap_or_default();
     if output.is_empty() {
-        output.extend_from_slice(fallback_items);
+        output = fallback_items;
+    } else {
+        drop(fallback_items);
     }
     if !has_emittable_text_or_tool_call(&output) {
         // Reconstruct deltas only when terminal output and completed items
