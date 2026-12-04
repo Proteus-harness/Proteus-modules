@@ -270,15 +270,16 @@ fn large_system_prefix_keeps_exact_http_request_bytes() {
     }))
     .unwrap();
     let canonical = format!(" {}🦀\n", "x".repeat(512 * 1024));
-    let legacy = " legacy \t";
-    let joined = format!("{canonical}\n\n{legacy}");
+    let legacy = format!(" legacy {}🦀\t", "y".repeat(512 * 1024));
+    let joined = format!("{canonical}\n\n{legacy}\n\n");
     for cached in [false, true] {
         for stream in [false, true] {
             let request = CanonicalModelRequest::new(
                 ModelRef::new("fixture", "fixture-model"),
                 vec![
-                    CanonicalMessage::text(MessageRole::System, legacy),
+                    CanonicalMessage::text(MessageRole::System, legacy.as_str()),
                     CanonicalMessage::text(MessageRole::User, "question"),
+                    CanonicalMessage::text(MessageRole::System, ""),
                 ],
             )
             .with_instructions(vec![InstructionBlock::new(

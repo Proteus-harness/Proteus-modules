@@ -155,16 +155,24 @@ fn joined_instructions(request: &CanonicalModelRequest) -> Option<String> {
             ContentPart::Text { text } => Some(text.as_str()),
             _ => None,
         })
-        .collect::<Vec<_>>()
-        .join("\n\n");
+        .collect::<Vec<_>>();
     // A single group is already the final system prefix.
     if text.is_empty() {
+        let systems = systems.join("\n\n");
         return (!systems.is_empty()).then_some(systems);
     }
-    if !systems.is_empty() {
-        text.reserve_exact(2 + systems.len());
-        text.push_str("\n\n");
-        text.push_str(&systems);
+    if systems.len() > 1 || systems.first().is_some_and(|text| !text.is_empty()) {
+        let bytes = systems
+            .iter()
+            .try_fold(0usize, |len, part| {
+                len.checked_add(2)?.checked_add(part.len())
+            })
+            .expect("system prefix capacity overflow");
+        text.reserve_exact(bytes);
+        for system in systems {
+            text.push_str("\n\n");
+            text.push_str(system);
+        }
     }
     Some(text)
 }
