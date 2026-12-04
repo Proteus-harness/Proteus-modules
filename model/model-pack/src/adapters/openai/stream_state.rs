@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{
     response::{item_key, parse_message_phase, parse_output_item},
-    stream::{finalize_completed_event, translate_non_message_event},
+    stream::{finalize_completed_event, translate_non_message_event, translate_tool_call_delta},
 };
 use crate::{
     domain::{MessageId, new_message_id},
@@ -234,18 +234,10 @@ impl OpenAiStreamState {
                 let completed_items = std::mem::take(&mut self.completed_items);
                 finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
             }
-            _ => {
-                let event_type = event_type.to_owned();
-                if let Some(call_id) = parsed
-                    .get("item_id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| self.call_ids.get(id))
-                    .cloned()
-                {
-                    parsed["call_id"] = Value::String(call_id);
-                }
-                translate_non_message_event(&event_type, &mut parsed)
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                translate_tool_call_delta(&mut parsed, &self.call_ids)
             }
+            _ => translate_non_message_event(event_type, &parsed),
         }
     }
 }

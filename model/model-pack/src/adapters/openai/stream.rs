@@ -7,36 +7,54 @@ use crate::model_standard::{ModelFailure, ModelStreamEvent};
 #[cfg(test)]
 mod tests;
 
+pub(super) fn translate_tool_call_delta(
+    parsed: &mut Value,
+    call_ids: &std::collections::HashMap<String, String>,
+) -> Vec<ModelStreamEvent> {
+    let Some(Value::String(delta)) = parsed.get_mut("delta") else {
+        return Vec::new();
+    };
+    if delta.is_empty() {
+        return Vec::new();
+    }
+    let args_delta = std::mem::take(delta);
+    let mapped = parsed
+        .get("item_id")
+        .and_then(Value::as_str)
+        .and_then(|id| call_ids.get(id));
+    let call_id = match mapped {
+        Some(id) => id.clone(),
+        None => {
+            // An explicit null or invalid call_id must not fall back to item_id.
+            let field = if parsed.get("call_id").is_some() {
+                "call_id"
+            } else {
+                "item_id"
+            };
+            let Some(Value::String(id)) = parsed.get_mut(field) else {
+                return Vec::new();
+            };
+            std::mem::take(id)
+        }
+    };
+    if call_id.is_empty() {
+        return Vec::new();
+    }
+    vec![ModelStreamEvent::ToolCallDelta {
+        call_id,
+        name: None,
+        args_delta,
+    }]
+}
+
 /// Остальные SSE events OpenAI Responses API после stateful dispatch.
 /// `response.completed` обрабатывает OpenAiStreamState через
 /// finalize_completed_event; неизвестные events здесь игнорируются.
 pub(super) fn translate_non_message_event(
     event_type: &str,
-    parsed: &mut Value,
+    parsed: &Value,
 ) -> Vec<ModelStreamEvent> {
     match event_type {
-        "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-            let call_id = parsed
-                .get("call_id")
-                .or_else(|| parsed.get("item_id"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            if call_id.is_empty() {
-                return Vec::new();
-            }
-            let Some(Value::String(args_delta)) = parsed.get_mut("delta") else {
-                return Vec::new();
-            };
-            if args_delta.is_empty() {
-                return Vec::new();
-            }
-            vec![ModelStreamEvent::ToolCallDelta {
-                call_id,
-                name: None,
-                args_delta: std::mem::take(args_delta),
-            }]
-        }
         "response.incomplete" => {
             let response = parsed.get("response").unwrap_or(parsed);
             let reason = response
