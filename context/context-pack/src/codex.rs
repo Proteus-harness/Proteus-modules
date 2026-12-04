@@ -67,6 +67,8 @@ fn git_diff_chunks(
     config: &CodexContextConfig,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     let mut content = String::new();
+    let mut total = 0;
+    let limit = config.git_diff_max_bytes;
     for (label, options) in [
         ("Unstaged diff stat:", &["--stat"][..]),
         ("Unstaged diff:", &[][..]),
@@ -76,42 +78,43 @@ fn git_diff_chunks(
         let mut args = ["diff", "--no-ext-diff", "--no-textconv", "", ""];
         let end = 3 + options.len();
         args[3..end].copy_from_slice(options);
-        if let Some(text) = git::output(&input.task.cwd, &args[..end], config.git_diff_max_bytes)? {
-            if !content.is_empty() {
-                content.push_str("\n\n");
+        if let Some(text) = git::output(&input.task.cwd, &args[..end], limit)? {
+            let separator = if total == 0 { "" } else { "\n\n" };
+            for piece in [separator, label, "\n", &text] {
+                append_git_diff_prefix(&mut content, &mut total, limit, piece);
             }
-            content.push_str(label);
-            content.push('\n');
-            content.push_str(&text);
         }
     }
-    if content.is_empty() {
+    if total == 0 {
         return Ok(Vec::new());
     }
 
     Ok(vec![chunk(
         "codex_context:git_diff",
         None,
-        finish_git_diff(content, config.git_diff_max_bytes),
+        finish_git_diff(content, total, limit),
         0.9,
         "git_diff",
         "current git diff",
     )])
 }
 
-fn finish_git_diff(mut text: String, limit: usize) -> String {
-    if text.len() <= limit {
+fn append_git_diff_prefix(text: &mut String, total: &mut usize, limit: usize, piece: &str) {
+    // Use the full original position so a partial UTF-8 character cannot
+    // leave a gap that a later piece would incorrectly fill.
+    let end = piece.floor_char_boundary(piece.len().min(limit.saturating_sub(*total)));
+    text.push_str(&piece[..end]);
+    *total = total.saturating_add(piece.len());
+}
+
+fn finish_git_diff(mut text: String, total: usize, limit: usize) -> String {
+    if total <= limit {
         return text;
     }
     if limit == 0 {
         return "[truncated]".to_owned();
     }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let omitted = text.len() - end;
-    text.truncate(end);
+    let omitted = total - text.len();
     use std::fmt::Write as _;
     write!(text, "\n[{omitted} bytes truncated by codex_context]").expect("writing into a String");
     text
@@ -214,18 +217,21 @@ mod tests {
         let text = "Ж🦀Z".repeat(1024);
         let pointer = text.as_ptr();
         let len = text.len();
-        assert_eq!(finish_git_diff(text, len).as_ptr(), pointer);
-        let text = "A🦀Z";
-        assert_eq!(finish_git_diff(text.into(), 0), "[truncated]");
-        assert_eq!(
-            finish_git_diff(text.into(), 2),
-            "A\n[5 bytes truncated by codex_context]"
-        );
-        assert_eq!(
-            finish_git_diff(text.into(), 5),
-            "A🦀\n[1 bytes truncated by codex_context]"
-        );
-        assert_eq!(finish_git_diff(text.into(), 6), text);
+        let retained = finish_git_diff(text, len, len);
+        assert_eq!(retained.as_ptr(), pointer);
+        let finish = |pieces: &[&str], limit| {
+            let mut retained = String::new();
+            let mut total = 0;
+            for piece in pieces {
+                append_git_diff_prefix(&mut retained, &mut total, limit, piece);
+            }
+            finish_git_diff(retained, total, limit)
+        };
+        let pieces = ["A", "🦀", "Z"];
+        assert_eq!(finish(&pieces, 0), "[truncated]");
+        assert_eq!(finish(&pieces, 2), "A\n[5 bytes truncated by codex_context]");
+        assert_eq!(finish(&pieces, 5), "A🦀\n[1 bytes truncated by codex_context]");
+        assert_eq!(finish(&pieces, 6), "A🦀Z");
     }
 
     #[test]
