@@ -26,14 +26,13 @@ impl Fold {
         self.apply_projected::<true, true>(id, record)
     }
 
+    pub fn apply_owned(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
+        self.apply_owned_projected::<true, true>(id, record)
+    }
+
     /// Validate an already-decoded row without copying its owned messages.
     pub fn apply_validated_owned(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
-        let mut next = self.next_sequence()?;
-        let sequence = record.session_seq;
-        self.validation
-            .apply_sequenced_for_read(id, record, &mut next, |_| {})?;
-        self.session_seq = sequence;
-        Ok(())
+        self.apply_owned_projected::<false, false>(id, record)
     }
 
     /// Validate every journal fact without constructing unused query projections.
@@ -57,6 +56,27 @@ impl Fold {
         self.session_seq = record.session_seq;
         Ok(())
     }
+    fn apply_owned_projected<const MODEL_CONTEXT: bool, const USAGE: bool>(
+        &mut self,
+        id: SessionId,
+        record: JournalRecord,
+    ) -> Result<()> {
+        let mut next = self.next_sequence()?;
+        let sequence = record.session_seq;
+        // Observe the validated row before its history messages move into the fold.
+        self.validation
+            .apply_sequenced_for_read(id, record, &mut next, |record| {
+                if MODEL_CONTEXT {
+                    self.model_context.apply(record);
+                }
+                if USAGE {
+                    self.usage.apply(record);
+                }
+            })?;
+        self.session_seq = sequence;
+        Ok(())
+    }
+
     fn next_sequence(&self) -> Result<u64> {
         self.session_seq
             .checked_add(1)
@@ -71,16 +91,7 @@ impl Fold {
         let Cow::Owned(record) = record else {
             return self.apply_projected::<true, false>(id, &record);
         };
-        let mut next = self.next_sequence()?;
-        let seq = record.session_seq;
-        // The temporary fold owns decoded messages. Validate them before
-        // transferring them into the conversation rather than cloning them.
-        self.validation
-            .apply_sequenced_for_read(id, record, &mut next, |record| {
-                self.model_context.apply(record);
-            })?;
-        self.session_seq = seq;
-        Ok(())
+        self.apply_owned_projected::<true, false>(id, record)
     }
 
     pub fn revision(&self) -> StorageRevision {

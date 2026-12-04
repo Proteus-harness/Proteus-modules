@@ -120,16 +120,6 @@ pub(crate) trait JournalBackend: Send {
     fn append(&mut self, dir: &Path, record: &JournalRecord) -> Result<Append>;
 }
 
-pub(crate) fn replay_records<T: Default>(
-    source: &mut dyn RecordSnapshot,
-    cut: Option<u64>,
-    apply: &impl Fn(&mut T, &JournalRecord, Option<String>) -> Result<()>,
-) -> Result<T> {
-    replay_records_with(source, cut, T::default(), &|fold, record, hash, _| {
-        apply(fold, &record, hash)
-    })
-}
-
 pub(crate) fn replay_records_with<T>(
     source: &mut dyn RecordSnapshot,
     cut: Option<u64>,

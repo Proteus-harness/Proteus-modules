@@ -421,10 +421,11 @@ impl Writer {
             let stamps = catalog::source_stamp(dir, kind)?;
             let blobs = catalog::durable::blob_stamps(dir);
             let mut source = self.backend.snapshot(dir, id)?;
-            let fold = crate::backend::replay_records(
+            let fold = crate::backend::replay_records_with(
                 source.as_mut(),
                 None,
-                &|fold: &mut Fold, record, _| fold.apply(id, record),
+                Fold::default(),
+                &|fold, record, _, _| fold.apply_owned(id, record),
             )?;
             self.head = blobs
                 .filter(|blobs| {
