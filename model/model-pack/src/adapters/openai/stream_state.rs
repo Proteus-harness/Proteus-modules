@@ -78,7 +78,7 @@ impl OpenAiStreamState {
                     self.call_ids.insert(id.to_owned(), call_id.to_owned());
                 }
                 let key = item_key(item, index);
-                self.ids.entry(key.clone()).or_insert_with(new_message_id);
+                let message_id = *self.ids.entry(key.clone()).or_insert_with(new_message_id);
                 match parse_message_phase(item) {
                     Ok(phase) => {
                         self.phases.insert(key, phase);
@@ -92,7 +92,7 @@ impl OpenAiStreamState {
                 if done {
                     match parse_output_item(item) {
                         Ok(Some(mut message)) => {
-                            message.id = self.ids[&item_key(item, index)];
+                            message.id = message_id;
                             return vec![ModelStreamEvent::MessageCompleted { message }];
                         }
                         Ok(None) => return Vec::new(),
