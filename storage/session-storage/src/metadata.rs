@@ -172,8 +172,9 @@ fn legacy(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
     }
 }
 pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
-    let envelope = load::<CheckedReceipts>(dir)?;
-    if let Some(document) = envelope.documents.get(key) {
+    // Release the index of other documents before reading the selected object.
+    let document = load::<CheckedReceipts>(dir)?.documents.remove(key);
+    if let Some(document) = document {
         hydrate(dir, document.as_ref())
     } else {
         legacy(dir, key)
