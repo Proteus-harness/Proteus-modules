@@ -161,6 +161,14 @@ impl OpenAiStreamState {
                     text,
                 }]
             }
+            "response.reasoning_summary_text.delta" | "response.reasoning_summary.delta" => {
+                if let Some(Value::String(delta)) = parsed.get_mut("delta") {
+                    return vec![ModelStreamEvent::ReasoningSummaryDelta {
+                        text: std::mem::take(delta),
+                    }];
+                }
+                Vec::new()
+            }
             "response.completed" => {
                 if self.compact {
                     let checkpoint =

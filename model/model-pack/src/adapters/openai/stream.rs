@@ -15,14 +15,6 @@ pub(super) fn translate_non_message_event(
     parsed: &mut Value,
 ) -> Vec<ModelStreamEvent> {
     match event_type {
-        "response.reasoning_summary_text.delta" | "response.reasoning_summary.delta" => {
-            if let Some(Value::String(delta)) = parsed.get_mut("delta") {
-                return vec![ModelStreamEvent::ReasoningSummaryDelta {
-                    text: std::mem::take(delta),
-                }];
-            }
-            Vec::new()
-        }
         "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
             let call_id = parsed
                 .get("call_id")
