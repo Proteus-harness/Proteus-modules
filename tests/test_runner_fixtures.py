@@ -263,6 +263,25 @@ class RunnerFixturesTests(unittest.TestCase):
                                  ["npm", "npm", runner.sys.executable, "node"])
                 self.assertIn("PROTEUS_TEST_MODULE_ARTIFACTS", cargo.call_args.kwargs["env"])
 
+    def test_plain_full_limits_only_the_metadata_lookup_to_host(self):
+        base = ["cargo", "metadata", "--locked", "--format-version=1"]
+        for args, env, extra in (
+            (["full"], {}, ["--filter-platform", "host-tuple"]),
+            (["full"], {"CARGO_BUILD_TARGET": "custom-host"}, []),
+            (["full"], {"CARGO_BUILD_TARGET": ""}, []),
+            (["full", "--target=custom-host"], {}, []),
+            (["full", "--no-run"], {}, []),
+        ):
+            with self.subTest(args=args, env=env):
+                capture, setup, cargo = self.invoke(args, env)
+                self.assertEqual(capture.call_args_list[0].args[0], [*base, *extra])
+                self.assertEqual(capture.call_count, 2)
+                self.assertEqual(setup.call_count, 4)
+                self.assertEqual(cargo.call_args.args[0], [
+                    "cargo", "test", "--locked", "--workspace", "--no-fail-fast", *args[1:],
+                ])
+                self.assertEqual(cargo.call_args.kwargs["env"]["PROTEUS_TEST_HARNESS_ROOT"], "/pinned")
+
     def test_full_and_reference_keep_integration_preparation(self):
         for args in (
             ["full"], ["full", "--no-run"],

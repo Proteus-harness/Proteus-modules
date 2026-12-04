@@ -109,8 +109,14 @@ def main(args):
     reference = (full or REFERENCE_MODULE in packages) and not core_example
     needs_storage = MODEL_PACK in packages or (core_example and reference_target == "project_check_workflow")
     if broad or not packages or packages & CORE_SOURCE_FIXTURES:
+        metadata_command = ["cargo", "metadata", "--locked", "--format-version=1"]
+        # This invocation only locates the unconditional pinned Core checkout.
+        # Don't materialize dependencies for other platforms in a plain host run.
+        if (full and args == ["--workspace", "--no-fail-fast"]
+                and "CARGO_BUILD_TARGET" not in env):
+            metadata_command += ["--filter-platform", "host-tuple"]
         metadata = json.loads(subprocess.check_output(
-            ["cargo", "metadata", "--locked", "--format-version=1"],
+            metadata_command,
             cwd=ROOT, env=env, text=True,
         ))
         core = next(package for package in metadata["packages"] if package["name"] == "proteus-core")
