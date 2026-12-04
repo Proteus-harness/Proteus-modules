@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::{
     config::CompactorConfig,
-    history::{HistoryParts, collect_user_messages},
+    history::HistoryParts,
     host_call::{ensure_not_cancelled, retry_delay, suppress_stream_deltas, wait_for_retry},
     remote_history::{estimate_messages_with_estimates, select_recent_users},
 };
@@ -30,8 +30,7 @@ pub(crate) fn compact(
     estimates: &ModelInputEstimate,
     host: &mut dyn HookModuleHost,
 ) -> Result<ContextPreparationOutput, ProcessModuleError> {
-    let users = collect_user_messages(&history.summary_history);
-    let retained = select_recent_users(&users, 64_000);
+    let retained = select_recent_users(&history.summary_history, 64_000);
     let request = request(&input, history.summary_history, estimates)?;
     let checkpoint = complete_checkpoint(request, config, host)?;
     ensure_not_cancelled(host)?;

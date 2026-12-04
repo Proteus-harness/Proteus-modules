@@ -561,3 +561,77 @@ fn remote_preflight_charges_inline_tool_images_and_does_not_trim_past_a_user_mes
     crate::remote_window::trim_trailing_tool_outputs(&mut messages, &[], None);
     assert_eq!(messages, vec![result]);
 }
+
+#[test]
+fn remote_hook_budgets_real_users_without_changing_the_summary_request() {
+    for extra_bytes in [0, 4] {
+        let latest = CanonicalMessage::text(MessageRole::User, "a".repeat(256_000 + extra_bytes));
+        let context = CanonicalMessage::from_parts(
+            MessageRole::User,
+            vec![CanonicalPart::new(
+                PartProvenance::ContextBuilder,
+                PartScope::Request,
+                ContentPart::Text {
+                    text: "ephemeral workspace".into(),
+                },
+            )],
+        );
+        let mut messages: Vec<_> = (0..8)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "b".repeat(65_536)))
+            .collect();
+        messages.extend([
+            latest.clone(),
+            CanonicalMessage::text(MessageRole::User, format!("{SUMMARY_PREFIX}\nstale")),
+            CanonicalMessage::text(MessageRole::User, "<turn_aborted>generated"),
+            context.clone(),
+            CanonicalMessage::text(MessageRole::Assistant, "prior response"),
+        ]);
+        let mut preparation = input(messages.clone(), 199_000).preparation();
+        preparation.window_tokens = None;
+        let hook = HookInput {
+            event: HookEvent::BeforeContext {
+                output: ContextPreparationOutput::unchanged(preparation.messages.clone()),
+                input: preparation.clone(),
+                target: None,
+                model_capabilities: Some(ModelCapabilities::empty().with_compaction(true)),
+            },
+            attribution: ExecutionAttribution::detached(
+                proteus_contracts::domain::new_execution_id(),
+            ),
+            cwd: "/repo".into(),
+            conversation: None,
+        };
+        let mut host = TestHost::with_model_response(checkpoint("fixture"));
+        let module = crate::CodexPreparationHook(
+            crate::config::CompactorConfig::parse(&json!({"trigger_tokens":100})).unwrap(),
+        );
+        let raw = module
+            .invoke_json(serde_json::to_string(&hook).unwrap(), &mut host)
+            .unwrap();
+        let HookResponse::ContextPreparation { output } = serde_json::from_str(&raw).unwrap()
+        else {
+            panic!("expected preparation");
+        };
+        validate_context_preparation_output(&preparation, &output).unwrap();
+        let requests = host.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].operation, ModelOperation::Compact);
+        assert_eq!(requests[0].messages, messages);
+        assert_eq!(output.messages.len(), 3);
+        assert_eq!(output.messages[0], context);
+        assert_eq!(output.metadata["preserved_user_messages"], 1);
+        if extra_bytes == 0 {
+            assert_eq!(output.messages[1], latest);
+            assert!(output.user_message_replacements.is_empty());
+        } else {
+            let [mapping] = output.user_message_replacements.as_slice() else {
+                panic!("expected one replacement");
+            };
+            assert_eq!(mapping.source_message_id, latest.id);
+            assert_eq!(mapping.replacement_message_id, output.messages[1].id);
+            assert_ne!(mapping.source_message_id, mapping.replacement_message_id);
+        }
+        assert!(matches!(&output.messages[2].parts[0].payload,
+            ContentPart::Opaque { data, .. } if data["checkpoint"] == "fixture"));
+    }
+}

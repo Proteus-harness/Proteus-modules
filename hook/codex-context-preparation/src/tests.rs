@@ -29,10 +29,7 @@ fn compacted_image_users_match_upstream_text_only_reconstruction() {
             image: image.clone(),
         }],
     );
-    assert_eq!(
-        crate::history::collect_user_messages(&[image_only.clone()]).len(),
-        1
-    );
+    assert!(crate::history::is_real_user_message(&image_only));
     let selected = select_recent_user_messages(&[image_only.clone()], 100);
     assert_eq!(selected.messages.len(), 1);
     assert!(selected.messages[0].display_text().is_empty());
@@ -47,8 +44,7 @@ fn compacted_image_users_match_upstream_text_only_reconstruction() {
             .iter()
             .all(|part| matches!(part.payload, ContentPart::Text { .. }))
     );
-    let next_users = crate::history::collect_user_messages(&selected.messages);
-    let next = select_recent_user_messages(&next_users, 100);
+    let next = select_recent_user_messages(&selected.messages, 100);
     assert_eq!(
         next.messages, selected.messages,
         "empty image-only anchor survives repeated compaction"

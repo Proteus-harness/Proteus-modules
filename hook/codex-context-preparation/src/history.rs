@@ -47,15 +47,7 @@ pub(crate) fn split_history(messages: Vec<CanonicalMessage>) -> HistoryParts {
     }
 }
 
-pub(crate) fn collect_user_messages(messages: &[CanonicalMessage]) -> Vec<CanonicalMessage> {
-    messages
-        .iter()
-        .filter(|message| is_real_user_message(message))
-        .cloned()
-        .collect()
-}
-
-fn is_real_user_message(message: &CanonicalMessage) -> bool {
+pub(crate) fn is_real_user_message(message: &CanonicalMessage) -> bool {
     if message.role != MessageRole::User || is_structured_ephemeral_context_message(message) {
         return false;
     }

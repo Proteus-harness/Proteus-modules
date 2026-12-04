@@ -8,7 +8,7 @@ use proteus_contracts::{
 
 use crate::{
     budget::{estimate_text_tokens, truncate_to_tokens},
-    history::SelectedUserMessages,
+    history::{SelectedUserMessages, is_real_user_message},
     message_text::part_text,
 };
 
@@ -135,6 +135,9 @@ pub(crate) fn select_recent_users(
     for message in messages.iter().rev() {
         if remaining == 0 {
             break;
+        }
+        if !is_real_user_message(message) {
+            continue;
         }
         let tokens = message_tokens(message).max(1);
         if tokens <= remaining {
