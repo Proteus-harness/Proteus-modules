@@ -20,7 +20,7 @@ pub(crate) struct DiagnosticRange {
     end: DiagnosticPosition,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct RustDiagnostic {
     severity: String,
     code: Option<String>,
@@ -29,7 +29,7 @@ pub(crate) struct RustDiagnostic {
     range: DiagnosticRange,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct DiagnosticReport {
     pub(crate) document_version: i64,
     published_version: Option<i64>,
@@ -37,6 +37,23 @@ pub(crate) struct DiagnosticReport {
     returned_diagnostics: usize,
     truncated: bool,
     diagnostics: Vec<RustDiagnostic>,
+}
+
+impl RustDiagnostic {
+    fn into_metadata(self) -> Value {
+        Value::Object(
+            [
+                ("severity", Value::String(self.severity)),
+                ("code", self.code.into()),
+                ("source", self.source.into()),
+                ("message", Value::String(self.message)),
+                ("range", json!(self.range)),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+        )
+    }
 }
 
 impl DiagnosticReport {
@@ -91,8 +108,8 @@ impl DiagnosticReport {
         output.trim_end().to_owned()
     }
 
-    pub(crate) fn metadata(&self, path: &Path, uri: &str) -> Value {
-        json!({
+    pub(crate) fn metadata(self, path: &Path, uri: &str) -> Value {
+        let mut metadata = json!({
             "tool": "lsp_diagnostics",
             "language": "rust",
             "server": "rust-analyzer",
@@ -103,8 +120,15 @@ impl DiagnosticReport {
             "diagnostic_count": self.diagnostic_count,
             "returned_diagnostics": self.returned_diagnostics,
             "truncated": self.truncated,
-            "diagnostics": self.diagnostics,
-        })
+            "diagnostics": [],
+        });
+        metadata["diagnostics"] = Value::Array(
+            self.diagnostics
+                .into_iter()
+                .map(RustDiagnostic::into_metadata)
+                .collect(),
+        );
+        metadata
     }
 }
 
