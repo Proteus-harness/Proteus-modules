@@ -256,3 +256,72 @@ fn recorded_model_request_moves_messages_and_keeps_exact_wire() {
         }
     }
 }
+
+#[test]
+fn context_reply_moves_only_compact_content_and_preserves_exact_wire() {
+    use proteus_contracts::domain::{ContextChunk, ContextRenderMode};
+    use serde_json::json;
+
+    for reply in [Reply::Display, Reply::Records, Reply::Conversation] {
+        let mut spare = compact(8192);
+        spare.reserve_exact(4096);
+        let mut contents = [
+            compact(32 * 1024),
+            compact(4096),
+            compact(4095),
+            spare,
+            String::new(),
+        ];
+        let addresses = contents.each_ref().map(|text| text.as_ptr());
+        let parts = contents
+            .iter_mut()
+            .enumerate()
+            .map(|(i, text)| {
+                let mode = if i == 0 {
+                    ContextRenderMode::Verbatim
+                } else {
+                    ContextRenderMode::SourceAnnotated
+                };
+                ContentPart::Context {
+                    chunk: ContextChunk::new("fixture", std::mem::take(text))
+                        .with_path("сюда/🦀".into())
+                        .with_metadata(json!({"z":[null,"é"],"a":1}))
+                        .with_render_mode(mode),
+                }
+            })
+            .collect();
+        let response = reply.wrap(vec![CanonicalMessage::new(MessageRole::User, parts)]);
+        let expected = serde_json::to_vec(&serde_json::to_value(&response).unwrap()).unwrap();
+        let actual = display_reply::into_value(response).unwrap();
+        assert_eq!(serde_json::to_vec(&actual).unwrap(), expected);
+        let parts = &reply.messages(&actual)[0]["parts"];
+        for (i, original) in addresses.into_iter().take(4).enumerate() {
+            let content = parts[i]["payload"]["Context"]["chunk"]["content"]
+                .as_str()
+                .unwrap();
+            assert_eq!(content.as_ptr() == original, i < 2, "context part {i}");
+        }
+        assert_eq!(parts[4]["payload"]["Context"]["chunk"]["content"], "");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_context_path_keeps_serde_error() {
+    use proteus_contracts::domain::ContextChunk;
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    for reply in [Reply::Display, Reply::Records, Reply::Conversation] {
+        let chunk = ContextChunk::new("fixture", compact(4096))
+            .with_path(OsString::from_vec(vec![255]).into());
+        let response = reply.wrap(vec![CanonicalMessage::new(
+            MessageRole::User,
+            vec![ContentPart::Context { chunk }],
+        )]);
+        let expected = serde_json::to_value(&response).unwrap_err().to_string();
+        assert_eq!(
+            display_reply::into_value(response).unwrap_err().to_string(),
+            expected
+        );
+    }
+}

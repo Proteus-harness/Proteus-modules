@@ -231,8 +231,10 @@ fn move_messages(
                 ContentPart::ToolResult { result } => Some(ToolResultStrings::take(result)),
                 _ => None,
             };
-            let owned_text = match &mut part.payload {
-                ContentPart::Text { text } => Some(mem::take(text)),
+            let owned_text: Option<(_, &[&str])> = match &mut part.payload {
+                ContentPart::Text { text } => Some((mem::take(text), &["payload", "Text", "text"])),
+                ContentPart::Context { chunk } => take_compact_string(&mut chunk.content)
+                    .map(|text| (text, &["payload", "Context", "chunk", "content"][..])),
                 _ => None,
             };
             let opaque_leaf = match &mut part.payload {
@@ -259,11 +261,10 @@ fn move_messages(
                     }
                 }
             }
-            if let Some(text) = owned_text {
-                let slot = value
-                    .get_mut("payload")
-                    .and_then(|value| value.get_mut("Text"))
-                    .and_then(|value| value.get_mut("text"))
+            if let Some((text, path)) = owned_text {
+                let slot = path
+                    .iter()
+                    .try_fold(&mut value, |node, field| node.get_mut(*field))
                     .context("serialized display text omitted its string slot")?;
                 ensure!(
                     slot.as_str() == Some(""),
