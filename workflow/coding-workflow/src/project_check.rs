@@ -363,11 +363,17 @@ impl CheckReport {
 }
 
 fn blocked_report(stage: &'static str, operation: &str, result: &ToolResult) -> CheckReport {
+    let mut text = format!(
+        "Проверка проекта остановлена на шаге `{stage}`: не удалось выполнить {operation}.\n\n",
+    )
+    .into_bytes();
+    result
+        .write_text_or_status(&mut text)
+        .expect("writing tool result to a growable buffer");
+    // The report is returned and retained; release spare capacity from streaming fragments.
+    text.shrink_to_fit();
     CheckReport {
-        text: format!(
-            "Проверка проекта остановлена на шаге `{stage}`: не удалось выполнить {operation}.\n\n{}",
-            result.text_or_status(),
-        ),
+        text: String::from_utf8(text).expect("tool result display is UTF-8"),
         status: "blocked",
         stage,
         project: None,
