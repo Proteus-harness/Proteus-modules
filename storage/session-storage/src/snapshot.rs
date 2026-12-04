@@ -587,6 +587,16 @@ impl SnapshotState {
                 messages: state.validation.into_history(),
             });
         }
+        // Below saturation, changing messages must advance the history revision.
+        // A request for the final revision still needs metadata from its first
+        // matching record, but can take the messages after the full fold.
+        let move_final_history = matches!(
+            point,
+            StorageHistoryPoint::Revision { history_revision }
+                if history_revision != 0
+                    && history_revision != u64::MAX
+                    && history_revision == self.identity.revision.history_revision
+        );
         let mut selected = matches!(
             point,
             StorageHistoryPoint::Revision {
@@ -594,7 +604,7 @@ impl SnapshotState {
             }
         )
         .then(|| Fold::default().conversation());
-        self.fold_snapshot(false, |state, id, record| {
+        let (state, _) = self.fold_snapshot(false, |state, id, record| {
             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
                 let compacted = mutation
                     .compaction
@@ -623,12 +633,23 @@ impl SnapshotState {
             state.apply_conversation_read(id, record)?;
             if let StorageHistoryPoint::Revision { history_revision } = point {
                 if selected.is_none() && state.validation.history_revision() == history_revision {
-                    selected = Some(state.conversation());
+                    selected = Some(if move_final_history {
+                        StorageConversation {
+                            revision: state.revision(),
+                            model_context: state.model_context.snapshot(),
+                            messages: Vec::new(),
+                        }
+                    } else {
+                        state.conversation()
+                    });
                 }
             }
             Ok(())
         })?;
         // Finish the immutable prefix verification before exposing a prior state.
+        if move_final_history && let Some(selected) = &mut selected {
+            selected.messages = state.validation.into_history();
+        }
         selected.ok_or_else(|| {
             anyhow::anyhow!(
                 "requested history revision/replacement is unavailable after the latest reset"
