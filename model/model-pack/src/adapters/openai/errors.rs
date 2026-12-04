@@ -73,7 +73,7 @@ pub(super) fn failure_from_sse_failed(
     let error = payload
         .get("response")
         .and_then(|response| response.get("error"))
-        .and_then(|error| serde_json::from_value::<FailedResponseError>(error.clone()).ok());
+        .and_then(|error| FailedResponseError::deserialize(error).ok());
     let Some(error) = error else {
         return ModelFailure::new(
             ModelFailureKind::Retryable {
