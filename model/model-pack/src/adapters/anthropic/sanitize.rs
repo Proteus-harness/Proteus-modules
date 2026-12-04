@@ -24,12 +24,14 @@ impl DsmlStreamFilter {
                 text.to_owned()
             };
         }
-        let mut input = String::new();
-        input.push_str(&self.pending);
-        input.push_str(text);
-        self.pending.clear();
-
-        let (out, pending) = self.process(&input);
+        let mut input = std::mem::take(&mut self.pending);
+        let text = if input.is_empty() {
+            text
+        } else {
+            input.push_str(text);
+            &input
+        };
+        let (out, pending) = self.process(text);
         self.pending = pending;
         out
     }
