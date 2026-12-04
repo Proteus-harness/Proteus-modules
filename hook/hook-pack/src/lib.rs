@@ -33,13 +33,19 @@ struct OutputBudget(BudgetConfig);
 fn error(error: impl std::fmt::Display) -> ProcessModuleError {
     ProcessModuleError::new(error.to_string())
 }
+// Once the strict decoder owns the fields, release the wire buffer before
+// applying the contribution or serializing a second copy of its messages.
+fn decode_hook_input(input_json: String) -> ProcessModuleResult<HookInput> {
+    serde_json::from_str(&input_json).map_err(error)
+}
+
 impl HookModule for Instructions {
     fn invoke_json(
         &self,
         input_json: String,
         _host: &mut dyn HookModuleHost,
     ) -> ProcessModuleResult<String> {
-        let input: HookInput = serde_json::from_str(&input_json).map_err(error)?;
+        let input = decode_hook_input(input_json)?;
         let result = match input.event {
             HookEvent::BeforeModel { request, .. } => {
                 let mut instructions = request.instructions;
@@ -64,7 +70,7 @@ impl HookModule for OutputBudget {
         input_json: String,
         _host: &mut dyn HookModuleHost,
     ) -> ProcessModuleResult<String> {
-        let input: HookInput = serde_json::from_str(&input_json).map_err(error)?;
+        let input = decode_hook_input(input_json)?;
         let result = match input.event {
             HookEvent::AfterTool { result, .. } if result.output.len() > self.0.max_bytes => {
                 let mut text = result.output;
