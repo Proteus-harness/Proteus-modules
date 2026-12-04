@@ -257,3 +257,62 @@ async fn context_stop_is_recoverable_but_output_token_limit_is_a_response() {
         }
     }
 }
+
+#[test]
+fn large_system_prefix_keeps_exact_http_request_bytes() {
+    use crate::domain::{CacheHints, SamplingConfig};
+    use crate::model_standard::{InstructionBlock, InstructionKind};
+
+    let client = AnthropicMessagesClient::from_provider_config(json!({
+        "base_url":"http://127.0.0.1:1",
+        "api_key":"loopback-fixture-only",
+        "prompt_cache_ttl":"1h"
+    }))
+    .unwrap();
+    let canonical = format!(" {}🦀\n", "x".repeat(512 * 1024));
+    let legacy = " legacy \t";
+    let joined = format!("{canonical}\n\n{legacy}");
+    for cached in [false, true] {
+        for stream in [false, true] {
+            let request = CanonicalModelRequest::new(
+                ModelRef::new("fixture", "fixture-model"),
+                vec![
+                    CanonicalMessage::text(MessageRole::System, legacy),
+                    CanonicalMessage::text(MessageRole::User, "question"),
+                ],
+            )
+            .with_instructions(vec![InstructionBlock::new(
+                InstructionKind::Developer,
+                canonical.clone(),
+                100,
+            )])
+            .with_sampling(SamplingConfig::new(None, None))
+            .with_cache(CacheHints::new(cached, false));
+            let outgoing = client
+                .prepare_request(request, stream)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(outgoing.url().path(), "/v1/messages");
+            assert_eq!(outgoing.headers()["x-api-key"], "loopback-fixture-only");
+            let system = if cached {
+                json!([{"type":"text","text":joined,"cache_control":{"type":"ephemeral","ttl":"1h"}}])
+            } else {
+                json!(joined)
+            };
+            let mut expected = json!({
+                "model":"fixture-model","max_tokens":2048,
+                "messages":[{"role":"user","content":[{"type":"text","text":"question"}]}],
+                "system":system
+            });
+            if stream {
+                expected["stream"] = json!(true);
+            }
+            let body = outgoing.body().and_then(reqwest::Body::as_bytes).unwrap();
+            assert!(
+                body == serde_json::to_vec(&expected).unwrap(),
+                "different wire request"
+            );
+        }
+    }
+}

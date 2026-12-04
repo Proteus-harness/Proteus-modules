@@ -132,11 +132,13 @@ fn anthropic_cache_control(
 
 fn anthropic_system_value(system: String, cache_control: Option<&Value>) -> Value {
     if let Some(cache_control) = cache_control {
-        json!([{
+        let mut blocks = json!([{
             "type": "text",
-            "text": system,
+            "text": null,
             "cache_control": cache_control,
-        }])
+        }]);
+        blocks[0]["text"] = Value::String(system);
+        blocks
     } else {
         Value::String(system)
     }
