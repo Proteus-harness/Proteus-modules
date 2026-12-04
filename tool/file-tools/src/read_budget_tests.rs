@@ -71,9 +71,10 @@ fn every_range_option_preserves_output_and_line_byte_budgets() {
 
 #[test]
 fn skipping_a_huge_prefix_is_bounded_and_utf8_truncation_is_valid() {
-    let reader = Cursor::new("x\n".repeat(MAX_RANGE_SCAN_BYTES as usize));
+    // One complete extra line distinguishes hitting the scan budget from EOF.
+    let mut reader = Cursor::new("x\n".repeat(MAX_RANGE_SCAN_BYTES as usize / 2 + 1));
     let (output, metadata) = render_range(
-        reader,
+        &mut reader,
         Path::new("huge-prefix"),
         ReadOptions {
             start_line: Some(usize::MAX),
@@ -84,6 +85,8 @@ fn skipping_a_huge_prefix_is_bounded_and_utf8_truncation_is_valid() {
     assert!(output.is_empty());
     assert_eq!(metadata["scanned_bytes"], MAX_RANGE_SCAN_BYTES);
     assert_eq!(metadata["truncation_reason"], "scan_budget");
+    assert_eq!(reader.position(), MAX_RANGE_SCAN_BYTES);
+    drop(reader);
     let reader = Cursor::new("я".repeat(MAX_READ_FILE_BYTES as usize));
     let (output, metadata) = render_range(
         reader,
