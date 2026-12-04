@@ -185,3 +185,74 @@ fn reasoning_reply_moves_only_compact_strings_and_preserves_exact_wire() {
         assert_eq!(parts[7]["payload"]["Reasoning"]["signature"], "");
     }
 }
+
+#[test]
+fn recorded_model_request_moves_messages_and_keeps_exact_wire() {
+    use proteus_contracts::{
+        contracts::{ModelCallOrigin, OperationOwner},
+        domain::{ModelRef, new_exchange_id},
+        model_standard::{CanonicalModelRequest, InstructionBlock, InstructionKind},
+        storage::journal::ModelRequestRecorded,
+    };
+    use serde_json::json;
+    for empty in [false, true] {
+        let text = compact(512 * 1024);
+        let reason = compact(128 * 1024);
+        let pointers = [text.as_ptr(), reason.as_ptr()];
+        let messages = if empty {
+            Vec::new()
+        } else {
+            vec![
+                CanonicalMessage::text(MessageRole::User, text),
+                CanonicalMessage::new(
+                    MessageRole::Assistant,
+                    vec![
+                        ContentPart::Reasoning {
+                            text: reason,
+                            signature: Some(String::new()),
+                        },
+                        ContentPart::Opaque {
+                            format: "fixture/untouched".into(),
+                            data: json!({"z":["é",null],"a":true}),
+                        },
+                    ],
+                ),
+            ]
+        };
+        let request = CanonicalModelRequest::new(ModelRef::new("offline", "fixture"), messages)
+            .with_instructions(vec![InstructionBlock::new(
+                InstructionKind::System,
+                "fixture-check ☃",
+                1,
+            )])
+            .with_metadata(json!({"z":["preserve order",1],"a":{"nested":null}}));
+        let mut response = Reply::Records.wrap(vec![]);
+        let SessionStorageResponse::Records { page } = &mut response else {
+            unreachable!()
+        };
+        page.records[0].entry = JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+            exchange_id: new_exchange_id(),
+            origin: ModelCallOrigin::Direct,
+            owner: OperationOwner::Workflow,
+            request,
+        });
+        let expected = serde_json::to_value(&response).unwrap();
+        let actual = display_reply::into_value(response).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&expected).unwrap(),
+            serde_json::to_vec(&actual).unwrap()
+        );
+        let messages = actual["page"]["records"][0]["entry"]["payload"]["request"]["messages"]
+            .as_array()
+            .unwrap();
+        if empty {
+            assert!(messages.is_empty());
+        } else {
+            let text = &messages[0]["parts"][0]["payload"]["Text"]["text"];
+            let reason = &messages[1]["parts"][0]["payload"]["Reasoning"];
+            assert_eq!(reason["signature"], "");
+            assert!(text.as_str().unwrap().as_ptr() == pointers[0]);
+            assert!(reason["text"].as_str().unwrap().as_ptr() == pointers[1]);
+        }
+    }
+}

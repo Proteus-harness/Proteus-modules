@@ -50,17 +50,26 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
                 .context("serialized display page omitted its records array")?;
             output.reserve_exact(records.len());
             for mut record in records {
-                if let JournalEntry::HistoryMutated(mutation) = &mut record.entry {
-                    let messages = mem::take(&mut mutation.messages);
+                let owned_messages: Option<(_, &[&str], _)> = match &mut record.entry {
+                    JournalEntry::HistoryMutated(mutation) => Some((
+                        mem::take(&mut mutation.messages),
+                        &["entry", "payload", "messages"],
+                        "serialized display history mutation omitted its messages array",
+                    )),
+                    JournalEntry::ModelRequestRecorded(recorded) => Some((
+                        mem::take(&mut recorded.request.messages),
+                        &["entry", "payload", "request", "messages"],
+                        "serialized recorded model request omitted its messages array",
+                    )),
+                    _ => None,
+                };
+                if let Some((messages, path, missing)) = owned_messages {
                     let mut value = serde_json::to_value(record)?;
-                    let output_messages = value
-                        .get_mut("entry")
-                        .and_then(|value| value.get_mut("payload"))
-                        .and_then(|value| value.get_mut("messages"))
+                    let output_messages = path
+                        .iter()
+                        .try_fold(&mut value, |node, field| node.get_mut(*field))
                         .and_then(Value::as_array_mut)
-                        .context(
-                            "serialized display history mutation omitted its messages array",
-                        )?;
+                        .context(missing)?;
                     move_messages(output_messages, messages)?;
                     output.push(value);
                 } else if let JournalEntry::ToolResultRecorded(recorded)
