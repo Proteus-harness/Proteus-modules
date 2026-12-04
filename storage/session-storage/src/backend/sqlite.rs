@@ -127,7 +127,7 @@ impl Sqlite {
             // Use the complete stock fingerprint range. Any failure discards
             // this attempt and lets the legacy path preserve error precedence.
             let scanned = scan_display_rows(tx, id, end, cut, true, |record, boundary| {
-                apply(&mut folded, record, boundary)
+                apply(&mut folded, &record, boundary)
             });
             if let Ok((hash, after)) = scanned
                 && after == end
@@ -149,8 +149,8 @@ impl Sqlite {
 
         let mut source = snapshot_source(conn, id, end, None)?;
         let mut folded = initialize();
-        if !source.try_visit_display_rows(cut, &mut |record, boundary| {
-            apply(&mut folded, record, boundary)
+        if !source.try_visit_rows(cut, &mut |record, boundary| {
+            apply(&mut folded, &record, boundary)
         })? {
             while let Some(record) = source.next()? {
                 let boundary =
@@ -373,10 +373,10 @@ impl RecordSnapshot for SqliteSnapshot {
         self.after = sequence;
         Ok(Some(record))
     }
-    fn try_visit_display_rows(
+    fn try_visit_rows(
         &mut self,
         cut: Option<u64>,
-        visit: &mut DisplayRowVisitor<'_>,
+        visit: &mut SequentialRowVisitor<'_>,
     ) -> Result<bool> {
         let Some(conn) = &self.conn else {
             return Ok(false);
@@ -437,7 +437,7 @@ fn scan_display_rows(
     end: u64,
     cut: Option<u64>,
     full_range: bool,
-    mut visit: impl FnMut(&JournalRecord, Option<String>) -> Result<()>,
+    mut visit: impl FnMut(JournalRecord, Option<String>) -> Result<()>,
 ) -> Result<(HashContext, u64)> {
     // Exact writer DDL proves one integral row per sequence; the caller folds
     // every record and checks continuity. Hash the literal stored BLOB bytes.
@@ -459,7 +459,7 @@ fn scan_display_rows(
         let record = decode_record(id, sequence, bytes)?;
         after = record.session_seq;
         let boundary = (cut == Some(after)).then(|| crate::io::digest_hex(hash.clone().finish()));
-        visit(&record, boundary)?;
+        visit(record, boundary)?;
     }
     Ok((hash, after))
 }

@@ -32,7 +32,7 @@ pub(crate) struct SourceVersion {
     pub changed: (i64, i64),
 }
 
-type DisplayRowVisitor<'a> = dyn FnMut(&JournalRecord, Option<String>) -> Result<()> + 'a;
+type SequentialRowVisitor<'a> = dyn FnMut(JournalRecord, Option<String>) -> Result<()> + 'a;
 
 /// Physical position and incremental digest within one pinned snapshot.
 pub(crate) struct PageCursor {
@@ -93,10 +93,10 @@ pub(crate) trait RecordSnapshot: Send {
     }
     /// Opt in to a backend-specific validation stream. False means that
     /// no rows or cursor state have been touched and the caller must replay.
-    fn try_visit_display_rows(
+    fn try_visit_rows(
         &mut self,
         _cut: Option<u64>,
-        _visit: &mut DisplayRowVisitor<'_>,
+        _visit: &mut SequentialRowVisitor<'_>,
     ) -> Result<bool> {
         Ok(false)
     }

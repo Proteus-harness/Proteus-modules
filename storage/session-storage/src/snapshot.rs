@@ -333,21 +333,32 @@ impl SnapshotState {
         let mut terminal = None;
         let mut line = Vec::new();
         let singleton = capture && self.identity.revision.session_seq == 1;
-        loop {
-            let mut external = None;
-            let next = if singleton {
-                self.source
-                    .next_capturing_external(&mut line, &mut external)?
-            } else {
-                self.source.next_with_scratch(&mut line)?
-            };
-            let Some(record) = next else { break };
-            let id = self.identity.session.session_id;
-            if capture && record.session_seq == self.identity.revision.session_seq {
+        let id = self.identity.session.session_id;
+        let boundary = self.identity.revision.session_seq;
+        let mut visit = |record: JournalRecord, external| -> Result<()> {
+            if capture && record.session_seq == boundary {
                 apply(&mut state, id, Cow::Borrowed(&record))?;
                 terminal = Some(Terminal { record, external });
             } else {
                 apply(&mut state, id, Cow::Owned(record))?;
+            }
+            Ok(())
+        };
+        if boundary <= 1
+            || !self
+                .source
+                .try_visit_rows(None, &mut |record, _| visit(record, None))?
+        {
+            loop {
+                let mut external = None;
+                let next = if singleton {
+                    self.source
+                        .next_capturing_external(&mut line, &mut external)?
+                } else {
+                    self.source.next_with_scratch(&mut line)?
+                };
+                let Some(record) = next else { break };
+                visit(record, external)?;
             }
         }
         drop(line);

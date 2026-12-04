@@ -115,8 +115,8 @@ impl State {
                 let version = source.source_version()?;
                 let writer = DisplayWriter::for_jsonl(budget, source.extent());
                 let mut staged = initialize(writer);
-                if !source.try_visit_display_rows(cut, &mut |record, hash| {
-                    apply(&mut staged, record, hash, None)
+                if !source.try_visit_rows(cut, &mut |record, hash| {
+                    apply(&mut staged, &record, hash, None)
                 })? {
                     let mut line = Vec::new();
                     while let Some(record) = source.next_with_scratch(&mut line)? {
