@@ -15,20 +15,20 @@ pub(super) struct DsmlStreamFilter {
 }
 
 impl DsmlStreamFilter {
-    pub(super) fn filter(&mut self, text: &str) -> String {
+    pub(super) fn filter(&mut self, text: String) -> String {
         // All markers (including a prefix held for the next delta) start with '<'.
         if self.pending.is_empty() && !text.contains('<') {
             return if self.in_tool_block {
                 String::new()
             } else {
-                text.to_owned()
+                text
             };
         }
         let mut input = std::mem::take(&mut self.pending);
         let text = if input.is_empty() {
-            text
+            &text
         } else {
-            input.push_str(text);
+            input.push_str(&text);
             &input
         };
         let (out, pending) = self.process(text);

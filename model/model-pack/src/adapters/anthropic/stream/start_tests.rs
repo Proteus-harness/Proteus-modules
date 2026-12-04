@@ -70,6 +70,29 @@ fn assert_text(events: &[ModelStreamEvent], expected: &str) {
 }
 
 #[test]
+fn ordinary_unicode_text_retains_each_fragment_and_the_final_reply() {
+    let start = "Начало 🌿\n".repeat(9000);
+    let delta = " Продолжение 🦀\t".repeat(6000);
+    let events = block_trace(
+        json!({"type": "text", "text": start}),
+        &[
+            json!({"type": "text_delta", "text": ""}),
+            json!({"type": "text_delta", "text": delta}),
+        ],
+        "end_turn",
+    );
+    assert_text(&events, &format!("{start}{delta}"));
+    let chunks: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelStreamEvent::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chunks, [start.as_str(), delta.as_str()]);
+}
+
+#[test]
 fn text_start_is_accumulated_and_emitted_before_optional_delta() {
     for (initial, suffix) in [
         ("1 + 1", None),

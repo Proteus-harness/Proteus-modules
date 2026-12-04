@@ -130,11 +130,11 @@ impl AnthropicStreamState {
                     }
                     self.blocks[index] = block;
                 }
-                if is_text {
-                    let text = block.get("text").and_then(Value::as_str).unwrap_or("");
-                    if !text.is_empty() {
-                        return self.append_text(index, text);
-                    }
+                if is_text
+                    && let Some(text) = take_string(block, "text")
+                    && !text.is_empty()
+                {
+                    return self.append_text(index, text);
                 }
                 Vec::new()
             }
@@ -183,10 +183,8 @@ impl AnthropicStreamState {
                     }
                     "text_delta" => {
                         let text = delta
-                            .as_deref()
-                            .and_then(|d| d.get("text"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
+                            .and_then(|d| take_string(d, "text"))
+                            .unwrap_or_default();
                         self.append_text(index, text)
                     }
                     "input_json_delta" => {
@@ -257,7 +255,7 @@ impl AnthropicStreamState {
     }
 
     // Start/delta/stop share the same block-owned filter and text buffer.
-    fn append_text(&mut self, index: usize, text: &str) -> Vec<ModelStreamEvent> {
+    fn append_text(&mut self, index: usize, text: String) -> Vec<ModelStreamEvent> {
         let Some(AnthropicBlock::Text { text: buf, filter }) = self.blocks.get_mut(index) else {
             return Vec::new();
         };
