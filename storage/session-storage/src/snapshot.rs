@@ -278,15 +278,30 @@ impl SnapshotState {
     /// Usage has no dependency on the separate model-context projection.
     /// Both paths still validate the same complete fixed canonical prefix.
     pub fn fold_usage(&mut self) -> Result<UsageProjection> {
-        Ok(self.fold_with_terminal::<false, true>(false)?.0.usage)
+        Ok(self.fold_canonical_read::<true>(false)?.0.usage)
     }
 
-    fn fold_with_terminal<const MODEL_CONTEXT: bool, const USAGE: bool>(
+    fn fold_canonical_read<const USAGE: bool>(
         &mut self,
         capture: bool,
     ) -> Result<(Fold, Option<Terminal>)> {
         self.fold_snapshot(capture, |state, id, record| {
-            state.apply_projected::<MODEL_CONTEXT, USAGE>(id, &record)
+            // The returned terminal record is still needed by the page.
+            // Other decoded rows can transfer their messages into validation.
+            let Cow::Owned(record) = record else {
+                return state.apply_projected::<false, USAGE>(id, &record);
+            };
+            let mut next = state.next_sequence()?;
+            let seq = record.session_seq;
+            state
+                .validation
+                .apply_sequenced_for_read(id, record, &mut next, |record| {
+                    if USAGE {
+                        state.usage.apply(record);
+                    }
+                })?;
+            state.session_seq = seq;
+            Ok(())
         })
     }
 
@@ -355,7 +370,7 @@ impl SnapshotState {
             let capture =
                 limit > 0 && self.identity.revision.session_seq.checked_sub(1) == Some(after);
             // Canonical pages need full verification, not the derived views.
-            terminal = self.fold_with_terminal::<false, false>(capture)?.1;
+            terminal = self.fold_canonical_read::<false>(capture)?.1;
         }
         // Failed pages leave no reusable cursor. Cover repositioning as well
         // as streaming with the same source-version check.
