@@ -125,10 +125,9 @@ fn large_append_only_journal_uses_bounded_canonical_pages() {
         let mut f = Fixture::new(kind);
         let mut expected = Vec::new();
         for index in 0..5 {
-            let message = CanonicalMessage::text(
-                MessageRole::User,
-                format!("{index}{}", "x".repeat(1024 * 1024)),
-            );
+            let mut text = "x".repeat(1 + 1024 * 1024);
+            text.replace_range(..1, &index.to_string());
+            let message = CanonicalMessage::text(MessageRole::User, text);
             expected.push(f.append(vec![message]).entry);
         }
         let request = SessionStorageRequest::OpenDisplaySnapshot {
