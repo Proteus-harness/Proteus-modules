@@ -111,16 +111,15 @@ impl State {
         id: RecordId,
     ) -> Result<Option<StorageCommitAck>> {
         let dir = self.checked_path(session)?;
-        let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
-        let mut fold = Fold::default();
-        let mut found = None;
-        let mut line = Vec::new();
-        while let Some(record) = source.next_with_scratch(&mut line)? {
+        let apply = |(fold, found): &mut (Fold, Option<StorageCommitAck>),
+                     record: JournalRecord,
+                     _|
+         -> Result<()> {
             // Only the requested ACK needs to retain the decoded record.
             // Still validate the entire suffix before returning it.
             if record.record_id == id {
                 fold.apply_validated(session.session_id, &record)?;
-                found = Some(StorageCommitAck {
+                *found = Some(StorageCommitAck {
                     operation_id: id,
                     revision: fold.revision(),
                     record,
@@ -128,7 +127,25 @@ impl State {
             } else {
                 fold.apply_validated_owned(session.session_id, record)?;
             }
+            Ok(())
+        };
+        if matches!(self.kind, BackendKind::Sqlite) {
+            let (_, (_, found)) = Sqlite::replay_snapshot_owned(
+                &dir,
+                session.session_id,
+                None,
+                Default::default,
+                apply,
+            )?;
+            return Ok(found);
         }
-        Ok(found)
+
+        let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
+        let mut state = (Fold::default(), None);
+        let mut line = Vec::new();
+        while let Some(record) = source.next_with_scratch(&mut line)? {
+            apply(&mut state, record, None)?;
+        }
+        Ok(state.1)
     }
 }
