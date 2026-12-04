@@ -105,17 +105,13 @@ pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<
 }
 
 fn format_captured_output(bytes: Vec<u8>, truncated: bool) -> Option<String> {
-    let mut text = match String::from_utf8(bytes) {
-        Ok(mut text) => {
-            text.truncate(text.trim_end().len());
-            let leading_bytes = text.len() - text.trim_start().len();
-            if leading_bytes != 0 {
-                text.drain(..leading_bytes);
-            }
-            text
-        }
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).trim().to_owned(),
-    };
+    let mut text = String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    text.truncate(text.trim_end().len());
+    let leading_bytes = text.len() - text.trim_start().len();
+    if leading_bytes != 0 {
+        text.drain(..leading_bytes);
+    }
     if truncated {
         text.push_str("\n[Git context truncated: output budget or deadline reached]");
     }
