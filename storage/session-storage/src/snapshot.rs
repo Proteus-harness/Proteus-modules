@@ -245,13 +245,24 @@ impl SnapshotState {
         }
         self.source.reset()?;
         let mut state = Fold::default();
-        let mut line = Vec::new();
-        while let Some(record) = self.source.next_with_scratch(&mut line)? {
-            if record.session_seq > prefix.revision.session_seq {
-                continue;
+        let id = self.identity.session.session_id;
+        let mut validate = |record: &JournalRecord| -> Result<()> {
+            if record.session_seq <= prefix.revision.session_seq {
+                state.apply_validated(id, record)?;
             }
-            // The comparison needs the verified revision, not model context or usage.
-            state.apply_validated(self.identity.session.session_id, &record)?;
+            Ok(())
+        };
+        // Validate only the requested prefix semantically, but decode the
+        // whole pinned source and check its fingerprint as before.
+        if self.identity.revision.session_seq <= 1
+            || !self
+                .source
+                .try_visit_rows(None, &mut |record, _| validate(&record))?
+        {
+            let mut line = Vec::new();
+            while let Some(record) = self.source.next_with_scratch(&mut line)? {
+                validate(&record)?;
+            }
         }
         let revision = state.revision();
         let matches = revision == prefix.revision;

@@ -37,6 +37,128 @@ fn cold_sqlite_session(f: &Fixture) -> SessionStorageRequest {
 }
 
 #[test]
+fn sqlite_prefix_replay_pins_the_head_with_stock_and_legacy_schema() {
+    for stock in [true, false] {
+        let mut f = Fixture::new(BackendKind::Sqlite);
+        for n in 0..12 {
+            f.append_owned(vec![text(&format!("prefix row {n}"))]);
+        }
+        let prefix = f.snapshot();
+        for n in 0..12 {
+            f.append_owned(vec![text(&format!("suffix row {n}"))]);
+        }
+        if !stock {
+            let conn =
+                rusqlite::Connection::open(f.descriptor.record_location.as_ref().unwrap()).unwrap();
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE journal RENAME TO legacy;
+                 CREATE TABLE journal(sequence INTEGER PRIMARY KEY, record_id TEXT UNIQUE NOT NULL, payload BLOB NOT NULL);
+                 INSERT INTO journal SELECT * FROM legacy;
+                 DROP TABLE legacy;
+                 COMMIT;",
+            ).unwrap();
+        }
+        let cold = StorageService::new(BackendKind::Sqlite);
+        let SessionStorageResponse::Snapshot { snapshot } =
+            cold.execute(cold_sqlite_session(&f)).unwrap()
+        else {
+            panic!("missing pinned snapshot");
+        };
+        assert_eq!(snapshot.revision.session_seq, 24);
+        let compare = |prefix| {
+            cold.execute(SessionStorageRequest::CompareSnapshots {
+                snapshot: snapshot.clone(),
+                prefix,
+            })
+            .unwrap()
+        };
+        if stock {
+            f.append_owned(vec![text("later transaction")]);
+        }
+        let mut wrong = prefix.clone();
+        wrong.content_sha256 = "0".repeat(64);
+        crate::diagnostics::reset();
+        assert_eq!(
+            compare(wrong),
+            SessionStorageResponse::SnapshotPrefix { matches: false }
+        );
+        assert_eq!(crate::diagnostics::get().decoded, 0);
+        assert_eq!(
+            compare(prefix.clone()),
+            SessionStorageResponse::SnapshotPrefix { matches: true }
+        );
+        assert_eq!(crate::diagnostics::get().decoded, 24);
+        crate::diagnostics::reset();
+        assert_eq!(
+            compare(prefix),
+            SessionStorageResponse::SnapshotPrefix { matches: true }
+        );
+        assert_eq!(crate::diagnostics::get().decoded, 0);
+    }
+}
+
+#[test]
+fn sqlite_prefix_replay_keeps_late_decode_and_early_gap_errors() {
+    use crate::{
+        backend::{JournalBackend, Sqlite},
+        snapshot::SnapshotState,
+    };
+    let mut f = Fixture::new(BackendKind::Sqlite);
+    for n in 0..2 {
+        f.append_owned(vec![text(&format!("prefix row {n}"))]);
+    }
+    let prefix = f.snapshot();
+    for n in 0..2 {
+        f.append_owned(vec![text(&format!("suffix row {n}"))]);
+    }
+    let conn = rusqlite::Connection::open(f.descriptor.record_location.as_ref().unwrap()).unwrap();
+    conn.execute("UPDATE journal SET payload = x'00' WHERE sequence = 4", [])
+        .unwrap();
+    let open = || {
+        Sqlite::default()
+            .snapshot(
+                f.descriptor.local_path.as_ref().unwrap(),
+                f.descriptor.session.session_id,
+            )
+            .unwrap()
+    };
+    let raw_snapshot = || {
+        let source = open();
+        let mut identity = prefix.clone();
+        identity.revision = f.revision;
+        identity.content_sha256 = source.fingerprint().to_owned();
+        SnapshotState::new(identity, source, false, None).unwrap()
+    };
+    let mut oracle = open();
+    for _ in 0..3 {
+        oracle.next().unwrap().unwrap();
+    }
+    let error = oracle.next().unwrap_err().to_string();
+    drop(oracle);
+    crate::diagnostics::reset();
+    assert_eq!(
+        raw_snapshot()
+            .matches_prefix(&prefix)
+            .unwrap_err()
+            .to_string(),
+        error
+    );
+    assert_eq!(crate::diagnostics::get().decoded, 4);
+    conn.execute("DELETE FROM journal WHERE sequence = 1", [])
+        .unwrap();
+    crate::diagnostics::reset();
+    assert_eq!(
+        raw_snapshot()
+            .matches_prefix(&prefix)
+            .unwrap_err()
+            .to_string(),
+        "SQLite journal prefix has a sequence gap"
+    );
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+}
+
+#[test]
 fn cold_sqlite_snapshot_fuses_only_stock_rows_and_pins_the_same_pages() {
     use crate::backend::{JournalBackend, Sqlite};
 
