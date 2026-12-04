@@ -318,8 +318,9 @@ impl JsonlSnapshot {
             Ok(Some(record))
         };
 
-        // Borrow only complete lines. The buffered file remains the same pinned
-        // source used by read_until, and no extra storage lives on the snapshot.
+        const READ_LIMIT: usize = MAX_PAYLOAD_BYTES * 2 + 1;
+        // Borrow complete lines. On a split line hand the known delimiter-free
+        // bytes to the scratch buffer directly instead of searching them again.
         match reader.fill_buf() {
             Ok(bytes) => {
                 if let Some(end) = memchr::memchr(b'\n', bytes)
@@ -330,18 +331,20 @@ impl JsonlSnapshot {
                     reader.consume(count);
                     return result;
                 }
+                line.clear();
+                line.extend_from_slice(&bytes[..bytes.len().min(READ_LIMIT)]);
+                reader.consume(line.len());
             }
             // read_until already retries interrupted reads.
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => line.clear(),
             Err(err) => return Err(err.into()),
         }
-        line.clear();
         // Bound even a malicious unterminated line before allocation reaches file size.
-        let count = reader
+        reader
             .by_ref()
-            .take((MAX_PAYLOAD_BYTES * 2 + 1) as u64)
+            .take((READ_LIMIT - line.len()) as u64)
             .read_until(b'\n', line)?;
-        if count == 0 {
+        if line.is_empty() {
             ensure!(
                 self.consumed == self.length && reader.get_ref().limit() == 0,
                 "journal shortened during snapshot read"
