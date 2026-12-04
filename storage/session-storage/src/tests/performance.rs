@@ -11,7 +11,10 @@ fn percentile(values: &mut [u128], percentile: usize) -> u128 {
 fn sixteen_mib_history_warm_snapshot_and_head_publication_cost() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
-        f.append(vec![text(&"H".repeat(16 * 1024 * 1024))]);
+        f.append_owned(vec![CanonicalMessage::text(
+            MessageRole::User,
+            "H".repeat(16 * 1024 * 1024),
+        )]);
         let cold_start = Instant::now();
         let snapshot = f.snapshot();
         let cold_us = cold_start.elapsed().as_micros();
