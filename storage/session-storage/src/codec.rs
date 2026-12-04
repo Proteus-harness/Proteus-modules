@@ -70,7 +70,7 @@ pub(crate) fn encode(
         let path = session.join(&relative_path);
         blobs = if path.try_exists()? {
             let stored = bounded_read(&path, MAX_PAYLOAD_BYTES)?;
-            crate::blob_codec::verified_chunk_files(session, &stored, &bytes)?
+            crate::blob_codec::verified_chunk_files(session, &stored, &identity)?
         } else {
             let packed = identity.pack(session)?;
             atomic_write(&path, packed.as_bytes())?;

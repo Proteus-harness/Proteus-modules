@@ -213,9 +213,10 @@ pub fn unpack<'a>(session: &Path, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
 pub(crate) fn verified_chunk_files(
     session: &Path,
     stored: &[u8],
-    requested: &[u8],
+    requested: &BlobIdentity<'_>,
 ) -> Result<Vec<PathBuf>> {
     let (content, chunks) = unpack_checked(session, stored, None, Some(requested))?;
+    let requested = requested.bytes;
     ensure!(
         std::ptr::eq(content.as_ref(), requested) || content.as_ref() == requested,
         "content-addressed blob collision"
@@ -359,7 +360,7 @@ fn unpack_checked<'a>(
     session: &Path,
     stored: &'a [u8],
     expected: Option<(&str, u64)>,
-    compare: Option<&'a [u8]>,
+    compare: Option<&BlobIdentity<'a>>,
 ) -> Result<(Cow<'a, [u8]>, Option<Vec<Chunk<'a>>>)> {
     let Some(manifest) = checked_manifest(stored, expected)? else {
         return Ok((Cow::Borrowed(stored), None));
@@ -371,7 +372,7 @@ fn unpack_checked<'a>(
         .then(|| Vec::with_capacity(manifest.bytes));
     let mut scratch = Vec::new();
     let mut start = 0;
-    let compare = compare.unwrap_or_default();
+    let requested = compare.map_or(&[][..], |identity| identity.bytes);
     // A chunk can occur many times in one payload. Index only ranges in our
     // output; a later unpack verifies its files independently.
     let mut verified = HashMap::new();
@@ -383,9 +384,9 @@ fn unpack_checked<'a>(
                 let (offset, len): (usize, usize) = *entry.get();
                 ensure!(len == chunk.bytes, "shared blob chunk size mismatch");
                 let range = offset..offset + len;
-                if bytes.is_none() && compare.get(start..end) != Some(&compare[range.clone()]) {
+                if bytes.is_none() && requested.get(start..end) != Some(&requested[range.clone()]) {
                     let mut observed = Vec::with_capacity(manifest.bytes);
-                    observed.extend_from_slice(&compare[..start]);
+                    observed.extend_from_slice(&requested[..start]);
                     bytes = Some(observed);
                 }
                 if let Some(bytes) = &mut bytes {
@@ -408,9 +409,9 @@ fn unpack_checked<'a>(
         read_verified_chunk(&mut path, chunk, content)?;
         if bytes.is_none() {
             let content = &scratch[..chunk.bytes];
-            if compare.get(start..end) != Some(content) {
+            if requested.get(start..end) != Some(content) {
                 let mut observed = Vec::with_capacity(manifest.bytes);
-                observed.extend_from_slice(&compare[..start]);
+                observed.extend_from_slice(&requested[..start]);
                 observed.extend_from_slice(content);
                 bytes = Some(observed);
             }
@@ -421,12 +422,18 @@ fn unpack_checked<'a>(
     ensure!(start == manifest.bytes, "shared blob size mismatch");
     let bytes = match bytes {
         Some(bytes) => Cow::Owned(bytes),
-        None => Cow::Borrowed(&compare[..start]),
+        None => Cow::Borrowed(&requested[..start]),
     };
-    ensure!(
-        sha256_matches(&bytes, &manifest.sha256),
-        "shared blob hash mismatch"
-    );
+    // A borrowed complete body proved every chunk matches these immutable
+    // bytes. Retain the previous hashing path for prefixes and mismatches.
+    let matches = if let (Cow::Borrowed(content), Some(identity)) = (&bytes, compare)
+        && content.len() == identity.bytes.len()
+    {
+        identity.sha256() == manifest.sha256.as_ref()
+    } else {
+        sha256_matches(&bytes, &manifest.sha256)
+    };
+    ensure!(matches, "shared blob hash mismatch");
     drop(verified);
     Ok((bytes, Some(manifest.chunks)))
 }
@@ -434,6 +441,60 @@ fn unpack_checked<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_packed_blob_checks_the_complete_borrowed_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = [vec![0; MAX_CHUNK], vec![1; MAX_CHUNK], vec![0; MAX_CHUNK]].concat();
+        let identity = BlobIdentity::new(&bytes).unwrap();
+        let packed = identity.pack(dir.path()).unwrap();
+        assert_eq!(
+            verified_chunk_files(dir.path(), packed.as_bytes(), &identity).unwrap(),
+            packed.chunk_files().unwrap(),
+        );
+
+        let prefix = pack(dir.path(), &bytes[..2 * MAX_CHUNK]).unwrap();
+        let mut different = bytes.clone();
+        different[0] = 3;
+        let wrong = pack(dir.path(), &different).unwrap();
+        for observed in [&prefix, &wrong] {
+            assert_eq!(
+                verified_chunk_files(dir.path(), observed, &identity)
+                    .unwrap_err()
+                    .to_string(),
+                "content-addressed blob collision",
+            );
+        }
+
+        let mut manifest: Manifest<'_> =
+            serde_json::from_slice(&packed.as_bytes()[MAGIC.len()..]).unwrap();
+        manifest.sha256 = Cow::Owned(manifest.sha256.to_ascii_uppercase());
+        let mut broken = MAGIC.to_vec();
+        serde_json::to_writer(&mut broken, &manifest).unwrap();
+        assert_eq!(
+            verified_chunk_files(dir.path(), &broken, &identity)
+                .unwrap_err()
+                .to_string(),
+            "shared blob hash mismatch",
+        );
+        let chunk = dir
+            .path()
+            .join("blobs")
+            .join(chunk_file(&manifest.chunks[1].sha256).unwrap());
+        std::fs::write(&chunk, vec![2; manifest.chunks[1].bytes]).unwrap();
+        assert_eq!(
+            verified_chunk_files(dir.path(), &broken, &identity)
+                .unwrap_err()
+                .to_string(),
+            "shared blob chunk hash mismatch",
+        );
+        std::fs::remove_file(&chunk).unwrap();
+        let error = verified_chunk_files(dir.path(), &broken, &identity).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound,
+        );
+    }
 
     fn payload() -> Vec<u8> {
         let mut state = 7_u64;
