@@ -9,7 +9,7 @@ use proteus_contracts::{
 
 use crate::{
     host_call::{ensure_not_cancelled, suppress_stream_deltas},
-    message_text::{SUMMARY_PREFIX, message_text},
+    message_text::summary_text,
 };
 
 /// OpenAI Codex prompt template, pinned at 67cc3c318dc8b5532db6ade4182b1dc6f3870889.
@@ -32,14 +32,13 @@ pub(crate) fn try_model_summary(
                 "codex compaction model returned invalid response JSON: {error}"
             ))
         })?;
-    let summary_suffix = validate_summary_response(&response).map_err(compaction_error)?;
-
-    // This is deliberately a single newline. The upstream compact.rs does not
-    // trim or cap the response before it turns it into the handoff item.
-    Ok(format!("{SUMMARY_PREFIX}\n{summary_suffix}"))
+    let message = validate_summary_response(&response).map_err(compaction_error)?;
+    Ok(summary_text(message))
 }
 
-fn validate_summary_response(response: &CanonicalModelResponse) -> Result<String, String> {
+fn validate_summary_response(
+    response: &CanonicalModelResponse,
+) -> Result<Option<&CanonicalMessage>, String> {
     if response.finish_reason != FinishReason::Stop {
         return Err(format!(
             "codex compaction model must finish with Stop, got {:?}",
@@ -52,15 +51,11 @@ fn validate_summary_response(response: &CanonicalModelResponse) -> Result<String
 
     // `get_last_assistant_message_from_turn` in the pinned Codex source walks
     // the completed turn backwards. The response is that completed turn here.
-    let summary_suffix = response
+    Ok(response
         .messages
         .iter()
         .rev()
-        .filter(|message| message.role == MessageRole::Assistant)
-        .next()
-        .and_then(message_text)
-        .unwrap_or_default();
-    Ok(summary_suffix)
+        .find(|message| message.role == MessageRole::Assistant))
 }
 
 fn model_summary_request(
@@ -104,4 +99,5 @@ pub(crate) fn validate_summary_response_for_test(
     response: &CanonicalModelResponse,
 ) -> Result<String, String> {
     validate_summary_response(response)
+        .map(|message| message.and_then(crate::message_text::message_text).unwrap_or_default())
 }

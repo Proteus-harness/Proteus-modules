@@ -429,6 +429,55 @@ fn no_summary_budget_or_replacement_shrink_error_is_invented() {
 }
 
 #[test]
+fn local_summary_keeps_exact_joins_and_empty_selected_suffix() {
+    use crate::summary::try_model_summary;
+
+    let input = input(vec![CanonicalMessage::text(MessageRole::User, "work")], 500).preparation();
+    let large = " summary 🦀\n".repeat(32 * 1024);
+    let make = |parts| CanonicalMessage::new(MessageRole::Assistant, parts);
+    let full = make(vec![
+        ContentPart::Text {
+            text: large.clone(),
+        },
+        ContentPart::Text {
+            text: String::new(),
+        },
+        ContentPart::Reasoning {
+            text: "ignored".into(),
+            signature: Some("fixture".into()),
+        },
+        ContentPart::ReasoningSummary {
+            text: " tail  ".into(),
+        },
+    ]);
+    let empty = make(vec![ContentPart::Text {
+        text: String::new(),
+    }]);
+    let trailing = CanonicalMessage::text(MessageRole::User, "not the assistant response");
+    let cases = [
+        (
+            vec![make(vec![]), full, trailing.clone()],
+            format!("{SUMMARY_PREFIX}\n{large}\n tail  "),
+        ),
+        (
+            vec![
+                CanonicalMessage::text(MessageRole::Assistant, "older answer"),
+                empty,
+                trailing.clone(),
+            ],
+            format!("{SUMMARY_PREFIX}\n"),
+        ),
+        (vec![trailing], format!("{SUMMARY_PREFIX}\n")),
+    ];
+    for (rows, expected) in cases {
+        let response = CanonicalModelResponse::from_messages(rows, vec![], FinishReason::Stop);
+        let mut host = TestHost::with_model_response(response);
+        assert_eq!(try_model_summary(&input, &[], &mut host).unwrap(), expected);
+        assert_eq!(host.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn summary_response_requires_stop_but_keeps_an_empty_last_assistant_suffix() {
     let incomplete = CanonicalModelResponse::new(
         CanonicalMessage::text(MessageRole::Assistant, "summary"),

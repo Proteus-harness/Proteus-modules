@@ -42,6 +42,17 @@ pub(crate) fn message_text(message: &CanonicalMessage) -> Option<String> {
     }
 }
 
+pub(crate) fn summary_text(message: Option<&CanonicalMessage>) -> String {
+    let mut parts = message.into_iter().flat_map(message_text_pieces);
+    let Some(first) = parts.next() else {
+        // Keep one newline even when the assistant suffix is empty.
+        return format!("{SUMMARY_PREFIX}\n");
+    };
+    let mut pieces = vec![Cow::Borrowed(SUMMARY_PREFIX), first];
+    pieces.extend(parts);
+    pieces.join("\n")
+}
+
 pub(crate) fn part_text(part: &ContentPart) -> Option<Cow<'_, str>> {
     match part {
         ContentPart::Text { text } => Some(Cow::Borrowed(text.as_str())),
