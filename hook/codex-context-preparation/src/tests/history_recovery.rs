@@ -64,7 +64,7 @@ fn request_tool_pairs_are_summarized_not_reinjected_without_their_calls() {
             ];
             let mut host = TestHost::with_response("summary");
             let prepared = input(messages.clone(), if compact { 500 } else { 0 });
-            let original = prepared.preparation();
+            let original = prepared.clone().preparation();
             let output = compact_with_host(prepared, &mut host);
             proteus_contracts::contracts::validate_context_preparation_output(&original, &output)
                 .unwrap();

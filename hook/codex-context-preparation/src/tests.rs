@@ -243,6 +243,7 @@ fn request(messages: Vec<CanonicalMessage>) -> CanonicalModelRequest {
 }
 
 // Algorithm tests own settings explicitly; runtime settings come from hook initialize.
+#[derive(Clone)]
 struct TestInput {
     request: CanonicalModelRequest,
     config: serde_json::Value,
@@ -276,13 +277,11 @@ impl TestInput {
         self.reason = Some(value.to_owned());
         self
     }
-    fn preparation(&self) -> ContextPreparationInput {
-        let mut template = self.request.clone();
-        template.messages.clear();
-        let mut input = ContextPreparationInput::new(self.request.messages.clone(), Some(template));
+    fn preparation(self) -> ContextPreparationInput {
+        let mut input = ContextPreparationInput::from_request(self.request);
         input.token_estimate = self.token_estimate;
         input.window_tokens = self.window_tokens;
-        input.reason = self.reason.clone();
+        input.reason = self.reason;
         input
     }
 }
@@ -294,7 +293,7 @@ fn compact(
         crate::config::CompactorConfig::parse(&input.config).map_err(ProcessModuleError::new)?;
     compact_algorithm(input.preparation(), &config, false, host)
 }
-fn resolve_trigger_tokens(input: &TestInput) -> Result<Option<u32>, String> {
+fn resolve_trigger_tokens(input: TestInput) -> Result<Option<u32>, String> {
     let config = crate::config::CompactorConfig::parse(&input.config)?;
     Ok(crate::budget::resolve_trigger_tokens(
         &input.preparation(),
@@ -645,27 +644,27 @@ fn trigger_is_ninety_percent_of_raw_window_and_clamps_explicit_limit() {
     let compaction_input = input(Vec::new(), 0)
         .with_window_tokens(Some(200_000))
         .with_config(json!({ "trigger_tokens": 190_000 }));
-    assert_eq!(resolve_trigger_tokens(&compaction_input), Ok(Some(180_000)));
+    assert_eq!(resolve_trigger_tokens(compaction_input), Ok(Some(180_000)));
 
     let defaulted = input(Vec::new(), 0)
         .with_config(json!({}))
         .with_window_tokens(Some(200_000));
-    assert_eq!(resolve_trigger_tokens(&defaulted), Ok(Some(180_000)));
+    assert_eq!(resolve_trigger_tokens(defaulted.clone()), Ok(Some(180_000)));
 
     let large_window = defaulted.with_window_tokens(Some(u32::MAX));
     assert_eq!(
-        resolve_trigger_tokens(&large_window),
+        resolve_trigger_tokens(large_window),
         Ok(Some(3_865_470_565))
     );
 
     let unknown_window = input(Vec::new(), 0).with_config(json!({}));
-    assert_eq!(resolve_trigger_tokens(&unknown_window), Ok(None));
+    assert_eq!(resolve_trigger_tokens(unknown_window), Ok(None));
 
     let stale = input(Vec::new(), 0).with_config(json!({ "trigger_fraction": 0.8 }));
-    assert!(resolve_trigger_tokens(&stale).is_err());
+    assert!(resolve_trigger_tokens(stale).is_err());
 
     let null = input(Vec::new(), 0).with_config(serde_json::Value::Null);
-    assert!(resolve_trigger_tokens(&null).is_err());
+    assert!(resolve_trigger_tokens(null).is_err());
 }
 
 #[test]

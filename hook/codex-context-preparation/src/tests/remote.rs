@@ -50,7 +50,7 @@ fn remote_keeps_request_controls_and_tools_without_the_local_summary_prompt() {
     let user = CanonicalMessage::text(MessageRole::User, "work");
     let input = input(vec![user.clone()], 500);
     let expected = input.request.clone();
-    let original = input.preparation();
+    let original = input.clone().preparation();
     let mut host = TestHost::with_model_response(checkpoint("encrypted"));
     let output = remote(input, &mut host).unwrap();
     let requests = host.requests.lock().unwrap();
