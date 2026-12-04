@@ -1,28 +1,32 @@
-use std::borrow::Cow;
+// Both block and loose-tag delimiters contain this literal in full.
+const DSML_MARKER: &str = "｜｜DSML｜｜";
 
 pub(super) fn sanitize_provider_text(text: &str) -> String {
-    sanitized_provider_text(text).into_owned()
-}
-
-pub(super) fn sanitize_owned_provider_text(text: String) -> String {
-    match sanitized_provider_text(&text) {
-        Cow::Borrowed(trimmed) if trimmed.len() == text.len() => {
-            text.into_boxed_str().into_string()
-        }
-        sanitized => sanitized.into_owned(),
+    if text.contains(DSML_MARKER) {
+        sanitized_dsml_text(text)
+    } else {
+        text.trim().to_owned()
     }
 }
 
-fn sanitized_provider_text(text: &str) -> Cow<'_, str> {
-    // Both block and loose-tag delimiters contain this literal in full.
-    if !text.contains("｜｜DSML｜｜") {
-        return Cow::Borrowed(text.trim());
+pub(super) fn sanitize_owned_provider_text(mut text: String) -> String {
+    if text.contains(DSML_MARKER) {
+        return sanitized_dsml_text(&text);
     }
-    Cow::Owned(
-        strip_dsml_tags(&strip_dsml_tool_blocks(text))
-            .trim()
-            .to_owned(),
-    )
+    let end = text.trim_end().len();
+    let leading = end - text[..end].trim_start().len();
+    text.truncate(end);
+    if leading != 0 {
+        drop(text.drain(..leading));
+    }
+    // Do not keep spare streaming capacity in the completed message.
+    text.into_boxed_str().into_string()
+}
+
+fn sanitized_dsml_text(text: &str) -> String {
+    strip_dsml_tags(&strip_dsml_tool_blocks(text))
+        .trim()
+        .to_owned()
 }
 
 #[derive(Debug, Clone, Default)]
