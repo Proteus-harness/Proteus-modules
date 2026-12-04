@@ -283,7 +283,7 @@ fn append_content_blocks(message: &CanonicalMessage, blocks: &mut Vec<Value>) ->
             ContentPart::Reasoning { text, signature } => blocks.push(json!({
                 "type": "thinking",
                 "thinking": text,
-                "signature": signature.clone().unwrap_or_default(),
+                "signature": signature.as_deref().unwrap_or_default(),
             })),
             ContentPart::Opaque { format, data } => {
                 if format != super::REDACTED_THINKING_FORMAT {
