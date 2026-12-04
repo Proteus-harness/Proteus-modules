@@ -55,17 +55,7 @@ fn estimate_request_categories(request: &CanonicalModelRequest) -> Vec<TokenUsag
     let estimates = ModelInputEstimate::from_metadata(&request.metadata);
     let mut opaque_tokens = 0u32;
     for message in &request.messages {
-        let checkpoint_only = !message.parts.is_empty()
-            && message.parts.iter().all(|part| {
-                matches!(part.payload, ContentPart::Opaque { .. })
-                    && estimates
-                        .as_ref()
-                        .and_then(|estimates| estimates.tokens_for(part))
-                        .is_some()
-            });
-        if !checkpoint_only {
-            bytes.messages += message_envelope_bytes(message);
-        }
+        let mut estimated_opaque_parts = 0;
         for part in &message.parts {
             match &part.payload {
                 ContentPart::Text { text }
@@ -101,10 +91,13 @@ fn estimate_request_categories(request: &CanonicalModelRequest) -> Vec<TokenUsag
                     bytes.patches += patch.content.len();
                 }
                 ContentPart::Opaque { data, .. } => {
-                    let tokens = estimates
+                    let hint = estimates
                         .as_ref()
-                        .and_then(|estimates| estimates.tokens_for(part))
-                        .unwrap_or_else(|| estimate_tokens_from_bytes(json_value_bytes(data)));
+                        .and_then(|estimates| estimates.tokens_for(part));
+                    // Zero still identifies a provider-estimated checkpoint.
+                    estimated_opaque_parts += usize::from(hint.is_some());
+                    let tokens =
+                        hint.unwrap_or_else(|| estimate_tokens_from_bytes(json_value_bytes(data)));
                     opaque_tokens = opaque_tokens.saturating_add(tokens);
                 }
                 // OpenAI/other adapters replay the assistant text, not hosted
@@ -112,6 +105,9 @@ fn estimate_request_categories(request: &CanonicalModelRequest) -> Vec<TokenUsag
                 ContentPart::HostedToolActivity { .. } | ContentPart::Citation { .. } => {}
                 _ => {}
             }
+        }
+        if estimated_opaque_parts == 0 || estimated_opaque_parts != message.parts.len() {
+            bytes.messages += message_envelope_bytes(message);
         }
     }
 
