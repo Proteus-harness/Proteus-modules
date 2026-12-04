@@ -308,7 +308,7 @@ def archive(package, binary, output, root=ROOT, *, expected_sha256=None):
         descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=output)
         os.close(descriptor)
         try:
-            with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as zipped:
+            with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped:
                 for target, path in sorted(staged.items()):
                     zipped.write(path, target.relative_to(stage))
             os.replace(temporary, destination)
