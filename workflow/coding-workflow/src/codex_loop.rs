@@ -74,7 +74,11 @@ fn run_loop(
             context_hint,
         )?;
         let mut compacted = std::mem::take(&mut prepared.request.messages);
-        if prepared.compaction.as_ref().is_some_and(|report| report.changed) {
+        if prepared
+            .compaction
+            .as_ref()
+            .is_some_and(|report| report.changed)
+        {
             compacted.push(turn.model_messages[current_user_position].clone());
         }
         let changed = turn.apply_compaction_report(

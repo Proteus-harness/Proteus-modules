@@ -74,27 +74,28 @@ impl State {
             };
             (state, None, writer)
         };
-        let apply = |(state, previous_boundary, display): &mut (Fold, Option<_>, Option<DisplayWriter>),
-                     record: &JournalRecord,
-                     boundary,
-                     replay_source: Option<&dyn RecordSnapshot>|
-         -> Result<()> {
-            state.apply(session.session_id, record)?;
-            if let Some(hash) = boundary {
-                *previous_boundary = Some((state.revision(), hash));
-            }
-            if record.entry.kind().is_display_record()
-                && let Some(writer) = display
-                && ((record.session_seq == 1
-                    && state.revision().history_revision == 1
-                    && replay_source.is_some_and(|source| source.at_pinned_end())
-                    && text_reaches_page_budget(record))
-                    || writer.push(record).is_err())
-            {
-                *display = None;
-            }
-            Ok(())
-        };
+        let apply =
+            |(state, previous_boundary, display): &mut (Fold, Option<_>, Option<DisplayWriter>),
+             record: &JournalRecord,
+             boundary,
+             replay_source: Option<&dyn RecordSnapshot>|
+             -> Result<()> {
+                state.apply(session.session_id, record)?;
+                if let Some(hash) = boundary {
+                    *previous_boundary = Some((state.revision(), hash));
+                }
+                if record.entry.kind().is_display_record()
+                    && let Some(writer) = display
+                    && ((record.session_seq == 1
+                        && state.revision().history_revision == 1
+                        && replay_source.is_some_and(|source| source.at_pinned_end())
+                        && text_reaches_page_budget(record))
+                        || writer.push(record).is_err())
+                {
+                    *display = None;
+                }
+                Ok(())
+            };
         let (source, (state, previous_boundary, display)) = match self.kind {
             BackendKind::Jsonl if cfg!(unix) => Jsonl::replay_snapshot_with(
                 &dir,

@@ -280,7 +280,9 @@ fn append_content_blocks(message: &CanonicalMessage, blocks: &mut Vec<Value>) ->
             })),
             ContentPart::Opaque { format, data } => {
                 if format != super::REDACTED_THINKING_FORMAT {
-                    return Err(anyhow!("anthropic.messages does not support opaque format '{format}'"));
+                    return Err(anyhow!(
+                        "anthropic.messages does not support opaque format '{format}'"
+                    ));
                 }
                 if data.get("type").and_then(Value::as_str) != Some("redacted_thinking")
                     || data.get("data").and_then(Value::as_str).is_none()
@@ -312,13 +314,10 @@ fn append_content_blocks(message: &CanonicalMessage, blocks: &mut Vec<Value>) ->
 }
 
 fn tool_result_blocks(message: &CanonicalMessage) -> impl Iterator<Item = Value> + '_ {
-    message
-        .parts
-        .iter()
-        .filter_map(|part| match &part.payload {
-            ContentPart::ToolResult { result } => Some(tool_result_block(result)),
-            _ => None,
-        })
+    message.parts.iter().filter_map(|part| match &part.payload {
+        ContentPart::ToolResult { result } => Some(tool_result_block(result)),
+        _ => None,
+    })
 }
 
 /// Provider wire shape shared by local attachments and inline tool images.

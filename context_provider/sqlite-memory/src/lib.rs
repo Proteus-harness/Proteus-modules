@@ -8,10 +8,7 @@
 //! Путь к базе задаётся config активного export; без него worker
 //! использует `.proteus/memory.sqlite` относительно своего `cwd`.
 
-use std::{
-    path::PathBuf,
-    sync::Mutex,
-};
+use std::{path::PathBuf, sync::Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use proteus_contracts::{
@@ -24,7 +21,6 @@ use rusqlite::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +108,10 @@ impl memory_adapter::MemoryStore for SqliteMemoryStore {
         // the typed rows directly rather than copying their text through JSON.
         if items.iter().all(|item| {
             item.metadata.is_null()
-                || item.metadata.as_object().is_some_and(|object| object.is_empty())
+                || item
+                    .metadata
+                    .as_object()
+                    .is_some_and(|object| object.is_empty())
         }) {
             return Ok(items);
         }

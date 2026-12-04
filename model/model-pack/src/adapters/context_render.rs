@@ -60,9 +60,11 @@ pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
         .saturating_sub(1)
         .checked_mul(SEPARATOR.len())
         .and_then(|separators| {
-            instructions.iter().try_fold(separators, |len, instruction| {
-                len.checked_add(instruction.text.len())
-            })
+            instructions
+                .iter()
+                .try_fold(separators, |len, instruction| {
+                    len.checked_add(instruction.text.len())
+                })
         })
         .expect("instruction text capacity overflow");
     let mut text = String::with_capacity(bytes);

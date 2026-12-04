@@ -229,8 +229,14 @@ mod tests {
         };
         let pieces = ["A", "🦀", "Z"];
         assert_eq!(finish(&pieces, 0), "[truncated]");
-        assert_eq!(finish(&pieces, 2), "A\n[5 bytes truncated by codex_context]");
-        assert_eq!(finish(&pieces, 5), "A🦀\n[1 bytes truncated by codex_context]");
+        assert_eq!(
+            finish(&pieces, 2),
+            "A\n[5 bytes truncated by codex_context]"
+        );
+        assert_eq!(
+            finish(&pieces, 5),
+            "A🦀\n[1 bytes truncated by codex_context]"
+        );
         assert_eq!(finish(&pieces, 6), "A🦀Z");
     }
 

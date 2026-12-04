@@ -46,7 +46,8 @@ impl Export for StorageExport {
             // Canonical reads, metadata and disposable caches do not
             // require projection negotiation.
             Some(
-                "read_records" | "read_conversation" | "read_metadata" | "read_cache" | "write_cache",
+                "read_records" | "read_conversation" | "read_metadata" | "read_cache"
+                | "write_cache",
             ) => {}
             Some("open_display_snapshot" | "read_display_records")
                 if self.projection_negotiated => {}

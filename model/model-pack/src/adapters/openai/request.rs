@@ -465,27 +465,36 @@ fn to_openai_input(
                 }
                 ContentPart::Opaque { format, data } => {
                     if format != super::compaction::FORMAT {
-                        return Err(anyhow!("openai.responses does not support opaque format '{format}'"));
+                        return Err(anyhow!(
+                            "openai.responses does not support opaque format '{format}'"
+                        ));
                     }
                     if !supports_compaction {
-                        return Err(anyhow!("openai.responses endpoint cannot replay compaction checkpoints"));
+                        return Err(anyhow!(
+                            "openai.responses endpoint cannot replay compaction checkpoints"
+                        ));
                     }
                     super::compaction::validate_item(data)?;
                     input.push(data.clone());
                 }
                 ContentPart::Image { image } => {
-                    let mut block = json!({ "type": "input_image", "image_url": null, "detail": "auto" });
+                    let mut block =
+                        json!({ "type": "input_image", "image_url": null, "detail": "auto" });
                     *block.get_mut("image_url").expect("image URL slot") =
                         Value::String(super::super::images::data_url(image)?);
                     if let Some(index) = text_message_index {
-                        input[index]["content"].as_array_mut().expect("message content array").push(block);
+                        input[index]["content"]
+                            .as_array_mut()
+                            .expect("message content array")
+                            .push(block);
                     } else {
                         text_message_index = Some(input.len());
                         let mut item = json!({ "type":"message", "role":role_to_openai(&message.role), "content":null });
-                        *item.get_mut("content").expect("message content slot") = Value::Array(vec![block]);
+                        *item.get_mut("content").expect("message content slot") =
+                            Value::Array(vec![block]);
                         input.push(item);
                     }
-                },
+                }
                 ContentPart::FileRef { path, content } => {
                     let text = format!(
                         "File reference: {}\n{}",

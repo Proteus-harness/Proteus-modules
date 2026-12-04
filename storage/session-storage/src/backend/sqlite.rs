@@ -56,7 +56,8 @@ fn open_source(dir: &Path, id: SessionId) -> Result<(Option<Connection>, u64)> {
     let end = if let Some(conn) = &conn {
         validate_identity(
             conn,
-            id.hyphenated().encode_lower(&mut uuid::Uuid::encode_buffer()),
+            id.hyphenated()
+                .encode_lower(&mut uuid::Uuid::encode_buffer()),
         )?;
         u64::try_from(conn.query_row(
             "SELECT coalesce(max(sequence),0) FROM journal",
@@ -291,7 +292,10 @@ impl JournalBackend for Sqlite {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Reuse the same canonical SQLite TEXT spelling for insert and check.
         let mut session_buf = uuid::Uuid::encode_buffer();
-        let session_id: &str = record.session_id.hyphenated().encode_lower(&mut session_buf);
+        let session_id: &str = record
+            .session_id
+            .hyphenated()
+            .encode_lower(&mut session_buf);
         tx.execute("INSERT OR IGNORE INTO journal_identity(singleton,schema_version,session_id) VALUES(1,?1,?2)",
             params![JOURNAL_SCHEMA_VERSION, session_id])?;
         validate_identity(&tx, session_id)?;
@@ -308,11 +312,7 @@ impl JournalBackend for Sqlite {
         let record_id: &str = record.record_id.hyphenated().encode_lower(&mut record_buf);
         tx.execute(
             "INSERT INTO journal(sequence,record_id,payload) VALUES(?1,?2,?3)",
-            params![
-                i64::try_from(record.session_seq)?,
-                record_id,
-                payload
-            ],
+            params![i64::try_from(record.session_seq)?, record_id, payload],
         )?;
         tx.commit()?;
         Ok(Append {
@@ -452,7 +452,10 @@ fn scan_display_rows(
     while let Some(row) = rows.next()? {
         let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
         if full_range {
-            ensure!(after.checked_add(1) == Some(sequence), "unexpected SQLite sequence");
+            ensure!(
+                after.checked_add(1) == Some(sequence),
+                "unexpected SQLite sequence"
+            );
         }
         let bytes = payload_bytes(row, 1)?;
         hash.update(bytes);
