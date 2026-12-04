@@ -163,18 +163,14 @@ impl AnthropicStreamState {
                         }
                     }
                     "signature_delta" => {
-                        let partial = delta
-                            .as_deref()
-                            .and_then(|d| d.get("signature"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
                         if let Some(AnthropicBlock::Thinking { signature, .. }) =
                             self.blocks.get_mut(index)
+                            && let Some(partial) = delta.and_then(|d| take_string(d, "signature"))
                         {
                             match signature {
-                                Some(signature) => signature.push_str(partial),
+                                Some(signature) => signature.push_str(&partial),
                                 None if !partial.is_empty() => {
-                                    *signature = Some(partial.to_owned());
+                                    *signature = Some(partial);
                                 }
                                 None => {}
                             }
