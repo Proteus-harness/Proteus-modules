@@ -84,7 +84,10 @@ def main(args):
         env[key] = ",".join(dict.fromkeys([*values, "localhost", "127.0.0.1", "::1"]))
     cargo_args = args[:args.index("--")] if "--" in args else args
     packages, broad = explicit_packages(cargo_args)
-    command = ["cargo", "test", "--locked", *args]
+    command = ["cargo", "test"]
+    if "--locked" not in cargo_args:
+        command.append("--locked")
+    command.extend(args)
     if packages and not broad and "--no-run" in cargo_args:
         # These fixtures are consumed by running tests, not by rustc.
         return subprocess.call(command, cwd=ROOT, env=env)

@@ -38,6 +38,19 @@ class RunnerFixturesTests(unittest.TestCase):
         self.assertEqual(cargo.call_args.args[0], ["cargo", "test", "--locked", *args])
         self.assertNotIn("PROTEUS_TEST_HARNESS_ROOT", cargo.call_args.kwargs["env"])
 
+    def test_explicit_cargo_lock_keeps_fixed_dependencies_without_duplication(self):
+        for args, expected in (
+            (["-p", "file-tools", "--locked", "--", "--locked"],
+             ["cargo", "test", "-p", "file-tools", "--locked", "--", "--locked"]),
+            (["-p", "file-tools", "--", "--locked"],
+             ["cargo", "test", "--locked", "-p", "file-tools", "--", "--locked"]),
+        ):
+            with self.subTest(args=args):
+                capture, setup, cargo = self.invoke(args)
+                capture.assert_not_called()
+                setup.assert_not_called()
+                self.assertEqual(cargo.call_args.args[0], expected)
+
     def test_harness_fixture_owners_keep_the_pinned_root(self):
         for args in (
             ["-prg-search"], ["--package=rg-search", "-pfile-tools"], ["-p", "model-pack"],
