@@ -16,10 +16,10 @@ pub(in crate::service) type BlobStampDigest = [u8; 32];
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Index<S = StorageSessionSummary, T = SourceStamp, F = String> {
+struct Index<S = StorageSessionSummary, T = SourceStamp, F = String, B = BlobStamps> {
     summary: S,
     stamps: T,
-    blobs: BlobStamps,
+    blobs: B,
     revision: StorageRevision,
     extent: u64,
     fingerprint: F,
@@ -350,7 +350,9 @@ pub(super) fn load(
 
 /// Write the compact v1 envelope in field order, leaving room to backfill
 /// the lowercase SHA-256 of exactly the serialized `data` value.
-fn encode<S: Serialize, T: Serialize, F: Serialize>(data: &Index<S, T, F>) -> Result<Vec<u8>> {
+fn encode<S: Serialize, T: Serialize, F: Serialize, B: Serialize>(
+    data: &Index<S, T, F, B>,
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(128);
     bytes.extend_from_slice(br#"{"checksum":""#);
     let checksum = bytes.len()..bytes.len() + 64;
@@ -365,12 +367,12 @@ fn encode<S: Serialize, T: Serialize, F: Serialize>(data: &Index<S, T, F>) -> Re
     Ok(bytes)
 }
 
-pub(super) fn save(
+pub(in crate::service) fn save(
     kind: BackendKind,
     dir: &Path,
     summary: &StorageSessionSummary,
     prefix: &super::super::views::PrefixCache,
-    blobs: BlobStamps,
+    blobs: &BlobStamps,
 ) {
     let result = (|| -> Result<()> {
         // A concurrent append or payload replacement makes this generation unusable.
@@ -379,7 +381,7 @@ pub(super) fn save(
             "catalog source changed"
         );
         ensure!(
-            matches_blob_stamps(dir, &blobs) == Some(true),
+            matches_blob_stamps(dir, blobs) == Some(true),
             "catalog blobs changed"
         );
         let bytes = encode(&Index {
@@ -553,13 +555,7 @@ mod tests {
 
         assert_eq!(matches_blob_stamps(dir, &inventory), Some(true));
         std::fs::remove_file(&sidecar).unwrap();
-        save(
-            BackendKind::Jsonl,
-            dir,
-            &summary,
-            &prefix,
-            inventory.clone(),
-        );
+        save(BackendKind::Jsonl, dir, &summary, &prefix, &inventory);
         assert_eq!(std::fs::read(&sidecar).unwrap(), expected);
 
         let check_rejected = |outcome| {
@@ -569,13 +565,7 @@ mod tests {
                 outcome
             );
             assert!(source_stamp(dir, BackendKind::Jsonl).unwrap() == prefix.stamps);
-            save(
-                BackendKind::Jsonl,
-                dir,
-                &summary,
-                &prefix,
-                inventory.clone(),
-            );
+            save(BackendKind::Jsonl, dir, &summary, &prefix, &inventory);
             assert_eq!(std::fs::read(&sidecar).unwrap(), expected);
             assert_eq!(std::fs::read(journal).unwrap(), original_journal);
         };

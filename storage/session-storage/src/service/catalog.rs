@@ -155,7 +155,15 @@ impl State {
         prefix: &super::views::PrefixCache,
         blobs: durable::BlobStamps,
     ) {
-        durable::save(self.kind, dir, &summary, prefix, blobs);
+        durable::save(self.kind, dir, &summary, prefix, &blobs);
+        self.remember_catalog_head(summary, prefix);
+    }
+
+    pub(super) fn remember_catalog_head(
+        &mut self,
+        summary: StorageSessionSummary,
+        prefix: &super::views::PrefixCache,
+    ) {
         self.prefixes
             .remember(summary.descriptor.session.clone(), prefix.clone());
         self.remember_summary(prefix.stamps.clone(), summary);
@@ -332,7 +340,7 @@ impl CatalogRead {
             blob_digest: result.blob_digest,
         };
         if !audit && let Some(blobs) = self.blobs {
-            durable::save(state.kind, dir, &summary, &prefix, blobs);
+            durable::save(state.kind, dir, &summary, &prefix, &blobs);
         }
         let summary_stamps = (!audit).then(|| prefix.stamps.clone());
         state.prefixes.remember(session, prefix);

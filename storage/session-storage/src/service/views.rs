@@ -48,8 +48,7 @@ impl State {
         } else if let Some(writer) = self.writers.get(&session)
             && let (Some(fold), Some(head)) = (&writer.fold, &writer.head)
             && head.stamps == stamps
-            && let Some(blobs) = catalog::durable::blob_stamps(&dir)
-            && blobs == head.blobs
+            && catalog::durable::matches_blob_stamps(&dir, &head.blobs) == Some(true)
         {
             let messages = fold.validation.history();
             let prefix = PrefixCache {
@@ -59,14 +58,15 @@ impl State {
                     extent: head.extent,
                     fingerprint: crate::io::digest_hex(head.hash.clone().finish()),
                 },
-                blob_digest: Some(catalog::durable::blob_stamp_digest(&blobs)),
+                blob_digest: Some(catalog::durable::blob_stamp_digest(&head.blobs)),
             };
             let summary = StorageSessionSummary {
                 descriptor,
                 message_count: messages.len(),
                 preview: proteus_session_semantics::session_preview::canonical(messages),
             };
-            self.save_catalog_head(&dir, summary, &prefix, blobs);
+            catalog::durable::save(kind, &dir, &summary, &prefix, &head.blobs);
+            self.remember_catalog_head(summary, &prefix);
             verified = true;
             warm(&prefix)?
         } else if let Some(cached) = self.load_catalog_head(&dir, &descriptor, &stamps) {
