@@ -42,16 +42,18 @@ pub(super) fn search_chunks(
             "repo_aware_context",
         )?;
         for mut chunk in results {
-            let dedupe_key = format!(
-                "{}\n{}\n{}",
-                chunk
-                    .path
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_default(),
-                chunk.content,
-                chunk.source
-            );
+            let path = chunk
+                .path
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default();
+            let mut dedupe_key =
+                String::with_capacity(path.len() + chunk.content.len() + chunk.source.len() + 2);
+            dedupe_key.push_str(&path);
+            dedupe_key.push('\n');
+            dedupe_key.push_str(&chunk.content);
+            dedupe_key.push('\n');
+            dedupe_key.push_str(&chunk.source);
             if !seen.insert(dedupe_key) {
                 continue;
             }
