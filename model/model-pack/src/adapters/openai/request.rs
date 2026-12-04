@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{OpenAiPromptCacheConfig, model_profile::OpenAiModelProfile};
 use crate::{
-    adapters::context_render::{context_text_block, instruction_text, text_block},
+    adapters::context_render::{context_text_block, file_reference_block, instruction_text},
     domain::{
         FileSearchHostedToolConfig, HostedToolConfig, ResponseFormat, ToolCall, ToolCallSurface,
         ToolChoice, ToolContent, ToolSpec, ToolSurface, WebSearchHostedToolConfig,
@@ -496,12 +496,11 @@ fn to_openai_input(
                     }
                 }
                 ContentPart::FileRef { path, content } => {
-                    let text = format!(
-                        "File reference: {}\n{}",
-                        path.display(),
-                        content.as_deref().unwrap_or_default()
-                    );
-                    input.push(user_input_message(text_block("input_text", text)));
+                    input.push(user_input_message(file_reference_block(
+                        "input_text",
+                        path,
+                        content.as_deref(),
+                    )));
                 }
                 ContentPart::Patch { patch } => input.push(json!({
                     "type": "message",

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use serde_json::{Map, Value};
 
 use crate::{
@@ -7,6 +9,17 @@ use crate::{
 
 pub(super) fn context_text_block(kind: &str, chunk: &ContextChunk) -> Value {
     text_block(kind, context_text(chunk))
+}
+
+pub(super) fn file_reference_block(kind: &str, path: &Path, content: Option<&str>) -> Value {
+    text_block(
+        kind,
+        format!(
+            "File reference: {}\n{}",
+            path.display(),
+            content.unwrap_or_default()
+        ),
+    )
 }
 
 /// Move rendered text into its final block rather than copying it through json!.

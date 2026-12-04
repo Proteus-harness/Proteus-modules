@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use super::AnthropicPromptCacheConfig;
 use crate::{
-    adapters::context_render::{context_text_block, instruction_text},
+    adapters::context_render::{context_text_block, file_reference_block, instruction_text, text_block},
     domain::{ToolCallSurface, ToolChoice, ToolContent, ToolSpec, ToolSurface},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, MessageRole, ModelOperation,
@@ -277,10 +277,9 @@ fn append_content_blocks(message: &CanonicalMessage, blocks: &mut Vec<Value>) ->
                 }
             },
             ContentPart::ToolResult { result } => blocks.push(tool_result_block(result)),
-            ContentPart::ReasoningSummary { text } => blocks.push(json!({
-                "type": "text",
-                "text": format!("Reasoning summary: {text}")
-            })),
+            ContentPart::ReasoningSummary { text } => {
+                blocks.push(text_block("text", format!("Reasoning summary: {text}")));
+            }
             ContentPart::Reasoning { text, signature } => blocks.push(json!({
                 "type": "thinking",
                 "thinking": text,
@@ -303,14 +302,9 @@ fn append_content_blocks(message: &CanonicalMessage, blocks: &mut Vec<Value>) ->
                 let data = super::super::images::encoded(image)?;
                 blocks.push(image_block(&image.mime_type, data));
             }
-            ContentPart::FileRef { path, content } => blocks.push(json!({
-                "type": "text",
-                "text": format!(
-                    "File reference: {}\n{}",
-                    path.display(),
-                    content.as_deref().unwrap_or_default()
-                )
-            })),
+            ContentPart::FileRef { path, content } => {
+                blocks.push(file_reference_block("text", path, content.as_deref()));
+            }
             ContentPart::Patch { patch } => blocks.push(json!({
                 "type": "text",
                 "text": patch.content
