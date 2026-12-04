@@ -116,15 +116,17 @@ impl State {
         let mut found = None;
         let mut line = Vec::new();
         while let Some(record) = source.next_with_scratch(&mut line)? {
-            // An ACK needs the validated revision and original record, not the
-            // model-context or usage views. Still validate the entire suffix.
-            fold.apply_validated(session.session_id, &record)?;
+            // Only the requested ACK needs to retain the decoded record.
+            // Still validate the entire suffix before returning it.
             if record.record_id == id {
+                fold.apply_validated(session.session_id, &record)?;
                 found = Some(StorageCommitAck {
                     operation_id: id,
                     revision: fold.revision(),
                     record,
                 });
+            } else {
+                fold.apply_validated_owned(session.session_id, record)?;
             }
         }
         Ok(found)
