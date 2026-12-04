@@ -63,29 +63,13 @@ pub(crate) fn with_workflow_phase(
     module_id: &str,
     phase: &str,
 ) -> CanonicalMessage {
-    match &mut message.metadata {
-        Value::Object(metadata) => {
-            metadata.insert(
-                "workflow_module".to_owned(),
-                Value::String(module_id.to_owned()),
-            );
-            metadata.insert("workflow_phase".to_owned(), Value::String(phase.to_owned()));
-        }
-        Value::Null => {
-            message.metadata = json!({
-                "workflow_module": module_id,
-                "workflow_phase": phase,
-            });
-        }
-        other => {
-            let previous = std::mem::replace(other, Value::Null);
-            message.metadata = json!({
-                "workflow_module": module_id,
-                "workflow_phase": phase,
-                "previous_metadata": previous,
-            });
-        }
-    }
+    insert_metadata(
+        &mut message.metadata,
+        [
+            ("workflow_module", Value::String(module_id.to_owned())),
+            ("workflow_phase", Value::String(phase.to_owned())),
+        ],
+    );
     message
 }
 
@@ -102,20 +86,23 @@ pub(crate) fn insert_request_metadata_value(
     key: &str,
     value: Value,
 ) {
-    if let Value::Object(metadata) = &mut request.metadata {
-        metadata.insert(key.to_owned(), value);
-        return;
-    }
+    insert_metadata(&mut request.metadata, [(key, value)]);
+}
 
-    let mut metadata = Map::new();
-    metadata.insert(key.to_owned(), value);
-    if !request.metadata.is_null() {
-        metadata.insert(
-            "previous_metadata".to_owned(),
-            std::mem::take(&mut request.metadata),
-        );
+/// Extend object metadata or wrap non-object metadata without copying its contents.
+pub(crate) fn insert_metadata<const N: usize>(target: &mut Value, fields: [(&str, Value); N]) {
+    let previous = if target.is_object() {
+        Value::Null
+    } else {
+        std::mem::replace(target, Value::Object(Map::new()))
+    };
+    let metadata = target.as_object_mut().expect("metadata object");
+    for (key, value) in fields {
+        metadata.insert(key.to_owned(), value);
     }
-    request.metadata = Value::Object(metadata);
+    if !previous.is_null() {
+        metadata.insert("previous_metadata".to_owned(), previous);
+    }
 }
 
 /// Стабильный cache routing key для одной durable session.

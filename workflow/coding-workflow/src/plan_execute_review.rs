@@ -1,7 +1,7 @@
 use crate::{MAX_TOOL_ROUNDS, PLAN_EXECUTE_REVIEW_MODULE_ID};
 use crate::{
     host::execute_or_handle_tool,
-    metadata::{output_metadata_with_extra, with_workflow_phase},
+    metadata::{insert_metadata, output_metadata_with_extra, with_workflow_phase},
     output_text::{message_text, output_text_from_rendered},
     sampling::{SamplingStep, sample_step},
     scaffold::TurnScaffold,
@@ -204,26 +204,14 @@ fn run_loop(
 /// Empty-part messages retain the existing ACK/compaction classification limit.
 fn make_private_projection(messages: &mut [proteus_contracts::model_standard::CanonicalMessage]) {
     use proteus_contracts::model_standard::{PartProvenance, PartScope};
-    use serde_json::Value;
 
     for message in messages {
         let source = message.id;
         message.id = proteus_contracts::domain::new_message_id();
-        match &mut message.metadata {
-            Value::Object(metadata) => {
-                metadata.insert("workflow_private_source_message".to_owned(), json!(source));
-            }
-            Value::Null => {
-                message.metadata = json!({ "workflow_private_source_message": source });
-            }
-            other => {
-                let previous = std::mem::replace(other, Value::Null);
-                message.metadata = json!({
-                    "workflow_private_source_message": source,
-                    "previous_metadata": previous,
-                });
-            }
-        }
+        insert_metadata(
+            &mut message.metadata,
+            [("workflow_private_source_message", json!(source))],
+        );
         for part in &mut message.parts {
             part.part_id = proteus_contracts::domain::new_part_id();
             part.provenance = PartProvenance::Runtime;
