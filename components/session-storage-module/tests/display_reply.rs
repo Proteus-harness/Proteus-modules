@@ -187,6 +187,105 @@ fn reasoning_reply_moves_only_compact_strings_and_preserves_exact_wire() {
 }
 
 #[test]
+fn recorded_model_response_moves_messages_without_changing_wire() {
+    use proteus_contracts::{
+        domain::new_exchange_id,
+        model_standard::{
+            CanonicalModelResponse, FinishReason, ModelFailure, ModelFailureKind, TokenUsage,
+        },
+        storage::journal::{ModelResponseOutcome, ModelResponseRecorded},
+    };
+    use serde_json::json;
+    let wrap = |outcome| {
+        let mut reply = Reply::Records.wrap(vec![]);
+        let SessionStorageResponse::Records { page } = &mut reply else {
+            unreachable!()
+        };
+        page.records[0].entry = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+            exchange_id: new_exchange_id(),
+            outcome,
+        });
+        reply
+    };
+    let check_wire = |reply| {
+        let expected = serde_json::to_value(&reply).unwrap();
+        let actual = display_reply::into_value(reply).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        actual
+    };
+    let answer = compact(512 * 1024);
+    let reason = compact(128 * 1024);
+    let pointers = [answer.as_ptr(), reason.as_ptr()];
+    for (index, messages) in [
+        vec![
+            CanonicalMessage::text(MessageRole::Assistant, answer),
+            CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::Reasoning {
+                    text: reason,
+                    signature: Some(String::new()),
+                }],
+            ),
+        ],
+        vec![],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = CanonicalModelResponse::from_messages(messages, vec![], FinishReason::Stop)
+            .with_usage(TokenUsage::new(11, 5))
+            .with_end_turn(false)
+            .with_provider_metadata(json!({"z":[null, "quoted \"ёж\""],"a":{"empty":[]}}));
+        let actual = check_wire(wrap(ModelResponseOutcome::Response { response }));
+        let outcome = &actual["page"]["records"][0]["entry"]["payload"]["outcome"];
+        assert_eq!(outcome["status"], "response");
+        let messages = outcome["response"]["messages"].as_array().unwrap();
+        if index == 0 {
+            let text = messages[0]["parts"][0]["payload"]["Text"]["text"]
+                .as_str()
+                .unwrap();
+            let reasoning = &messages[1]["parts"][0]["payload"]["Reasoning"];
+            assert_eq!(reasoning["signature"], "");
+            let genuine = [
+                text.as_ptr() == pointers[0],
+                reasoning["text"].as_str().unwrap().as_ptr() == pointers[1],
+            ];
+            assert_eq!(genuine, [true, true]);
+        } else {
+            assert!(messages.is_empty());
+        }
+    }
+    let actual = check_wire(wrap(ModelResponseOutcome::Error {
+        failure: ModelFailure::new(ModelFailureKind::Other, "fixture unavailable 🦀"),
+    }));
+    let outcome = &actual["page"]["records"][0]["entry"]["payload"]["outcome"];
+    assert_eq!(outcome["status"], "error");
+    assert!(outcome.get("response").is_none());
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let row = CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::FileRef {
+                path: OsString::from_vec(vec![255]).into(),
+                content: Some("fixture".into()),
+            }],
+        );
+        let invalid = wrap(ModelResponseOutcome::Response {
+            response: CanonicalModelResponse::new(row, vec![], FinishReason::Stop),
+        });
+        let expected = serde_json::to_value(&invalid).unwrap_err().to_string();
+        assert_eq!(
+            display_reply::into_value(invalid).unwrap_err().to_string(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn recorded_model_request_moves_messages_and_keeps_exact_wire() {
     use proteus_contracts::{
         contracts::{ModelCallOrigin, OperationOwner},

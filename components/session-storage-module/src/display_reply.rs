@@ -4,7 +4,7 @@ use proteus_module_sdk::contracts::{
     contracts::SessionStorageResponse,
     domain::{ToolContent, ToolResult},
     model_standard::{CanonicalMessage, ContentPart},
-    storage::journal::JournalEntry,
+    storage::journal::{JournalEntry, ModelResponseOutcome},
 };
 use serde_json::Value;
 use std::mem;
@@ -61,6 +61,14 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
                         &["entry", "payload", "request", "messages"],
                         "serialized recorded model request omitted its messages array",
                     )),
+                    JournalEntry::ModelResponseRecorded(recorded) => match &mut recorded.outcome {
+                        ModelResponseOutcome::Response { response } => Some((
+                            mem::take(&mut response.messages),
+                            &["entry", "payload", "outcome", "response", "messages"],
+                            "serialized recorded model response omitted its messages array",
+                        )),
+                        ModelResponseOutcome::Error { .. } => None,
+                    },
                     _ => None,
                 };
                 if let Some((messages, path, missing)) = owned_messages {
