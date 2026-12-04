@@ -103,8 +103,19 @@ impl memory_adapter::MemoryStore for SqliteMemoryStore {
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
     }
     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
-        let body = recall_impl(&self.conn, query)
+        let items = recall_rows(&self.conn, query)
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
+        // These two shapes cannot hit the outer JSON recursion limit. Return
+        // the typed rows directly rather than copying their text through JSON.
+        if items.iter().all(|item| {
+            item.metadata.is_null()
+                || item.metadata.as_object().is_some_and(|object| object.is_empty())
+        }) {
+            return Ok(items);
+        }
+        let body = serde_json::to_string(&items)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+        drop(items);
         serde_json::from_str(&body).map_err(|error| ProcessModuleError::new(error.to_string()))
     }
 }
@@ -129,9 +140,9 @@ fn remember_impl(conn: &Mutex<Connection>, payload: &str) -> Result<()> {
     Ok(())
 }
 
-fn recall_impl(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<String> {
+fn recall_rows(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
     if query.limit == 0 {
-        return Ok("[]".to_owned());
+        return Ok(Vec::new());
     }
     let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
     let c = conn.lock().map_err(|_| anyhow!("sqlite mutex poisoned"))?;
@@ -155,6 +166,14 @@ fn recall_impl(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<String> 
             .collect::<std::result::Result<Vec<_>, _>>()?
     };
 
+    // The selected rows own their data; callers encode them without the lock.
+    drop(c);
+    Ok(items)
+}
+
+#[cfg(test)]
+fn recall_impl(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<String> {
+    let items = recall_rows(conn, query)?;
     Ok(serde_json::to_string(&items)?)
 }
 
