@@ -1,5 +1,5 @@
-pub(crate) fn extract_search_queries(task: &str) -> Vec<String> {
-    let mut queries: Vec<String> = Vec::new();
+pub(crate) fn extract_search_queries(task: &str) -> Vec<&str> {
+    let mut queries: Vec<&str> = Vec::new();
     for raw in task.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')) {
         let token = raw.trim_matches(|ch: char| ch == '_' || ch == '-');
         if token.len() < 3 {
@@ -15,7 +15,7 @@ pub(crate) fn extract_search_queries(task: &str) -> Vec<String> {
         if (looks_code_like || looks_like_word)
             && !queries.iter().any(|seen| seen.eq_ignore_ascii_case(token))
         {
-            queries.push(token.to_owned());
+            queries.push(token);
             if queries.len() == 4 {
                 return queries;
             }
@@ -24,7 +24,11 @@ pub(crate) fn extract_search_queries(task: &str) -> Vec<String> {
     if queries.is_empty() {
         let fallback = task.trim();
         if !fallback.is_empty() {
-            queries.push(fallback.chars().take(80).collect());
+            let end = fallback
+                .char_indices()
+                .nth(80)
+                .map_or(fallback.len(), |(index, _)| index);
+            queries.push(&fallback[..end]);
         }
     }
     queries
@@ -52,7 +56,10 @@ mod tests {
             extract_search_queries("разбор\u{2003}текста"),
             ["разбор\u{2003}текста"]
         );
-        assert_eq!(extract_search_queries(&"🍀".repeat(81)), ["🍀".repeat(80)]);
+        let fallback = format!("\u{2003}{}🦀\t", "🍀я".repeat(40));
+        let result = extract_search_queries(&fallback);
+        assert_eq!(result, ["🍀я".repeat(40)]);
+        assert!(std::ptr::eq(result[0].as_ptr(), fallback.trim().as_ptr()));
         assert!(extract_search_queries(" \t").is_empty());
     }
 }

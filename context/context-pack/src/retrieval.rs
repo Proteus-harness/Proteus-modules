@@ -37,7 +37,7 @@ pub(super) fn search_chunks(
             input,
             host,
             provider_id,
-            SearchQuery::new(query.clone(), input.task.cwd.clone(), per_query_limit)
+            SearchQuery::new(query, input.task.cwd.clone(), per_query_limit)
                 .with_use_case("repo_aware_context"),
             "repo_aware_context",
         )?;

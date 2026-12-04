@@ -633,3 +633,69 @@ fn provider_enrichment_preserves_metadata_precedence_and_non_object_handling() {
     assert_eq!(repo.chunks[4].metadata, "text");
     assert_eq!(repo.chunks[5].metadata["context_profile"], "original");
 }
+
+#[test]
+fn search_terms_keep_request_order_and_utf8_fallback() {
+    use proteus_contracts::{
+        contracts::ExecutionAttribution,
+        domain::{AgentTask, new_execution_id},
+        process_module::{ContextBuilderModuleHost, ProcessModuleResult},
+    };
+
+    #[derive(Default)]
+    struct Capture(std::sync::Mutex<Vec<(String, ProcessContextProviderInput)>>);
+    impl ContextBuilderModuleHost for Capture {
+        fn context_provider_json(
+            &self,
+            provider: String,
+            request: String,
+        ) -> ProcessModuleResult<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((provider, serde_json::from_str(&request).unwrap()));
+            Ok("[]".to_owned())
+        }
+    }
+
+    let utf8 = "🍀я".repeat(40);
+    for (text, terms, limit) in [
+        (
+            "--Build-Index--,build-index! CI Cargo.toml?".to_owned(),
+            vec!["Build-Index", "Cargo", "toml"],
+            4,
+        ),
+        (format!("\u{2003}{utf8}🦀\t"), vec![utf8.as_str()], 10),
+    ] {
+        let input = ContextBuilderModuleInput {
+            task: AgentTask::new(text, "fixture-root".into()),
+            config: json!({}),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+        };
+        let mut host = Capture::default();
+        assert!(
+            search_chunks(&input, &mut host, Some("inert-search"), 10)
+                .unwrap()
+                .is_empty()
+        );
+        let calls = host.0.into_inner().unwrap();
+        assert_eq!(calls.len(), terms.len());
+        for ((provider, call), term) in calls.into_iter().zip(terms) {
+            assert_eq!(provider, "inert-search");
+            assert_eq!(call.provider_id, "inert-search");
+            assert_eq!(
+                serde_json::to_value(call.task).unwrap(),
+                serde_json::to_value(&input.task).unwrap()
+            );
+            assert_eq!(
+                call.metadata.to_string(),
+                serde_json::to_value(
+                    SearchQuery::new(term, input.task.cwd.clone(), limit)
+                        .with_use_case("repo_aware_context"),
+                )
+                .unwrap()
+                .to_string()
+            );
+        }
+    }
+}
