@@ -253,7 +253,7 @@ impl TurnScaffold {
             self.compactions.push(report.clone());
             return Ok(false);
         }
-        self.stage_preparation(target.cloned())?;
+        self.stage_preparation(target.cloned(), &repair)?;
         self.compactions.push(report.clone());
 
         if let Some(replacement) = report

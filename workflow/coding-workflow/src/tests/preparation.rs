@@ -36,9 +36,12 @@ fn rejected_preparation_never_escapes_through_failure_or_terminal_output() {
         ..FakeHost::default()
     };
     let mut turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
-    let accepted_progress = CanonicalMessage::text(MessageRole::Assistant, "prior progress");
+    let accepted_progress =
+        CanonicalMessage::text(MessageRole::Assistant, "prior progress ".repeat(16 * 1024));
     turn.persistent_messages.push(accepted_progress.clone());
     turn.model_messages.push(accepted_progress.clone());
+    let model_rows = turn.model_messages.as_ptr();
+    let persistent_rows = turn.persistent_messages.as_ptr();
     let target = ContextPreparationTarget {
         execution_id: input.runtime.execution_id,
         revision: 1,
@@ -64,6 +67,8 @@ fn rejected_preparation_never_escapes_through_failure_or_terminal_output() {
             .is_none()
     );
     assert!(turn.checkpoint(&host, &[]).is_err());
+    assert_eq!(turn.model_messages.as_ptr(), model_rows);
+    assert_eq!(turn.persistent_messages.as_ptr(), persistent_rows);
     let failure = turn.failure(ProcessModuleError::new("failed"));
     let history = failure.history.unwrap();
     assert_eq!(history.new_messages, vec![accepted_progress]);
@@ -89,11 +94,7 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
         revision: 3,
     };
     let steering = CanonicalMessage::text(MessageRole::User, "newly delivered steering");
-    let accepted = vec![
-        messages[0].clone(),
-        current_user,
-        steering.clone(),
-    ];
+    let accepted = vec![messages[0].clone(), current_user, steering.clone()];
     *host.checkpoint_ack.lock().unwrap() = Some(WorkflowCheckpointAck {
         history: WorkflowHistoryUpdate::new(vec![steering])
             .with_history_replacement(accepted[..2].to_vec())
@@ -264,7 +265,10 @@ fn detached_acknowledgement_does_not_replace_full_initial_history_with_partial_p
     assert_eq!(turn.model_messages, before);
     let checkpoints = host.checkpoints.lock().unwrap();
     assert_eq!(checkpoints.len(), 1);
-    assert_eq!(checkpoints[0].history, WorkflowHistoryUpdate::new(vec![progress]));
+    assert_eq!(
+        checkpoints[0].history,
+        WorkflowHistoryUpdate::new(vec![progress])
+    );
     assert!(checkpoints[0].tool_results.is_empty());
     assert!(checkpoints[0].preparation_target.is_none());
 }

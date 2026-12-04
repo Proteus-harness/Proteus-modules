@@ -20,18 +20,32 @@ impl TurnScaffold {
     pub(super) fn stage_preparation(
         &mut self,
         target: Option<ContextPreparationTarget>,
+        repair: &PersistentRepair,
     ) -> Result<(), ProcessModuleError> {
         if self.pending_preparation.is_some() {
             return Err(ProcessModuleError::new(
                 "previous context preparation is still pending",
             ));
         }
+        let history = self.history_update()?;
+        let (model_messages, persistent_messages) = match repair {
+            // Rebuild replaces both vectors before inspecting their new contents.
+            // Keep the previous owners for rejection instead of copying them.
+            PersistentRepair::Rebuild => (
+                std::mem::take(&mut self.model_messages),
+                std::mem::take(&mut self.persistent_messages),
+            ),
+            PersistentRepair::ReplaceAfter => (
+                self.model_messages.clone(),
+                self.persistent_messages.clone(),
+            ),
+        };
         self.pending_preparation = Some(PendingPreparation {
             target,
             previous: HistoryState {
-                history: self.history_update()?,
-                model_messages: self.model_messages.clone(),
-                persistent_messages: self.persistent_messages.clone(),
+                history,
+                model_messages,
+                persistent_messages,
                 current_user_message_id: self.current_user_message_id,
                 current_turn_messages_start: self.current_turn_messages_start,
                 compactions: self.compactions.clone(),
