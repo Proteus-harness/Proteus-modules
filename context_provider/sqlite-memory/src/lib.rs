@@ -95,7 +95,13 @@ impl SqliteMemoryStore {
 }
 
 fn flat_metadata(metadata: &Value) -> bool {
-    metadata.is_null() || metadata.as_object().is_some_and(|object| object.is_empty())
+    // Simple labels can be carried as typed values. Leave numbers and nested
+    // values on the legacy JSON path, with its numeric and depth semantics.
+    let label = |value: &Value| matches!(value, Value::Null | Value::Bool(_) | Value::String(_));
+    match metadata {
+        Value::Object(fields) => fields.values().all(label),
+        value => label(value),
+    }
 }
 
 impl memory_adapter::MemoryStore for SqliteMemoryStore {
@@ -112,7 +118,7 @@ impl memory_adapter::MemoryStore for SqliteMemoryStore {
     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
         let items = recall_rows(&self.conn, query)
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
-        // These two shapes cannot hit the outer JSON recursion limit. Return
+        // These shallow shapes cannot hit the outer JSON recursion limit. Return
         // the typed rows directly rather than copying their text through JSON.
         if items.iter().all(|item| flat_metadata(&item.metadata)) {
             return Ok(items);
@@ -386,6 +392,9 @@ mod tests {
         for metadata in [
             Value::Null,
             json!({}),
+            json!("escaped tag 🦀\n\0"),
+            json!(false),
+            json!({"source": "🦀\t\0", "flag": true, "blank": null}),
             json!([null, true]),
             json!({"z":1,"a":"🦀"}),
             json!(-0.0),
