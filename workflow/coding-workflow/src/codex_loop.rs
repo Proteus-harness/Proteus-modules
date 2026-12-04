@@ -16,7 +16,7 @@ use crate::{
         request_from_state_with_instruction_blocks,
     },
     metadata::output_metadata_with_extra,
-    model_context::ModelContextAccounting,
+    model_context::preflight_estimate_hint,
     output_text::message_text,
     scaffold::{PersistentRepair, TurnScaffold},
     token_accounting::LastModelUsage,
@@ -54,8 +54,7 @@ fn run_loop(
 ) -> Result<(String, Value), ProcessModuleError> {
     let mut tools = CodexToolRun::default();
     let mut last_usage: Option<LastModelUsage> = None;
-    let mut context_hint = ModelContextAccounting::from_observations(&input.runtime.model_context)
-        .preflight_estimate_hint();
+    let mut context_hint = preflight_estimate_hint(&input.runtime.model_context);
 
     let (mut first_request, context_position) = if input.runtime.continuation.is_some() {
         // Resume the full preceding candidate; the original user is already anchored.

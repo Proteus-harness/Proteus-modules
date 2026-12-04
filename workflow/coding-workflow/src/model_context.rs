@@ -1,117 +1,126 @@
+use ModelContextObservation::{ContextWindowExceeded, HistoryCompacted, Usage};
 use proteus_contracts::contracts::ModelContextObservation;
 
-/// Codex-style accounting reconstructed from ordered canonical observations.
-/// A provider overflow fills the known usable window with a synthetic last
-/// amount. This is a compaction estimate only, never provider TokenUsage.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct ModelContextAccounting {
-    total_accounted_tokens: u64,
-    last_accounted_tokens: u32,
-    estimate_valid: bool,
-}
-
-impl ModelContextAccounting {
-    pub(crate) fn from_observations(observations: &[ModelContextObservation]) -> Self {
-        let mut accounting = Self::default();
-        for observation in observations {
-            match *observation {
-                ModelContextObservation::Usage {
-                    total_tokens,
-                    last_tokens,
-                } => {
-                    accounting.total_accounted_tokens = accounting
-                        .total_accounted_tokens
-                        .saturating_add(total_tokens);
-                    accounting.last_accounted_tokens = last_tokens;
-                    accounting.estimate_valid = true;
-                }
-                ModelContextObservation::ContextWindowExceeded { max_input_tokens } => {
-                    let usable = u64::from(max_input_tokens) * 95 / 100;
-                    accounting.last_accounted_tokens = usable
-                        .saturating_sub(accounting.total_accounted_tokens)
-                        .try_into()
-                        .unwrap_or(u32::MAX);
-                    accounting.total_accounted_tokens = usable;
-                    accounting.estimate_valid = true;
-                }
-                ModelContextObservation::HistoryCompacted => {
-                    accounting.estimate_valid = false;
+/// The preflight hint is not provider-reported usage. An overflow resets the
+/// accounted total to the usable window; a compaction clears only the hint.
+pub(crate) fn preflight_estimate_hint(observations: &[ModelContextObservation]) -> Option<u32> {
+    let (last, prior) = observations.split_last()?;
+    match *last {
+        Usage { last_tokens, .. } => Some(last_tokens),
+        HistoryCompacted => None,
+        ContextWindowExceeded { max_input_tokens } => {
+            let mut accounted = 0u64;
+            for observation in prior.iter().rev() {
+                match *observation {
+                    Usage { total_tokens, .. } => {
+                        accounted = accounted.saturating_add(total_tokens);
+                    }
+                    HistoryCompacted => {}
+                    ContextWindowExceeded { max_input_tokens } => {
+                        accounted = accounted.saturating_add(usable_window(max_input_tokens));
+                        break;
+                    }
                 }
             }
+            Some(usable_window(max_input_tokens).saturating_sub(accounted) as u32)
         }
-        accounting
     }
+}
 
-    pub(crate) fn preflight_estimate_hint(&self) -> Option<u32> {
-        self.estimate_valid.then_some(self.last_accounted_tokens)
-    }
+// The result is at most max_input_tokens, so an overflow hint fits in u32.
+fn usable_window(max_input_tokens: u32) -> u64 {
+    u64::from(max_input_tokens) * 95 / 100
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ModelContextObservation::{ContextWindowExceeded, HistoryCompacted, Usage};
 
     #[test]
     fn overflow_uses_remaining_usable_window_after_real_usage() {
-        let accounting = ModelContextAccounting::from_observations(&[
-            Usage {
-                total_tokens: 400,
-                last_tokens: 150,
-            },
-            ContextWindowExceeded {
-                max_input_tokens: 1_000,
-            },
-        ]);
-        assert_eq!(accounting.total_accounted_tokens, 950);
-        assert_eq!(accounting.preflight_estimate_hint(), Some(550));
+        assert_eq!(
+            preflight_estimate_hint(&[
+                Usage {
+                    total_tokens: 400,
+                    last_tokens: 150,
+                },
+                ContextWindowExceeded {
+                    max_input_tokens: 1_000,
+                },
+            ]),
+            Some(550),
+        );
     }
 
     #[test]
     fn repeated_overflow_uses_previous_synthetic_total() {
-        let accounting = ModelContextAccounting::from_observations(&[
-            ContextWindowExceeded {
-                max_input_tokens: 1_000,
-            },
-            ContextWindowExceeded {
-                max_input_tokens: 1_000,
-            },
-        ]);
-        assert_eq!(accounting.total_accounted_tokens, 950);
-        assert_eq!(accounting.preflight_estimate_hint(), Some(0));
+        let overflow = ContextWindowExceeded {
+            max_input_tokens: 1_000,
+        };
+        assert_eq!(
+            preflight_estimate_hint(&[overflow.clone(), overflow]),
+            Some(0)
+        );
     }
 
     #[test]
     fn usage_replaces_hint_and_compaction_clears_it_without_resetting_cumulative_accounting() {
-        let prior = [
-            ContextWindowExceeded {
-                max_input_tokens: 1_000,
-            },
-            Usage {
-                total_tokens: 20,
-                last_tokens: 20,
-            },
-        ];
-        let accounting = ModelContextAccounting::from_observations(&prior);
-        assert_eq!(accounting.total_accounted_tokens, 970);
-        assert_eq!(accounting.preflight_estimate_hint(), Some(20));
-
-        let accounting = ModelContextAccounting::from_observations(&[
-            ContextWindowExceeded {
-                max_input_tokens: 1_000,
-            },
-            HistoryCompacted,
-        ]);
-        assert_eq!(accounting.total_accounted_tokens, 950);
-        assert_eq!(accounting.preflight_estimate_hint(), None);
+        let prior = ContextWindowExceeded {
+            max_input_tokens: 1_000,
+        };
+        let usage = Usage {
+            total_tokens: 20,
+            last_tokens: 20,
+        };
+        assert_eq!(
+            preflight_estimate_hint(&[prior.clone(), usage.clone()]),
+            Some(20)
+        );
+        assert_eq!(
+            preflight_estimate_hint(&[prior.clone(), HistoryCompacted]),
+            None
+        );
+        assert_eq!(
+            preflight_estimate_hint(&[
+                prior,
+                HistoryCompacted,
+                usage,
+                ContextWindowExceeded {
+                    max_input_tokens: 2_000,
+                },
+            ]),
+            Some(930),
+        );
     }
 
     #[test]
     fn successful_usage_informs_preflight_without_an_overflow() {
-        let accounting = ModelContextAccounting::from_observations(&[Usage {
-            total_tokens: 400,
-            last_tokens: 150,
-        }]);
-        assert_eq!(accounting.preflight_estimate_hint(), Some(150));
+        assert_eq!(
+            preflight_estimate_hint(&[Usage {
+                total_tokens: 400,
+                last_tokens: 150,
+            }]),
+            Some(150),
+        );
+    }
+
+    #[test]
+    fn overflow_reset_stops_before_saturated_usage() {
+        let enormous = Usage {
+            total_tokens: u64::MAX,
+            last_tokens: u32::MAX,
+        };
+        let prior = ContextWindowExceeded {
+            max_input_tokens: 100,
+        };
+        let last = ContextWindowExceeded {
+            max_input_tokens: 200,
+        };
+        assert_eq!(
+            preflight_estimate_hint(&[enormous.clone(), prior.clone(), last.clone()]),
+            Some(95)
+        );
+        assert_eq!(preflight_estimate_hint(&[prior, enormous, last]), Some(0));
+        assert_eq!(preflight_estimate_hint(&[]), None);
     }
 }
