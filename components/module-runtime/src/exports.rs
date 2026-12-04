@@ -259,6 +259,8 @@ impl ModuleExport {
                 let mut host = ToolHostBridge(bridge.clone(), terminal_publish);
                 let output = tool.invoke_json(call_json, context_json, &mut host)?;
                 let result = serde_json::from_str(output.as_str())?;
+                // The parsed result owns the content before we serialize it into the reply.
+                drop(output);
                 encode(ProcessToolInvokeResponse::new(result))
             }
             _ => unreachable!(),
