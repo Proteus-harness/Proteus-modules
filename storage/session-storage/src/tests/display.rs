@@ -6,7 +6,10 @@ use proteus_contracts::contracts::{
 
 fn append_hook(f: &mut Fixture) {
     let execution = proteus_contracts::domain::new_execution_id();
-    let messages = vec![text(&"diagnostic history ".repeat(60_000))];
+    let messages = vec![CanonicalMessage::text(
+        MessageRole::User,
+        "diagnostic history ".repeat(60_000),
+    )];
     let event = HookEvent::BeforeContext {
         input: ContextPreparationInput::new(messages.clone(), None),
         output: ContextPreparationOutput::unchanged(messages),
@@ -79,7 +82,10 @@ fn one_large_history_mutation_uses_canonical_paging_without_duplicating_the_payl
     for kind in backends() {
         let mut f = Fixture::new(kind);
         let entry = f
-            .append(vec![text(&"x".repeat(SESSION_STORAGE_PAGE_BYTE_BUDGET))])
+            .append(vec![CanonicalMessage::text(
+                MessageRole::User,
+                "x".repeat(SESSION_STORAGE_PAGE_BYTE_BUDGET),
+            )])
             .entry;
         let request = SessionStorageRequest::OpenDisplaySnapshot {
             session: f.descriptor.session.clone(),
@@ -119,7 +125,10 @@ fn large_append_only_journal_uses_bounded_canonical_pages() {
         let mut f = Fixture::new(kind);
         let mut expected = Vec::new();
         for index in 0..5 {
-            let message = text(&format!("{index}{}", "x".repeat(1024 * 1024)));
+            let message = CanonicalMessage::text(
+                MessageRole::User,
+                format!("{index}{}", "x".repeat(1024 * 1024)),
+            );
             expected.push(f.append(vec![message]).entry);
         }
         let request = SessionStorageRequest::OpenDisplaySnapshot {
