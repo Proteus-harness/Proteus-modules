@@ -61,7 +61,7 @@ test('concurrent readers coalesce and refresh replaces only an expired snapshot'
     let calls = 0, clock = 0;
     const runtime = createNativeRuntime({ provider: 'opencode-go' }, {
         now: () => clock, cacheMs: 10,
-        loadSnapshots: async () => { calls++; await new Promise(resolve => setTimeout(resolve, 10)); return snapshots; },
+        loadSnapshots: async () => { calls++; await new Promise(resolve => setImmediate(resolve)); return snapshots; },
     });
     await Promise.all([runtime.catalog(signal()), runtime.catalog(signal()), runtime.describe('deepseek-v4.1-flash', signal())]);
     assert.equal(calls, 1);
@@ -73,8 +73,8 @@ test('canceling one reader preserves another; canceling all aborts lookup and pe
     const runtime = createNativeRuntime({ provider: 'opencode-go' }, { loadSnapshots: async abortSignal => {
         calls++;
         return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => resolve(snapshots), 30);
-            abortSignal.addEventListener('abort', () => { aborts++; clearTimeout(timer); reject(abortSignal.reason); }, { once: true });
+            const ready = setImmediate(() => resolve(snapshots));
+            abortSignal.addEventListener('abort', () => { aborts++; clearImmediate(ready); reject(abortSignal.reason); }, { once: true });
         });
     } });
     const first = new AbortController(), second = new AbortController();
