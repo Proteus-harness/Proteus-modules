@@ -177,31 +177,29 @@ impl State {
             .collect()
     }
 
-    fn cached_summary(
+    fn resident_facts(
+        &self,
+        dir: &Path,
+        session: &SessionLocator,
+        stamps: &[Option<FileStamp>],
+    ) -> Option<(usize, Option<String>)> {
+        let cached = self.catalog.get(session)?;
+        if cached.stamps != stamps || !self.prefixes.get(session)?.valid_at(dir, stamps) {
+            return None;
+        }
+        Some((cached.summary.message_count, cached.summary.preview.clone()))
+    }
+
+    fn durable_summary(
         &mut self,
         dir: &Path,
-        descriptor: StorageSessionDescriptor,
+        descriptor: &StorageSessionDescriptor,
         stamps: &[Option<FileStamp>],
-    ) -> std::result::Result<StorageSessionSummary, StorageSessionDescriptor> {
-        if let Some(cached) = self.catalog.get(&descriptor.session)
-            && cached.stamps == stamps
-            && self
-                .prefixes
-                .get(&descriptor.session)
-                .is_some_and(|prefix| prefix.valid_at(dir, stamps))
-        {
-            return Ok(StorageSessionSummary {
-                descriptor,
-                message_count: cached.summary.message_count,
-                preview: cached.summary.preview.clone(),
-            });
-        }
-        let Some((summary, prefix)) = durable::load(self.kind, dir, &descriptor, stamps) else {
-            return Err(descriptor);
-        };
+    ) -> Option<StorageSessionSummary> {
+        let (summary, prefix) = durable::load(self.kind, dir, descriptor, stamps)?;
         self.prefixes.remember(descriptor.session.clone(), prefix);
         self.remember_summary(stamps.to_vec(), summary.clone());
-        Ok(summary)
+        Some(summary)
     }
 
     fn remember_summary(&mut self, stamps: SourceStamp, summary: StorageSessionSummary) {
@@ -358,20 +356,29 @@ impl StorageService {
         audit: bool,
     ) -> Result<StorageSessionSummary> {
         let mut state = self.lock_state()?;
-        let mut descriptor = state.open(path)?;
+        let descriptor = state.open(path)?;
         // prime_catalog also accepts a journal path. Work only in the resolved directory.
         let dir = descriptor
             .local_path
-            .clone()
+            .as_deref()
             .context("session has no local path")?;
         // Ordinary resident hits only compare these three stamps.
-        let stamps = source_stamp_items(&dir, self.kind)?;
+        let stamps = source_stamp_items(dir, self.kind)?;
         if !audit {
-            descriptor = match state.cached_summary(&dir, descriptor, &stamps) {
-                Ok(hit) => return Ok(hit),
-                Err(descriptor) => descriptor,
-            };
+            if let Some((message_count, preview)) =
+                state.resident_facts(dir, &descriptor.session, &stamps)
+            {
+                return Ok(StorageSessionSummary {
+                    descriptor,
+                    message_count,
+                    preview,
+                });
+            }
+            if let Some(summary) = state.durable_summary(dir, &descriptor, &stamps) {
+                return Ok(summary);
+            }
         }
+        let dir = dir.to_path_buf();
         let read = CatalogRead {
             descriptor,
             stamps: stamps.into(),
