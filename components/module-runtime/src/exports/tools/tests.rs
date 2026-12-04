@@ -256,7 +256,12 @@ fn repeated_lookup_and_list_do_not_regenerate_or_reparse_specs() {
     const REPEATS: usize = 100;
     let reads = Arc::new(AtomicUsize::new(0));
     let tools = (0..WIDTH)
-        .map(|index| probe(definition(&format!("tool-{index}"), "probe"), None, &reads))
+        .map(|index| {
+            let definition = definition(&format!("tool-{index}"), "probe");
+            // Replay the same immutable spec bytes; count requests, not fixture encoding.
+            let spec = serde_json::to_string(&definition.spec).unwrap();
+            probe(definition, Some(spec), &reads)
+        })
         .collect::<Vec<_>>();
     let last = format!("tool-{}", WIDTH - 1);
 
