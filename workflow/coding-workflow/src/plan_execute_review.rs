@@ -2,7 +2,7 @@ use crate::{MAX_TOOL_ROUNDS, PLAN_EXECUTE_REVIEW_MODULE_ID};
 use crate::{
     host::execute_or_handle_tool,
     metadata::{output_metadata_with_extra, with_workflow_phase},
-    output_text::output_text,
+    output_text::{message_text, output_text_from_rendered},
     sampling::{SamplingStep, sample_step},
     scaffold::TurnScaffold,
     token_accounting::LastModelUsage,
@@ -171,15 +171,15 @@ fn run_loop(
         },
     )?;
 
-    // The response text still comes from the provider item after checkpoint,
-    // while the other response items can move into the durable projection.
-    let final_message = response_output_message("review", &final_response)?.clone();
+    // Keep the provider's answer across the checkpoint without copying its
+    // entire message. The fallback still uses the acknowledged history.
+    let text = message_text(response_output_message("review", &final_response)?);
     turn.model_messages
         .extend(final_response.messages.iter().cloned());
     turn.persistent_messages.extend(final_response.messages);
     turn.checkpoint(host, &[])?;
-    let text = output_text(
-        &final_message,
+    let text = output_text_from_rendered(
+        text,
         &turn.model_messages[turn.current_turn_messages_start..],
     );
     let metadata = output_metadata_with_extra(

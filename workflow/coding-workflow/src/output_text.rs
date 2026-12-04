@@ -16,7 +16,9 @@ pub(crate) fn message_text(message: &CanonicalMessage) -> String {
                 let tail = std::iter::once(second).chain(text_parts);
                 let len = tail
                     .clone()
-                    .try_fold(first.len(), |len, part| len.checked_add(1)?.checked_add(part.len()))
+                    .try_fold(first.len(), |len, part| {
+                        len.checked_add(1)?.checked_add(part.len())
+                    })
                     .expect("joined text length overflow");
                 let mut text = String::with_capacity(len);
                 text.push_str(first);
@@ -36,7 +38,10 @@ pub(crate) fn message_text(message: &CanonicalMessage) -> String {
 }
 
 pub(crate) fn output_text(message: &CanonicalMessage, messages: &[CanonicalMessage]) -> String {
-    let text = message_text(message);
+    output_text_from_rendered(message_text(message), messages)
+}
+
+pub(crate) fn output_text_from_rendered(text: String, messages: &[CanonicalMessage]) -> String {
     if text != "<empty model response>" {
         return text;
     }
