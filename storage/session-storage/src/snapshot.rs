@@ -246,16 +246,30 @@ impl SnapshotState {
         let mut context = ModelContextProjection::current_only();
         let mut observations = None;
         self.fold_snapshot(false, |state, id, record| {
-            let record: &JournalRecord = std::borrow::Borrow::borrow(&record);
-            state.apply_validated(id, record)?;
-            if let JournalEntry::TurnOpened(_) = &record.entry
-                && let Some(admitted) = record.turn_id
-            {
-                // Keep only the latest admitted turn's prior context, and
-                // only if it is the turn this reader actually requested.
-                observations = (admitted == turn_id).then(|| context.snapshot());
+            let mut next = state.next_sequence()?;
+            let sequence = record.session_seq;
+            let mut observe = |record: &JournalRecord| {
+                if let JournalEntry::TurnOpened(_) = &record.entry
+                    && let Some(admitted) = record.turn_id
+                {
+                    // Keep only the latest admitted turn's prior context, and
+                    // only if it is the turn this reader actually requested.
+                    observations = (admitted == turn_id).then(|| context.snapshot());
+                }
+                context.apply(record);
+            };
+            // The temporary validator can keep owned history messages
+            // instead of copying them from the decoded journal record.
+            match record {
+                Cow::Owned(record) => state
+                    .validation
+                    .apply_sequenced_for_read(id, record, &mut next, observe)?,
+                Cow::Borrowed(record) => {
+                    state.validation.apply_sequenced(id, record, &mut next)?;
+                    observe(record);
+                }
             }
-            context.apply(record);
+            state.session_seq = sequence;
             Ok(())
         })?;
         Ok(observations)
