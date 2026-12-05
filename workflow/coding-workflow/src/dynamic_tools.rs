@@ -456,12 +456,19 @@ fn score_tool(tool: &ToolSpec, query_terms: &HashSet<String>) -> f32 {
 }
 
 fn tokenize(value: &str) -> HashSet<String> {
-    value
-        .to_lowercase()
-        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-        .filter(|term| term.len() > 2)
-        .map(str::to_owned)
-        .collect()
+    let mut terms = HashSet::new();
+    extend_terms(value, &mut terms);
+    terms
+}
+
+fn extend_terms(value: &str, terms: &mut HashSet<String>) {
+    terms.extend(
+        value
+            .to_lowercase()
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .filter(|term| term.len() > 2)
+            .map(str::to_owned),
+    );
 }
 
 fn overlap(left: &HashSet<String>, right: &HashSet<String>) -> usize {
@@ -476,7 +483,7 @@ fn metadata_terms(metadata: &Value) -> HashSet<String> {
 
 fn collect_metadata_terms(value: &Value, terms: &mut HashSet<String>) {
     match value {
-        Value::String(text) => terms.extend(tokenize(text)),
+        Value::String(text) => extend_terms(text, terms),
         Value::Array(items) => {
             for item in items {
                 collect_metadata_terms(item, terms);
@@ -484,7 +491,7 @@ fn collect_metadata_terms(value: &Value, terms: &mut HashSet<String>) {
         }
         Value::Object(map) => {
             for (key, value) in map {
-                terms.extend(tokenize(key));
+                extend_terms(key, terms);
                 collect_metadata_terms(value, terms);
             }
         }
