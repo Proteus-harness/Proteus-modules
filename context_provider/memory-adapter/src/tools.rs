@@ -42,38 +42,37 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
         context_json: String,
         host: &mut dyn ToolModuleHost,
     ) -> ProcessModuleResult<String> {
-        let call: ToolCall = serde_json::from_str(&call_json).map_err(error)?;
+        let mut call: ToolCall = serde_json::from_str(&call_json).map_err(error)?;
         let _: ToolModuleInvocationContext = serde_json::from_str(&context_json).map_err(error)?;
         if host.is_cancelled()? {
             return Err(ProcessModuleError::new("memory tool was canceled"));
         }
         let result = if self.remember {
-            let kind = call
-                .args
-                .get("kind")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ProcessModuleError::new("remember_fact: missing 'kind'"))?;
-            if !matches!(kind, "preference" | "fact") {
+            // The decoded call owns these fields. Move them into the store item
+            // instead of cloning the content and arbitrary metadata tree.
+            let mut take = |key: &str| call.args.get_mut(key).map(Value::take);
+            let Some(Value::String(kind)) = take("kind") else {
+                return Err(ProcessModuleError::new("remember_fact: missing 'kind'"));
+            };
+            if !matches!(kind.as_str(), "preference" | "fact") {
                 return Err(ProcessModuleError::new(format!(
                     "remember_fact: 'kind' must be 'preference' or 'fact', got '{kind}'"
                 )));
             }
-            let content = call
-                .args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ProcessModuleError::new("remember_fact: missing 'content'"))?;
+            let Some(Value::String(content)) = take("content") else {
+                return Err(ProcessModuleError::new("remember_fact: missing 'content'"));
+            };
             if content.trim().is_empty() {
                 return Err(ProcessModuleError::new(
                     "remember_fact: 'content' must be non-empty",
                 ));
             }
-            self.store.remember(&MemoryItem::new(
-                kind,
-                content,
-                call.args.get("metadata").cloned().unwrap_or(Value::Null),
-            ))?;
-            ToolResult::ok(call.id, format!("Remembered ({kind}): {content}"))
+            let item = MemoryItem::new(kind, content, take("metadata").unwrap_or(Value::Null));
+            self.store.remember(&item)?;
+            ToolResult::ok(
+                call.id,
+                format!("Remembered ({}): {}", item.kind, item.content),
+            )
         } else {
             let query = call
                 .args
