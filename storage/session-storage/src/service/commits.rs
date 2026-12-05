@@ -38,14 +38,11 @@ impl State {
         let fold = self.writer_fold(&commit.lease)?;
         let actual = fold.revision();
         if actual != commit.expected || fold.validation.contains_record_id(&record.record_id) {
-            if let Some(ack) = self.commit_status(&commit.lease.session, commit.operation_id)? {
-                let previous_history = match &ack.record.entry {
-                    JournalEntry::HistoryMutated(m) => m.previous_revision,
-                    _ => ack.revision.history_revision,
-                };
+            if let Some((before, ack)) =
+                self.inspect_commit(&commit.lease.session, commit.operation_id, &|| false)?
+            {
                 ensure!(
-                    ack.record.session_seq == record.session_seq
-                        && previous_history == commit.expected.history_revision,
+                    before == commit.expected,
                     "operation retry changed its original expected revision"
                 );
                 ensure!(
@@ -105,47 +102,53 @@ impl State {
             },
         })
     }
-    pub(super) fn commit_status(
-        &mut self,
+    pub(super) fn inspect_commit(
+        &self,
         session: &SessionLocator,
         id: RecordId,
-    ) -> Result<Option<StorageCommitAck>> {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(StorageRevision, StorageCommitAck)>> {
         let dir = self.checked_path(session)?;
-        let apply = |(fold, found): &mut (Fold, Option<StorageCommitAck>),
+        let apply = |(fold, found): &mut (Fold, Option<(StorageRevision, StorageCommitAck)>),
                      record: JournalRecord,
                      _|
          -> Result<()> {
+            ensure!(!cancelled(), "storage read canceled");
             // Only the requested ACK needs to retain the decoded record.
             // Still validate the entire suffix before returning it.
             if record.record_id == id {
+                let before = fold.revision();
                 fold.apply_validated(session.session_id, &record)?;
-                *found = Some(StorageCommitAck {
-                    operation_id: id,
-                    revision: fold.revision(),
-                    record,
-                });
+                *found = Some((
+                    before,
+                    StorageCommitAck {
+                        operation_id: id,
+                        revision: fold.revision(),
+                        record,
+                    },
+                ));
             } else {
                 fold.apply_validated_owned(session.session_id, record)?;
             }
             Ok(())
         };
-        if matches!(self.kind, BackendKind::Sqlite) {
-            let (_, (_, found)) = Sqlite::replay_snapshot_owned(
+        let (_, (_, found)) = match self.kind {
+            BackendKind::Sqlite => Sqlite::replay_snapshot_owned(
                 &dir,
                 session.session_id,
                 None,
                 Default::default,
                 apply,
-            )?;
-            return Ok(found);
-        }
-
-        let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
-        let mut state = (Fold::default(), None);
-        let mut line = Vec::new();
-        while let Some(record) = source.next_with_scratch(&mut line)? {
-            apply(&mut state, record, None)?;
-        }
-        Ok(state.1)
+            )?,
+            BackendKind::Jsonl => Jsonl::replay_snapshot_with(
+                &dir,
+                session.session_id,
+                None,
+                |_| Default::default(),
+                |fold, record, boundary, _| apply(fold, record, boundary),
+            )?,
+        };
+        ensure!(!cancelled(), "storage read canceled");
+        Ok(found)
     }
 }

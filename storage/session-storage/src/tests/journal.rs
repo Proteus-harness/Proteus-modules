@@ -1,6 +1,174 @@
 use super::*;
 
 #[test]
+fn idempotent_tool_result_and_settlement_use_the_revision_before_the_record() {
+    use proteus_contracts::{
+        contracts::{OperationOwner, WorkflowToolResultBinding},
+        domain::{
+            AgentTask, ToolCall, ToolCallResolution, ToolResult, new_execution_id, new_turn_id,
+        },
+        storage::journal::{ToolCallRecordPhase, ToolCallRecorded, ToolResultRecorded},
+    };
+
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        let execution = new_execution_id();
+        let turn = new_turn_id();
+        let submit = |f: &mut Fixture, entry: JournalEntry| {
+            let execution_id = match &entry {
+                JournalEntry::HistoryMutated(_) | JournalEntry::TurnSettled(_) => None,
+                _ => Some(execution),
+            };
+            let commit = StorageCommit {
+                lease: f.lease.clone(),
+                operation_id: new_record_id(),
+                expected: f.revision,
+                timestamp_ms: 1234,
+                attribution: StorageRecordAttribution {
+                    execution_id,
+                    thread_id: Some(f.thread),
+                    turn_id: Some(turn),
+                },
+                entry,
+            };
+            f.submit_append(commit.clone());
+            (commit, f.revision)
+        };
+        let calls: Vec<_> = ["one", "two", "three"]
+            .into_iter()
+            .map(|name| ToolCall::new(name, "read_file", serde_json::json!({"path":"fixture"})))
+            .collect();
+        let workspace = f.descriptor.workspace_path.clone();
+        submit(
+            &mut f,
+            JournalEntry::TurnOpened(TurnOpened {
+                task: AgentTask::new("capture effects", workspace),
+                intent: None,
+                base_history_revision: 0,
+                module_epoch: 0,
+                config_snapshot: serde_json::json!({}),
+            }),
+        );
+        submit(
+            &mut f,
+            JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: 0,
+                new_revision: 1,
+                mutation: HistoryMutationKind::Checkpoint,
+                messages: vec![
+                    text("read"),
+                    CanonicalMessage::new(
+                        MessageRole::Assistant,
+                        calls
+                            .iter()
+                            .cloned()
+                            .map(|call| ContentPart::ToolCall { call })
+                            .collect(),
+                    ),
+                ],
+                compaction: None,
+                tool_results: calls
+                    .iter()
+                    .cloned()
+                    .map(WorkflowToolResultBinding::new)
+                    .collect(),
+            }),
+        );
+        for call in &calls {
+            submit(
+                &mut f,
+                JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                    call: call.clone(),
+                    phase: ToolCallRecordPhase::Requested {
+                        owner: OperationOwner::Workflow,
+                    },
+                }),
+            );
+            submit(
+                &mut f,
+                JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                    call: call.clone(),
+                    phase: ToolCallRecordPhase::Resolved {
+                        resolution: ToolCallResolution::Allowed,
+                    },
+                }),
+            );
+        }
+        let (recorded, recorded_revision) = submit(
+            &mut f,
+            JournalEntry::ToolResultRecorded(ToolResultRecorded {
+                result: ToolResult::ok(calls[0].id.clone(), "delivered result"),
+            }),
+        );
+        assert_eq!(recorded_revision.history_revision, 2);
+        for call in &calls[1..] {
+            submit(
+                &mut f,
+                JournalEntry::ToolEffectRecorded(ToolResultRecorded {
+                    result: ToolResult::ok(call.id.clone(), "pending result"),
+                }),
+            );
+        }
+        let (settlement, settled_revision) = submit(
+            &mut f,
+            JournalEntry::TurnSettled(TurnSettled {
+                status: TurnSettlementStatus::Canceled,
+                output: None,
+                error: None,
+            }),
+        );
+        assert_eq!(settled_revision.history_revision, 4);
+
+        for (commit, revision) in [
+            (recorded, recorded_revision),
+            (settlement, settled_revision),
+        ] {
+            let mut wrong = commit.clone();
+            wrong.expected.history_revision = revision.history_revision;
+            assert!(
+                f.service
+                    .execute(SessionStorageRequest::Commit { commit: wrong })
+                    .is_err()
+            );
+            let id = commit.operation_id;
+            let SessionStorageResponse::Committed { ack } = f
+                .service
+                .execute(SessionStorageRequest::Commit { commit })
+                .unwrap()
+            else {
+                panic!("operation retry lost the original ACK");
+            };
+            assert_eq!((ack.operation_id, ack.revision), (id, revision));
+        }
+        assert_eq!(f.snapshot().revision, settled_revision);
+    }
+}
+
+#[test]
+fn canceled_commit_status_leaves_the_journal_readable() {
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    let mut operation_id = new_record_id();
+    for _ in 0..8 {
+        operation_id = f.append(vec![text("lookup fixture")]).operation_id;
+    }
+    let request = SessionStorageRequest::CommitStatus {
+        session: f.descriptor.session.clone(),
+        operation_id,
+    };
+    crate::diagnostics::reset();
+    let error = f
+        .service
+        .execute_with_cancellation(request.clone(), &|| crate::diagnostics::get().decoded >= 2)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "storage read canceled");
+    assert!(crate::diagnostics::get().decoded < 8);
+    assert!(matches!(
+        f.service.execute(request).unwrap(),
+        SessionStorageResponse::CommitStatus { ack: Some(_) }
+    ));
+}
+
+#[test]
 fn independent_backends_commit_reopen_and_reconcile_lost_ack_without_duplicate() {
     for kind in backends() {
         let mut f = Fixture::new(kind);

@@ -145,6 +145,14 @@ impl StorageService {
             ReadUsage { snapshot } => {
                 display::lock_for_read(&self.state, cancelled)?.read_usage(snapshot, cancelled)
             }
+            CommitStatus {
+                session,
+                operation_id,
+            } => Ok(SessionStorageResponse::CommitStatus {
+                ack: display::lock_for_read(&self.state, cancelled)?
+                    .inspect_commit(&session, operation_id, cancelled)?
+                    .map(|(_, ack)| ack),
+            }),
             ReadCache {
                 session,
                 key,
@@ -229,12 +237,6 @@ impl State {
                 Ok(SessionStorageResponse::Done)
             }
             Commit { commit } => self.commit(commit),
-            CommitStatus {
-                session,
-                operation_id,
-            } => Ok(SessionStorageResponse::CommitStatus {
-                ack: self.commit_status(&session, operation_id)?,
-            }),
             OpenSnapshot { session } => {
                 let snapshot = self.snapshot(session)?;
                 Ok(SessionStorageResponse::Snapshot { snapshot })
@@ -311,6 +313,7 @@ impl State {
             }
             Open { .. }
             | OpenDisplaySnapshot { .. }
+            | CommitStatus { .. }
             | ReadUsage { .. }
             | ReadCache { .. }
             | ListCandidates { .. }
