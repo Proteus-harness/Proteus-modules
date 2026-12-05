@@ -6,6 +6,31 @@ use proteus_contracts::{
     contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
     model_standard::{CanonicalMessage, ContentPart},
 };
+use std::{
+    sync::{MutexGuard, TryLockError},
+    thread,
+    time::Duration,
+};
+
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    ensure!(!cancelled(), "display snapshot capture canceled");
+    Ok(())
+}
+
+fn lock_for_capture<'a, T>(
+    mutex: &'a Mutex<T>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<MutexGuard<'a, T>> {
+    loop {
+        check_cancelled(cancelled)?;
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => bail!("storage display snapshot lock poisoned"),
+            // The process cancellation flag cannot wake a blocked mutex waiter.
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
 
 fn text_reaches_page_budget(record: &JournalRecord) -> bool {
     let JournalEntry::HistoryMutated(change) = &record.entry else {
@@ -44,30 +69,37 @@ fn history_text_exceeds_display_state_budget(messages: &[CanonicalMessage]) -> b
         .is_none()
 }
 
-impl State {
+impl StorageService {
     pub(super) fn open_display_snapshot(
-        &mut self,
+        &self,
         session: SessionLocator,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionStorageResponse> {
-        // describe validates the locator and returns its local directory.
-        let descriptor = self.describe(&session)?;
+        // Only one capture can use the remaining staging budget at a time.
+        // While it runs, resident display stages can only be released or evicted.
+        let _scan = lock_for_capture(&self.display_scan, cancelled)?;
+        let (descriptor, cut, budget) = {
+            let state = lock_for_capture(&self.state, cancelled)?;
+            let descriptor = state.describe(&session)?;
+            let cut = state
+                .prefixes
+                .get(&session)
+                .map(|cache| cache.revision.session_seq);
+            let staged: u64 = state
+                .snapshots
+                .values()
+                .filter_map(|snapshot| snapshot.display.as_ref())
+                .map(|display| display.bytes)
+                .sum();
+            (descriptor, cut, MAX_STAGING_BYTES.saturating_sub(staged))
+        };
         let dir = descriptor
             .local_path
             .clone()
             .context("missing local session path")?;
         let stamps = catalog::source_stamp(&dir, self.kind)?;
         let blobs = catalog::durable::blob_stamps(&dir);
-        let cut = self
-            .prefixes
-            .get(&session)
-            .map(|cache| cache.revision.session_seq);
-        let staged: u64 = self
-            .snapshots
-            .values()
-            .filter_map(|snapshot| snapshot.display.as_ref())
-            .map(|display| display.bytes)
-            .sum();
-        let budget = MAX_STAGING_BYTES.saturating_sub(staged);
+        check_cancelled(cancelled)?;
         let initialize = |writer| {
             // Only the final context leaves this fold. Before-turn queries
             // replay the pinned source, not this temporary display state.
@@ -83,6 +115,7 @@ impl State {
              boundary,
              replay_source: Option<&dyn RecordSnapshot>|
              -> Result<()> {
+                check_cancelled(cancelled)?;
                 state.apply_display_read(session.session_id, record, |record| {
                     if record.entry.kind().is_display_record()
                         && let Some(writer) = display
@@ -137,6 +170,7 @@ impl State {
                 (source, staged)
             }
         };
+        check_cancelled(cancelled)?;
         let previous_boundary = previous_boundary.or_else(|| {
             (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
         });
@@ -146,10 +180,7 @@ impl State {
             revision: state.revision(),
             content_sha256: source.fingerprint().to_owned(),
         };
-        if let Some(blobs) = blobs
-            && catalog::durable::matches_blob_stamps(&dir, &blobs) == Some(true)
-            && catalog::source_stamp(&dir, self.kind)? == stamps
-        {
+        let head = blobs.map(|blobs| {
             let prefix = views::PrefixCache {
                 stamps,
                 revision: identity.revision,
@@ -165,29 +196,47 @@ impl State {
                 message_count: messages.len(),
                 preview: proteus_session_semantics::session_preview::canonical(messages),
             };
-            self.save_catalog_head(&dir, summary, &prefix, blobs);
-        }
-        let Some(display) = display.and_then(|writer| writer.finish_projection(identity.revision))
-        else {
-            return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
-        };
-        if display.bytes >= SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64
-            && history_text_exceeds_display_state_budget(state.validation.history())
-        {
-            return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
-        }
-        let state = state.into_resume(session.session_id);
-        if !state_fits(&state) {
-            return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
-        }
-        let mut snapshot = SnapshotState::new(identity.clone(), source, true, previous_boundary)?;
-        snapshot.display = Some(display);
-        self.remember_snapshot(snapshot);
-        Ok(SessionStorageResponse::DisplaySnapshot {
-            projection: Some(StorageDisplaySnapshot {
+            (prefix, summary, blobs)
+        });
+        let prepared = (|| -> Result<_> {
+            let Some(display) =
+                display.and_then(|writer| writer.finish_projection(identity.revision))
+            else {
+                return Ok(None);
+            };
+            if display.bytes >= SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64
+                && history_text_exceeds_display_state_budget(state.validation.history())
+            {
+                return Ok(None);
+            }
+            let state = state.into_resume(session.session_id);
+            if !state_fits(&state) {
+                return Ok(None);
+            }
+            let mut snapshot =
+                SnapshotState::new(identity.clone(), source, true, previous_boundary)?;
+            snapshot.display = Some(display);
+            let projection = StorageDisplaySnapshot {
                 snapshot: identity,
                 state,
-            }),
-        })
+            };
+            Ok(Some((snapshot, projection)))
+        })()?;
+
+        let mut state = lock_for_capture(&self.state, cancelled)?;
+        // Deletion may retire this locator while the fixed-prefix replay runs.
+        state.checked_path(&session)?;
+        if let Some((prefix, summary, blobs)) = head
+            && catalog::source_matches(&dir, self.kind, &prefix.stamps)?
+            && catalog::durable::matches_blob_stamps(&dir, &blobs) == Some(true)
+        {
+            state.save_catalog_head(&dir, summary, &prefix, blobs);
+        }
+        check_cancelled(cancelled)?;
+        let projection = prepared.map(|(snapshot, projection)| {
+            state.remember_snapshot(snapshot);
+            projection
+        });
+        Ok(SessionStorageResponse::DisplaySnapshot { projection })
     }
 }

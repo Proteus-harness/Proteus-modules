@@ -52,6 +52,7 @@ pub struct StorageService {
     state: Mutex<State>,
     // Bound cold catalog work independently of foreground writers.
     catalog_scan: Mutex<()>,
+    display_scan: Mutex<()>,
 }
 struct State {
     kind: BackendKind,
@@ -99,6 +100,7 @@ impl StorageService {
         Self {
             kind,
             catalog_scan: Mutex::new(()),
+            display_scan: Mutex::new(()),
             state: Mutex::new(State {
                 kind,
                 writers: HashMap::new(),
@@ -113,6 +115,15 @@ impl StorageService {
     /// waiting. Session identity and disposable cache reads only consult disk
     /// and can serve a pinned display while another request validates a journal.
     pub fn execute(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
+        self.execute_with_cancellation(request, &|| false)
+    }
+
+    /// Cancel a disposable display capture without interrupting durable operations.
+    pub fn execute_with_cancellation(
+        &self,
+        request: SessionStorageRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SessionStorageResponse> {
         use SessionStorageRequest::*;
         request.validate()?;
         match request {
@@ -130,6 +141,7 @@ impl StorageService {
                 workspace_path,
                 audit,
             } => self.list(&config_root, workspace_path.as_deref(), audit),
+            OpenDisplaySnapshot { session } => self.open_display_snapshot(session, cancelled),
             ReadCache {
                 session,
                 key,
@@ -224,7 +236,6 @@ impl State {
                 let snapshot = self.snapshot(session)?;
                 Ok(SessionStorageResponse::Snapshot { snapshot })
             }
-            OpenDisplaySnapshot { session } => self.open_display_snapshot(session),
             CompareSnapshots { snapshot, prefix } => {
                 let matches = self.get_snapshot(&snapshot)?.matches_prefix(&prefix)?;
                 Ok(SessionStorageResponse::SnapshotPrefix { matches })
@@ -303,6 +314,7 @@ impl State {
                 Ok(SessionStorageResponse::ModelContext { observations })
             }
             Open { .. }
+            | OpenDisplaySnapshot { .. }
             | ReadCache { .. }
             | ListCandidates { .. }
             | List { .. }

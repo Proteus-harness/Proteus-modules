@@ -57,7 +57,11 @@ impl Export for StorageExport {
         }
         let request: SessionStorageRequest = serde_json::from_value(params)?;
         // The concrete storage service validates every request before admission.
-        display_reply::into_value(self.backend.execute(request)?)
+        display_reply::into_value(
+            self.backend
+                .0
+                .execute_with_cancellation(request, &|| host.is_cancelled())?,
+        )
     }
 }
 

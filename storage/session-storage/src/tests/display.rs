@@ -4,6 +4,65 @@ use proteus_contracts::contracts::{
     HookTrace, OperationOwner,
 };
 
+#[test]
+fn stalled_display_replay_allows_foreground_commit_and_cancellation() {
+    use std::{
+        cell::Cell,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    let mut fixture = Fixture::new(BackendKind::Jsonl);
+    fixture.append(vec![text("before display read")]);
+    let commit = fixture.append_record(vec![text("foreground commit")]);
+    let request = SessionStorageRequest::OpenDisplaySnapshot {
+        session: fixture.descriptor.session.clone(),
+    };
+    let service = &fixture.service;
+    let cancelled = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let (paused, pause_reached) = mpsc::channel();
+        let (resume, wait_for_resume) = mpsc::channel();
+        let cancelled = &cancelled;
+        let replay = scope.spawn(move || {
+            crate::diagnostics::reset();
+            let notified = Cell::new(false);
+            service.execute_with_cancellation(request, &|| {
+                if crate::diagnostics::get().decoded > 0 && !notified.replace(true) {
+                    paused.send(()).unwrap();
+                    let _ = wait_for_resume.recv();
+                }
+                cancelled.load(Ordering::Acquire)
+            })
+        });
+        pause_reached.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (written, result) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = written.send(service.execute(SessionStorageRequest::Commit { commit }));
+        });
+        let committed = result.recv_timeout(Duration::from_secs(2));
+        cancelled.store(true, Ordering::Release);
+        resume.send(()).unwrap();
+
+        assert!(matches!(
+            committed
+                .expect("writer waited for the display fold")
+                .unwrap(),
+            SessionStorageResponse::Committed { .. }
+        ));
+        let error = replay.join().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "display snapshot capture canceled");
+    });
+
+    assert_eq!(open(&fixture).state.conversation.messages.len(), 2);
+}
+
 fn append_hook(f: &mut Fixture) {
     let execution = proteus_contracts::domain::new_execution_id();
     let messages = vec![CanonicalMessage::text(
