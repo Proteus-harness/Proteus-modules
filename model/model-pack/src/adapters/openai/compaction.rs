@@ -27,24 +27,24 @@ pub(super) fn is_checkpoint(item: &Value) -> bool {
 /// Unknown fields remain owned by this provider format; the discriminator and
 /// ciphertext are checked again before replay so another opaque item cannot
 /// be smuggled through this encoder.
-pub(super) fn validate_item(item: &Value) -> Result<()> {
+pub(super) fn validate_item(item: &Value) -> Result<&str> {
     if item.get("type").and_then(Value::as_str) != Some("compaction") {
         bail!("OpenAI compaction checkpoint has an invalid type");
     }
-    if !item
+    let Some(ciphertext) = item
         .get("encrypted_content")
         .and_then(Value::as_str)
-        .is_some_and(|content| !content.trim().is_empty())
-    {
+        .filter(|content| !content.trim().is_empty())
+    else {
         bail!("OpenAI compaction checkpoint requires non-empty encrypted_content");
-    }
+    };
     if item
         .get("id")
         .is_some_and(|id| !id.is_null() && id.as_str().is_none_or(str::is_empty))
     {
         bail!("OpenAI compaction checkpoint id must be a non-empty string or null");
     }
-    Ok(())
+    Ok(ciphertext)
 }
 
 pub(super) fn canonical_item(item: &Value) -> Result<Value> {

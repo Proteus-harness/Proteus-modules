@@ -26,11 +26,7 @@ pub(super) fn estimate(request: &ModelInputEstimateRequest) -> Result<ModelInput
             // An unsupported format is unknown, never an invented zero.
             continue;
         }
-        super::compaction::validate_item(data)?;
-        let encoded_bytes = data["encrypted_content"]
-            .as_str()
-            .expect("validated checkpoint ciphertext")
-            .len();
+        let encoded_bytes = super::compaction::validate_item(data)?.len();
         estimates.push(ModelPartTokenEstimate {
             part_id: part.part_id,
             tokens: u32::try_from(encrypted_tokens(encoded_bytes)).unwrap_or(u32::MAX),
