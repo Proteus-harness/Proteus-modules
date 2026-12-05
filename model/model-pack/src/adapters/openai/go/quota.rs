@@ -3,6 +3,7 @@ use proteus_contracts::contracts::{
     ModelQuotaAmount, ModelQuotaBucket, ModelQuotaSnapshot, ModelQuotaWindow,
 };
 use serde::Deserialize;
+use std::borrow::Cow;
 
 #[derive(Deserialize)]
 struct Meter {
@@ -70,38 +71,43 @@ pub(super) fn usage(body: &[u8], observed_at: u64) -> Result<ModelQuotaSnapshot>
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Rule {
-    #[serde(rename = "ruleID")]
-    rule_id: String,
+struct Rule<'a> {
+    #[serde(rename = "ruleID", borrow)]
+    rule_id: Cow<'a, str>,
     limit_dollars: f64,
     spent_dollars: f64,
     scope: String,
     per: String,
     coverage: String,
-    models: Vec<BudgetModel>,
-    vendors: Vec<Vendor>,
+    #[serde(borrow)]
+    models: Vec<BudgetModel<'a>>,
+    #[serde(borrow)]
+    vendors: Vec<Vendor<'a>>,
     resets_at: String,
     input_price_at_least: Option<f64>,
     shared: bool,
     picked: bool,
 }
 #[derive(Deserialize)]
-struct BudgetModel {
-    #[serde(rename = "providerID")]
-    provider: String,
-    #[serde(rename = "modelID")]
-    id: String,
-    name: String,
+struct BudgetModel<'a> {
+    #[serde(rename = "providerID", borrow)]
+    provider: Cow<'a, str>,
+    #[serde(rename = "modelID", borrow)]
+    id: Cow<'a, str>,
+    #[serde(borrow)]
+    name: Cow<'a, str>,
     #[serde(rename = "spentDollars")]
     spent: Option<f64>,
 }
 #[derive(Deserialize)]
-struct Vendor {
-    id: String,
-    name: String,
+struct Vendor<'a> {
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+    #[serde(borrow)]
+    name: Cow<'a, str>,
 }
 pub(super) fn budgets(bytes: &[u8]) -> Result<Vec<ModelQuotaBucket>> {
-    let rules: Vec<Rule> = serde_json::from_slice(bytes).context("invalid OpenCode budgets")?;
+    let rules: Vec<Rule<'_>> = serde_json::from_slice(bytes).context("invalid OpenCode budgets")?;
     let mut buckets = vec![];
     let mut ids = std::collections::HashSet::new();
     for rule in rules {
@@ -176,8 +182,8 @@ pub(super) fn budgets(bytes: &[u8]) -> Result<Vec<ModelQuotaBucket>> {
             let mut names = rule
                 .models
                 .iter()
-                .map(|m| m.name.as_str())
-                .chain(rule.vendors.iter().map(|v| v.name.as_str()));
+                .map(|m| m.name.as_ref())
+                .chain(rule.vendors.iter().map(|v| v.name.as_ref()));
             let first = if all_models {
                 "все платные модели и сервисы"
             } else {
