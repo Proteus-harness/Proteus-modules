@@ -25,18 +25,15 @@ pub(crate) fn estimate_messages_with_estimates(
     estimates: &ModelInputEstimate,
 ) -> u32 {
     let total = messages.iter().fold(0usize, |total, message| {
+        let mut fully_estimated_opaque = !message.parts.is_empty();
         let tokens = message.parts.iter().fold(0usize, |sum, part| {
+            let estimate = estimates.tokens_for(part);
+            fully_estimated_opaque &=
+                estimate.is_some() && matches!(part.payload, ContentPart::Opaque { .. });
             sum.saturating_add(
-                estimates
-                    .tokens_for(part)
-                    .map_or_else(|| part_tokens(&part.payload), |tokens| tokens as usize),
+                estimate.map_or_else(|| part_tokens(&part.payload), |tokens| tokens as usize),
             )
         });
-        let fully_estimated_opaque = !message.parts.is_empty()
-            && message.parts.iter().all(|part| {
-                matches!(part.payload, ContentPart::Opaque { .. })
-                    && estimates.tokens_for(part).is_some()
-            });
         total.saturating_add(if fully_estimated_opaque {
             tokens
         } else {
@@ -193,8 +190,11 @@ fn truncate_text_message(parts: &[CanonicalPart], mut remaining: usize) -> Vec<C
 }
 
 fn truncate_text_part(payload: &ContentPart, remaining: &mut usize) -> Option<ContentPart> {
+    if *remaining == 0 {
+        return None;
+    }
     let text = part_text(payload)?;
-    if *remaining == 0 || text.is_empty() {
+    if text.is_empty() {
         return None;
     }
     let tokens = estimate_text_tokens(&text);
