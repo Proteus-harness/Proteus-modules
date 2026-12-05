@@ -116,6 +116,29 @@ fn read(f: &Fixture, snapshot: &StorageSnapshot) -> SessionStorageResponse {
 }
 
 #[test]
+fn canceled_historical_usage_read_releases_its_journal_scan() {
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    add_turn(&mut f, false);
+    add_turn(&mut f, true);
+    let pinned = f.snapshot();
+    add_turn(&mut f, false);
+    let request = SessionStorageRequest::ReadUsage {
+        snapshot: pinned.clone(),
+    };
+    crate::diagnostics::reset();
+    let error = f
+        .service
+        .execute_with_cancellation(request, &|| crate::diagnostics::get().decoded >= 2)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "storage read canceled");
+    assert!(crate::diagnostics::get().decoded < pinned.revision.session_seq);
+    let SessionStorageResponse::Usage { usage } = read(&f, &pinned) else {
+        panic!("missing usage");
+    };
+    assert_eq!(usage.requests.len(), 2);
+}
+
+#[test]
 fn current_conversation_matches_the_full_display_projection_at_the_pinned_revision() {
     for kind in backends() {
         let mut f = Fixture::new(kind);

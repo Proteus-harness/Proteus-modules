@@ -142,6 +142,9 @@ impl StorageService {
                 audit,
             } => self.list(&config_root, workspace_path.as_deref(), audit),
             OpenDisplaySnapshot { session } => self.open_display_snapshot(session, cancelled),
+            ReadUsage { snapshot } => {
+                display::lock_for_read(&self.state, cancelled)?.read_usage(snapshot, cancelled)
+            }
             ReadCache {
                 session,
                 key,
@@ -266,13 +269,6 @@ impl State {
             ReadConversation { snapshot, point } => Ok(SessionStorageResponse::Conversation {
                 conversation: self.get_snapshot(&snapshot)?.conversation_at(point)?,
             }),
-            ReadUsage { snapshot } => {
-                let id = snapshot.session.session_id;
-                let usage = self.get_snapshot(&snapshot)?.fold_usage()?;
-                Ok(SessionStorageResponse::Usage {
-                    usage: usage.into_snapshot(id),
-                })
-            }
             Resume { lease } => {
                 let id = lease.session.session_id;
                 Ok(SessionStorageResponse::Resumed {
@@ -315,6 +311,7 @@ impl State {
             }
             Open { .. }
             | OpenDisplaySnapshot { .. }
+            | ReadUsage { .. }
             | ReadCache { .. }
             | ListCandidates { .. }
             | List { .. }

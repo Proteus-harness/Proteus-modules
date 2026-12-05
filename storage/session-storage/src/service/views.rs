@@ -176,6 +176,39 @@ impl State {
         .context("model context requested outside the latest admitted turn")?;
         Ok(SessionStorageResponse::ModelContext { observations })
     }
+
+    pub(super) fn read_usage(
+        &mut self,
+        snapshot: StorageSnapshot,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SessionStorageResponse> {
+        let source_unchanged = self.get_snapshot(&snapshot)?.source_is_unchanged()?;
+        let id = snapshot.session.session_id;
+        if source_unchanged
+            && matches!(self.kind, BackendKind::Jsonl)
+            && let Some(writer) = self.writers.get(&snapshot.session)
+            && let (Some(fold), Some(head)) = (&writer.fold, &writer.head)
+            && fold.revision() == snapshot.revision
+            && crate::io::digest_hex(head.hash.clone().finish()) == snapshot.content_sha256
+        {
+            // The writer has already validated this exact prefix. A warm
+            // snapshot's own descriptor is only a hint, and an external blob
+            // can change without touching the journal.
+            let dir = self.checked_path(&snapshot.session)?;
+            if head.matches_source(&dir, self.kind)
+                && catalog::durable::matches_blob_stamps(&dir, &head.blobs) == Some(true)
+            {
+                ensure!(!cancelled(), "storage read canceled");
+                return Ok(SessionStorageResponse::Usage {
+                    usage: fold.usage.snapshot(id),
+                });
+            }
+        }
+        let usage = self.get_snapshot(&snapshot)?.fold_usage(cancelled)?;
+        Ok(SessionStorageResponse::Usage {
+            usage: usage.into_snapshot(id),
+        })
+    }
     pub(super) fn get_snapshot(
         &mut self,
         snapshot: &StorageSnapshot,

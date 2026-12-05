@@ -206,7 +206,11 @@ impl SnapshotState {
     /// Reusing a resident semantic projection is safe only for a fully verified
     /// exact prefix. A cheap warm descriptor alone is never sufficient.
     pub fn is_verified_unchanged(&self) -> Result<bool> {
-        Ok(self.verified && self.source.source_version()? == self.verified_version)
+        Ok(self.verified && self.source_is_unchanged()?)
+    }
+
+    pub fn source_is_unchanged(&self) -> Result<bool> {
+        Ok(self.source.source_version()? == self.verified_version)
     }
     pub(crate) fn released_large_payload(&self) -> bool {
         self.served_record_bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET
@@ -329,8 +333,9 @@ impl SnapshotState {
 
     /// Usage has no dependency on the separate model-context projection.
     /// Both paths still validate the same complete fixed canonical prefix.
-    pub fn fold_usage(&mut self) -> Result<UsageProjection> {
-        Ok(self.fold_canonical_read::<true>(false)?.0.usage)
+    pub fn fold_usage(&mut self, cancelled: &dyn Fn() -> bool) -> Result<UsageProjection> {
+        self.fold_snapshot_until(false, Fold::apply_read::<false, true>, cancelled)
+            .map(|(fold, _)| fold.usage)
     }
 
     fn fold_canonical_read<const USAGE: bool>(
@@ -343,8 +348,18 @@ impl SnapshotState {
     fn fold_snapshot(
         &mut self,
         capture: bool,
-        mut apply: impl FnMut(&mut Fold, SessionId, Cow<'_, JournalRecord>) -> Result<()>,
+        apply: impl FnMut(&mut Fold, SessionId, Cow<'_, JournalRecord>) -> Result<()>,
     ) -> Result<(Fold, Option<Terminal>)> {
+        self.fold_snapshot_until(capture, apply, &|| false)
+    }
+
+    fn fold_snapshot_until(
+        &mut self,
+        capture: bool,
+        mut apply: impl FnMut(&mut Fold, SessionId, Cow<'_, JournalRecord>) -> Result<()>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Fold, Option<Terminal>)> {
+        ensure!(!cancelled(), "storage read canceled");
         self.reset_page_cursor();
         self.verified = false;
         let version = self.source.source_version()?;
@@ -361,6 +376,7 @@ impl SnapshotState {
         let id = self.identity.session.session_id;
         let boundary = self.identity.revision.session_seq;
         let mut visit = |record: JournalRecord, external| -> Result<()> {
+            ensure!(!cancelled(), "storage read canceled");
             if capture && record.session_seq == boundary {
                 apply(&mut state, id, Cow::Borrowed(&record))?;
                 terminal = Some(Terminal { record, external });
@@ -387,6 +403,7 @@ impl SnapshotState {
             }
         }
         drop(line);
+        ensure!(!cancelled(), "storage read canceled");
         ensure!(
             state.revision() == self.identity.revision,
             "snapshot revision changed"
@@ -564,7 +581,9 @@ impl SnapshotState {
     pub fn conversation_at(&mut self, point: StorageHistoryPoint) -> Result<StorageConversation> {
         if point == StorageHistoryPoint::Current {
             // The pinned conversation response needs model context, not usage.
-            let state = self.fold_snapshot(false, Fold::apply_read::<true, false>)?.0;
+            let state = self
+                .fold_snapshot(false, Fold::apply_read::<true, false>)?
+                .0;
             return Ok(StorageConversation {
                 revision: state.revision(),
                 model_context: state.model_context.snapshot(),

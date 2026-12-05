@@ -393,6 +393,30 @@ fn display_capture_rejects_corrupt_replay_only_payload() {
 }
 
 #[test]
+fn usage_at_the_writer_tip_reuses_its_fold_and_checks_external_payloads() {
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    f.append(vec![text("visible")]);
+    append_hook(&mut f);
+    let mut last = None;
+    for _ in 0..2 {
+        let snapshot = f.snapshot();
+        let request = SessionStorageRequest::ReadUsage { snapshot };
+        crate::diagnostics::reset();
+        let response = f.service.execute(request.clone()).unwrap();
+        request.validate_response(&response).unwrap();
+        assert_eq!(crate::diagnostics::get().decoded, 0);
+        last = Some(request);
+    }
+
+    let dir = f.descriptor.local_path.as_ref().unwrap();
+    let journal = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+    let hook: serde_json::Value = serde_json::from_str(journal.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(hook["payload"]["storage"], "blob");
+    std::fs::remove_file(dir.join(hook["payload"]["relative_path"].as_str().unwrap())).unwrap();
+    assert!(f.service.execute(last.unwrap()).is_err());
+}
+
+#[test]
 fn display_pages_reject_rewritten_fixed_prefix() {
     let mut f = Fixture::new(BackendKind::Jsonl);
     f.append(vec![text("visible")]);

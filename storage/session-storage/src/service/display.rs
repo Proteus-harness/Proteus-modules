@@ -17,15 +17,15 @@ fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
     Ok(())
 }
 
-fn lock_for_capture<'a, T>(
+pub(super) fn lock_for_read<'a, T>(
     mutex: &'a Mutex<T>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<MutexGuard<'a, T>> {
     loop {
-        check_cancelled(cancelled)?;
+        ensure!(!cancelled(), "storage read canceled");
         match mutex.try_lock() {
             Ok(guard) => return Ok(guard),
-            Err(TryLockError::Poisoned(_)) => bail!("storage display snapshot lock poisoned"),
+            Err(TryLockError::Poisoned(_)) => bail!("storage read lock poisoned"),
             // The process cancellation flag cannot wake a blocked mutex waiter.
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
         }
@@ -77,9 +77,9 @@ impl StorageService {
     ) -> Result<SessionStorageResponse> {
         // Only one capture can use the remaining staging budget at a time.
         // While it runs, resident display stages can only be released or evicted.
-        let _scan = lock_for_capture(&self.display_scan, cancelled)?;
+        let _scan = lock_for_read(&self.display_scan, cancelled)?;
         let (descriptor, cut, budget) = {
-            let state = lock_for_capture(&self.state, cancelled)?;
+            let state = lock_for_read(&self.state, cancelled)?;
             let descriptor = state.describe(&session)?;
             let cut = state
                 .prefixes
@@ -223,7 +223,7 @@ impl StorageService {
             Ok(Some((snapshot, projection)))
         })()?;
 
-        let mut state = lock_for_capture(&self.state, cancelled)?;
+        let mut state = lock_for_read(&self.state, cancelled)?;
         // Deletion may retire this locator while the fixed-prefix replay runs.
         state.checked_path(&session)?;
         if let Some((prefix, summary, blobs)) = head
