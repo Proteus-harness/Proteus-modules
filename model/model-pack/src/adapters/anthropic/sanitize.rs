@@ -91,16 +91,7 @@ impl DsmlStreamFilter {
                 return (out, rest[emit_len..].to_owned());
             }
 
-            let next = [
-                rest.find(OPEN_BLOCK).map(|idx| (idx, OPEN_BLOCK, true)),
-                rest.find(OPEN_TAG).map(|idx| (idx, OPEN_TAG, false)),
-                rest.find(CLOSE_TAG).map(|idx| (idx, CLOSE_TAG, false)),
-            ]
-            .into_iter()
-            .flatten()
-            .min_by_key(|(idx, _, _)| *idx);
-
-            let Some((start, marker, is_tool_block)) = next else {
+            let Some((start, end_marker)) = next_dsml_tag(rest) else {
                 let keep = longest_marker_suffix_len(rest, MARKERS);
                 let emit_len = rest.len().saturating_sub(keep);
                 out.push_str(&rest[..emit_len]);
@@ -108,9 +99,9 @@ impl DsmlStreamFilter {
             };
 
             out.push_str(&rest[..start]);
-            let after_marker = &rest[start + marker.len()..];
-            if is_tool_block {
-                rest = after_marker;
+            let after_marker = &rest[end_marker..];
+            if rest[start..].starts_with(OPEN_BLOCK) {
+                rest = &rest[start + OPEN_BLOCK.len()..];
                 self.in_tool_block = true;
                 continue;
             }
@@ -159,25 +150,29 @@ fn strip_dsml_tool_blocks(text: &str) -> String {
     out
 }
 
+/// Find the first open or close tag without searching the unconsumed tail
+/// separately for each spelling. A block opener is a specialized open tag.
+fn next_dsml_tag(text: &str) -> Option<(usize, usize)> {
+    const TAIL: &str = "DSML｜｜";
+    text.match_indices(TAIL).find_map(|(split, _)| {
+        let prefix = &text[..split];
+        prefix
+            .strip_suffix("<｜｜")
+            .or_else(|| prefix.strip_suffix("</｜｜"))
+            .map(|before| (before.len(), split + TAIL.len()))
+    })
+}
+
 fn strip_dsml_tags(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     loop {
-        let next_open = rest
-            .find("<｜｜DSML｜｜")
-            .map(|idx| (idx, "<｜｜DSML｜｜"))
-            .into_iter()
-            .chain(
-                rest.find("</｜｜DSML｜｜")
-                    .map(|idx| (idx, "</｜｜DSML｜｜")),
-            )
-            .min_by_key(|(idx, _)| *idx);
-        let Some((start, marker)) = next_open else {
+        let Some((start, end_marker)) = next_dsml_tag(rest) else {
             out.push_str(rest);
             return out;
         };
         out.push_str(&rest[..start]);
-        let after_marker = &rest[start + marker.len()..];
+        let after_marker = &rest[end_marker..];
         let Some(end) = after_marker.find('>') else {
             return out;
         };
