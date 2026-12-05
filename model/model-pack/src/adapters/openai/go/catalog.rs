@@ -33,10 +33,14 @@ struct Modalities {
 fn image_input_supported<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<bool, D::Error> {
-    let input = Vec::<String>::deserialize(deserializer)?;
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct InputKind<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+    let input = Vec::<InputKind<'_>>::deserialize(deserializer)?;
     Ok(input
         .iter()
-        .any(|item| item == "image" || item.starts_with("image/")))
+        .any(|InputKind(item)| item == "image" || item.starts_with("image/")))
 }
 #[derive(Default, Debug, Deserialize)]
 struct Limits {
