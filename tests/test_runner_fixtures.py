@@ -119,6 +119,31 @@ class RunnerFixturesTests(unittest.TestCase):
                             "PROTEUS_TEST_MODULE_ARTIFACTS", "PROTEUS_HOOK_SDK_ROOT"):
                     self.assertNotIn(var, env)
 
+    def test_reference_bin_only_skips_unrelated_integration_setup(self):
+        ref = "proteus-reference-module"
+        for args in (
+            ["-p", ref, "--bin", ref], ["--bin=" + ref, "-p" + ref, "--offline"],
+            ["--package=" + ref, "--bin", ref, "--", "schema", "--exact"],
+        ):
+            with self.subTest(args=args):
+                capture, setup, cargo = self.invoke(args)
+                capture.assert_not_called()
+                setup.assert_not_called()
+                self.assertEqual(cargo.call_args.args[0], ["cargo", "test", "--locked", *args])
+
+    def test_mixed_or_overridden_reference_bin_keeps_full_setup(self):
+        ref = "proteus-reference-module"
+        args = ["-p", ref, "--bin", ref]
+        for argv, env in (
+            ([*args, "--test", "model_exports"], {}), ([*args, "--bins"], {}),
+            ([*args, "--bin", ref], {}), (["-p", ref, "--bin", "other"], {}),
+            ([*args, "--target-dir", "custom"], {}), (args, {"PROTEUS_HOOK_SDK_ROOT": ""}),
+        ):
+            with self.subTest(argv=argv, env=env):
+                capture, setup, cargo = self.invoke(argv, env)
+                self.assertEqual((capture.call_count, setup.call_count), (2, 4))
+                self.assertEqual(cargo.call_args.args[0], ["cargo", "test", "--locked", *argv])
+
     def test_model_exports_uses_only_the_reference_executable_from_cargo(self):
         for args in (
             ["-p", "proteus-reference-module", "--test", "model_exports"],

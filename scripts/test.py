@@ -42,8 +42,8 @@ def explicit_packages(args):
 
 
 def reference_own_fixture_target(cargo_args):
-    """Return a sole known target that uses Cargo's Reference executable."""
-    pending = {f"--package={REFERENCE_MODULE}", "--test"}
+    """Recognize a sole Reference target whose fixture requirements we know."""
+    need_package = True
     targets = {"patch_transaction", "model_exports", "context_preparation_interop",
                "project_check_workflow"}
     target = None
@@ -55,17 +55,21 @@ def reference_own_fixture_target(cargo_args):
             arg = "--package=" + next(args, "")
         elif arg.startswith("-p"):
             arg = "--package=" + arg[2:]
-        elif arg == "--test":
-            arg = "--test=" + next(args, "")
+        elif arg in ("--test", "--bin"):
+            arg += "=" + next(args, "")
         if arg in flags:
             continue
         option, _, value = arg.partition("=")
-        if option == "--test" and value in targets:
-            target, arg = value, option
-        if arg not in pending:
+        if arg == f"--package={REFERENCE_MODULE}" and need_package:
+            need_package = False
+        elif target is None and (
+            (option == "--test" and value in targets)
+            or (option == "--bin" and value == REFERENCE_MODULE)
+        ):
+            target = value
+        else:
             return None
-        pending.remove(arg)
-    return target if not pending else None
+    return None if need_package else target
 
 
 def main(args):
@@ -98,9 +102,9 @@ def main(args):
     )
     explicit_auxiliary = any(key in env for key in auxiliary_overrides)
     if reference_target == "patch_transaction" or (
-        reference_target == "model_exports" and not explicit_auxiliary
+        reference_target in ("model_exports", REFERENCE_MODULE) and not explicit_auxiliary
     ):
-        # These tests use the Reference binary that Cargo already supplies.
+        # These targets need no independently prepared runtime fixtures.
         return subprocess.call(command, cwd=ROOT, env=env)
     # Both example-based targets need the pinned Core checkout. Only the
     # project check also needs the independent Storage executable.
