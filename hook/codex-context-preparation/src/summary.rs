@@ -98,6 +98,10 @@ fn compaction_error(message: impl Into<String>) -> ProcessModuleError {
 pub(crate) fn validate_summary_response_for_test(
     response: &CanonicalModelResponse,
 ) -> Result<String, String> {
-    validate_summary_response(response)
-        .map(|message| message.and_then(crate::message_text::message_text).unwrap_or_default())
+    validate_summary_response(response).map(|message| {
+        message
+            .and_then(crate::message_text::message_text)
+            .unwrap_or_default()
+            .into_owned()
+    })
 }

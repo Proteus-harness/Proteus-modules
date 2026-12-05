@@ -33,12 +33,16 @@ pub(crate) fn message_text_len(message: &CanonicalMessage) -> Option<usize> {
     joined_message_len(message_text_pieces(message).map(|text| text.len()))
 }
 
-pub(crate) fn message_text(message: &CanonicalMessage) -> Option<String> {
-    let pieces = message_text_pieces(message).collect::<Vec<_>>();
+pub(crate) fn message_text(message: &CanonicalMessage) -> Option<Cow<'_, str>> {
+    let mut pieces = message_text_pieces(message);
+    if message.parts.len() <= 1 {
+        return pieces.next();
+    }
+    let pieces = pieces.collect::<Vec<_>>();
     if pieces.is_empty() {
         None
     } else {
-        Some(pieces.join("\n"))
+        Some(Cow::Owned(pieces.join("\n")))
     }
 }
 
