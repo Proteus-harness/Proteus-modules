@@ -52,9 +52,7 @@ pub(super) fn to_openai_request_with_cache(
         "input": [],
         "tool_choice": match &request.tool_choice {
             ToolChoice::None => "none",
-            ToolChoice::Auto => "auto",
             ToolChoice::Required => "required",
-            ToolChoice::Tool(_) => "auto",
             _ => "auto",
         },
         "parallel_tool_calls": profile.supports_parallel_tool_calls,
@@ -80,13 +78,9 @@ pub(super) fn to_openai_request_with_cache(
                 .map(to_openai_tool)
                 .collect::<Result<Vec<_>>>()?,
         );
-        body["tool_choice"] = match &request.tool_choice {
-            ToolChoice::None => Value::String("none".to_owned()),
-            ToolChoice::Auto => Value::String("auto".to_owned()),
-            ToolChoice::Required => Value::String("required".to_owned()),
-            ToolChoice::Tool(name) => openai_named_tool_choice(request, name)?,
-            _ => Value::String("auto".to_owned()),
-        };
+        if let ToolChoice::Tool(name) = &request.tool_choice {
+            body["tool_choice"] = openai_named_tool_choice(request, name)?;
+        }
         if request
             .tools
             .iter()
