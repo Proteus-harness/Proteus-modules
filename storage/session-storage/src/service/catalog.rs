@@ -236,7 +236,12 @@ impl<V> CatalogCache<V> {
 
     pub(super) fn remove(&mut self, session: &SessionLocator) -> Option<V> {
         let entry = self.entries.remove(session)?;
-        self.order.retain(|old| old != session);
+        // One queue entry per resident. Removing it preserves the order of all others.
+        if self.order.back() == Some(session) {
+            self.order.pop_back();
+        } else if let Some(index) = self.order.iter().position(|old| old == session) {
+            self.order.remove(index);
+        }
         Some(entry)
     }
 
