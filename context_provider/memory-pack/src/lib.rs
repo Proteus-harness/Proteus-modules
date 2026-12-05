@@ -78,9 +78,7 @@ impl Default for JsonlMemoryStoreModule {
 
 impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
-        let payload = serde_json::to_string(item)
-            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-        remember_impl(&self.path, &self.lock, payload)
+        remember_impl(&self.path, &self.lock, item)
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
     }
     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
@@ -89,9 +87,15 @@ impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
     }
 }
 
-fn remember_impl(path: &PathBuf, lock: &Mutex<()>, item_json: String) -> Result<()> {
-    let item: MemoryItem =
-        serde_json::from_str(&item_json).with_context(|| "invalid MemoryItem JSON")?;
+fn remember_impl(path: &PathBuf, lock: &Mutex<()>, item: &MemoryItem) -> Result<()> {
+    let item_json = serde_json::to_string(item)?;
+    // The default metadata is null, so this record has only strings and null.
+    // Their compact JSON is unchanged by the legacy round trip.
+    let normalized = if item.metadata.is_null() {
+        None
+    } else {
+        Some(serde_json::from_str::<MemoryItem>(&item_json).context("invalid MemoryItem JSON")?)
+    };
     let _guard = lock
         .lock()
         .map_err(|_| anyhow!("jsonl memory mutex poisoned"))?;
@@ -104,11 +108,12 @@ fn remember_impl(path: &PathBuf, lock: &Mutex<()>, item_json: String) -> Result<
         .append(true)
         .open(path)
         .with_context(|| format!("failed to open memory {}", path.display()))?;
-    // Preserve legacy normalization, then reuse that input's owned bytes for
-    // the final line instead of growing a second serialization buffer.
     let mut line = item_json.into_bytes();
-    line.clear();
-    serde_json::to_writer(&mut line, &item)?;
+    if let Some(item) = &normalized {
+        // Keep the legacy numeric and depth semantics for other metadata.
+        line.clear();
+        serde_json::to_writer(&mut line, item)?;
+    }
     line.push(b'\n');
     file.write_all(&line)?;
     file.flush()?;
