@@ -271,7 +271,7 @@ impl DisplayRecords {
 
         line.clear();
         // Complete records already in the private stage buffer need no copy.
-        match self.reader.fill_buf() {
+        let scanned = match self.reader.fill_buf() {
             Ok([]) => return Ok(None),
             Ok(buffered) => {
                 if let Some(end) = memchr::memchr(b'\n', buffered) {
@@ -281,11 +281,12 @@ impl DisplayRecords {
                     self.advance_large_line_offset(count);
                     return result.map(Some);
                 }
+                buffered.len()
             }
             // Keep the existing read_until retry behavior for interruptions.
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
             Err(error) => return Err(error.into()),
-        }
+        };
         if let Some(lines) = &self.large_lines
             && let Some(start) = lines.offset
             && let Ok(index) = lines.lengths.binary_search_by_key(&start, |(offset, _)| *offset)
@@ -299,8 +300,12 @@ impl DisplayRecords {
                 let _ = line.try_reserve_exact(bytes);
             }
         }
+        // The prefix is still buffered (the size hint only inspected metadata).
+        // Copy it once and search for the delimiter only in the remaining bytes.
+        line.extend_from_slice(&self.reader.buffer()[..scanned]);
+        self.reader.consume(scanned);
         let read = match self.reader.read_until(b'\n', line) {
-            Ok(read) => read,
+            Ok(read) => scanned + read,
             Err(error) => {
                 if let Some(lines) = &mut self.large_lines {
                     lines.offset = None;
