@@ -138,7 +138,7 @@ impl ToolModule for SkillTool {
                 )));
             }
         };
-        let result = invoke_skill(&call, &context.cwd, &context.skills);
+        let result = invoke_skill(call, &context.cwd, &context.skills);
         Ok(String::from(result.to_string()))
     }
 }
@@ -157,11 +157,11 @@ struct SkillArgs {
     name: String,
 }
 
-fn invoke_skill(call: &ToolCallDto, cwd: &Path, settings: &SkillRuntimeSettings) -> Value {
+fn invoke_skill(call: ToolCallDto, cwd: &Path, settings: &SkillRuntimeSettings) -> Value {
     if call.name != TOOL_NAME {
         return tool_error(&call.id, format!("unexpected tool name '{}'", call.name));
     }
-    let args: SkillArgs = match serde_json::from_value(call.args.clone()) {
+    let args: SkillArgs = match serde_json::from_value(call.args) {
         Ok(args) => args,
         Err(error) => return tool_error(&call.id, format!("invalid skill arguments: {error}")),
     };
@@ -348,7 +348,7 @@ mod tests {
                 "source": "project"
             }
         });
-        let response = invoke_skill(&call, workspace.path(), &Default::default());
+        let response = invoke_skill(call, workspace.path(), &Default::default());
         assert_eq!(response.to_string(), expected.to_string());
     }
 
@@ -369,7 +369,7 @@ mod tests {
             args: json!({ "name": "review" }),
         };
 
-        let result = invoke_skill(&call, workspace.path(), &Default::default());
+        let result = invoke_skill(call, workspace.path(), &Default::default());
 
         assert_eq!(result["ok"], true);
         assert_eq!(result["output"], "Inspect the diff.");
@@ -415,7 +415,7 @@ mod tests {
             name: TOOL_NAME.into(),
             args: json!({"name":"kit:extra:review"}),
         };
-        let result = invoke_skill(&call, workspace.path(), &settings);
+        let result = invoke_skill(call, workspace.path(), &settings);
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(result["output"], "Package body 🙂");
         assert_eq!(result["metadata"]["source"], "plugin");
@@ -430,7 +430,7 @@ mod tests {
             args: json!({ "name": "missing" }),
         };
 
-        let result = invoke_skill(&call, workspace.path(), &Default::default());
+        let result = invoke_skill(call, workspace.path(), &Default::default());
 
         assert_eq!(result["ok"], false);
         assert!(result["error"].as_str().unwrap().contains("not available"));
