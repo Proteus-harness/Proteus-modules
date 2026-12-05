@@ -91,11 +91,27 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
                 output,
                 Vec::new(),
                 None,
-                json!({"items": items}),
+                recalled_items_metadata(items),
             )
         };
         serde_json::to_string(&result).map_err(error)
     }
+}
+
+// This is the existing MemoryItem wire shape. The lookup handed us the
+// strings and the metadata tree, so the result can own them directly.
+fn recalled_items_metadata(items: Vec<MemoryItem>) -> Value {
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let mut row = serde_json::Map::with_capacity(3);
+        row.insert("kind".into(), Value::String(item.kind));
+        row.insert("content".into(), Value::String(item.content));
+        row.insert("metadata".into(), item.metadata);
+        rows.push(Value::Object(row));
+    }
+    let mut metadata = serde_json::Map::with_capacity(1);
+    metadata.insert("items".into(), Value::Array(rows));
+    Value::Object(metadata)
 }
 
 fn format_recalled_items(items: &[MemoryItem]) -> String {
@@ -132,6 +148,17 @@ fn error(error: serde_json::Error) -> ProcessModuleError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_preserves_the_serialized_memory_item_shape() {
+        let items = vec![
+            MemoryItem::new("факт", "line\n🙂", json!({"z": [2, null], "a": {}})),
+            MemoryItem::new("", "", Value::Null),
+        ];
+        let expected = serde_json::to_string(&json!({"items": items})).unwrap();
+        let actual = serde_json::to_string(&recalled_items_metadata(items)).unwrap();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn recall_preserves_item_order_and_verbatim_text() {
