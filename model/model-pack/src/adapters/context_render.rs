@@ -35,15 +35,16 @@ pub(super) fn context_text(chunk: &ContextChunk) -> String {
     match chunk.render_mode {
         ContextRenderMode::Verbatim => chunk.content.clone(),
         ContextRenderMode::SourceAnnotated => {
-            let path = chunk
-                .path
-                .as_ref()
-                .map(|path| format!(" ({})", path.display()))
-                .unwrap_or_default();
+            let path = chunk.path.as_deref().map(Path::to_string_lossy);
+            let (before_path, path, after_path) = path
+                .as_deref()
+                .map_or(("", "", ""), |path| (" (", path, ")"));
             let fields = [
                 "Context from ",
                 chunk.source.as_str(),
-                path.as_str(),
+                before_path,
+                path,
+                after_path,
                 ":\n",
                 chunk.content.as_str(),
             ];
