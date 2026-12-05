@@ -20,6 +20,10 @@ struct Client {
 }
 impl Client {
     fn new(module: &str) -> Self {
+        Self::with_features(module, &[]).0
+    }
+
+    fn with_features(module: &str, host_features: &[&str]) -> (Self, Value) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_proteus-session-storage-module"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -37,11 +41,14 @@ impl Client {
         };
         let init = json!({"jsonrpc":"2.0","id":"h:1:0","method":"initialize","params":{
             "protocol_version":"v3","component_id":"storage-test","exports":[{"slot":"session_storage","module_id":module,
-            "contract_version":"v2","composition":"select_one","module_config":{},"host_features":[]}]}});
+            "contract_version":"v2","composition":"select_one","module_config":{},"host_features":host_features}]}});
         this.send_frame(&init);
         let response = this.receive();
         assert!(response.get("result").is_some(), "{response}");
-        this
+        (
+            this,
+            response["result"]["exports"][0]["module_features"].clone(),
+        )
     }
     fn send_frame(&mut self, frame: &Value) {
         serde_json::to_writer(&mut self.input, frame).unwrap();
@@ -75,6 +82,49 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[test]
+fn provisional_display_tail_requires_a_negotiated_jsonl_export() {
+    let config = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let offered = [SESSION_STORAGE_DISPLAY_TAIL_FEATURE];
+    for (module, features, supported) in [
+        ("jsonl", offered.as_slice(), true),
+        ("jsonl", &[], false),
+        ("sqlite", offered.as_slice(), false),
+    ] {
+        let (mut client, manifest) = Client::with_features(module, features);
+        let expected = if supported { json!(offered) } else { json!([]) };
+        assert_eq!(manifest, expected);
+        let SessionStorageResponse::Session { descriptor } =
+            client.execute(SessionStorageRequest::Create {
+                config_root: config.path().into(),
+                workspace_path: workspace.path().into(),
+                session_id: new_session_id(),
+                parent_session_id: None,
+            })
+        else {
+            panic!("expected reserved session descriptor");
+        };
+        let request = SessionStorageRequest::ReadDisplayTail {
+            session: descriptor.session,
+            source: None,
+        };
+        if supported {
+            assert_eq!(
+                client.execute(request),
+                SessionStorageResponse::DisplayTail {
+                    records: vec![],
+                    source_matches: false,
+                }
+            );
+        } else {
+            client.send(&request);
+            assert!(client.receive().get("error").is_some());
+        }
+        assert!(!descriptor.local_path.unwrap().exists());
     }
 }
 
@@ -259,14 +309,13 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
             "summary": {"messages": 2}
         });
         let etag = storage_value_etag(&value).unwrap();
-        let write = |key: &str, source: StorageSnapshot, value: Value| {
-            SessionStorageRequest::WriteCache {
+        let write =
+            |key: &str, source: StorageSnapshot, value: Value| SessionStorageRequest::WriteCache {
                 session: session.clone(),
                 key: key.into(),
                 source,
                 value,
-            }
-        };
+            };
         client.send(&write(key, snapshot.clone(), value.clone()));
         let reply = client.receive();
         assert_eq!(

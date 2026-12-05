@@ -1,0 +1,270 @@
+//! A bounded, display-only look at the end of a JSONL journal.
+use super::*;
+use crate::{codec, io::compact_json_len};
+use memchr::{memchr, memrchr};
+use proteus_contracts::{
+    contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS,
+    storage::journal::{HistoryMutationKind, JournalKind},
+};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+};
+
+const WINDOW_BYTES: u64 = 512 * 1024;
+// Leave room for the response envelope, separators and process frame.
+const RECORD_BYTES: usize = SESSION_STORAGE_PAGE_BYTE_BUDGET - 1024;
+
+#[derive(Deserialize)]
+struct RecordHeader {
+    schema_version: u32,
+    session_seq: u64,
+    session_id: SessionId,
+    kind: JournalKind,
+    payload: PayloadHeader,
+}
+
+#[derive(Deserialize)]
+struct PayloadHeader {
+    storage: PayloadStorage,
+    bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PayloadStorage {
+    Inline,
+    Blob,
+}
+
+struct Candidate<'a> {
+    seq: u64,
+    kind: JournalKind,
+    payload_bytes: u64,
+    line: &'a [u8],
+}
+
+impl StorageService {
+    pub(super) fn read_display_tail(
+        &self,
+        session: SessionLocator,
+        source: Option<StorageSnapshot>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SessionStorageResponse> {
+        ensure!(
+            self.supports_display_tail(),
+            "display tail requires JSONL storage"
+        );
+        check_cancelled(cancelled)?;
+        // Neither this read nor its final identity check needs the writer lock.
+        let dir = checked_path(&session)?;
+        ensure!(
+            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
+            "session contains a SQLite journal"
+        );
+        let stamps = catalog::source_stamp(&dir, self.kind)?;
+        let source_matches = source.is_some_and(|source| {
+            source.session == session
+                && sessions::open(self.kind, &dir)
+                    .ok()
+                    .filter(|descriptor| descriptor.session == session)
+                    .and_then(|descriptor| {
+                        catalog::durable::load_with_cancellation(
+                            self.kind,
+                            &dir,
+                            &descriptor,
+                            &stamps,
+                            cancelled,
+                        )
+                    })
+                    .is_some_and(|(_, prefix)| {
+                        prefix.revision == source.revision
+                            && prefix.hint.fingerprint == source.content_sha256
+                    })
+        });
+        check_cancelled(cancelled)?;
+        let records = if source_matches {
+            Vec::new()
+        } else {
+            let bytes = read_window(&dir.join(JSONL_JOURNAL_FILE))?;
+            project_tail(&dir, session.session_id, &bytes, cancelled)?
+        };
+        check_cancelled(cancelled)?;
+        checked_path(&session)?;
+        if !catalog::source_matches(&dir, self.kind, &stamps)? {
+            return Ok(SessionStorageResponse::DisplayTail {
+                records: Vec::new(),
+                source_matches: false,
+            });
+        }
+        Ok(SessionStorageResponse::DisplayTail {
+            records,
+            source_matches,
+        })
+    }
+}
+
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    ensure!(!cancelled(), "display tail read canceled");
+    Ok(())
+}
+
+fn read_window(path: &Path) -> Result<Vec<u8>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "journal is not a regular file");
+    let end = metadata.len();
+    let start = end.saturating_sub(WINDOW_BYTES);
+    // Read one byte before the window to distinguish a complete first line
+    // aligned to its boundary from a partial line crossing it.
+    let offset = start.saturating_sub(1);
+    let mut data = vec![0; (end - offset) as usize];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut data)?;
+    let first = if offset == start {
+        0
+    } else if let Some(newline) = memchr(b'\n', &data) {
+        newline + 1
+    } else {
+        return Ok(Vec::new());
+    };
+    // A torn append outside the window is allowed to leave no useful rows.
+    // Never scan an unbounded incomplete line for the previous commit.
+    let Some(last) = memrchr(b'\n', &data).filter(|&last| last >= first) else {
+        return Ok(Vec::new());
+    };
+    data.truncate(last);
+    data.drain(..first);
+    Ok(data)
+}
+
+fn project_tail(
+    dir: &Path,
+    session: SessionId,
+    window: &[u8],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<JournalRecord>> {
+    if window.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut candidates = Vec::new();
+    let mut next_seq = None;
+    for line in window.rsplit(|&byte| byte == b'\n') {
+        check_cancelled(cancelled)?;
+        // Serde skips unknown payload fields without materializing them. Blob
+        // payloads are opened only once the corresponding row is selected.
+        let header: RecordHeader =
+            serde_json::from_slice(line).context("invalid display tail record")?;
+        ensure!(
+            header.schema_version == JOURNAL_SCHEMA_VERSION && header.session_id == session,
+            "display tail record belongs to a different session or schema"
+        );
+        ensure!(
+            header.session_seq > 0 && next_seq.is_none_or(|next| header.session_seq == next),
+            "display tail is not a contiguous journal suffix"
+        );
+        next_seq = Some(header.session_seq - 1);
+        if header.kind.is_display_record() {
+            let payload_bytes = match header.payload.storage {
+                PayloadStorage::Inline => line.len() as u64,
+                PayloadStorage::Blob => header
+                    .payload
+                    .bytes
+                    .context("missing display tail blob size")?,
+            };
+            candidates.push(Candidate {
+                seq: header.session_seq,
+                kind: header.kind,
+                payload_bytes,
+                line,
+            });
+        }
+    }
+
+    let mut records = Vec::new();
+    let mut remaining = RECORD_BYTES;
+    let mut checkpoint = None;
+    // Prioritize the latest full history, plus newer appends. A skipped history
+    // mutation could be a reset, so do not backtrack through it to an older base.
+    for candidate in candidates
+        .iter()
+        .filter(|row| row.kind == JournalKind::HistoryMutated)
+    {
+        check_cancelled(cancelled)?;
+        let Some(record) = hydrate(dir, session, candidate, &mut remaining)? else {
+            checkpoint = Some(candidate.seq);
+            break;
+        };
+        let JournalEntry::HistoryMutated(mutation) = &record.entry else {
+            unreachable!("candidate kind was history_mutated");
+        };
+        let baseline = mutation.mutation != HistoryMutationKind::Append;
+        records.push(record);
+        if baseline || records.len() == SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS {
+            checkpoint = Some(candidate.seq);
+            break;
+        }
+    }
+    for candidate in candidates
+        .into_iter()
+        .filter(|row| row.kind != JournalKind::HistoryMutated)
+    {
+        check_cancelled(cancelled)?;
+        if records.len() == SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS {
+            break;
+        }
+        if checkpoint.is_some_and(|baseline| candidate.seq < baseline)
+            && !matches!(
+                candidate.kind,
+                JournalKind::TurnOpened | JournalKind::TurnSettled
+            )
+        {
+            continue;
+        }
+        if let Some(record) = hydrate(dir, session, &candidate, &mut remaining)? {
+            records.push(record);
+        }
+    }
+    records.sort_unstable_by_key(|record| record.session_seq);
+    Ok(records)
+}
+
+fn hydrate(
+    dir: &Path,
+    session: SessionId,
+    candidate: &Candidate<'_>,
+    remaining: &mut usize,
+) -> Result<Option<JournalRecord>> {
+    if candidate.payload_bytes > *remaining as u64 {
+        return Ok(None);
+    }
+    let (record, _) = codec::decode(dir, session, candidate.line)?;
+    let bytes = compact_json_len(&record)?;
+    let Some(left) = remaining.checked_sub(bytes) else {
+        return Ok(None);
+    };
+    *remaining = left;
+    Ok(Some(record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_discards_only_partial_edges_and_never_searches_beyond_its_bound() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = vec![b'x'; WINDOW_BYTES as usize];
+        bytes.extend_from_slice(b"\nfirst\nsecond\ntorn");
+        std::fs::write(file.path(), &bytes).unwrap();
+        assert_eq!(read_window(file.path()).unwrap(), b"first\nsecond");
+
+        bytes.resize(bytes.len() + WINDOW_BYTES as usize, b'x');
+        std::fs::write(file.path(), &bytes).unwrap();
+        assert!(read_window(file.path()).unwrap().is_empty());
+    }
+}

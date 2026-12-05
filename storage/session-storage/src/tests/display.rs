@@ -137,6 +137,44 @@ fn page(f: &Fixture, snapshot: &StorageSnapshot, after_seq: u64) -> StorageRecor
 }
 
 #[test]
+fn display_tail_only_confirms_a_cache_matching_the_current_durable_source() {
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    f.append(vec![text("first display row")]);
+    let source = open(&f).snapshot;
+    let service = StorageService::new(BackendKind::Jsonl);
+    let request = |source| SessionStorageRequest::ReadDisplayTail {
+        session: f.descriptor.session.clone(),
+        source: Some(source),
+    };
+
+    crate::diagnostics::reset();
+    assert_eq!(
+        service.execute(request(source.clone())).unwrap(),
+        SessionStorageResponse::DisplayTail {
+            records: vec![],
+            source_matches: true,
+        }
+    );
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+
+    let mut mismatching = source.clone();
+    mismatching.content_sha256 = "a".repeat(64);
+    assert!(matches!(
+        service.execute(request(mismatching)).unwrap(),
+        SessionStorageResponse::DisplayTail { records, source_matches: false }
+            if records.len() == 1
+    ));
+
+    let stale_request = request(source);
+    f.append(vec![text("new row after the cached source")]);
+    assert!(matches!(
+        service.execute(stale_request).unwrap(),
+        SessionStorageResponse::DisplayTail { records, source_matches: false }
+            if records.len() == 2 && records[1].session_seq == 2
+    ));
+}
+
+#[test]
 fn display_checkpoint_prefix_is_omitted_only_from_display_pages() {
     use proteus_contracts::domain::{AgentTask, new_execution_id, new_turn_id};
 
@@ -232,6 +270,65 @@ fn display_checkpoint_prefix_is_omitted_only_from_display_pages() {
             panic!()
         };
         assert_eq!(state.conversation.messages, checkpoints[1].messages);
+
+        if matches!(kind, BackendKind::Jsonl) {
+            append_hook(&mut f);
+            let latest = text("input after the latest checkpoint");
+            f.append(vec![latest.clone()]);
+            let path = f
+                .descriptor
+                .local_path
+                .as_ref()
+                .unwrap()
+                .join("journal.jsonl");
+            let journal = std::fs::read(&path).unwrap();
+            let hook_line = journal.split(|&byte| byte == b'\n').nth(3).unwrap();
+            let hook: serde_json::Value = serde_json::from_slice(hook_line).unwrap();
+            let blob = hook["payload"]["relative_path"].as_str().unwrap();
+            std::fs::remove_file(path.parent().unwrap().join(blob)).unwrap();
+            let mut torn = journal;
+            torn.extend_from_slice(br#"{"incomplete": "#);
+            std::fs::write(&path, &torn).unwrap();
+
+            let request = SessionStorageRequest::ReadDisplayTail {
+                session: f.descriptor.session.clone(),
+                source: None,
+            };
+            crate::diagnostics::reset();
+            let response = f.service.execute(request.clone()).unwrap();
+            request.validate_response(&response).unwrap();
+            let SessionStorageResponse::DisplayTail {
+                records,
+                source_matches: false,
+            } = response
+            else {
+                panic!("expected display tail");
+            };
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|record| record.session_seq)
+                    .collect::<Vec<_>>(),
+                [1, 3, 5]
+            );
+            assert_eq!(crate::diagnostics::get().decoded, 3);
+            assert_eq!(
+                records[1].entry,
+                JournalEntry::HistoryMutated(checkpoints[1].clone())
+            );
+            let JournalEntry::HistoryMutated(append) = &records[2].entry else {
+                panic!("expected history append");
+            };
+            assert_eq!(append.messages, [latest]);
+            assert_eq!(std::fs::read(&path).unwrap(), torn);
+            assert!(
+                f.service
+                    .execute(SessionStorageRequest::OpenDisplaySnapshot {
+                        session: f.descriptor.session.clone(),
+                    })
+                    .is_err()
+            );
+        }
     }
 }
 

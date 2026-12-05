@@ -343,7 +343,7 @@ pub(super) fn load(
     load_with_cancellation(kind, dir, descriptor, stamps, &|| false)
 }
 
-pub(super) fn load_with_cancellation(
+pub(in crate::service) fn load_with_cancellation(
     kind: BackendKind,
     dir: &Path,
     descriptor: &StorageSessionDescriptor,

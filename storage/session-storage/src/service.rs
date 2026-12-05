@@ -31,6 +31,7 @@ mod catalog;
 mod commits;
 mod control;
 mod display;
+mod display_tail;
 mod locator;
 mod objects;
 mod sessions;
@@ -111,6 +112,9 @@ impl StorageService {
             }),
         }
     }
+    pub fn supports_display_tail(&self) -> bool {
+        matches!(self.kind, BackendKind::Jsonl)
+    }
     /// Durable operations finish under the service lock even if a caller stops
     /// waiting. Session identity and disposable cache reads only consult disk
     /// and can serve a pinned display while another request validates a journal.
@@ -142,6 +146,9 @@ impl StorageService {
                 audit,
             } => self.list(&config_root, workspace_path.as_deref(), audit, cancelled),
             OpenDisplaySnapshot { session } => self.open_display_snapshot(session, cancelled),
+            ReadDisplayTail { session, source } => {
+                self.read_display_tail(session, source, cancelled)
+            }
             ReadUsage { snapshot } => {
                 display::lock_for_read(&self.state, cancelled)?.read_usage(snapshot, cancelled)
             }
@@ -307,6 +314,7 @@ impl State {
             }
             Open { .. }
             | OpenDisplaySnapshot { .. }
+            | ReadDisplayTail { .. }
             | CommitStatus { .. }
             | ReadUsage { .. }
             | ReadCache { .. }

@@ -6,7 +6,7 @@ use proteus_module_sdk::{
     contracts::contracts::{
         PROCESS_SESSION_STORAGE_EXECUTE_METHOD, ProcessComponentExportInitialize,
         ProcessComponentExportManifest, SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
-        SessionStorageRequest, SessionStorageResponse,
+        SESSION_STORAGE_DISPLAY_TAIL_FEATURE, SessionStorageRequest, SessionStorageResponse,
     },
     hosts::HostBridge,
     session_storage::{SessionStorageExport, SessionStorageModule},
@@ -23,6 +23,10 @@ impl SessionStorageModule for Backend {
         true
     }
 
+    fn supports_display_tail(&self) -> bool {
+        self.0.supports_display_tail()
+    }
+
     fn execute(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
         self.0.execute(request)
     }
@@ -31,6 +35,7 @@ struct StorageExport {
     standard: SessionStorageExport<Backend>,
     backend: Backend,
     projection_negotiated: bool,
+    tail_negotiated: bool,
 }
 
 impl Export for StorageExport {
@@ -51,6 +56,7 @@ impl Export for StorageExport {
             ) => {}
             Some("open_display_snapshot" | "read_display_records")
                 if self.projection_negotiated => {}
+            Some("read_display_tail") if self.tail_negotiated => {}
             // Leave the SDK in charge of all other operations and errors,
             // including unnegotiated display requests.
             _ => return self.standard.invoke(method, params, host),
@@ -89,15 +95,18 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     }
     let backend = Backend(Arc::new(StorageService::new(kind)));
     let standard = SessionStorageExport::new(binding, backend.clone())?;
-    let projection_negotiated = standard
-        .manifest()
-        .module_features
+    let features = standard.manifest().module_features;
+    let projection_negotiated = features
         .iter()
         .any(|feature| feature == SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE);
+    let tail_negotiated = features
+        .iter()
+        .any(|feature| feature == SESSION_STORAGE_DISPLAY_TAIL_FEATURE);
     Ok(Box::new(StorageExport {
         standard,
         backend,
         projection_negotiated,
+        tail_negotiated,
     }))
 }
 fn main() {
