@@ -122,7 +122,7 @@ pub(crate) fn discover_skills(
                     .and_then(|name| name.to_str())
                     .ok_or_else(|| "skill directory name is not UTF-8".to_string())?;
                 let mut skill =
-                    parse_skill_file(&path, name, SkillSource::Plugin, body_mode, &mut bytes)?;
+                    parse_skill_file(path, name, SkillSource::Plugin, body_mode, &mut bytes)?;
                 skill.id = format!("{}:{}", package.id, skill.name);
                 skill.enabled = package.enabled;
                 Ok(Some(skill))
@@ -243,7 +243,7 @@ fn insert_root(
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("skill directory name is not UTF-8: {}", directory.display()))?;
-        let document = parse_skill_file(&canonical_path, directory_name, source, body_mode, bytes)?;
+        let document = parse_skill_file(canonical_path, directory_name, source, body_mode, bytes)?;
         // Each source is scanned once, user before project. The selected
         // document already records both the root identity and duplicate path.
         match skills.entry(document.name.clone()) {
@@ -267,13 +267,13 @@ fn insert_root(
 }
 
 fn parse_skill_file(
-    path: &Path,
+    path: PathBuf,
     directory_name: &str,
     source: SkillSource,
     body_mode: BodyMode<'_>,
     bytes: &mut Vec<u8>,
 ) -> Result<SkillDocument, String> {
-    let mut file = fs::File::open(path)
+    let mut file = fs::File::open(&path)
         .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
     if bytes.capacity() > MAX_SKILL_FILE_BYTES as usize {
         *bytes = Vec::new();
@@ -311,7 +311,7 @@ fn parse_skill_file(
             path.display()
         ));
     }
-    let description = frontmatter.description.trim().to_owned();
+    let description = frontmatter.description.trim();
     if description.is_empty() {
         return Err(format!(
             "skill description must not be empty: {}",
@@ -335,9 +335,13 @@ fn parse_skill_file(
         id: frontmatter.name.clone(),
         enabled: true,
         name: frontmatter.name,
-        description,
+        description: if description.len() == frontmatter.description.len() {
+            frontmatter.description
+        } else {
+            description.to_owned()
+        },
         body,
-        path: path.to_path_buf(),
+        path,
         source,
     })
 }
@@ -561,7 +565,7 @@ mod tests {
         for (bytes, expected) in cases {
             fs::write(&path, bytes).expect("skill bytes");
             let full = parse_skill_file(
-                &path,
+                path.clone(),
                 "review",
                 SkillSource::Project,
                 BodyMode::Include,
@@ -569,7 +573,7 @@ mod tests {
             )
             .expect_err("full mode rejects invalid file");
             let metadata = parse_skill_file(
-                &path,
+                path.clone(),
                 "review",
                 SkillSource::Project,
                 BodyMode::Omit,
@@ -581,7 +585,7 @@ mod tests {
 
             fs::write(&path, format!("{valid_header}\nПример 🌍\n")).expect("short skill");
             let next = parse_skill_file(
-                &path,
+                path.clone(),
                 "review",
                 SkillSource::Project,
                 BodyMode::Selected("review"),
