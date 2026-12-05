@@ -83,15 +83,16 @@ impl Fold {
             .ok_or_else(|| anyhow::anyhow!("journal sequence overflow"))
     }
 
-    fn apply_conversation_read(
+    /// Borrow a returned terminal row; other decoded rows can transfer ownership.
+    fn apply_read<const MODEL_CONTEXT: bool, const USAGE: bool>(
         &mut self,
         id: SessionId,
         record: Cow<'_, JournalRecord>,
     ) -> Result<()> {
         let Cow::Owned(record) = record else {
-            return self.apply_projected::<true, false>(id, &record);
+            return self.apply_projected::<MODEL_CONTEXT, USAGE>(id, &record);
         };
-        self.apply_owned_projected::<true, false>(id, record)
+        self.apply_owned_projected::<MODEL_CONTEXT, USAGE>(id, record)
     }
 
     pub fn revision(&self) -> StorageRevision {
@@ -336,24 +337,7 @@ impl SnapshotState {
         &mut self,
         capture: bool,
     ) -> Result<(Fold, Option<Terminal>)> {
-        self.fold_snapshot(capture, |state, id, record| {
-            // The returned terminal record is still needed by the page.
-            // Other decoded rows can transfer their messages into validation.
-            let Cow::Owned(record) = record else {
-                return state.apply_projected::<false, USAGE>(id, &record);
-            };
-            let mut next = state.next_sequence()?;
-            let seq = record.session_seq;
-            state
-                .validation
-                .apply_sequenced_for_read(id, record, &mut next, |record| {
-                    if USAGE {
-                        state.usage.apply(record);
-                    }
-                })?;
-            state.session_seq = seq;
-            Ok(())
-        })
+        self.fold_snapshot(capture, Fold::apply_read::<false, USAGE>)
     }
 
     fn fold_snapshot(
@@ -580,7 +564,7 @@ impl SnapshotState {
     pub fn conversation_at(&mut self, point: StorageHistoryPoint) -> Result<StorageConversation> {
         if point == StorageHistoryPoint::Current {
             // The pinned conversation response needs model context, not usage.
-            let state = self.fold_snapshot(false, Fold::apply_conversation_read)?.0;
+            let state = self.fold_snapshot(false, Fold::apply_read::<true, false>)?.0;
             return Ok(StorageConversation {
                 revision: state.revision(),
                 model_context: state.model_context.snapshot(),
@@ -630,7 +614,7 @@ impl SnapshotState {
                     }
                 }
             }
-            state.apply_conversation_read(id, record)?;
+            state.apply_read::<true, false>(id, record)?;
             if let StorageHistoryPoint::Revision { history_revision } = point {
                 if selected.is_none() && state.validation.history_revision() == history_revision {
                     selected = Some(if move_final_history {
