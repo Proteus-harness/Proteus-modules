@@ -31,7 +31,8 @@ pub(crate) fn compact(
     host: &mut dyn HookModuleHost,
 ) -> Result<ContextPreparationOutput, ProcessModuleError> {
     let retained = select_recent_users(&history.summary_history, 64_000);
-    let request = request(&input, history.summary_history, estimates)?;
+    let request = request(input, history.summary_history, estimates)?;
+    let model = request.model.clone();
     let checkpoint = complete_checkpoint(request, config, host)?;
     ensure_not_cancelled(host)?;
 
@@ -41,15 +42,7 @@ pub(crate) fn compact(
     let ephemeral_count = history.ephemeral_context.len();
     messages.splice(insertion..insertion, history.ephemeral_context);
     messages.push(checkpoint);
-    let estimates = crate::input_estimates::for_messages(
-        &input
-            .request
-            .as_ref()
-            .expect("remote request template")
-            .model,
-        &messages,
-        host,
-    )?;
+    let estimates = crate::input_estimates::for_messages(&model, &messages, host)?;
     let output_estimate = estimate_messages_with_estimates(&messages, &estimates);
     let mut output = ContextPreparationOutput::changed(messages, None);
     output.user_message_replacements = retained.replacements;
@@ -68,11 +61,11 @@ pub(crate) fn compact(
 }
 
 fn request(
-    input: &ContextPreparationInput,
+    input: ContextPreparationInput,
     mut messages: Vec<CanonicalMessage>,
     estimates: &ModelInputEstimate,
 ) -> Result<CanonicalModelRequest, ProcessModuleError> {
-    let template = input.request.as_ref().ok_or_else(|| {
+    let template = input.request.ok_or_else(|| {
         ProcessModuleError::new("remote compaction requires a model request template")
     })?;
     crate::remote_window::trim_trailing_tool_outputs_with_estimates(
@@ -83,18 +76,18 @@ fn request(
     );
     // No summary prompt and no loss of model-visible tools. The adapter owns
     // encoding the operation as its native compaction request/trigger.
-    let mut request = CanonicalModelRequest::new(template.model.clone(), messages)
+    let mut request = CanonicalModelRequest::new(template.model, messages)
         .with_operation(ModelOperation::Compact)
-        .with_instructions(template.instructions.clone())
-        .with_tools(template.tools.clone())
+        .with_instructions(template.instructions)
+        .with_tools(template.tools)
         .with_tool_choice(ToolChoice::Auto)
         .with_response_format(ResponseFormat::Text)
-        .with_sampling(template.sampling.clone())
-        .with_reasoning(template.reasoning.clone())
-        .with_limits(template.limits.clone())
-        .with_cache(template.cache.clone())
-        .with_client_metadata(template.client_metadata.clone())
-        .with_metadata(template.metadata.clone());
+        .with_sampling(template.sampling)
+        .with_reasoning(template.reasoning)
+        .with_limits(template.limits)
+        .with_cache(template.cache)
+        .with_client_metadata(template.client_metadata)
+        .with_metadata(template.metadata);
     request.limits.max_output_tokens = None;
     suppress_stream_deltas(&mut request);
     Ok(request)
