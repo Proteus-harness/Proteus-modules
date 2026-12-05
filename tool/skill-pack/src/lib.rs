@@ -222,7 +222,11 @@ fn available_skills_chunk(skills: &[SkillDocument]) -> ContextChunk {
             push_xml_escaped(&mut content, word);
         }
         content.push_str("</description>\n<location>");
-        push_xml_escaped(&mut content, &skill.path.display().to_string());
+        if let Some(path) = skill.path.to_str() {
+            push_xml_escaped(&mut content, path);
+        } else {
+            push_xml_escaped(&mut content, &skill.path.display().to_string());
+        }
         content.push_str("</location>\n</skill>\n");
     }
     content.push_str("</available_skills>");
