@@ -179,27 +179,43 @@ fn read_rg_matches(
 }
 
 fn parse_rg_match(line: &str, matches_path: impl FnOnce(&str) -> bool) -> Option<ContextChunk> {
-    let event: Value = serde_json::from_str(line).ok()?;
+    let mut event: Value = serde_json::from_str(line).ok()?;
     if event.get("type")?.as_str()? != "match" {
         return None;
     }
-    let data = event.get("data")?;
-    let path = normalize_rg_path(data.get("path")?.get("text")?.as_str()?);
-    // Filter the normalized path before allocating any result fields.
-    if !matches_path(path) {
+    let data = event.get_mut("data")?;
+    let Value::String(mut path) = data.get_mut("path")?.get_mut("text")?.take() else {
+        return None;
+    };
+    let normalized = normalize_rg_path(&path);
+    // Apply the same path filter before accessing the rest of the match.
+    if !matches_path(normalized) {
         return None;
     }
+    let prefix = path.len() - normalized.len();
     let line_number = data.get("line_number")?.as_u64()?;
-    let line = data
-        .get("lines")?
-        .get("text")?
-        .as_str()?
-        .trim_end_matches(['\n', '\r']);
-    let content = if line.chars().nth(2000).is_some() {
+    let Value::String(mut content) = data.get_mut("lines")?.get_mut("text")?.take() else {
+        return None;
+    };
+    // The output no longer needs the other JSON fields, such as submatches.
+    drop(event);
+    let trimmed = content.trim_end_matches(['\n', '\r']);
+    let content = if trimmed.chars().nth(2000).is_some() {
+        drop(content);
         "[Omitted long matching line]".to_owned()
     } else {
-        line.to_owned()
+        content.truncate(trimmed.len());
+        // Reuse the allocation after stripping a normal LF/CRLF, but never
+        // retain more than two unused bytes in the returned content.
+        if content.capacity() - content.len() > 2 {
+            content.into_boxed_str().into_string()
+        } else {
+            content
+        }
     };
+    if prefix != 0 {
+        drop(path.drain(..prefix));
+    }
     Some(
         ContextChunk::new("rg", content)
             .with_path(path.into())
