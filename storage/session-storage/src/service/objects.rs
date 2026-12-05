@@ -92,7 +92,7 @@ impl State {
         let bytes = STANDARD.decode(data)?;
         ensure!(
             bytes.len() as u64 == expected.bytes
-                && crate::io::sha256_hex(&bytes) == expected.sha256,
+                && crate::io::sha256_matches(&bytes, &expected.sha256),
             "blob size/hash mismatch"
         );
         if path.try_exists()? {
@@ -128,7 +128,7 @@ impl State {
             SESSION_STORAGE_MAX_BLOB_BYTES as usize,
         )?;
         ensure!(
-            bytes.len() as u64 == blob.bytes && crate::io::sha256_hex(&bytes) == blob.sha256,
+            bytes.len() as u64 == blob.bytes && crate::io::sha256_matches(&bytes, &blob.sha256),
             "blob size/hash mismatch"
         );
         Ok(SessionStorageResponse::BlobData {
@@ -150,7 +150,7 @@ impl State {
         let path = object_path(&dir, &sha256, 0)?;
         let bytes = crate::io::bounded_read(&path, max_bytes as usize)?;
         ensure!(
-            crate::io::sha256_hex(&bytes) == sha256,
+            crate::io::sha256_matches(&bytes, &sha256),
             "blob hash mismatch"
         );
         Ok(SessionStorageResponse::BlobData {

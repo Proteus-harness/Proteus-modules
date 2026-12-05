@@ -140,7 +140,7 @@ fn hydrate(dir: &Path, stored: Option<&StoredDocument>) -> Result<Option<Storage
                 SESSION_STORAGE_MAX_METADATA_BYTES,
             )?;
             ensure!(
-                sha256_hex(&bytes) == stored.object_sha256,
+                crate::io::sha256_matches(&bytes, &stored.object_sha256),
                 "metadata object hash mismatch"
             );
             Ok(StorageMetadataDocument {
