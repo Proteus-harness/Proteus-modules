@@ -288,6 +288,47 @@ class RunnerFixturesTests(unittest.TestCase):
                                  ["npm", "npm", runner.sys.executable, "node"])
                 self.assertIn("PROTEUS_TEST_MODULE_ARTIFACTS", cargo.call_args.kwargs["env"])
 
+    def test_reference_wire_conformance_uses_cargo_fixture_only(self):
+        ref = "proteus-reference-module"
+        for args in (
+            ["-p", ref, "--test", "conformance"],
+            ["--test=conformance", "--package=" + ref, "--offline"],
+            ["-p" + ref, "--test=conformance", "--locked", "--", "--nocapture"],
+        ):
+            with self.subTest(args=args):
+                capture, setup, cargo = self.invoke(args)
+                capture.assert_not_called()
+                setup.assert_not_called()
+                lock = [] if "--locked" in args else ["--locked"]
+                self.assertEqual(cargo.call_args.args[0], ["cargo", "test", *lock, *args])
+                for key in ("PROTEUS_TEST_HARNESS_ROOT", "PROTEUS_TEST_MODULE_ARTIFACTS",
+                            "PROTEUS_TEST_SESSION_STORAGE_MODULE", "PROTEUS_HOOK_SDK_ROOT"):
+                    self.assertNotIn(key, cargo.call_args.kwargs["env"])
+
+    def test_reference_wire_conformance_keeps_mixed_or_explicit_preparation(self):
+        ref = "proteus-reference-module"
+        selected = ["-p", ref, "--test=conformance"]
+        for args, env in (
+            (["full", "--test=conformance"], {}),
+            (["-p", ref, "--test=conf*"], {}),
+            ([*selected, "--test=conformance"], {}),
+            ([*selected, "--test=independent_modules"], {}),
+            ([*selected, "--bin=" + ref], {}),
+            ([*selected, "--all-targets"], {}),
+            ([*selected, "--target-dir=custom"], {}),
+            ([*selected, "-p", "model-pack"], {}),
+            *((selected, {key: ""})
+              for key in ("PROTEUS_TEST_HARNESS_ROOT", "PROTEUS_TEST_MODULE_ARTIFACTS",
+                          "PROTEUS_TEST_SESSION_STORAGE_MODULE", "PROTEUS_HOOK_SDK_ROOT")),
+        ):
+            with self.subTest(args=args, env=env):
+                capture, setup, cargo = self.invoke(args, env)
+                self.assertEqual((capture.call_count, setup.call_count), (2, 4))
+                env = cargo.call_args.kwargs["env"]
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], "/fixtures/storage")
+                self.assertEqual(env["PROTEUS_HOOK_SDK_ROOT"],
+                                 "/pinned/examples/modules/hook-process")
+
     def test_plain_full_limits_only_the_metadata_lookup_to_host(self):
         base = ["cargo", "metadata", "--locked", "--format-version=1"]
         for args, env, extra in (

@@ -47,6 +47,7 @@ def reference_own_fixture_target(cargo_args):
     targets = {"patch_transaction", "model_exports", "context_preparation_interop",
                "project_check_workflow"}
     target = None
+    targets.add("conformance")
     flags = {"--locked", "--offline", "--frozen", "--release", "-r",
              "--no-fail-fast", "-q", "--quiet", "-v", "-vv", "--verbose"}
     args = iter(cargo_args)
@@ -110,6 +111,9 @@ def main(args):
     # project check also needs the independent Storage executable.
     core_example = reference_target in {"context_preparation_interop", "project_check_workflow"} \
         and not explicit_auxiliary
+    if reference_target == "conformance" and not explicit_auxiliary:
+        # Wire conformance binds to Cargo's own Reference executable.
+        return subprocess.call(command, cwd=ROOT, env=env)
     reference = (full or REFERENCE_MODULE in packages) and not core_example
     needs_storage = MODEL_PACK in packages or (core_example and reference_target == "project_check_workflow")
     if broad or not packages or packages & CORE_SOURCE_FIXTURES:
