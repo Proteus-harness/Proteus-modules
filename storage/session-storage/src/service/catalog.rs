@@ -7,6 +7,11 @@ mod replay_tests;
 #[cfg(test)]
 mod tests;
 
+pub(super) fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    ensure!(!cancelled(), "storage catalog scan canceled");
+    Ok(())
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct FileStamp {
     len: u64,
@@ -182,9 +187,15 @@ impl State {
         dir: &Path,
         session: &SessionLocator,
         stamps: &[Option<FileStamp>],
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<(usize, Option<String>)> {
         let cached = self.catalog.get(session)?;
-        if cached.stamps != stamps || !self.prefixes.get(session)?.valid_at(dir, stamps) {
+        if cached.stamps != stamps
+            || !self
+                .prefixes
+                .get(session)?
+                .valid_at_with_cancellation(dir, stamps, cancelled)
+        {
             return None;
         }
         Some((cached.summary.message_count, cached.summary.preview.clone()))
@@ -195,8 +206,10 @@ impl State {
         dir: &Path,
         descriptor: &StorageSessionDescriptor,
         stamps: &[Option<FileStamp>],
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<StorageSessionSummary> {
-        let (summary, prefix) = durable::load(self.kind, dir, descriptor, stamps)?;
+        let (summary, prefix) =
+            durable::load_with_cancellation(self.kind, dir, descriptor, stamps, cancelled)?;
         self.prefixes.remember(descriptor.session.clone(), prefix);
         self.remember_summary(stamps.to_vec(), summary.clone());
         Some(summary)
@@ -290,21 +303,27 @@ struct Projection {
 }
 
 impl CatalogRead {
-    fn replay(&self, kind: BackendKind, dir: &Path) -> Result<Projection> {
+    fn replay(
+        &self,
+        kind: BackendKind,
+        dir: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Projection> {
+        check_cancelled(cancelled)?;
         let session = self.descriptor.session.session_id;
+        let apply = |fold: &mut Fold, record| {
+            check_cancelled(cancelled)?;
+            fold.apply_validated_owned(session, record)
+        };
         let (fold, hint) = match kind {
-            BackendKind::Sqlite => {
-                Sqlite::replay_catalog(dir, session, |fold: &mut Fold, record| {
-                    fold.apply_validated_owned(session, record)
-                })?
-            }
+            BackendKind::Sqlite => Sqlite::replay_catalog(dir, session, apply)?,
             BackendKind::Jsonl => {
                 let (source, fold) = Jsonl::replay_snapshot_with(
                     dir,
                     session,
                     None,
                     |_| Fold::default(),
-                    |fold, record, _, _| fold.apply_validated_owned(session, record),
+                    |fold, record, _, _| apply(fold, record),
                 )?;
                 let hint = crate::backend::PrefixHint {
                     extent: source.extent(),
@@ -313,6 +332,7 @@ impl CatalogRead {
                 (fold, hint)
             }
         };
+        check_cancelled(cancelled)?;
         let messages = fold.validation.history();
         Ok(Projection {
             message_count: messages.len(),
@@ -359,8 +379,9 @@ impl StorageService {
         &self,
         path: &Path,
         audit: bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<StorageSessionSummary> {
-        let mut state = self.lock_state()?;
+        let mut state = display::lock_for_read(&self.state, cancelled)?;
         let descriptor = state.open(path)?;
         // prime_catalog also accepts a journal path. Work only in the resolved directory.
         let dir = descriptor
@@ -371,7 +392,7 @@ impl StorageService {
         let stamps = source_stamp_items(dir, self.kind)?;
         if !audit {
             if let Some((message_count, preview)) =
-                state.resident_facts(dir, &descriptor.session, &stamps)
+                state.resident_facts(dir, &descriptor.session, &stamps, cancelled)
             {
                 return Ok(StorageSessionSummary {
                     descriptor,
@@ -379,24 +400,28 @@ impl StorageService {
                     preview,
                 });
             }
-            if let Some(summary) = state.durable_summary(dir, &descriptor, &stamps) {
+            check_cancelled(cancelled)?;
+            if let Some(summary) = state.durable_summary(dir, &descriptor, &stamps, cancelled) {
                 return Ok(summary);
             }
         }
+        check_cancelled(cancelled)?;
         let dir = dir.to_path_buf();
         let read = CatalogRead {
             descriptor,
             stamps: stamps.into(),
-            blobs: durable::blob_stamps(&dir),
+            blobs: durable::blob_stamps_with_cancellation(&dir, cancelled),
         };
+        check_cancelled(cancelled)?;
         if read.blobs.is_none() {
             // Without a bounded inventory we cannot fence a detached replay.
-            let projection = read.replay(self.kind, &dir)?;
+            let projection = read.replay(self.kind, &dir, cancelled)?;
+            check_cancelled(cancelled)?;
             return Ok(read.publish(&mut state, &dir, projection, audit));
         }
         drop(state);
-        let projection = read.replay(self.kind, &dir);
-        self.finish_catalog(&dir, read, projection, audit)
+        let projection = read.replay(self.kind, &dir, cancelled);
+        self.finish_catalog(&dir, read, projection, audit, cancelled)
     }
 
     fn finish_catalog(
@@ -405,8 +430,9 @@ impl StorageService {
         mut read: CatalogRead,
         projection: Result<Projection>,
         audit: bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<StorageSessionSummary> {
-        let mut state = self.lock_state()?;
+        let mut state = display::lock_for_read(&self.state, cancelled)?;
         let descriptor = state.open(dir)?;
         ensure!(
             descriptor.session == read.descriptor.session,
@@ -415,7 +441,7 @@ impl StorageService {
         let stamps = source_stamp(dir, self.kind)?;
         let unchanged = if stamps == read.stamps {
             match read.blobs.as_mut() {
-                Some(previous) => match durable::refresh_blob_stamps(dir, previous) {
+                Some(previous) => match durable::refresh_blob_stamps(dir, previous, cancelled) {
                     Some(unchanged) => unchanged,
                     None => {
                         read.blobs = None;
@@ -423,14 +449,15 @@ impl StorageService {
                     }
                 },
                 None => {
-                    read.blobs = durable::blob_stamps(dir);
+                    read.blobs = durable::blob_stamps_with_cancellation(dir, cancelled);
                     read.blobs.is_none()
                 }
             }
         } else {
-            read.blobs = durable::blob_stamps(dir);
+            read.blobs = durable::blob_stamps_with_cancellation(dir, cancelled);
             false
         };
+        check_cancelled(cancelled)?;
         if !unchanged {
             // The same session changed during replay. Re-read this candidate
             // once under the ordinary writer fence, never the entire catalog.
@@ -439,7 +466,8 @@ impl StorageService {
                 stamps,
                 blobs: read.blobs,
             };
-            let result = current.replay(self.kind, dir)?;
+            let result = current.replay(self.kind, dir, cancelled)?;
+            check_cancelled(cancelled)?;
             return Ok(current.publish(&mut state, dir, result, audit));
         }
         let projection = projection?;

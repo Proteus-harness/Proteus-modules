@@ -39,7 +39,7 @@ fn jsonl_cold_snapshot_and_catalog_replay_hash_the_complete_prefix_once() {
 
     let catalog = StorageService::new(BackendKind::Jsonl);
     crate::diagnostics::reset();
-    let summary = catalog.catalog_summary(dir, true).unwrap();
+    let summary = catalog.catalog_summary(dir, true, &|| false).unwrap();
     let catalog_io = crate::diagnostics::get();
     assert_eq!(summary.message_count, 24);
     let state = catalog.lock_state().unwrap();
@@ -86,7 +86,7 @@ fn jsonl_cold_snapshot_and_catalog_replay_hash_the_complete_prefix_once() {
             .execute(open)
             .is_err()
     );
-    assert!(catalog.catalog_summary(dir, true).is_err());
+    assert!(catalog.catalog_summary(dir, true, &|| false).is_err());
 }
 
 #[cfg(unix)]
@@ -236,7 +236,7 @@ fn sqlite_cold_catalog_replay_hashes_the_strict_rows_once() {
 
         let storage = StorageService::new(BackendKind::Sqlite);
         crate::diagnostics::reset();
-        let summary = storage.catalog_summary(&dir, false).unwrap();
+        let summary = storage.catalog_summary(&dir, false, &|| false).unwrap();
         let work = crate::diagnostics::get();
         assert_eq!(summary.message_count, count);
         assert_eq!(work.decoded, count as u64);

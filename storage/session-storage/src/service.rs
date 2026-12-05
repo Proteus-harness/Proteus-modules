@@ -118,7 +118,7 @@ impl StorageService {
         self.execute_with_cancellation(request, &|| false)
     }
 
-    /// Cancel a disposable display capture without interrupting durable operations.
+    /// Cancel read-only work without interrupting durable operations.
     pub fn execute_with_cancellation(
         &self,
         request: SessionStorageRequest,
@@ -140,7 +140,7 @@ impl StorageService {
                 config_root,
                 workspace_path,
                 audit,
-            } => self.list(&config_root, workspace_path.as_deref(), audit),
+            } => self.list(&config_root, workspace_path.as_deref(), audit, cancelled),
             OpenDisplaySnapshot { session } => self.open_display_snapshot(session, cancelled),
             ReadUsage { snapshot } => {
                 display::lock_for_read(&self.state, cancelled)?.read_usage(snapshot, cancelled)
@@ -194,16 +194,10 @@ impl StorageService {
             .map_err(|_| anyhow::anyhow!("storage service lock poisoned"))
     }
 
-    fn lock_catalog(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
-        self.catalog_scan
-            .lock()
-            .map_err(|_| anyhow::anyhow!("catalog scan lock poisoned"))
-    }
-
     /// Validate one session and persist its disposable catalog index.
     pub fn prime_catalog(&self, path: &Path) -> Result<()> {
-        let _scan = self.lock_catalog()?;
-        self.catalog_summary(path, false)?;
+        let _scan = display::lock_for_read(&self.catalog_scan, &|| false)?;
+        self.catalog_summary(path, false, &|| false)?;
         Ok(())
     }
 }

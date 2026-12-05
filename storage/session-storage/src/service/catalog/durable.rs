@@ -33,8 +33,15 @@ struct Envelope {
 }
 
 pub(in crate::service) fn blob_stamps(dir: &Path) -> Option<BlobStamps> {
+    blob_stamps_with_cancellation(dir, &|| false)
+}
+
+pub(in crate::service) fn blob_stamps_with_cancellation(
+    dir: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<BlobStamps> {
     let mut stamps = BTreeMap::new();
-    walk_blob_stamps(dir, |name, stamp| {
+    walk_blob_stamps(dir, cancelled, |name, stamp| {
         stamps.insert(name.to_owned(), stamp);
         stamps.len()
     })?;
@@ -43,11 +50,18 @@ pub(in crate::service) fn blob_stamps(dir: &Path) -> Option<BlobStamps> {
 
 // The observer returns the number of distinct paths seen, not the number of
 // directory entries. A changing directory can report a name more than once.
-fn walk_blob_stamps(dir: &Path, mut observe: impl FnMut(&Path, FileStamp) -> usize) -> Option<()> {
+fn walk_blob_stamps(
+    dir: &Path,
+    cancelled: &dyn Fn() -> bool,
+    mut observe: impl FnMut(&Path, FileStamp) -> usize,
+) -> Option<()> {
     let root = dir.join("blobs");
     let mut observed = 0;
     let mut pending = vec![(PathBuf::new(), 0)];
     while let Some((mut relative, depth)) = pending.pop() {
+        if cancelled() {
+            return None;
+        }
         let mut path = root.join(&relative);
         let entries = match std::fs::read_dir(&path) {
             Ok(entries) => entries,
@@ -58,7 +72,7 @@ fn walk_blob_stamps(dir: &Path, mut observe: impl FnMut(&Path, FileStamp) -> usi
         };
         for entry in entries {
             let entry = entry.ok()?;
-            if observed >= MAX_BLOBS {
+            if cancelled() || observed >= MAX_BLOBS {
                 return None;
             }
             let leaf = entry.file_name();
@@ -132,8 +146,16 @@ impl<'a> BlobStampMatch<'a> {
 }
 
 pub(in crate::service) fn matches_blob_stamps(dir: &Path, expected: &BlobStamps) -> Option<bool> {
+    matches_with_cancellation(dir, expected, &|| false)
+}
+
+fn matches_with_cancellation(
+    dir: &Path,
+    expected: &BlobStamps,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<bool> {
     let mut seen = BlobStampMatch::new(expected);
-    walk_blob_stamps(dir, |name, stamp| seen.observe(name, stamp))?;
+    walk_blob_stamps(dir, cancelled, |name, stamp| seen.observe(name, stamp))?;
     Some(seen.matches())
 }
 
@@ -199,9 +221,13 @@ impl<'a> BlobRefresh<'a> {
 }
 
 /// Reuse the owned inventory on a complete walk. A failed scan leaves it intact.
-pub(super) fn refresh_blob_stamps(dir: &Path, previous: &mut BlobStamps) -> Option<bool> {
+pub(super) fn refresh_blob_stamps(
+    dir: &Path,
+    previous: &mut BlobStamps,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<bool> {
     let mut refresh = BlobRefresh::new(previous);
-    walk_blob_stamps(dir, |path, stamp| refresh.observe(path, stamp))?;
+    walk_blob_stamps(dir, cancelled, |path, stamp| refresh.observe(path, stamp))?;
     let Some((missing, changed)) = refresh.finish() else {
         return Some(true);
     };
@@ -314,6 +340,16 @@ pub(super) fn load(
     descriptor: &StorageSessionDescriptor,
     stamps: &[Option<FileStamp>],
 ) -> Option<(StorageSessionSummary, super::super::views::PrefixCache)> {
+    load_with_cancellation(kind, dir, descriptor, stamps, &|| false)
+}
+
+pub(super) fn load_with_cancellation(
+    kind: BackendKind,
+    dir: &Path,
+    descriptor: &StorageSessionDescriptor,
+    stamps: &[Option<FileStamp>],
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(StorageSessionSummary, super::super::views::PrefixCache)> {
     let bytes = crate::io::bounded_read(&dir.join(FILE), MAX_BYTES).ok()?;
     let Envelope {
         checksum: expected,
@@ -323,8 +359,10 @@ pub(super) fn load(
     // or source stamp. A usable index must still pass the same checksum first.
     if index.summary.descriptor.session != descriptor.session
         || index.stamps != stamps
+        || cancelled()
         || expected != checksum(bytes, &index)?
-        || !matches_blob_stamps(dir, &index.blobs)?
+        || !matches_with_cancellation(dir, &index.blobs, cancelled)?
+        || cancelled()
         || !source_matches(dir, kind, stamps).ok()?
         || index.fingerprint.len() != 64
         || !index
@@ -427,7 +465,7 @@ mod tests {
             "quote: \" / slash: \\ / line: \n / Ёж 🦀",
         )]);
         let dir = f.descriptor.local_path.as_ref().unwrap();
-        f.service.catalog_summary(dir, false).unwrap();
+        f.service.catalog_summary(dir, false, &|| false).unwrap();
         let bytes = std::fs::read(dir.join(FILE)).unwrap();
         let envelope: Envelope = serde_json::from_slice(&bytes).unwrap();
         (f, envelope.data)
@@ -531,7 +569,7 @@ mod tests {
             &"x".repeat(crate::codec::DEFAULT_BLOB_THRESHOLD + 1024),
         )]);
         let dir = f.descriptor.local_path.as_ref().unwrap();
-        let summary = f.service.catalog_summary(dir, false).unwrap();
+        let summary = f.service.catalog_summary(dir, false, &|| false).unwrap();
         let sidecar = dir.join(FILE);
         let expected = std::fs::read(&sidecar).unwrap();
         let envelope: Envelope = serde_json::from_slice(&expected).unwrap();
@@ -649,20 +687,35 @@ mod refresh_tests {
             std::fs::write(root.join(name), b"original").unwrap();
         }
         let mut previous = blob_stamps(t.path()).unwrap();
-        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(true));
+        assert_eq!(
+            refresh_blob_stamps(t.path(), &mut previous, &|| false),
+            Some(true)
+        );
         std::fs::write(root.join("change"), b"updated longer").unwrap();
         std::fs::remove_file(root.join("remove")).unwrap();
         std::fs::write(root.join("insert"), b"new").unwrap();
         let expected = blob_stamps(t.path()).unwrap();
-        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(false));
+        assert_eq!(
+            refresh_blob_stamps(t.path(), &mut previous, &|| false),
+            Some(false)
+        );
         assert!(previous == expected);
-        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(true));
+        assert_eq!(
+            refresh_blob_stamps(t.path(), &mut previous, &|| false),
+            Some(true)
+        );
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::write(&root, b"not a directory").unwrap();
-        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), None);
+        assert_eq!(
+            refresh_blob_stamps(t.path(), &mut previous, &|| false),
+            None
+        );
         assert!(previous == expected);
         std::fs::remove_file(&root).unwrap();
-        assert_eq!(refresh_blob_stamps(t.path(), &mut previous), Some(false));
+        assert_eq!(
+            refresh_blob_stamps(t.path(), &mut previous, &|| false),
+            Some(false)
+        );
         assert!(previous.is_empty());
     }
 }

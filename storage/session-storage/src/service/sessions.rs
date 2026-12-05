@@ -82,7 +82,7 @@ pub(super) fn candidates(
     workspace: Option<&Path>,
 ) -> Result<Vec<StorageSessionDescriptor>> {
     let mut result = Vec::new();
-    visit_candidate_paths(root, workspace, false, |path| {
+    visit_candidate_paths(root, workspace, false, &|| false, |path| {
         if let Ok(descriptor) = open(kind, &path) {
             result.push(descriptor);
         }
@@ -101,6 +101,7 @@ fn visit_candidate_paths(
     root: &Path,
     workspace: Option<&Path>,
     audit: bool,
+    cancelled: &dyn Fn() -> bool,
     mut visit: impl FnMut(PathBuf),
 ) -> Result<()> {
     let sessions = root.join("sessions");
@@ -108,22 +109,32 @@ fn visit_candidate_paths(
         vec![sessions.join(workspace_dir::encode_workspace_path(workspace)?)]
     } else {
         match std::fs::read_dir(&sessions) {
-            Ok(entries) => entries
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir())
-                .collect(),
+            Ok(entries) => {
+                let mut directories = Vec::new();
+                for entry in entries {
+                    catalog::check_cancelled(cancelled)?;
+                    if let Ok(entry) = entry {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            directories.push(path);
+                        }
+                    }
+                }
+                directories
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error.into()),
         }
     };
     for dir in workspace_dirs {
+        catalog::check_cancelled(cancelled)?;
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
         for entry in entries {
+            catalog::check_cancelled(cancelled)?;
             let path = match entry {
                 Ok(entry) => entry.path(),
                 Err(error) if audit => return Err(error.into()),
@@ -167,16 +178,21 @@ impl StorageService {
         root: &Path,
         workspace: Option<&Path>,
         audit: bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionStorageResponse> {
-        let _scan = self.lock_catalog()?;
+        let _scan = display::lock_for_read(&self.catalog_scan, cancelled)?;
         // Full catalog scans still collect paths before validating journals:
         // audit error order and resident-first scheduling depend on that.
         let mut paths = Vec::new();
-        visit_candidate_paths(root, workspace, audit, |path| paths.push(path))?;
+        visit_candidate_paths(root, workspace, audit, cancelled, |path| paths.push(path))?;
         self.prioritize_catalog_paths(&mut paths, audit);
         let mut result = Vec::new();
         for path in paths {
-            match self.catalog_summary(&path, audit) {
+            let summary = self.catalog_summary(&path, audit, cancelled);
+            // Unlike a damaged candidate in a normal list, cancellation ends
+            // the whole scan. Never return a partial catalog as successful.
+            catalog::check_cancelled(cancelled)?;
+            match summary {
                 Ok(summary) => result.push(summary),
                 Err(error) if audit => return Err(error),
                 Err(_) => continue,
@@ -185,6 +201,7 @@ impl StorageService {
         // A commit can reorder sessions while the list is being built. Sort the
         // descriptors we actually return, not timestamps from discovery.
         result.sort_by(|a, b| catalog_order(&a.descriptor, &b.descriptor));
+        catalog::check_cancelled(cancelled)?;
         Ok(SessionStorageResponse::Sessions { sessions: result })
     }
 }

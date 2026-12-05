@@ -11,9 +11,18 @@ pub(super) struct PrefixCache {
 
 impl PrefixCache {
     pub fn valid_at(&self, dir: &Path, stamps: &[Option<catalog::FileStamp>]) -> bool {
+        self.valid_at_with_cancellation(dir, stamps, &|| false)
+    }
+
+    pub(super) fn valid_at_with_cancellation(
+        &self,
+        dir: &Path,
+        stamps: &[Option<catalog::FileStamp>],
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
         self.stamps == stamps
             && self.blob_digest.is_some_and(|digest| {
-                catalog::durable::blob_stamps(dir)
+                catalog::durable::blob_stamps_with_cancellation(dir, cancelled)
                     .as_ref()
                     .map(catalog::durable::blob_stamp_digest)
                     == Some(digest)

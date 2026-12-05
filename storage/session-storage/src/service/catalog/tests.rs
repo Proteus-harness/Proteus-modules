@@ -3,12 +3,100 @@ use super::*;
 use crate::tests::{Fixture, backends, text};
 
 #[test]
+fn list_can_be_canceled_while_waiting_for_the_catalog() {
+    use std::{
+        cell::Cell,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    let fixture = Fixture::new(BackendKind::Jsonl);
+    let service = &fixture.service;
+    let request = SessionStorageRequest::List {
+        config_root: fixture.root.path().to_owned(),
+        workspace_path: None,
+        audit: false,
+    };
+    let cancelled = AtomicBool::new(false);
+    let (waiting, waiting_rx) = mpsc::channel();
+    let (finished, finished_rx) = mpsc::channel();
+    let response = thread::scope(|scope| {
+        let lock = service.catalog_scan.lock().unwrap();
+        let next = request.clone();
+        let flag = &cancelled;
+        scope.spawn(move || {
+            let checks = Cell::new(0);
+            let result = service.execute_with_cancellation(next, &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 {
+                    let _ = waiting.send(());
+                }
+                flag.load(Ordering::Acquire)
+            });
+            let _ = finished.send(result);
+        });
+        let wait = waiting_rx.recv_timeout(Duration::from_secs(2));
+        cancelled.store(true, Ordering::Release);
+        let response = finished_rx.recv_timeout(Duration::from_secs(2));
+        drop(lock);
+        wait.expect("list checked cancellation again while the catalog was locked");
+        response.expect("canceled list finished while the catalog was locked")
+    });
+    assert!(response.unwrap_err().to_string().contains("canceled"));
+    assert!(service.execute(request).is_ok());
+}
+
+#[test]
+fn canceled_cold_list_publishes_no_partial_catalog() {
+    for kind in backends() {
+        let mut fixture = Fixture::new(kind);
+        for index in 0..12 {
+            fixture.append(vec![text(&format!("saved message {index}"))]);
+        }
+        let session = &fixture.descriptor.session;
+        let dir = fixture.descriptor.local_path.as_ref().unwrap();
+        let index = dir.join(".storage-catalog-v1.json");
+        if index.exists() {
+            std::fs::remove_file(&index).unwrap();
+        }
+        let service = StorageService::new(kind);
+        let list = SessionStorageRequest::List {
+            config_root: fixture.root.path().to_owned(),
+            workspace_path: None,
+            audit: false,
+        };
+        crate::diagnostics::reset();
+        let result = service
+            .execute_with_cancellation(list.clone(), &|| crate::diagnostics::get().decoded >= 3);
+        assert!(result.unwrap_err().to_string().contains("canceled"));
+        assert_eq!(crate::diagnostics::get().decoded, 3);
+        assert!(!index.exists());
+        {
+            let state = service.lock_state().unwrap();
+            assert!(state.catalog.get(session).is_none());
+            assert!(state.prefixes.get(session).is_none());
+        }
+
+        let SessionStorageResponse::Sessions { sessions } = service.execute(list).unwrap() else {
+            panic!("expected the complete catalog");
+        };
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(&sessions[0].descriptor.session, session);
+        assert_eq!(sessions[0].message_count, 12);
+    }
+}
+
+#[test]
 fn resident_catalog_uses_observed_descriptor_with_the_cached_projection() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
         f.append(vec![text("one verified resident message")]);
         let dir = f.descriptor.local_path.as_ref().unwrap();
-        let expected = f.service.catalog_summary(dir, false).unwrap();
+        let expected = f.service.catalog_summary(dir, false, &|| false).unwrap();
         let index = dir.join(".storage-catalog-v1.json");
         // There must be no disk hit to mask an accidentally missed resident.
         std::fs::remove_file(&index).unwrap();
@@ -26,7 +114,7 @@ fn resident_catalog_uses_observed_descriptor_with_the_cached_projection() {
             assert_ne!(cached.summary.descriptor, expected.descriptor);
         }
         crate::diagnostics::reset();
-        let hit = f.service.catalog_summary(dir, false).unwrap();
+        let hit = f.service.catalog_summary(dir, false, &|| false).unwrap();
         assert_eq!(hit, expected);
         assert_eq!(crate::diagnostics::get().decoded, 0);
         assert!(!index.exists(), "resident hit does not rewrite the index");
@@ -77,7 +165,7 @@ fn pending(f: &Fixture) -> (PathBuf, CatalogRead, Projection) {
         stamps: source_stamp(&dir, f.service.kind).unwrap(),
         blobs: durable::blob_stamps(&dir),
     };
-    let result = read.replay(f.service.kind, &dir).unwrap();
+    let result = read.replay(f.service.kind, &dir, &|| false).unwrap();
     (dir, read, result)
 }
 
@@ -151,12 +239,15 @@ fn intervening_commit_revalidates_before_publishing_a_cold_catalog() {
         f.append(vec![text("new")]);
         let current = f
             .service
-            .finish_catalog(&dir, read, Ok(old), false)
+            .finish_catalog(&dir, read, Ok(old), false, &|| false)
             .unwrap();
         assert_eq!(current.message_count, 2);
         let cold = StorageService::new(kind);
         crate::diagnostics::reset();
-        assert_eq!(cold.catalog_summary(&dir, false).unwrap(), current);
+        assert_eq!(
+            cold.catalog_summary(&dir, false, &|| false).unwrap(),
+            current
+        );
         assert_eq!(crate::diagnostics::get().decoded, 0);
     }
 }
@@ -196,12 +287,15 @@ fn retired_replay_cannot_publish_into_a_recreated_session() {
         let before = std::fs::read(&index).ok();
         assert!(
             f.service
-                .finish_catalog(&dir, read, Ok(old), false)
+                .finish_catalog(&dir, read, Ok(old), false, &|| false)
                 .is_err()
         );
         assert_eq!(before, std::fs::read(&index).ok());
         assert_eq!(
-            f.service.catalog_summary(&dir, true).unwrap().message_count,
+            f.service
+                .catalog_summary(&dir, true, &|| false)
+                .unwrap()
+                .message_count,
             0
         );
     }
@@ -216,7 +310,7 @@ fn audit_still_publishes_only_the_verified_prefix() {
         let index = dir.join(".storage-catalog-v1.json");
         let before = std::fs::read(&index).ok();
         let service = StorageService::new(kind);
-        let summary = service.catalog_summary(dir, true).unwrap();
+        let summary = service.catalog_summary(dir, true, &|| false).unwrap();
         let state = service.lock_state().unwrap();
         assert_eq!(summary.message_count, 1);
         assert!(state.catalog.entries.is_empty());
@@ -301,7 +395,7 @@ fn sidecar_load_checks_the_canonical_data_not_its_wire_spelling() {
             std::fs::write(blobs.join(format!("inventory-{i}")), b"fixture").unwrap();
         }
         let expected = StorageService::new(kind)
-            .catalog_summary(dir, false)
+            .catalog_summary(dir, false, &|| false)
             .unwrap();
         let descriptor = sessions::open(kind, dir).unwrap();
         let stamps = source_stamp(dir, kind).unwrap();
@@ -372,7 +466,7 @@ fn sidecar_load_limit_still_covers_the_original_wire_bytes() {
         f.append(vec![text("bounded input")]);
         let dir = f.descriptor.local_path.as_ref().unwrap();
         let expected = StorageService::new(kind)
-            .catalog_summary(dir, false)
+            .catalog_summary(dir, false, &|| false)
             .unwrap();
         let descriptor = sessions::open(kind, dir).unwrap();
         let stamps = source_stamp(dir, kind).unwrap();
@@ -411,14 +505,17 @@ fn blob_only_change_replays_the_candidate_once_before_catalog_publication() {
         crate::diagnostics::reset();
         let result = f
             .service
-            .finish_catalog(&dir, read, Ok(previous), false)
+            .finish_catalog(&dir, read, Ok(previous), false, &|| false)
             .unwrap();
         assert_eq!(result.message_count, 1);
         assert_eq!(crate::diagnostics::get().decoded, 1);
         assert_eq!(std::fs::read(journal).unwrap(), bytes);
         let restarted = StorageService::new(kind);
         crate::diagnostics::reset();
-        assert_eq!(restarted.catalog_summary(&dir, false).unwrap(), result);
+        assert_eq!(
+            restarted.catalog_summary(&dir, false, &|| false).unwrap(),
+            result
+        );
         assert_eq!(crate::diagnostics::get().decoded, 0);
     }
 }
