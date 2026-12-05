@@ -71,10 +71,7 @@ impl ToolModule for PlanTool {
         if let Err(error) = parse_invocation_context(context_json.as_str()) {
             return Err(ProcessModuleError::new(error));
         }
-        match invoke_impl(call_json.as_str()) {
-            Ok(result_json) => Ok(String::from(result_json)),
-            Err(error) => Err(ProcessModuleError::new(error)),
-        }
+        invoke_impl(call_json).map_err(ProcessModuleError::new)
     }
 }
 
@@ -123,11 +120,18 @@ enum PlanStepStatus {
     Completed,
 }
 
-fn invoke_impl(call_json: &str) -> Result<String, String> {
-    let mut call: Value = serde_json::from_str(call_json)
+fn invoke_impl(call_json: String) -> Result<String, String> {
+    let mut call: Value = serde_json::from_str(&call_json)
         .map_err(|error| format!("invalid ToolCall JSON: {error}"))?;
+    drop(call_json);
     let args = call.get_mut("args").map(Value::take).unwrap_or(Value::Null);
-    let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
+    let call_id = match call.get_mut("id").map(Value::take) {
+        Some(id @ Value::String(_)) => id,
+        _ => Value::String(String::new()),
+    };
+    // The reply only needs args and id. Drop the unused envelope (which
+    // can include the provider's original argument text) before building it.
+    drop(call);
 
     match validate_plan(args) {
         Ok(plan_args) => {
@@ -142,7 +146,7 @@ fn invoke_impl(call_json: &str) -> Result<String, String> {
                 plan.push(step.into_result_value());
             }
             let result = result_object([
-                ("call_id", call_id.into()),
+                ("call_id", call_id),
                 ("ok", true.into()),
                 ("output", "Plan updated".into()),
                 ("content", Value::Array(Vec::new())),
@@ -163,14 +167,14 @@ fn invoke_impl(call_json: &str) -> Result<String, String> {
         Err(problem) => {
             // Ошибка валидации возвращается как failed tool result, а не как
             // invoke-ошибка: модель видит текст и может поправить план.
-            let result = json!({
-                "call_id": call_id,
-                "ok": false,
-                "output": "",
-                "content": [],
-                "error": problem,
-                "metadata": {}
-            });
+            let result = result_object([
+                ("call_id", call_id),
+                ("ok", false.into()),
+                ("output", "".into()),
+                ("content", Value::Array(Vec::new())),
+                ("error", Value::String(problem)),
+                ("metadata", Value::Object(Map::new())),
+            ]);
             Ok(result.to_string())
         }
     }
@@ -200,7 +204,7 @@ mod tests {
 
     fn invoke(args: Value) -> Value {
         let call = json!({ "id": "call_plan", "name": "update_plan", "args": args });
-        let result = invoke_impl(&call.to_string()).expect("invoke");
+        let result = invoke_impl(call.to_string()).expect("invoke");
         serde_json::from_str(&result).expect("tool result")
     }
 
@@ -312,7 +316,7 @@ mod tests {
             }
         })
         .to_string();
-        assert_eq!(invoke_impl(&call).unwrap(), legacy);
+        assert_eq!(invoke_impl(call).unwrap(), legacy);
 
         let failure = invoke(json!({"plan":[{}]}));
         assert_eq!(failure["ok"], false);
