@@ -1,4 +1,4 @@
-//! Optional diagnostics cross the process boundary only after host negotiation.
+//! Optional hook fields cross the process boundary only after host negotiation.
 use super::*;
 use proteus_contracts::{
     contracts::{
@@ -27,7 +27,10 @@ impl HookModule for Probe {
     ) -> ProcessModuleResult<String> {
         let input: HookInput = serde_json::from_str(&input).unwrap();
         let mut output = match input.event {
-            HookEvent::BeforeContext { output, .. } => output,
+            HookEvent::BeforeContext { input, output, .. } => {
+                assert_eq!(input.messages, output.messages);
+                output
+            }
             // Deliberately emit an invalid response for this event.
             _ => ContextPreparationOutput::unchanged(vec![]),
         };
@@ -41,9 +44,35 @@ impl HookModule for Probe {
     }
 }
 
+fn before_context_input() -> HookInput {
+    let messages = vec![CanonicalMessage::text(MessageRole::User, "history payload")];
+    let mut output = ContextPreparationOutput::unchanged(messages.clone());
+    output.metadata = json!({"custom": true});
+    HookInput {
+        event: HookEvent::BeforeContext {
+            input: ContextPreparationInput::new(messages, None).with_reason("fixture"),
+            output,
+            model_capabilities: None,
+            target: None,
+        },
+        attribution: ExecutionAttribution::detached(proteus_contracts::domain::new_execution_id()),
+        cwd: "/fixture".into(),
+        conversation: None,
+    }
+}
+
+fn reuse_input_messages(input: &HookInput) -> Value {
+    let mut value = json!(input);
+    value["event"]["output"]["messages"] = json!([]);
+    value["reuse_input_messages"] = json!(true);
+    value
+}
+
 #[test]
-fn diagnostics_are_negotiated_and_old_hosts_receive_full_output() {
-    for negotiated in [false, true] {
+fn hook_wire_features_preserve_results_and_old_hosts_receive_full_output() {
+    for (diagnostics, shared_messages) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
         let (host, worker) = UnixStream::pair().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut writer = host.try_clone().unwrap();
@@ -61,17 +90,21 @@ fn diagnostics_are_negotiated_and_old_hosts_receive_full_output() {
                 )?))
             })
         });
+        let features: Vec<_> = [
+            (diagnostics, HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE),
+            (shared_messages, HOOK_SHARED_CONTEXT_MESSAGES_FEATURE),
+        ]
+        .into_iter()
+        .filter(|(enabled, _)| *enabled)
+        .map(|(_, feature)| feature.to_owned())
+        .collect();
         let binding = ProcessComponentExportInitialize::new(
             "hook",
             "diagnostics",
             PROCESS_HOOK_CONTRACT_VERSION,
             ProcessModuleComposition::OrderedMany,
             json!({}),
-            if negotiated {
-                vec![HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE.to_owned()]
-            } else {
-                vec![]
-            },
+            features.clone(),
         );
         let mut exchange = |frame: Value| {
             writeln!(writer, "{frame}").unwrap();
@@ -83,48 +116,49 @@ fn diagnostics_are_negotiated_and_old_hosts_receive_full_output() {
             "jsonrpc":"2.0","id":"h:1:0","method":"initialize",
             "params":ProcessComponentInitialize::new("diagnostics-wire", [binding]),
         }));
-        let features = if negotiated {
-            json!([HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE])
-        } else {
-            json!([])
-        };
         assert_eq!(
             initialized["result"]["exports"][0]["module_features"],
-            features
+            json!(features)
         );
-        let messages = vec![CanonicalMessage::text(MessageRole::User, "history payload")];
-        let input = HookInput {
-            event: HookEvent::BeforeContext {
-                input: ContextPreparationInput::new(messages.clone(), None),
-                output: ContextPreparationOutput::unchanged(messages.clone()),
-                model_capabilities: None,
-                target: None,
-            },
-            attribution: ExecutionAttribution::detached(
-                proteus_contracts::domain::new_execution_id(),
-            ),
-            cwd: "/fixture".into(),
-            conversation: None,
+        let mut invoke = |id, params| {
+            exchange(json!({
+                "jsonrpc":"2.0","id":id,"method":PROCESS_HOOK_INVOKE_METHOD,
+                "params":{"export":{"slot":"hook","module_id":"diagnostics"},
+                    "lineage":{"root_invocation_id":id,"parent_invocation_id":null,"depth":0},
+                    "params":params},
+            }))
         };
-        let response = exchange(json!({
-            "jsonrpc":"2.0","id":"h:1:1","method":PROCESS_HOOK_INVOKE_METHOD,
-            "params":{"export":{"slot":"hook","module_id":"diagnostics"},
-                "lineage":{"root_invocation_id":"h:1:1","parent_invocation_id":null,"depth":0},
-                "params":input},
-        }));
+        let input = before_context_input();
+        let full = invoke("h:1:1", json!(&input));
+        let shared = invoke("h:1:2", reuse_input_messages(&input));
+        if shared_messages {
+            assert_eq!(shared["result"], full["result"]);
+        } else {
+            assert_eq!(shared["error"]["code"], -32000);
+            assert!(
+                shared["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not negotiated")
+            );
+        }
         let response: HookResponse =
-            serde_json::from_value(response["result"]["result"].clone()).unwrap();
+            serde_json::from_value(full["result"]["result"].clone()).unwrap();
         assert_eq!(
             matches!(response, HookResponse::ContextPreparationDiagnostics { .. }),
-            negotiated
+            diagnostics
         );
-        let HookEvent::BeforeContext { output, .. } =
-            proteus_contracts::contracts::apply_hook_response(&input.event, &response).unwrap()
+        let HookEvent::BeforeContext {
+            input: source,
+            output,
+            ..
+        } = proteus_contracts::contracts::apply_hook_response(&input.event, &response).unwrap()
         else {
             panic!()
         };
-        assert_eq!(output.messages, messages);
+        assert_eq!(output.messages, source.messages);
         assert_eq!(output.token_estimate, Some(42));
+        assert_eq!(output.metadata, json!({"custom": true}));
         let invalid = HookInput {
             event: HookEvent::TurnSettled {
                 status: HookTurnStatus::Success,
@@ -133,12 +167,7 @@ fn diagnostics_are_negotiated_and_old_hosts_receive_full_output() {
             },
             ..input
         };
-        let denied = exchange(json!({
-            "jsonrpc":"2.0","id":"h:1:2","method":PROCESS_HOOK_INVOKE_METHOD,
-            "params":{"export":{"slot":"hook","module_id":"diagnostics"},
-                "lineage":{"root_invocation_id":"h:1:2","parent_invocation_id":null,"depth":0},
-                "params":invalid},
-        }));
+        let denied = invoke("h:1:3", json!(invalid));
         assert_eq!(denied["error"]["code"], -32000);
         assert!(
             denied["error"]["message"]
@@ -151,4 +180,43 @@ fn diagnostics_are_negotiated_and_old_hosts_receive_full_output() {
         drop(writer);
         server.join().unwrap().unwrap();
     }
+}
+
+#[test]
+fn shared_hook_input_requires_an_unambiguous_unchanged_context() {
+    let input = before_context_input();
+    let shared = reuse_input_messages(&input);
+    assert_eq!(decode_hook_input(shared.clone(), true).unwrap(), input);
+
+    for marker in [json!(false), json!("true"), Value::Null] {
+        let mut bad = shared.clone();
+        bad["reuse_input_messages"] = marker;
+        assert!(decode_hook_input(bad, true).is_err());
+    }
+    let mut populated = json!(&input);
+    populated["reuse_input_messages"] = json!(true);
+    assert!(decode_hook_input(populated, true).is_err());
+
+    let mut changed = shared.clone();
+    changed["event"]["output"]["changed"] = json!(true);
+    assert!(decode_hook_input(changed, true).is_err());
+
+    let mut empty = shared.clone();
+    empty["event"]["input"]["messages"] = json!([]);
+    assert!(decode_hook_input(empty, true).is_err());
+
+    let mut wrong_event = shared.clone();
+    wrong_event["event"] = json!(HookEvent::TurnSettled {
+        status: HookTurnStatus::Success,
+        output: None,
+        error: None,
+    });
+    assert!(decode_hook_input(wrong_event, true).is_err());
+
+    let mut missing = shared;
+    missing["event"]["output"]
+        .as_object_mut()
+        .unwrap()
+        .remove("messages");
+    assert!(decode_hook_input(missing, true).is_err());
 }

@@ -1,14 +1,15 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use proteus_contracts::{
     contracts::{
-        HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE, PROCESS_POLICY_EVALUATE_METHOD,
-        PROCESS_POLICY_VISIBILITY_METHOD, PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD,
-        PROCESS_TOOL_TERMINAL_METHOD, ProcessComponentExportInitialize,
-        ProcessComponentExportManifest, ProcessContextChunksResponse, ProcessContextInput,
-        ProcessContextResponse, ProcessModuleResponse, ProcessPolicyEvaluateInput,
-        ProcessPolicyResponse, ProcessPolicyVisibilityInput, ProcessToolInvokeInput,
-        ProcessToolInvokeResponse, ProcessToolTerminalInput, ProcessWorkflowInput,
-        ProcessWorkflowResponse, TOOL_TERMINAL_FEATURE, WorkflowOutput,
+        HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE, HookEvent, HookInput,
+        PROCESS_POLICY_EVALUATE_METHOD, PROCESS_POLICY_VISIBILITY_METHOD,
+        PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD, PROCESS_TOOL_TERMINAL_METHOD,
+        ProcessComponentExportInitialize, ProcessComponentExportManifest,
+        ProcessContextChunksResponse, ProcessContextInput, ProcessContextResponse,
+        ProcessModuleResponse, ProcessPolicyEvaluateInput, ProcessPolicyResponse,
+        ProcessPolicyVisibilityInput, ProcessToolInvokeInput, ProcessToolInvokeResponse,
+        ProcessToolTerminalInput, ProcessWorkflowInput, ProcessWorkflowResponse,
+        TOOL_TERMINAL_FEATURE, WorkflowOutput,
     },
     process_module::{
         ContextBuilderModule, ContextBuilderModuleInput, ContextBuilderModuleObject,
@@ -38,6 +39,9 @@ mod input_estimate_tests;
 
 #[cfg(all(test, unix))]
 mod hook_diagnostics_tests;
+
+// The optional wire feature also works with the existing hook SDK pin.
+const HOOK_SHARED_CONTEXT_MESSAGES_FEATURE: &str = "hook_shared_context_messages_v1";
 
 /// Registration validates the package, then a bound export owns only its
 /// selected implementation. Missing registrations still fail on invocation.
@@ -121,7 +125,11 @@ impl ModuleExport {
                 .iter()
                 .filter(|feature| {
                     (self.binding.slot == "hook"
-                        && feature.as_str() == HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE)
+                        && matches!(
+                            feature.as_str(),
+                            HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE
+                                | HOOK_SHARED_CONTEXT_MESSAGES_FEATURE
+                        ))
                         || matches!(&self.selected, BoundExport::Tool { tools, .. }
                             if feature.as_str() == TOOL_TERMINAL_FEATURE
                                 && tools.iter().any(|tool| tool.supports_terminal_control()))
@@ -180,7 +188,13 @@ impl ModuleExport {
         params: Value,
         bridge: &HostBridge,
     ) -> Result<Value> {
-        let input: proteus_contracts::contracts::HookInput = decode(params)?;
+        let input = decode_hook_input(
+            params,
+            self.binding
+                .host_features
+                .iter()
+                .any(|feature| feature == HOOK_SHARED_CONTEXT_MESSAGES_FEATURE),
+        )?;
         let hook = hook.ok_or_else(|| anyhow!("hook module missing"))?;
         let output = hook.invoke_json(
             serde_json::to_string(&input)?,
@@ -431,6 +445,33 @@ impl ModuleExport {
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(Into::into)
+}
+
+fn decode_hook_input(mut params: Value, shared_messages_negotiated: bool) -> Result<HookInput> {
+    let Some(reuse) = params
+        .as_object_mut()
+        .and_then(|fields| fields.remove("reuse_input_messages"))
+    else {
+        return decode(params);
+    };
+    ensure!(
+        reuse == Value::Bool(true),
+        "reuse_input_messages must be true"
+    );
+    ensure!(
+        shared_messages_negotiated,
+        "reuse_input_messages was not negotiated"
+    );
+    let mut decoded: HookInput = decode(params)?;
+    let HookEvent::BeforeContext { input, output, .. } = &mut decoded.event else {
+        bail!("reuse_input_messages requires BeforeContext");
+    };
+    ensure!(
+        !output.changed && !input.messages.is_empty() && output.messages.is_empty(),
+        "reuse_input_messages requires unchanged output with empty messages and nonempty input messages"
+    );
+    output.messages.clone_from(&input.messages);
+    Ok(decoded)
 }
 
 fn encode<T: serde::Serialize>(value: T) -> Result<Value> {
