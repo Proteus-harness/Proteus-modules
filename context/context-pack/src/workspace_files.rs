@@ -142,7 +142,8 @@ fn append_tree_directory(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    children.sort_by_key(|entry| entry.file_name());
+    // DirEntry::file_name allocates; cache keys only for the stable sort.
+    children.sort_by_cached_key(|entry| entry.file_name());
 
     for child in children {
         if tree.count >= max_entries {
