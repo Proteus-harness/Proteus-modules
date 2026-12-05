@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -23,13 +24,20 @@ pub(crate) struct ResolvedSessionIdentity {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SessionMetadata {
+struct SessionMetadata<Workspace = PathBuf> {
     schema_version: u32,
     session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_session_id: Option<SessionId>,
-    workspace_path: PathBuf,
+    workspace_path: Workspace,
     journal_schema_version: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct BorrowedWorkspacePath<'a> {
+    #[serde(borrow)]
+    _path: Cow<'a, str>,
 }
 
 pub(crate) fn short_session_directory_name(session_id: SessionId) -> String {
@@ -87,18 +95,15 @@ pub(crate) fn resolve_session_identity(session_dir: &Path) -> Result<ResolvedSes
         );
     }
     let metadata = read_required_metadata(session_dir)?;
-    let expected_name = short_session_directory_name(metadata.session_id);
-    if name != expected_name {
+    let expected_id = metadata.session_id.as_u128() % SHORT_SESSION_ID_MODULUS;
+    if name.parse::<u128>() != Ok(expected_id) {
         bail!(
-            "session directory basename {name} does not match session {} short id {expected_name}: {}",
+            "session directory basename {name} does not match session {} short id {expected_id:010}: {}",
             metadata.session_id,
             session_dir.display()
         );
     }
-    Ok(ResolvedSessionIdentity {
-        session_id: metadata.session_id,
-        parent_session_id: metadata.parent_session_id,
-    })
+    Ok(metadata)
 }
 
 pub(crate) fn ensure_writable_identity(
@@ -149,7 +154,7 @@ fn metadata_path(session_dir: &Path) -> PathBuf {
     session_dir.join(SESSION_METADATA_FILE)
 }
 
-fn read_required_metadata(session_dir: &Path) -> Result<SessionMetadata> {
+fn read_required_metadata(session_dir: &Path) -> Result<ResolvedSessionIdentity> {
     read_optional_metadata(session_dir)?.ok_or_else(|| {
         anyhow!(
             "10-digit session directory requires metadata: {}",
@@ -158,7 +163,7 @@ fn read_required_metadata(session_dir: &Path) -> Result<SessionMetadata> {
     })
 }
 
-fn read_optional_metadata(session_dir: &Path) -> Result<Option<SessionMetadata>> {
+fn read_optional_metadata(session_dir: &Path) -> Result<Option<ResolvedSessionIdentity>> {
     let path = metadata_path(session_dir);
     match std::fs::read_to_string(&path) {
         Ok(content) => parse_read_metadata(&path, &content).map(Some),
@@ -167,11 +172,12 @@ fn read_optional_metadata(session_dir: &Path) -> Result<Option<SessionMetadata>>
     }
 }
 
-fn parse_read_metadata(path: &Path, content: &str) -> Result<SessionMetadata> {
+fn parse_read_metadata(path: &Path, content: &str) -> Result<ResolvedSessionIdentity> {
     // serde can decode structs from positional arrays too; the persisted
     // format has always required an object with a named schema_version.
     if content.trim_start().starts_with('{')
-        && let Ok(metadata) = serde_json::from_str::<SessionMetadata>(content)
+        && let Ok(metadata) =
+            serde_json::from_str::<SessionMetadata<BorrowedWorkspacePath<'_>>>(content)
         && metadata.schema_version == SESSION_SCHEMA_VERSION
     {
         return validate_metadata(path, metadata);
@@ -180,7 +186,7 @@ fn parse_read_metadata(path: &Path, content: &str) -> Result<SessionMetadata> {
     parse_metadata(path, content)
 }
 
-fn parse_metadata(path: &Path, content: &str) -> Result<SessionMetadata> {
+fn parse_metadata(path: &Path, content: &str) -> Result<ResolvedSessionIdentity> {
     let value: serde_json::Value = serde_json::from_str(content)
         .with_context(|| format!("failed to parse {}", path.display()))?;
     let schema_version = value
@@ -200,12 +206,15 @@ fn parse_metadata(path: &Path, content: &str) -> Result<SessionMetadata> {
             SESSION_SCHEMA_VERSION
         );
     }
-    let metadata = serde_json::from_value(value)
+    let metadata: SessionMetadata = serde_json::from_value(value)
         .with_context(|| format!("failed to parse {}", path.display()))?;
     validate_metadata(path, metadata)
 }
 
-fn validate_metadata(path: &Path, metadata: SessionMetadata) -> Result<SessionMetadata> {
+fn validate_metadata<Workspace>(
+    path: &Path,
+    metadata: SessionMetadata<Workspace>,
+) -> Result<ResolvedSessionIdentity> {
     anyhow::ensure!(
         metadata.parent_session_id != Some(metadata.session_id),
         "session cannot be its own parent"
@@ -218,7 +227,10 @@ fn validate_metadata(path: &Path, metadata: SessionMetadata) -> Result<SessionMe
             JOURNAL_SCHEMA_VERSION
         );
     }
-    Ok(metadata)
+    Ok(ResolvedSessionIdentity {
+        session_id: metadata.session_id,
+        parent_session_id: metadata.parent_session_id,
+    })
 }
 
 fn directory_has_entries(session_dir: &Path) -> Result<bool> {
@@ -242,7 +254,7 @@ fn write_metadata(
         schema_version: SESSION_SCHEMA_VERSION,
         session_id,
         parent_session_id,
-        workspace_path: workspace_path.to_path_buf(),
+        workspace_path,
         journal_schema_version: JOURNAL_SCHEMA_VERSION,
     };
     let mut content = serde_json::to_vec_pretty(&metadata)?;
@@ -311,11 +323,8 @@ mod tests {
             .to_string(),
             format!("{good} null"),
         ];
-        let normalized = |result: Result<SessionMetadata>| {
-            result
-                .map(|metadata| serde_json::to_string(&metadata).unwrap())
-                .map_err(|error| format!("{error:#}"))
-        };
+        let normalized =
+            |result: Result<ResolvedSessionIdentity>| result.map_err(|error| format!("{error:#}"));
         for input in &inputs {
             assert_eq!(
                 normalized(parse_read_metadata(path, input)),
