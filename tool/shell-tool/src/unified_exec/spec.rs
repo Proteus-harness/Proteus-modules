@@ -104,7 +104,7 @@ impl ToolModule for WriteStdinTool {
                 "properties": {
                     "session_id": {
                         "type": "integer",
-                        "description": "Session ID returned by exec_command while the process was still running."
+                        "description": "Live handle returned by exec_command in the current thread. Handles expire on shell worker restart or inactivity. Do not reuse handles from restored chat history."
                     },
                     "chars": {
                         "type": "string",
