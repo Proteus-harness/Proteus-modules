@@ -15,7 +15,7 @@ pub(super) struct OpenAiModelProfile {
     pub supports_json_schema: bool,
     pub supports_reasoning_config: bool,
     pub supports_compaction: bool,
-    verbosity: Option<String>,
+    verbosity: Option<&'static str>,
     pub service_tier: Option<String>,
     pub store: bool,
     pub client_metadata: BTreeMap<String, String>,
@@ -30,9 +30,8 @@ impl OpenAiModelProfile {
         }
 
         let support_verbosity = bool_setting(config, capabilities, "support_verbosity", false)?;
-        let verbosity = optional_enum(config, "verbosity", &["low", "medium", "high"])?;
-        let default_verbosity =
-            optional_enum(config, "default_verbosity", &["low", "medium", "high"])?;
+        let verbosity = verbosity_setting(config, "verbosity")?;
+        let default_verbosity = verbosity_setting(config, "default_verbosity")?;
         if (verbosity.is_some() || default_verbosity.is_some()) && !support_verbosity {
             bail!("openai verbosity/default_verbosity requires support_verbosity = true");
         }
@@ -85,7 +84,7 @@ impl OpenAiModelProfile {
                 super::default_compaction_support(config),
             )?,
             verbosity: verbosity.or(default_verbosity),
-            service_tier: optional_non_empty_string(config, "service_tier")?,
+            service_tier: optional_non_empty_string(config, "service_tier")?.map(str::to_owned),
             store: false,
             client_metadata: string_map(config, "client_metadata")?,
             hosted_tools,
@@ -110,7 +109,7 @@ impl OpenAiModelProfile {
     }
 
     pub fn effective_verbosity(&self) -> Option<&str> {
-        self.verbosity.as_deref()
+        self.verbosity
     }
 }
 
@@ -134,7 +133,7 @@ fn optional_bool(config: &Value, key: &str) -> Result<Option<bool>> {
         .transpose()
 }
 
-fn optional_non_empty_string(config: &Value, key: &str) -> Result<Option<String>> {
+fn optional_non_empty_string<'a>(config: &'a Value, key: &str) -> Result<Option<&'a str>> {
     config
         .get(key)
         .map(|value| {
@@ -145,19 +144,21 @@ fn optional_non_empty_string(config: &Value, key: &str) -> Result<Option<String>
             if value.is_empty() {
                 bail!("openai {key} must not be empty");
             }
-            Ok(value.to_owned())
+            Ok(value)
         })
         .transpose()
 }
 
-fn optional_enum(config: &Value, key: &str, allowed: &[&str]) -> Result<Option<String>> {
-    let value = optional_non_empty_string(config, key)?;
-    if let Some(value) = value.as_deref()
-        && !allowed.contains(&value)
-    {
-        bail!("openai {key} must be one of: {}", allowed.join(", "));
-    }
-    Ok(value)
+fn verbosity_setting(config: &Value, key: &str) -> Result<Option<&'static str>> {
+    const ALLOWED: [&str; 3] = ["low", "medium", "high"];
+    optional_non_empty_string(config, key)?
+        .map(|value| {
+            ALLOWED
+                .into_iter()
+                .find(|allowed| *allowed == value)
+                .ok_or_else(|| anyhow::anyhow!("openai {key} must be one of: {}", ALLOWED.join(", ")))
+        })
+        .transpose()
 }
 
 fn string_map(config: &Value, key: &str) -> Result<BTreeMap<String, String>> {
