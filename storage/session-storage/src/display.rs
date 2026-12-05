@@ -1,12 +1,18 @@
 //! Snapshot-local display records captured during the complete semantic fold.
 use anyhow::{Result, ensure};
-use proteus_contracts::contracts::session_storage::{
-    SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, SESSION_STORAGE_MAX_RECORD_BYTES,
-    SESSION_STORAGE_PAGE_BYTE_BUDGET, StorageResumeState, StorageRevision,
+use proteus_contracts::{
+    contracts::{
+        WorkflowToolResultBinding,
+        session_storage::{
+            SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, SESSION_STORAGE_MAX_RECORD_BYTES,
+            SESSION_STORAGE_PAGE_BYTE_BUDGET, StorageResumeState, StorageRevision,
+        },
+    },
+    domain::{ExecutionId, HistoryCompactionReport, RecordId, SessionId, ThreadId, TurnId},
+    model_standard::CanonicalMessage,
+    storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord},
 };
-use proteus_contracts::storage::journal::{
-    HistoryMutationKind, JournalEntry, JournalRecord,
-};
+use serde::Serialize;
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, Seek, Write},
@@ -15,12 +21,14 @@ use std::{
 pub(crate) const MAX_STAGING_BYTES: u64 = 512 * 1024 * 1024;
 // Keep at most one small scratch buffer per request, not per open snapshot.
 const MAX_REUSABLE_LINE_CAPACITY: usize = 8 * 1024;
+const MAX_CHECKPOINT_BASELINE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(crate) struct DisplayWriter {
     writer: BufWriter<File>,
     budget: u64,
     remaining: u64,
     append_records: u64,
+    checkpoint: Option<CheckpointBaseline>,
     // These are capacity hints from bytes successfully staged, not an index
     // of record identities or trusted read sizes.
     large_lines: Vec<(u64, usize)>,
@@ -28,6 +36,63 @@ pub(crate) struct DisplayWriter {
 
 const LARGE_JSONL_STAGE_MIN_SOURCE_BYTES: u64 = 1024 * 1024;
 const LARGE_JSONL_STAGE_BUFFER_BYTES: usize = 64 * 1024;
+
+struct CheckpointBaseline {
+    owner: (TurnId, ThreadId),
+    messages: Vec<CanonicalMessage>,
+    staged_bytes: u64,
+}
+
+// This borrowed view has the same wire shape as JournalRecord. Only the display
+// messages can be narrowed once the strict fold has received the original record.
+#[derive(Serialize)]
+struct DisplayCheckpoint<'a> {
+    schema_version: u32,
+    record_id: RecordId,
+    session_seq: u64,
+    timestamp_ms: i64,
+    session_id: SessionId,
+    execution_id: Option<ExecutionId>,
+    thread_id: Option<ThreadId>,
+    turn_id: Option<TurnId>,
+    entry: DisplayCheckpointEntry<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+enum DisplayCheckpointEntry<'a> {
+    HistoryMutated {
+        previous_revision: u64,
+        new_revision: u64,
+        mutation: HistoryMutationKind,
+        messages: &'a [CanonicalMessage],
+        compaction: &'a Option<HistoryCompactionReport>,
+        tool_results: &'a [WorkflowToolResultBinding],
+    },
+}
+
+impl<'a> DisplayCheckpoint<'a> {
+    fn suffix(record: &JournalRecord, mutation: &'a HistoryMutated, prefix: usize) -> Self {
+        Self {
+            schema_version: record.schema_version,
+            record_id: record.record_id,
+            session_seq: record.session_seq,
+            timestamp_ms: record.timestamp_ms,
+            session_id: record.session_id,
+            execution_id: record.execution_id,
+            thread_id: record.thread_id,
+            turn_id: record.turn_id,
+            entry: DisplayCheckpointEntry::HistoryMutated {
+                previous_revision: mutation.previous_revision,
+                new_revision: mutation.new_revision,
+                mutation: mutation.mutation,
+                messages: &mutation.messages[prefix..],
+                compaction: &mutation.compaction,
+                tool_results: &mutation.tool_results,
+            },
+        }
+    }
+}
 
 impl DisplayWriter {
     pub fn new(budget: u64) -> Option<Self> {
@@ -57,19 +122,70 @@ impl DisplayWriter {
             budget,
             remaining: budget,
             append_records: 0,
+            checkpoint: None,
             large_lines: Vec::new(),
         })
     }
 
     pub fn push(&mut self, record: &JournalRecord) -> Result<()> {
+        let checkpoint = match &record.entry {
+            JournalEntry::HistoryMutated(mutation)
+                if mutation.mutation == HistoryMutationKind::Checkpoint
+                    && mutation.compaction.is_none() =>
+            {
+                record
+                    .turn_id
+                    .zip(record.thread_id)
+                    .map(|owner| (owner, mutation))
+            }
+            JournalEntry::HistoryMutated(mutation)
+                if mutation.mutation == HistoryMutationKind::Replace
+                    || mutation.compaction.is_some() =>
+            {
+                self.checkpoint = None;
+                None
+            }
+            JournalEntry::TurnOpened(_) | JournalEntry::TurnSettled(_) => {
+                self.checkpoint = None;
+                None
+            }
+            _ => None,
+        };
         let before = self.remaining;
-        serde_json::to_writer(&mut *self, record)?;
+        let prefix = checkpoint
+            .and_then(|(owner, mutation)| {
+                self.checkpoint
+                    .as_ref()
+                    .filter(|baseline| baseline.owner == owner)
+                    .map(|baseline| {
+                        baseline
+                            .messages
+                            .iter()
+                            .zip(&mutation.messages)
+                            .take_while(|(old, new)| old == new)
+                            .count()
+                    })
+            })
+            .unwrap_or(0);
+        if let Some((_, mutation)) = checkpoint.filter(|_| prefix > 0) {
+            // Both occurrences are in the same turn. The earlier record still
+            // supplies display parts and first-occurrence dates for this prefix.
+            serde_json::to_writer(
+                &mut *self,
+                &DisplayCheckpoint::suffix(record, mutation, prefix),
+            )?;
+        } else {
+            serde_json::to_writer(&mut *self, record)?;
+        }
         let record_bytes = before - self.remaining;
         ensure!(
             record_bytes <= SESSION_STORAGE_MAX_RECORD_BYTES as u64,
             "display record exceeds maximum"
         );
         self.write_all(b"\n")?;
+        if let Some((owner, mutation)) = checkpoint {
+            self.keep_checkpoint(owner, &mutation.messages, prefix, record_bytes);
+        }
         if matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.mutation == HistoryMutationKind::Append)
         {
             self.append_records += 1;
@@ -80,6 +196,36 @@ impl DisplayWriter {
                 .push((self.budget - before, record_bytes as usize + 1));
         }
         Ok(())
+    }
+
+    fn keep_checkpoint(
+        &mut self,
+        owner: (TurnId, ThreadId),
+        messages: &[CanonicalMessage],
+        prefix: usize,
+        record_bytes: u64,
+    ) {
+        if prefix == 0 {
+            self.checkpoint = None;
+            if record_bytes <= MAX_CHECKPOINT_BASELINE_BYTES {
+                self.checkpoint = Some(CheckpointBaseline {
+                    owner,
+                    messages: messages.to_vec(),
+                    staged_bytes: record_bytes,
+                });
+            }
+        } else if let Some(baseline) = &mut self.checkpoint {
+            // Overcount discarded tails and envelopes to bound retained payload
+            // without serializing the common prefix a second time.
+            let staged_bytes = baseline.staged_bytes + record_bytes;
+            if staged_bytes <= MAX_CHECKPOINT_BASELINE_BYTES {
+                baseline.messages.truncate(prefix);
+                baseline.messages.extend_from_slice(&messages[prefix..]);
+                baseline.staged_bytes = staged_bytes;
+            } else {
+                self.checkpoint = None;
+            }
+        }
     }
 
     pub fn finish_projection(self, revision: StorageRevision) -> Option<DisplayRecords> {
@@ -127,6 +273,104 @@ impl Write for DisplayWriter {
     fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn display_checkpoint_staging_keeps_changed_messages_and_resets_at_barriers() {
+    use proteus_contracts::{
+        domain::{
+            ToolCall, new_execution_id, new_record_id, new_session_id, new_thread_id, new_turn_id,
+        },
+        model_standard::MessageRole,
+        storage::journal::JOURNAL_SCHEMA_VERSION,
+    };
+
+    let mut writer = DisplayWriter::new(192 * 1024).unwrap();
+    let session_id = new_session_id();
+    let thread = new_thread_id();
+    let turn = new_turn_id();
+    let unchanged = CanonicalMessage::text(MessageRole::User, "x".repeat(64 * 1024));
+    let original = CanonicalMessage::text(MessageRole::User, "original");
+    let replacement = CanonicalMessage::text(MessageRole::User, "replacement");
+    let mut expected = Vec::new();
+    let mut stage = |mutation, messages, compaction, turn_id, thread_id, prefix| {
+        let session_seq = expected.len() as u64 + 1;
+        let mut record = JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            session_id,
+            record_id: new_record_id(),
+            session_seq,
+            timestamp_ms: session_seq as i64,
+            execution_id: Some(new_execution_id()),
+            thread_id: Some(thread_id),
+            turn_id: Some(turn_id),
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: session_seq - 1,
+                new_revision: session_seq,
+                mutation,
+                messages,
+                compaction,
+                tool_results: (mutation == HistoryMutationKind::Checkpoint)
+                    .then(|| {
+                        WorkflowToolResultBinding::new(ToolCall::new(
+                            "call",
+                            "tool",
+                            serde_json::json!({}),
+                        ))
+                    })
+                    .into_iter()
+                    .collect(),
+            }),
+        };
+        writer.push(&record).unwrap();
+        if let JournalEntry::HistoryMutated(mutation) = &mut record.entry {
+            mutation.messages.drain(..prefix);
+        }
+        expected.push(record);
+    };
+
+    use HistoryMutationKind::{Append, Checkpoint, Replace};
+    let history = || vec![unchanged.clone(), original.clone()];
+    stage(Checkpoint, history(), None, turn, thread, 0);
+    for _ in 0..12 {
+        stage(Checkpoint, history(), None, turn, thread, 2);
+    }
+    // A changed message terminates the exact common prefix.
+    stage(
+        Checkpoint,
+        vec![unchanged, replacement.clone()],
+        None,
+        turn,
+        thread,
+        1,
+    );
+    stage(Append, vec![replacement.clone()], None, turn, thread, 0);
+
+    let small = || vec![replacement.clone()];
+    stage(Checkpoint, small(), None, turn, thread, 0);
+    stage(Replace, small(), None, turn, thread, 0);
+    stage(Checkpoint, small(), None, turn, thread, 0);
+    stage(
+        Checkpoint,
+        small(),
+        Some(HistoryCompactionReport::unchanged(1, None)),
+        turn,
+        thread,
+        0,
+    );
+    stage(Checkpoint, small(), None, turn, thread, 0);
+    let other_turn = new_turn_id();
+    stage(Checkpoint, small(), None, other_turn, thread, 0);
+    stage(Checkpoint, small(), None, other_turn, new_thread_id(), 0);
+
+    let mut display = writer.finish().unwrap();
+    display.reader.rewind().unwrap();
+    let mut scratch = Vec::new();
+    for record in expected {
+        assert_eq!(display.next(&mut scratch).unwrap().unwrap().0, record);
+    }
+    assert!(display.next(&mut scratch).unwrap().is_none());
 }
 
 #[cfg(test)]
@@ -234,6 +478,7 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
             budget: MAX_STAGING_BYTES,
             remaining: MAX_STAGING_BYTES,
             append_records: 0,
+            checkpoint: None,
             large_lines: Vec::new(),
         };
         let projection = failing.push(&record).ok().and_then(|()| failing.finish());
@@ -258,7 +503,9 @@ pub(crate) struct DisplayRecords {
 impl DisplayRecords {
     fn advance_large_line_offset(&mut self, bytes: usize) {
         if let Some(lines) = &mut self.large_lines {
-            lines.offset = lines.offset.and_then(|start| start.checked_add(bytes as u64));
+            lines.offset = lines
+                .offset
+                .and_then(|start| start.checked_add(bytes as u64));
         }
     }
 
@@ -289,13 +536,17 @@ impl DisplayRecords {
         };
         if let Some(lines) = &self.large_lines
             && let Some(start) = lines.offset
-            && let Ok(index) = lines.lengths.binary_search_by_key(&start, |(offset, _)| *offset)
+            && let Ok(index) = lines
+                .lengths
+                .binary_search_by_key(&start, |(offset, _)| *offset)
         {
             let bytes = lines.lengths[index].1;
             // Skip the hint if allocation fails or the staged file is now
             // shorter. Neither condition changes the ordinary read/error path.
             if self.reader.get_ref().metadata().is_ok_and(|meta| {
-                start.checked_add(bytes as u64).is_some_and(|end| end <= meta.len())
+                start
+                    .checked_add(bytes as u64)
+                    .is_some_and(|end| end <= meta.len())
             }) {
                 let _ = line.try_reserve_exact(bytes);
             }

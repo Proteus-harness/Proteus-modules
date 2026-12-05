@@ -137,6 +137,105 @@ fn page(f: &Fixture, snapshot: &StorageSnapshot, after_seq: u64) -> StorageRecor
 }
 
 #[test]
+fn display_checkpoint_prefix_is_omitted_only_from_display_pages() {
+    use proteus_contracts::domain::{AgentTask, new_execution_id, new_turn_id};
+
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        let turn_id = Some(new_turn_id());
+        let thread_id = Some(f.thread);
+        let workspace = f.descriptor.workspace_path.clone();
+        let mut commit = |entry, execution_id| {
+            f.submit_append(StorageCommit {
+                lease: f.lease.clone(),
+                operation_id: new_record_id(),
+                expected: f.revision,
+                timestamp_ms: 1234,
+                attribution: StorageRecordAttribution {
+                    execution_id,
+                    thread_id,
+                    turn_id,
+                },
+                entry,
+            });
+        };
+        commit(
+            JournalEntry::TurnOpened(TurnOpened {
+                task: AgentTask::new("display checkpoint", workspace),
+                intent: None,
+                base_history_revision: 0,
+                module_epoch: 0,
+                config_snapshot: serde_json::json!({}),
+            }),
+            Some(new_execution_id()),
+        );
+        let first = text("original prefix");
+        let extra = text("new suffix");
+        let checkpoints = [vec![first.clone()], vec![first, extra.clone()]]
+            .into_iter()
+            .enumerate()
+            .map(|(index, messages)| HistoryMutated {
+                previous_revision: index as u64,
+                new_revision: index as u64 + 1,
+                mutation: HistoryMutationKind::Checkpoint,
+                messages,
+                compaction: None,
+                tool_results: vec![],
+            })
+            .collect::<Vec<_>>();
+        for checkpoint in &checkpoints {
+            commit(JournalEntry::HistoryMutated(checkpoint.clone()), None);
+        }
+
+        let projection = open(&f);
+        assert_eq!(
+            projection.state.conversation.messages,
+            checkpoints[1].messages
+        );
+        let first_page = page(&f, &projection.snapshot, 1);
+        assert_eq!(
+            first_page.records[0].entry,
+            JournalEntry::HistoryMutated(checkpoints[0].clone())
+        );
+        let last_page = page(&f, &projection.snapshot, 2);
+        assert_eq!(last_page.records[0].session_seq, 3);
+        assert_eq!(
+            last_page.records[0].entry,
+            JournalEntry::HistoryMutated(HistoryMutated {
+                messages: vec![extra],
+                ..checkpoints[1].clone()
+            })
+        );
+
+        let request = SessionStorageRequest::ReadRecords {
+            snapshot: f.snapshot(),
+            after_seq: 1,
+            limit: 2,
+        };
+        let response = f.service.execute(request.clone()).unwrap();
+        request.validate_response(&response).unwrap();
+        let SessionStorageResponse::Records { page } = response else {
+            panic!()
+        };
+        assert_eq!(
+            page.records[1].entry,
+            JournalEntry::HistoryMutated(checkpoints[1].clone())
+        );
+
+        let SessionStorageResponse::Resumed { state } = f
+            .service
+            .execute(SessionStorageRequest::Resume {
+                lease: f.lease.clone(),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(state.conversation.messages, checkpoints[1].messages);
+    }
+}
+
+#[test]
 fn one_large_history_mutation_uses_canonical_paging_without_duplicating_the_payload() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
