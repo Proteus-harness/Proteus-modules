@@ -97,16 +97,15 @@ pub fn register_hook(
 ) -> ProcessModuleResult<()> {
     let hook: Box<dyn HookModule> = match module_id {
         "hook.instructions" => {
-            let config: InstructionsConfig =
-                serde_json::from_value(registry.module_config().clone()).map_err(error)?;
+            let config =
+                InstructionsConfig::deserialize(registry.module_config()).map_err(error)?;
             if config.text.trim().is_empty() {
                 return Err(error("hook.instructions text must not be blank"));
             }
             Box::new(Instructions(config))
         }
         "hook.output_budget" => {
-            let config: BudgetConfig =
-                serde_json::from_value(registry.module_config().clone()).map_err(error)?;
+            let config = BudgetConfig::deserialize(registry.module_config()).map_err(error)?;
             if config.max_bytes == 0 || config.head_bytes > config.max_bytes {
                 return Err(error(
                     "hook.output_budget requires max_bytes > 0 and head_bytes <= max_bytes",
