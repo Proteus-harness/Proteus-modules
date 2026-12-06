@@ -17,6 +17,16 @@ fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
     Ok(())
 }
 
+struct PreparingWriter<'a>(&'a Mutex<State>);
+
+impl Drop for PreparingWriter<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.preparing_writer = None;
+        }
+    }
+}
+
 pub(super) fn lock_for_read<'a, T>(
     mutex: &'a Mutex<T>,
     cancelled: &dyn Fn() -> bool,
@@ -78,8 +88,8 @@ impl StorageService {
         // Only one capture can use the remaining staging budget at a time.
         // While it runs, resident display stages can only be released or evicted.
         let _scan = lock_for_read(&self.display_scan, cancelled)?;
-        let (descriptor, cut, budget) = {
-            let state = lock_for_read(&self.state, cancelled)?;
+        let (descriptor, cut, budget, prepare_writer) = {
+            let mut state = lock_for_read(&self.state, cancelled)?;
             let descriptor = state.describe(&session)?;
             let cut = state
                 .prefixes
@@ -91,8 +101,19 @@ impl StorageService {
                 .filter_map(|snapshot| snapshot.display.as_ref())
                 .map(|display| display.bytes)
                 .sum();
-            (descriptor, cut, MAX_STAGING_BYTES.saturating_sub(staged))
+            let prepare_writer =
+                matches!(self.kind, BackendKind::Jsonl) && state.needs_suspended_writer(&session);
+            if prepare_writer {
+                state.preparing_writer = Some(session.clone());
+            }
+            (
+                descriptor,
+                cut,
+                MAX_STAGING_BYTES.saturating_sub(staged),
+                prepare_writer,
+            )
         };
+        let _clear_preparation = prepare_writer.then(|| PreparingWriter(&self.state));
         let dir = descriptor
             .local_path
             .clone()
@@ -101,10 +122,12 @@ impl StorageService {
         let blobs = catalog::durable::blob_stamps(&dir);
         check_cancelled(cancelled)?;
         let initialize = |writer| {
-            // Only the final context leaves this fold. Before-turn queries
-            // replay the pinned source, not this temporary display state.
             let state = Fold {
-                model_context: proteus_session_semantics::ModelContextProjection::current_only(),
+                model_context: if prepare_writer {
+                    Default::default()
+                } else {
+                    proteus_session_semantics::ModelContextProjection::current_only()
+                },
                 ..Fold::default()
             };
             (state, None, writer)
@@ -198,6 +221,17 @@ impl StorageService {
             };
             (prefix, summary, blobs)
         });
+        let suspended = if prepare_writer && let Some((prefix, _, blobs)) = &head {
+            let verified = catalog::WriterHead {
+                stamps: prefix.stamps.clone(),
+                blobs: blobs.clone(),
+                extent: source.extent(),
+                hash: source.read_hash(),
+            };
+            suspended::SuspendedWriter::save(session.clone(), &dir, verified, &state)
+        } else {
+            None
+        };
         let prepared = (|| -> Result<_> {
             let Some(display) =
                 display.and_then(|writer| writer.finish_projection(identity.revision))
@@ -231,6 +265,9 @@ impl StorageService {
             && catalog::durable::matches_blob_stamps(&dir, &blobs) == Some(true)
         {
             state.save_catalog_head(&dir, summary, &prefix, blobs);
+            if let Some(saved) = suspended {
+                state.offer_suspended_writer(saved);
+            }
         }
         check_cancelled(cancelled)?;
         let projection = prepared.map(|(snapshot, projection)| {

@@ -21,6 +21,7 @@ struct RecordHeader {
     session_seq: u64,
     session_id: SessionId,
     kind: JournalKind,
+    message_sequence_bytes: Option<u64>,
     payload: PayloadHeader,
 }
 
@@ -176,6 +177,7 @@ fn project_tail(
                     .bytes
                     .context("missing display tail blob size")?,
             };
+            let payload_bytes = payload_bytes.max(header.message_sequence_bytes.unwrap_or(0));
             candidates.push(Candidate {
                 seq: header.session_seq,
                 kind: header.kind,

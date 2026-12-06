@@ -35,6 +35,7 @@ mod display_tail;
 mod locator;
 mod objects;
 mod sessions;
+mod suspended;
 mod views;
 
 const MAX_SNAPSHOTS: usize = 32;
@@ -58,6 +59,8 @@ pub struct StorageService {
 struct State {
     kind: BackendKind,
     writers: HashMap<SessionLocator, Writer>,
+    suspended: Option<suspended::SuspendedWriter>,
+    preparing_writer: Option<SessionLocator>,
     snapshots: HashMap<String, SnapshotState>,
     snapshot_order: VecDeque<String>,
     catalog: catalog::CatalogCache<catalog::CachedSummary>,
@@ -105,6 +108,8 @@ impl StorageService {
             state: Mutex::new(State {
                 kind,
                 writers: HashMap::new(),
+                suspended: None,
+                preparing_writer: None,
                 snapshots: HashMap::new(),
                 snapshot_order: VecDeque::new(),
                 catalog: catalog::CatalogCache::default(),
@@ -165,6 +170,29 @@ impl StorageService {
                 key,
                 source,
             } => cache::read_cache(session, key, source),
+            AcquireWriter { session } => {
+                let mut state = self.lock_state()?;
+                // A cold display pass for this same session can supply the
+                // verified fold. Do not hold State while that pass publishes it.
+                if state.preparing_writer.as_ref() == Some(&session)
+                    && state
+                        .writers
+                        .get(&session)
+                        .is_none_or(|writer| writer.fold.is_none())
+                {
+                    drop(state);
+                    let _scan = display::lock_for_read(&self.display_scan, cancelled)?;
+                    return self.lock_state()?.acquire(session);
+                }
+                state.acquire(session)
+            }
+            HibernateWriter { lease } => {
+                let released_fold = self.lock_state()?.suspend_writer(&lease)?;
+                if released_fold {
+                    release_allocator_pages();
+                }
+                Ok(SessionStorageResponse::Done)
+            }
             ReleaseSnapshot { snapshot } => {
                 let mut state = self.lock_state()?;
                 let released_large_payload =
@@ -178,16 +206,7 @@ impl StorageService {
                 // reader releases its handle. Return their free glibc pages once,
                 // outside the service lock, rather than trimming each record page.
                 if released_large_payload {
-                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                    {
-                        unsafe extern "C" {
-                            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-                        }
-                        // SAFETY: glibc synchronizes allocator access internally.
-                        unsafe {
-                            malloc_trim(0);
-                        }
-                    }
+                    release_allocator_pages();
                 }
                 Ok(SessionStorageResponse::Done)
             }
@@ -208,6 +227,20 @@ impl StorageService {
         Ok(())
     }
 }
+
+fn release_allocator_pages() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: glibc synchronizes allocator access internally.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 impl State {
     fn execute(&mut self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
         use SessionStorageRequest::*;
@@ -221,7 +254,6 @@ impl State {
             Describe { session } => Ok(SessionStorageResponse::Session {
                 descriptor: self.describe(&session)?,
             }),
-            AcquireWriter { session } => self.acquire(session),
             ReleaseWriter { lease } => {
                 let writer = self.writer(&lease)?;
                 writer.tokens.remove(&lease.token);
@@ -229,12 +261,6 @@ impl State {
                     let writer = self.writers.remove(&lease.session).expect("writer exists");
                     self.close_writer(&lease.session, writer);
                 }
-                Ok(SessionStorageResponse::Done)
-            }
-            HibernateWriter { lease } => {
-                let writer = self.writer(&lease)?;
-                writer.fold = None;
-                writer.head = None;
                 Ok(SessionStorageResponse::Done)
             }
             Commit { commit } => self.commit(commit),
@@ -318,6 +344,8 @@ impl State {
             | CommitStatus { .. }
             | ReadUsage { .. }
             | ReadCache { .. }
+            | HibernateWriter { .. }
+            | AcquireWriter { .. }
             | ListCandidates { .. }
             | List { .. }
             | ReleaseSnapshot { .. } => {
@@ -420,9 +448,30 @@ impl State {
         self.checked_path(&lease.session)
     }
     fn writer_fold(&mut self, lease: &StorageWriterLease) -> Result<&mut Fold> {
+        self.writer(lease)?;
+        self.recover_writer(&lease.session)
+    }
+
+    fn recover_writer(&mut self, session: &SessionLocator) -> Result<&mut Fold> {
         let kind = self.kind;
-        let writer = self.writer(lease)?;
-        let dir = checked_path(&lease.session)?;
+        let dir = checked_path(session)?;
+        let writer = self.writers.get_mut(session).expect("writer exists");
+        if writer.fold.is_none()
+            && self
+                .suspended
+                .as_ref()
+                .is_some_and(|saved| saved.session() == session)
+        {
+            writer.backend.recover(&dir, session.session_id)?;
+            if let Some((head, fold)) = self
+                .suspended
+                .take()
+                .and_then(|saved| saved.restore(&dir, kind))
+            {
+                writer.fold = Some(fold);
+                writer.head = Some(head);
+            }
+        }
         writer.recovered_fold(&dir, kind)
     }
 }
@@ -493,6 +542,63 @@ fn checked_path(session: &SessionLocator) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn cold_writer_joins_an_already_running_display_replay() {
+        use SessionStorageRequest::*;
+        let mut fixture = crate::tests::Fixture::new(BackendKind::Jsonl);
+        fixture.append(vec![crate::tests::text("saved history")]);
+        fixture
+            .service
+            .execute(ReleaseWriter {
+                lease: fixture.lease.clone(),
+            })
+            .unwrap();
+        let service = &fixture.service;
+        let session = &fixture.descriptor.session;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (continue_tx, continue_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                let entered = std::cell::Cell::new(false);
+                service.execute_with_cancellation(
+                    OpenDisplaySnapshot {
+                        session: session.clone(),
+                    },
+                    &|| {
+                        if !entered.get()
+                            && service
+                                .state
+                                .try_lock()
+                                .is_ok_and(|state| state.preparing_writer.as_ref() == Some(session))
+                        {
+                            entered.set(true);
+                            ready_tx.send(()).unwrap();
+                            continue_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                        false
+                    },
+                )
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let canceled = service.execute_with_cancellation(
+                AcquireWriter {
+                    session: session.clone(),
+                },
+                &|| true,
+            );
+            continue_tx.send(()).unwrap();
+            assert!(format!("{:#}", canceled.unwrap_err()).contains("storage read canceled"));
+            reader.join().unwrap().unwrap();
+        });
+        crate::diagnostics::reset();
+        service
+            .execute(AcquireWriter {
+                session: session.clone(),
+            })
+            .unwrap();
+        assert_eq!(crate::diagnostics::get().decoded, 0);
+    }
 
     #[test]
     fn pinned_display_reads_do_not_wait_for_serialized_journal_work() {

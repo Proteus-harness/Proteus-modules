@@ -1,9 +1,8 @@
 //! Independent durable representations. Semantic validation is shared, not a file format.
+use crate::codec::ReplayReadCache;
 use anyhow::Result;
 use proteus_contracts::domain::SessionId;
-use proteus_contracts::storage::journal::{
-    HistoryDecodeCache, JOURNAL_SCHEMA_VERSION, JournalRecord,
-};
+use proteus_contracts::storage::journal::{JOURNAL_SCHEMA_VERSION, JournalRecord};
 use std::path::{Path, PathBuf};
 
 mod jsonl;
@@ -81,7 +80,7 @@ pub(crate) trait RecordSnapshot: Send {
     fn next_replaying(
         &mut self,
         line: &mut Vec<u8>,
-        _history: &mut HistoryDecodeCache,
+        _cache: &mut ReplayReadCache,
     ) -> Result<Option<JournalRecord>> {
         self.next_with_scratch(line)
     }
@@ -136,8 +135,8 @@ pub(crate) fn replay_records_with<T>(
     apply: &impl Fn(&mut T, JournalRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
 ) -> Result<T> {
     let mut line = Vec::new();
-    let mut history = HistoryDecodeCache::default();
-    while let Some(record) = source.next_replaying(&mut line, &mut history)? {
+    let mut cache = ReplayReadCache::default();
+    while let Some(record) = source.next_replaying(&mut line, &mut cache)? {
         let boundary = (cut == Some(record.session_seq)).then(|| {
             source.remember_page_boundary(record.session_seq);
             source.consumed_fingerprint()

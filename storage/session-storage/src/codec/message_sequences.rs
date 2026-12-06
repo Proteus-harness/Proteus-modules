@@ -1,0 +1,293 @@
+//! Content-addressed conversation prefixes shared by JSONL records.
+use crate::io::{
+    MAX_PAYLOAD_BYTES, atomic_write, bounded_file_eq, bounded_read, compact_json_len, sha256_hex,
+    sha256_matches,
+};
+use anyhow::{Context, Result, ensure};
+use proteus_contracts::storage::journal::{JournalEntry, JournalKind};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs::Metadata,
+    path::{Path, PathBuf},
+};
+
+const GROUP_SIZE: usize = 16;
+const MIN_SEQUENCE_BYTES: usize = 4096;
+const MAX_CACHED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHED_NODES: usize = 256;
+const MAX_VERIFIED_WRITE_NODES: usize = 4096;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sequence {
+    head: String,
+    count: usize,
+    json_bytes: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Node<M> {
+    previous: Option<String>,
+    messages: M,
+}
+
+#[derive(Default)]
+pub(super) struct NodeCache {
+    nodes: HashMap<String, CachedNode>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct VerifiedNodes(HashMap<String, NodeStamp>);
+
+struct CachedNode {
+    stamp: NodeStamp,
+    node: Node<Vec<Value>>,
+    interior_bytes: usize,
+}
+
+#[derive(PartialEq, Eq)]
+struct NodeStamp(u64, u64, u64, i64, i64);
+
+impl NodeStamp {
+    fn of(metadata: &Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self(
+                metadata.dev(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            None
+        }
+    }
+}
+
+pub(super) fn pack(
+    session: &Path,
+    kind: JournalKind,
+    payload: &mut Value,
+    files: &mut Vec<PathBuf>,
+    verified: &mut VerifiedNodes,
+) -> Result<usize> {
+    let mut expanded_bytes = 0;
+    for location in JournalEntry::stored_message_paths(kind, payload) {
+        let Some(value) = payload.pointer_mut(&location) else {
+            continue;
+        };
+        let Some(messages) = value
+            .as_array()
+            .filter(|messages| messages.len() >= GROUP_SIZE)
+        else {
+            continue;
+        };
+        let json_bytes = compact_json_len(value)?;
+        if !(MIN_SEQUENCE_BYTES..=MAX_PAYLOAD_BYTES - 1024).contains(&json_bytes) {
+            continue;
+        }
+        let mut previous = None;
+        for group in messages.chunks(GROUP_SIZE) {
+            let bytes = serde_json::to_vec(&Node {
+                previous,
+                messages: group,
+            })?;
+            let hash = sha256_hex(&bytes);
+            let relative = node_path(&hash)?;
+            let absolute = session.join("blobs").join(&relative);
+            if verified.ensure_node(&absolute, &hash, &bytes)? {
+                files.push(relative);
+            }
+            previous = Some(hash);
+        }
+        let reference = serde_json::to_value(Sequence {
+            count: messages.len(),
+            head: previous.expect("nonempty sequence"),
+            json_bytes,
+        })?;
+        expanded_bytes += json_bytes - compact_json_len(&reference)?;
+        *value = reference;
+    }
+    Ok(expanded_bytes)
+}
+
+impl VerifiedNodes {
+    /// Only a previously checked inode with unchanged metadata can skip the
+    /// byte comparison. Files observed after a restart are checked as usual.
+    fn ensure_node(&mut self, path: &Path, hash: &str, bytes: &[u8]) -> Result<bool> {
+        let created = match std::fs::metadata(path) {
+            Ok(metadata) => {
+                let stamp = NodeStamp::of(&metadata);
+                if stamp
+                    .as_ref()
+                    .is_some_and(|stamp| self.0.get(hash) == Some(stamp))
+                {
+                    return Ok(false);
+                }
+                ensure!(
+                    bounded_file_eq(path, bytes, MAX_PAYLOAD_BYTES)?,
+                    "shared journal message node has changed"
+                );
+                if let Some(stamp) = stamp
+                    && self.0.len() < MAX_VERIFIED_WRITE_NODES
+                    && NodeStamp::of(&std::fs::metadata(path)?).as_ref() == Some(&stamp)
+                {
+                    self.0.insert(hash.to_owned(), stamp);
+                }
+                false
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                atomic_write(path, bytes)?;
+                if self.0.len() < MAX_VERIFIED_WRITE_NODES
+                    && let Some(stamp) = NodeStamp::of(&std::fs::metadata(path)?)
+                {
+                    self.0.insert(hash.to_owned(), stamp);
+                }
+                true
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(created)
+    }
+}
+
+pub(super) fn unpack(
+    session: &Path,
+    kind: JournalKind,
+    mut payload: Value,
+    expected_bytes: usize,
+    cache: &mut NodeCache,
+) -> Result<Value> {
+    ensure!(
+        expected_bytes <= MAX_PAYLOAD_BYTES,
+        "shared journal payload exceeds maximum"
+    );
+    let locations = JournalEntry::stored_message_paths(kind, &payload);
+    let mut projected_bytes = compact_json_len(&payload)?;
+    for location in locations {
+        let Some(target) = payload
+            .pointer_mut(&location)
+            .filter(|value| value.is_object())
+        else {
+            continue;
+        };
+        let reference_bytes = compact_json_len(target)?;
+        let sequence: Sequence = serde_json::from_value(target.take())?;
+        projected_bytes = projected_bytes
+            .checked_sub(reference_bytes)
+            .and_then(|bytes| bytes.checked_add(sequence.json_bytes))
+            .context("shared journal payload size overflow")?;
+        ensure!(
+            projected_bytes <= expected_bytes,
+            "shared journal payload expanded beyond its size"
+        );
+        *target = Value::Array(read_sequence(session, sequence, cache)?);
+    }
+    ensure!(
+        projected_bytes == expected_bytes,
+        "shared journal payload size mismatch"
+    );
+    Ok(payload)
+}
+
+fn read_sequence(session: &Path, sequence: Sequence, cache: &mut NodeCache) -> Result<Vec<Value>> {
+    ensure!(
+        sequence.count >= GROUP_SIZE && sequence.count <= sequence.json_bytes / 2,
+        "shared journal message count is invalid"
+    );
+    let mut next = Some(sequence.head);
+    let mut remaining = sequence.count;
+    let mut total_bytes: usize = 2;
+    let mut groups = Vec::new();
+    while let Some(hash) = next {
+        ensure!(
+            remaining > 0,
+            "shared journal message prefix has too many nodes"
+        );
+        let (node, interior_bytes) = cache.read(session, &hash)?;
+        let count = (remaining - 1) % GROUP_SIZE + 1;
+        ensure!(
+            node.messages.len() == count,
+            "shared journal node has an invalid message count"
+        );
+        total_bytes = total_bytes
+            .checked_add(interior_bytes + usize::from(!groups.is_empty()))
+            .context("shared journal message size overflow")?;
+        ensure!(
+            total_bytes <= sequence.json_bytes,
+            "shared journal messages expanded beyond their size"
+        );
+        groups.push(node.messages);
+        remaining -= count;
+        next = node.previous;
+    }
+    ensure!(
+        remaining == 0 && total_bytes == sequence.json_bytes,
+        "shared journal message sequence is incomplete"
+    );
+    Ok(groups.into_iter().rev().flatten().collect())
+}
+
+impl NodeCache {
+    fn read(&mut self, session: &Path, hash: &str) -> Result<(Node<Vec<Value>>, usize)> {
+        let path = session.join("blobs").join(node_path(hash)?);
+        let before = NodeStamp::of(&std::fs::metadata(&path)?);
+        if let Some(cached) = self.nodes.get(hash)
+            && before.as_ref() == Some(&cached.stamp)
+        {
+            return Ok((
+                Node {
+                    previous: cached.node.previous.clone(),
+                    messages: cached.node.messages.clone(),
+                },
+                cached.interior_bytes,
+            ));
+        }
+        let bytes = bounded_read(&path, MAX_PAYLOAD_BYTES)?;
+        ensure!(
+            sha256_matches(&bytes, hash),
+            "shared journal message node hash mismatch"
+        );
+        let node: Node<Vec<Value>> = serde_json::from_slice(&bytes)?;
+        let interior_bytes = compact_json_len(&node.messages)? - 2;
+        if self.nodes.len() < MAX_CACHED_NODES
+            && self.bytes + bytes.len() <= MAX_CACHED_BYTES
+            && let Some(stamp) = before
+            && NodeStamp::of(&std::fs::metadata(&path)?).as_ref() == Some(&stamp)
+        {
+            self.nodes.insert(
+                hash.to_owned(),
+                CachedNode {
+                    stamp,
+                    node: Node {
+                        previous: node.previous.clone(),
+                        messages: node.messages.clone(),
+                    },
+                    interior_bytes,
+                },
+            );
+            self.bytes += bytes.len();
+        }
+        Ok((node, interior_bytes))
+    }
+}
+
+fn node_path(hash: &str) -> Result<PathBuf> {
+    ensure!(
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "invalid shared journal message hash"
+    );
+    Ok(Path::new("shared").join(format!("{hash}.bin")))
+}

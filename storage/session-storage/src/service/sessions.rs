@@ -278,10 +278,10 @@ impl State {
         Ok(descriptor)
     }
     pub(super) fn acquire(&mut self, session: SessionLocator) -> Result<SessionStorageResponse> {
-        if let Some(writer) = self.writers.get_mut(&session) {
+        if self.writers.contains_key(&session) {
             // Do not publish a token until all fallible recovery has succeeded.
-            let dir = checked_path(&session)?;
-            let revision = writer.recovered_fold(&dir, self.kind)?.revision();
+            let revision = self.recover_writer(&session)?.revision();
+            let writer = self.writers.get_mut(&session).expect("writer exists");
             let mut lease = writer.lease.clone();
             lease.token = Uuid::new_v4();
             writer.tokens.insert(lease.token);

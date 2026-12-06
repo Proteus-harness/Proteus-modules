@@ -3,7 +3,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
     ensure!(
-        sha256.len() == 64 && sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        sha256.len() == 64
+            && sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
         "invalid blob hash"
     );
     ensure!(
@@ -208,6 +211,7 @@ impl State {
             "session generation is retired"
         );
         // Keep ownership until both directory removal and durable receipt finish.
+        self.discard_suspended_writer(&lease.session);
         let writer = self.writers.remove(&lease.session);
         if dir.try_exists()? {
             ensure!(

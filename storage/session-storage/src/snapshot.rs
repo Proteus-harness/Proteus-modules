@@ -9,7 +9,7 @@ use proteus_contracts::storage::journal::{HistoryMutationKind, JournalEntry, Jou
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
 use std::borrow::Cow;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Fold {
     pub validation: JournalValidationState,
     pub model_context: ModelContextProjection,

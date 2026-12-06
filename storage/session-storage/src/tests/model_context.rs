@@ -33,6 +33,130 @@ fn admit(f: &mut Fixture) -> TurnId {
 }
 
 #[test]
+fn verified_display_fold_seeds_writer_and_a_changed_shared_node_forces_replay() {
+    let mut fixture = Fixture::new(BackendKind::Jsonl);
+    let messages: Vec<_> = (0..64)
+        .map(|index| text(&format!("{index} {}", "history ".repeat(100))))
+        .collect();
+    fixture.append_owned(messages);
+    let resume = SessionStorageRequest::Resume {
+        lease: fixture.lease.clone(),
+    };
+    let expected = fixture.service.execute(resume).unwrap();
+    fixture
+        .service
+        .execute(SessionStorageRequest::ReleaseWriter {
+            lease: fixture.lease.clone(),
+        })
+        .unwrap();
+    let session = fixture.descriptor.session.clone();
+    fixture
+        .service
+        .execute(SessionStorageRequest::OpenDisplaySnapshot {
+            session: session.clone(),
+        })
+        .unwrap();
+
+    crate::diagnostics::reset();
+    let SessionStorageResponse::Writer { lease, .. } = fixture
+        .service
+        .execute(SessionStorageRequest::AcquireWriter { session })
+        .unwrap()
+    else {
+        panic!("expected a writer");
+    };
+    let resume = SessionStorageRequest::Resume {
+        lease: lease.clone(),
+    };
+    assert_eq!(fixture.service.execute(resume.clone()).unwrap(), expected);
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+
+    fixture
+        .service
+        .execute(SessionStorageRequest::HibernateWriter { lease })
+        .unwrap();
+    let blobs = fixture
+        .descriptor
+        .local_path
+        .clone()
+        .unwrap()
+        .join("blobs/shared");
+    let node = std::fs::read_dir(blobs)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&node).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(node, bytes).unwrap();
+    crate::diagnostics::reset();
+    let error = fixture.service.execute(resume).unwrap_err();
+    assert!(format!("{error:#}").contains("shared journal message node hash mismatch"));
+    assert!(crate::diagnostics::get().decoded > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_reuses_a_verified_prefix_and_replays_only_the_committed_suffix() {
+    let mut first = Fixture::new(BackendKind::Jsonl);
+    first.append_owned(
+        (0..32)
+            .map(|index| text(&format!("{index}: {}", "history ".repeat(128))))
+            .collect(),
+    );
+    first
+        .service
+        .execute(SessionStorageRequest::HibernateWriter {
+            lease: first.lease.clone(),
+        })
+        .unwrap();
+    first
+        .service
+        .execute(SessionStorageRequest::ReleaseWriter {
+            lease: first.lease.clone(),
+        })
+        .unwrap();
+
+    let session = first.descriptor.session.clone();
+    let acquire = SessionStorageRequest::AcquireWriter { session };
+    let second = StorageService::new(BackendKind::Jsonl);
+    let SessionStorageResponse::Writer { lease, revision } =
+        second.execute(acquire.clone()).unwrap()
+    else {
+        panic!("expected a writer");
+    };
+    let mut commit = first.append_record(vec![text("committed suffix")]);
+    commit.expected = revision;
+    commit.lease = lease.clone();
+    second
+        .execute(SessionStorageRequest::Commit { commit })
+        .unwrap();
+    let expected = second
+        .execute(SessionStorageRequest::Resume {
+            lease: lease.clone(),
+        })
+        .unwrap();
+    second
+        .execute(SessionStorageRequest::ReleaseWriter { lease })
+        .unwrap();
+
+    crate::diagnostics::reset();
+    let SessionStorageResponse::Writer { lease, .. } = first.service.execute(acquire).unwrap()
+    else {
+        panic!("expected a writer");
+    };
+    assert_eq!(
+        first
+            .service
+            .execute(SessionStorageRequest::Resume { lease })
+            .unwrap(),
+        expected
+    );
+    assert_eq!(crate::diagnostics::get().decoded, 1);
+}
+
+#[test]
 fn exact_verified_resident_context_lookup_avoids_decoding_and_preserves_old_snapshot_semantics() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
@@ -121,7 +245,7 @@ fn exact_verified_resident_context_lookup_avoids_decoding_and_preserves_old_snap
 }
 
 #[test]
-fn lease_bound_runtime_context_read_needs_no_snapshot_and_recovers_only_after_hibernate() {
+fn lease_bound_runtime_context_read_reuses_verified_jsonl_state_after_hibernate() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
         for _ in 0..8 {
@@ -159,8 +283,12 @@ fn lease_bound_runtime_context_read_needs_no_snapshot_and_recovers_only_after_hi
         assert_eq!(f.service.execute(request.clone()).unwrap(), expected);
         assert_eq!(
             crate::diagnostics::get().decoded,
-            9,
-            "hibernated writer reloads its canonical state once"
+            if matches!(kind, BackendKind::Jsonl) {
+                0
+            } else {
+                9
+            },
+            "the suspended JSONL fold is reused without decoding a journal row"
         );
         crate::diagnostics::reset();
         assert_eq!(f.service.execute(request).unwrap(), expected);

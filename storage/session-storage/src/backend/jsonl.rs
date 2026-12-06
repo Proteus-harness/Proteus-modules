@@ -15,12 +15,14 @@ use std::{
 pub(crate) struct Jsonl {
     committed_offset: Option<u64>,
     blob_threshold: usize,
+    verified_nodes: codec::VerifiedNodes,
 }
 impl Jsonl {
     pub(crate) fn new() -> Self {
         Self {
             committed_offset: None,
             blob_threshold: codec::DEFAULT_BLOB_THRESHOLD,
+            verified_nodes: Default::default(),
         }
     }
 
@@ -88,6 +90,35 @@ impl Jsonl {
         }
         Ok((Box::new(source), fold))
     }
+
+    pub(crate) fn replay_after_prefix<T>(
+        dir: &Path,
+        id: SessionId,
+        extent: u64,
+        hash: HashContext,
+        fold: T,
+        apply: impl Fn(&mut T, JournalRecord) -> Result<()>,
+    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
+        let (mut source, version) = JsonlSnapshot::pin(dir, id, None)?;
+        ensure!(
+            source.extent() >= extent,
+            "journal shortened below suspended prefix"
+        );
+        ensure!(
+            source.hash_prefix(extent)? == crate::io::digest_hex(hash.clone().finish()),
+            "suspended journal prefix changed"
+        );
+        source.position(extent, hash)?;
+        let fold = replay_records_with(&mut source, None, fold, &|fold, record, _, _| {
+            apply(fold, record)
+        })?;
+        ensure!(
+            source.source_version()? == version,
+            "journal changed during suffix recovery"
+        );
+        source.fingerprint = Some(source.consumed_fingerprint());
+        Ok((Box::new(source), fold))
+    }
 }
 
 impl JournalBackend for Jsonl {
@@ -131,7 +162,8 @@ impl JournalBackend for Jsonl {
             .committed_offset
             .context("JSONL writer must recover before append")?;
         restore_offset(&path, committed)?;
-        let (line, blobs) = codec::encode(dir, record, self.blob_threshold)?;
+        let (line, blobs) =
+            codec::encode_cached(dir, record, self.blob_threshold, &mut self.verified_nodes)?;
         let next = committed
             .checked_add(line.len() as u64)
             .context("journal offset overflow")?;
@@ -240,13 +272,17 @@ impl JsonlSnapshot {
         Ok((source, version))
     }
     fn hash_fixed_prefix(&self) -> Result<String> {
+        self.hash_prefix(self.length)
+    }
+
+    fn hash_prefix(&self, length: u64) -> Result<String> {
         let mut hash = HashContext::new(&SHA256);
         let Some(reader) = &self.file else {
             return Ok(crate::io::digest_hex(hash.finish()));
         };
         let file = reader.get_ref().get_ref();
         ensure!(
-            file.metadata()?.len() >= self.length,
+            file.metadata()?.len() >= length,
             "journal shortened below snapshot prefix"
         );
         let mut offset = 0;
@@ -256,8 +292,8 @@ impl JsonlSnapshot {
         #[cfg(not(unix))]
         let saved_position = fallback.stream_position()?;
         let verification = (|| {
-            while offset < self.length {
-                let count = (self.length - offset).min(block.len() as u64) as usize;
+            while offset < length {
+                let count = (length - offset).min(block.len() as u64) as usize;
                 #[cfg(unix)]
                 let read = {
                     use std::os::unix::fs::FileExt;
@@ -443,10 +479,10 @@ impl RecordSnapshot for JsonlSnapshot {
     fn next_replaying(
         &mut self,
         line: &mut Vec<u8>,
-        history: &mut HistoryDecodeCache,
+        cache: &mut ReplayReadCache,
     ) -> Result<Option<JournalRecord>> {
         self.next_decoding(line, |dir, id, payload| {
-            codec::decode_replaying(dir, id, payload, history)
+            codec::decode_replaying(dir, id, payload, cache)
         })
     }
     fn next_capturing_external(

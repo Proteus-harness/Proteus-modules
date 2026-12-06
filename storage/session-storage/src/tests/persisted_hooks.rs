@@ -39,6 +39,72 @@ fn hook_record() -> JournalRecord {
 }
 
 #[test]
+fn growing_jsonl_checkpoints_hooks_and_requests_share_message_prefixes() {
+    use proteus_contracts::{
+        contracts::ModelCallOrigin,
+        domain::{ModelRef, new_exchange_id},
+        model_standard::CanonicalModelRequest,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut messages = Vec::new();
+    let mut record = hook_record();
+    let mut lengths = Vec::new();
+    for count in [16, 32, 64, 128] {
+        messages.extend(
+            (messages.len()..count)
+                .map(|index| text(&format!("{index}: {}", "context ".repeat(100)))),
+        );
+        let checkpoint = JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision: 0,
+            new_revision: 1,
+            mutation: HistoryMutationKind::Checkpoint,
+            messages: messages.clone(),
+            compaction: None,
+            tool_results: vec![],
+        });
+        let JournalEntry::HookInvoked(mut hook) = hook_record().entry else {
+            unreachable!()
+        };
+        let event = HookEvent::BeforeContext {
+            input: ContextPreparationInput::new(messages.clone(), None),
+            output: ContextPreparationOutput::unchanged(messages.clone()),
+            model_capabilities: None,
+            target: None,
+        };
+        hook.input.event = event.clone();
+        hook.output = Some(event);
+        let model = JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+            exchange_id: new_exchange_id(),
+            origin: ModelCallOrigin::Direct,
+            owner: OperationOwner::Workflow,
+            request: CanonicalModelRequest::new(ModelRef::new("fake", "fake"), messages.clone()),
+        });
+        for entry in [checkpoint, JournalEntry::HookInvoked(hook), model] {
+            record.entry = entry;
+            record.session_seq += 1;
+            let (line, _) = crate::codec::encode(directory.path(), &record, usize::MAX).unwrap();
+            assert_eq!(
+                crate::codec::decode(directory.path(), record.session_id, &line)
+                    .unwrap()
+                    .0,
+                record
+            );
+            lengths.push(line.len());
+        }
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("blobs/shared"))
+                .unwrap()
+                .count(),
+            count / 16
+        );
+    }
+    assert!(
+        lengths.iter().all(|length| *length < 2 * 1024),
+        "{lengths:?}"
+    );
+}
+
+#[test]
 fn jsonl_persists_compact_hooks_inline_or_in_blobs_and_reads_old_inline_trace() {
     let dir = tempfile::tempdir().unwrap();
     let record = hook_record();
