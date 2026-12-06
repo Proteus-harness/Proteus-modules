@@ -30,7 +30,7 @@ impl Jsonl {
         dir: &Path,
         id: SessionId,
         cut: Option<u64>,
-        apply: impl Fn(&mut T, &JournalRecord, Option<String>) -> Result<()>,
+        apply: impl Fn(&mut T, &JournalReadRecord, Option<String>) -> Result<()>,
     ) -> Result<(Box<dyn RecordSnapshot>, T)> {
         Self::replay_snapshot_with(
             dir,
@@ -46,7 +46,7 @@ impl Jsonl {
         id: SessionId,
         cut: Option<u64>,
         initialize: impl Fn(u64) -> T,
-        apply: impl Fn(&mut T, JournalRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
+        apply: impl Fn(&mut T, JournalReadRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
     ) -> Result<(Box<dyn RecordSnapshot>, T)> {
         ensure!(
             !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
@@ -97,7 +97,7 @@ impl Jsonl {
         extent: u64,
         hash: HashContext,
         fold: T,
-        apply: impl Fn(&mut T, JournalRecord) -> Result<()>,
+        apply: impl Fn(&mut T, JournalReadRecord) -> Result<()>,
     ) -> Result<(Box<dyn RecordSnapshot>, T)> {
         let (mut source, version) = JsonlSnapshot::pin(dir, id, None)?;
         ensure!(
@@ -326,15 +326,15 @@ impl JsonlSnapshot {
         Ok(())
     }
 
-    fn next_decoding(
+    fn next_decoding<T>(
         &mut self,
         line: &mut Vec<u8>,
-        decode_record: impl FnOnce(&Path, SessionId, &[u8]) -> Result<(JournalRecord, bool)>,
-    ) -> Result<Option<JournalRecord>> {
+        decode_record: impl FnOnce(&Path, SessionId, &[u8]) -> Result<(T, bool)>,
+    ) -> Result<Option<T>> {
         let Some(reader) = &mut self.file else {
             return Ok(None);
         };
-        let decode = |line: &[u8]| -> Result<Option<JournalRecord>> {
+        let decode = |line: &[u8]| -> Result<Option<T>> {
             ensure!(
                 line.len() <= MAX_PAYLOAD_BYTES * 2,
                 "journal line exceeds maximum"
@@ -480,7 +480,7 @@ impl RecordSnapshot for JsonlSnapshot {
         &mut self,
         line: &mut Vec<u8>,
         cache: &mut ReplayReadCache,
-    ) -> Result<Option<JournalRecord>> {
+    ) -> Result<Option<JournalReadRecord>> {
         self.next_decoding(line, |dir, id, payload| {
             codec::decode_replaying(dir, id, payload, cache)
         })

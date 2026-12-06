@@ -2,7 +2,9 @@
 use crate::codec::ReplayReadCache;
 use anyhow::Result;
 use proteus_contracts::domain::SessionId;
-use proteus_contracts::storage::journal::{JOURNAL_SCHEMA_VERSION, JournalRecord};
+use proteus_contracts::storage::journal::{
+    JOURNAL_SCHEMA_VERSION, JournalReadRecord, JournalRecord,
+};
 use std::path::{Path, PathBuf};
 
 mod jsonl;
@@ -81,8 +83,8 @@ pub(crate) trait RecordSnapshot: Send {
         &mut self,
         line: &mut Vec<u8>,
         _cache: &mut ReplayReadCache,
-    ) -> Result<Option<JournalRecord>> {
-        self.next_with_scratch(line)
+    ) -> Result<Option<JournalReadRecord>> {
+        Ok(self.next_with_scratch(line)?.map(Into::into))
     }
     fn next_capturing_external(
         &mut self,
@@ -132,7 +134,7 @@ pub(crate) fn replay_records_with<T>(
     source: &mut dyn RecordSnapshot,
     cut: Option<u64>,
     mut fold: T,
-    apply: &impl Fn(&mut T, JournalRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
+    apply: &impl Fn(&mut T, JournalReadRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
 ) -> Result<T> {
     let mut line = Vec::new();
     let mut cache = ReplayReadCache::default();

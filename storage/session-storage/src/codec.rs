@@ -5,7 +5,8 @@ use crate::io::{
 use anyhow::{Context, Result, bail, ensure};
 use proteus_contracts::domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId};
 use proteus_contracts::storage::journal::{
-    HistoryDecodeCache, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalKind, JournalRecord,
+    HistoryDecodeCache, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalKind, JournalReadRecord,
+    JournalRecord, JournalRecordHeader,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -168,7 +169,8 @@ pub(crate) fn decode_with_witness(
     line: &[u8],
     witness: Option<&mut Option<ExternalWitness>>,
 ) -> Result<(JournalRecord, bool)> {
-    decode_record(session, session_id, line, witness, None)
+    let (record, external) = decode_record(session, session_id, line, witness, None)?;
+    Ok((record.into_record(), external))
 }
 
 pub(crate) fn decode_replaying(
@@ -176,7 +178,7 @@ pub(crate) fn decode_replaying(
     session_id: SessionId,
     line: &[u8],
     cache: &mut ReplayReadCache,
-) -> Result<(JournalRecord, bool)> {
+) -> Result<(JournalReadRecord, bool)> {
     decode_record(session, session_id, line, None, Some(cache))
 }
 
@@ -186,7 +188,7 @@ fn decode_record(
     line: &[u8],
     witness: Option<&mut Option<ExternalWitness>>,
     mut cache: Option<&mut ReplayReadCache>,
-) -> Result<(JournalRecord, bool)> {
+) -> Result<(JournalReadRecord, bool)> {
     crate::diagnostics::decoded();
     let stored: StoredRecord = serde_json::from_slice(line).context("invalid journal record")?;
     ensure!(
@@ -200,16 +202,25 @@ fn decode_record(
     );
     let external = stored.message_sequence_bytes.is_some()
         || matches!(stored.payload, StoredPayload::Blob { .. });
-    let mut decode_sequences = |value, length| {
+    let header = JournalRecordHeader {
+        schema_version: stored.schema_version,
+        record_id: stored.record_id,
+        session_seq: stored.session_seq,
+        timestamp_ms: stored.timestamp_ms,
+        session_id: stored.session_id,
+        execution_id: stored.execution_id,
+        thread_id: stored.thread_id,
+        turn_id: stored.turn_id,
+    };
+    let mut decode_sequences = |header, value, length| {
         let mut scratch = message_sequences::NodeCache::default();
         let nodes = cache
             .as_mut()
             .map_or(&mut scratch, |cache| &mut cache.messages);
-        let expanded = message_sequences::unpack(session, stored.kind, value, length, nodes)?;
-        Ok::<_, anyhow::Error>(JournalEntry::from_stored_kind_and_payload(
-            stored.kind,
-            expanded,
-        )?)
+        let (payload, blocks) =
+            message_sequences::unpack(session, stored.kind, value, length, nodes)?;
+        let record = JournalReadRecord::decode_shared(header, stored.kind, payload, blocks)?;
+        Ok::<_, anyhow::Error>((record, true))
     };
     let entry = match stored.payload {
         StoredPayload::Inline { value } => {
@@ -224,7 +235,7 @@ fn decode_record(
                 "inline payload exceeds maximum"
             );
             if let Some(length) = stored.message_sequence_bytes {
-                decode_sequences(value, length)?
+                return decode_sequences(header, value, length);
             } else {
                 JournalEntry::from_stored_kind_and_payload(stored.kind, value)?
             }
@@ -237,19 +248,16 @@ fn decode_record(
             let stored_content = read_blob(session, &sha256, bytes, &relative_path)?;
             let content =
                 crate::blob_codec::unpack_expected(session, &stored_content, &sha256, bytes)?;
-            let entry = if let Some(length) = stored.message_sequence_bytes {
-                decode_sequences(serde_json::from_slice(&content)?, length)?
-            } else {
-                match (stored.kind, cache) {
-                    (JournalKind::HistoryMutated, Some(cache)) => {
-                        JournalEntry::HistoryMutated(cache.history.decode(&content)?)
-                    }
-                    _ => JournalEntry::from_stored_kind_and_bytes(stored.kind, &content)?,
+            if let Some(length) = stored.message_sequence_bytes {
+                return decode_sequences(header, serde_json::from_slice(&content)?, length);
+            }
+            let entry = match (stored.kind, cache) {
+                (JournalKind::HistoryMutated, Some(cache)) => {
+                    JournalEntry::HistoryMutated(cache.history.decode(&content)?)
                 }
+                _ => JournalEntry::from_stored_kind_and_bytes(stored.kind, &content)?,
             };
-            if let Some(witness) =
-                witness.filter(|_| stored.message_sequence_bytes.is_none() && line.len() <= 1024)
-            {
+            if let Some(witness) = witness.filter(|_| line.len() <= 1024) {
                 *witness = Some(ExternalWitness {
                     line: line.to_vec(),
                     sha256,
@@ -260,20 +268,7 @@ fn decode_record(
             entry
         }
     };
-    Ok((
-        JournalRecord {
-            schema_version: stored.schema_version,
-            record_id: stored.record_id,
-            session_seq: stored.session_seq,
-            timestamp_ms: stored.timestamp_ms,
-            session_id: stored.session_id,
-            execution_id: stored.execution_id,
-            thread_id: stored.thread_id,
-            turn_id: stored.turn_id,
-            entry,
-        },
-        external,
-    ))
+    Ok((header.with_entry(entry).into(), external))
 }
 
 fn read_blob(session: &Path, sha256: &str, bytes: u64, path: &Path) -> Result<Vec<u8>> {

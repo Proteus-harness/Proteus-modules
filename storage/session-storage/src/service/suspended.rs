@@ -82,7 +82,7 @@ impl SuspendedWriter {
             self.head.extent,
             self.head.hash,
             fold,
-            |fold: &mut Fold, record| fold.apply_owned(id, record),
+            |fold: &mut Fold, record| fold.apply_replayed(id, record),
         )
         .ok()?;
         if !catalog::source_matches(dir, kind, &stamps).ok()?

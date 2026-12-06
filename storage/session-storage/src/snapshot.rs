@@ -5,7 +5,9 @@ use proteus_contracts::contracts::session_storage::{
     StorageHistoryPoint, StorageRecordPage, StorageResumeState, StorageRevision, StorageSnapshot,
 };
 use proteus_contracts::domain::SessionId;
-use proteus_contracts::storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord};
+use proteus_contracts::storage::journal::{
+    HistoryMutationKind, JournalEntry, JournalReadRecord, JournalRecord,
+};
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
 use std::borrow::Cow;
 
@@ -27,12 +29,35 @@ impl Fold {
     }
 
     pub fn apply_owned(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
+        self.apply_replayed(id, record.into())
+    }
+
+    pub fn apply_replayed(&mut self, id: SessionId, record: JournalReadRecord) -> Result<()> {
         self.apply_owned_projected::<true, true>(id, record)
     }
 
     /// Validate an already-decoded row without copying its owned messages.
     pub fn apply_validated_owned(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
+        self.apply_validated_replayed(id, record.into())
+    }
+
+    pub fn apply_validated_replayed(
+        &mut self,
+        id: SessionId,
+        record: JournalReadRecord,
+    ) -> Result<()> {
         self.apply_owned_projected::<false, false>(id, record)
+    }
+
+    pub fn apply_validated_replayed_ref(
+        &mut self,
+        id: SessionId,
+        record: &JournalReadRecord,
+    ) -> Result<()> {
+        let mut next = self.next_sequence()?;
+        self.validation.apply_decoded_ref(id, record, &mut next)?;
+        self.session_seq = record.session_seq;
+        Ok(())
     }
 
     /// Validate every journal fact without constructing unused query projections.
@@ -59,13 +84,13 @@ impl Fold {
     fn apply_owned_projected<const MODEL_CONTEXT: bool, const USAGE: bool>(
         &mut self,
         id: SessionId,
-        record: JournalRecord,
+        record: JournalReadRecord,
     ) -> Result<()> {
         let mut next = self.next_sequence()?;
         let sequence = record.session_seq;
         // Observe the validated row before its history messages move into the fold.
         self.validation
-            .apply_sequenced_for_read(id, record, &mut next, |record| {
+            .apply_decoded_for_read(id, record, &mut next, |record| {
                 if MODEL_CONTEXT {
                     self.model_context.apply(record);
                 }
@@ -92,7 +117,7 @@ impl Fold {
         let Cow::Owned(record) = record else {
             return self.apply_projected::<MODEL_CONTEXT, USAGE>(id, &record);
         };
-        self.apply_owned_projected::<MODEL_CONTEXT, USAGE>(id, record)
+        self.apply_owned_projected::<MODEL_CONTEXT, USAGE>(id, record.into())
     }
 
     pub fn revision(&self) -> StorageRevision {
@@ -105,13 +130,13 @@ impl Fold {
     pub fn apply_display_read(
         &mut self,
         id: SessionId,
-        record: JournalRecord,
+        record: JournalReadRecord,
         observe: impl FnOnce(&JournalRecord),
     ) -> Result<()> {
         let mut next = self.next_sequence()?;
         let sequence = record.session_seq;
         self.validation
-            .apply_sequenced_for_read(id, record, &mut next, |record| {
+            .apply_decoded_for_read(id, record, &mut next, |record| {
                 self.model_context.apply(record);
                 self.usage.apply(record);
                 observe(record);

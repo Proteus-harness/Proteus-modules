@@ -311,12 +311,17 @@ impl CatalogRead {
     ) -> Result<Projection> {
         check_cancelled(cancelled)?;
         let session = self.descriptor.session.session_id;
-        let apply = |fold: &mut Fold, record| {
+        let apply = |fold: &mut Fold, record: JournalReadRecord| {
             check_cancelled(cancelled)?;
-            fold.apply_validated_owned(session, record)
+            fold.apply_validated_replayed(session, record)
         };
         let (fold, hint) = match kind {
-            BackendKind::Sqlite => Sqlite::replay_catalog(dir, session, apply)?,
+            BackendKind::Sqlite => {
+                Sqlite::replay_catalog(dir, session, |fold: &mut Fold, record| {
+                    check_cancelled(cancelled)?;
+                    fold.apply_validated_owned(session, record)
+                })?
+            }
             BackendKind::Jsonl => {
                 let (source, fold) = Jsonl::replay_snapshot_with(
                     dir,

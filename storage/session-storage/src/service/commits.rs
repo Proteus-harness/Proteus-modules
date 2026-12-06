@@ -110,7 +110,7 @@ impl State {
     ) -> Result<Option<(StorageRevision, StorageCommitAck)>> {
         let dir = self.checked_path(session)?;
         let apply = |(fold, found): &mut (Fold, Option<(StorageRevision, StorageCommitAck)>),
-                     record: JournalRecord,
+                     record: JournalReadRecord,
                      _|
          -> Result<()> {
             ensure!(!cancelled(), "storage read canceled");
@@ -118,17 +118,17 @@ impl State {
             // Still validate the entire suffix before returning it.
             if record.record_id == id {
                 let before = fold.revision();
-                fold.apply_validated(session.session_id, &record)?;
+                fold.apply_validated_replayed_ref(session.session_id, &record)?;
                 *found = Some((
                     before,
                     StorageCommitAck {
                         operation_id: id,
                         revision: fold.revision(),
-                        record,
+                        record: record.into_record(),
                     },
                 ));
             } else {
-                fold.apply_validated_owned(session.session_id, record)?;
+                fold.apply_validated_replayed(session.session_id, record)?;
             }
             Ok(())
         };
@@ -138,7 +138,7 @@ impl State {
                 session.session_id,
                 None,
                 Default::default,
-                apply,
+                |fold, record, boundary| apply(fold, record.into(), boundary),
             )?,
             BackendKind::Jsonl => Jsonl::replay_snapshot_with(
                 &dir,

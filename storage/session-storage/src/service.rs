@@ -16,7 +16,9 @@ use proteus_contracts::contracts::session_storage::{
     StorageSessionSummary, StorageSnapshot, StorageWriterLease, storage_value_etag,
 };
 use proteus_contracts::domain::SessionId;
-use proteus_contracts::storage::journal::{JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord};
+use proteus_contracts::storage::journal::{
+    JOURNAL_SCHEMA_VERSION, JournalEntry, JournalReadRecord, JournalRecord,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -497,7 +499,7 @@ impl Writer {
                         source.as_mut(),
                         None,
                         Fold::default(),
-                        &|fold, record, _, _| fold.apply_owned(id, record),
+                        &|fold, record, _, _| fold.apply_replayed(id, record),
                     )?;
                     (source, fold)
                 }

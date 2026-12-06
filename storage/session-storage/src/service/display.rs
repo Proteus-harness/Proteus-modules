@@ -134,7 +134,7 @@ impl StorageService {
         };
         let apply =
             |(state, previous_boundary, display): &mut (Fold, Option<_>, Option<DisplayWriter>),
-             record: JournalRecord,
+             record: JournalReadRecord,
              boundary,
              replay_source: Option<&dyn RecordSnapshot>|
              -> Result<()> {
@@ -168,7 +168,7 @@ impl StorageService {
                 session.session_id,
                 cut,
                 || initialize(DisplayWriter::new(budget)),
-                |fold, record, hash| apply(fold, record, hash, None),
+                |fold, record, hash| apply(fold, record.into(), hash, None),
             )?,
             BackendKind::Jsonl => {
                 let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
@@ -176,10 +176,11 @@ impl StorageService {
                 let writer = DisplayWriter::for_jsonl(budget, source.extent());
                 let mut staged = initialize(writer);
                 if !source.try_visit_rows(cut, &mut |record, hash| {
-                    apply(&mut staged, record, hash, None)
+                    apply(&mut staged, record.into(), hash, None)
                 })? {
                     let mut line = Vec::new();
-                    while let Some(record) = source.next_with_scratch(&mut line)? {
+                    let mut cache = crate::codec::ReplayReadCache::default();
+                    while let Some(record) = source.next_replaying(&mut line, &mut cache)? {
                         let boundary = (cut == Some(record.session_seq)).then(|| {
                             source.remember_page_boundary(record.session_seq);
                             source.consumed_fingerprint()
