@@ -5,7 +5,7 @@ use crate::io::{
 use anyhow::{Context, Result, bail, ensure};
 use proteus_contracts::domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId};
 use proteus_contracts::storage::journal::{
-    JOURNAL_SCHEMA_VERSION, JournalEntry, JournalKind, JournalRecord,
+    HistoryDecodeCache, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalKind, JournalRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -136,6 +136,25 @@ pub(crate) fn decode_with_witness(
     line: &[u8],
     witness: Option<&mut Option<ExternalWitness>>,
 ) -> Result<(JournalRecord, bool)> {
+    decode_record(session, session_id, line, witness, None)
+}
+
+pub(crate) fn decode_replaying(
+    session: &Path,
+    session_id: SessionId,
+    line: &[u8],
+    history: &mut HistoryDecodeCache,
+) -> Result<(JournalRecord, bool)> {
+    decode_record(session, session_id, line, None, Some(history))
+}
+
+fn decode_record(
+    session: &Path,
+    session_id: SessionId,
+    line: &[u8],
+    witness: Option<&mut Option<ExternalWitness>>,
+    history: Option<&mut HistoryDecodeCache>,
+) -> Result<(JournalRecord, bool)> {
     crate::diagnostics::decoded();
     let stored: StoredRecord = serde_json::from_slice(line).context("invalid journal record")?;
     ensure!(
@@ -170,7 +189,12 @@ pub(crate) fn decode_with_witness(
             let stored_content = read_blob(session, &sha256, bytes, &relative_path)?;
             let content =
                 crate::blob_codec::unpack_expected(session, &stored_content, &sha256, bytes)?;
-            let entry = JournalEntry::from_stored_kind_and_bytes(stored.kind, &content)?;
+            let entry = match (stored.kind, history) {
+                (JournalKind::HistoryMutated, Some(history)) => {
+                    JournalEntry::HistoryMutated(history.decode(&content)?)
+                }
+                _ => JournalEntry::from_stored_kind_and_bytes(stored.kind, &content)?,
+            };
             if let Some(witness) = witness.filter(|_| line.len() <= 1024) {
                 *witness = Some(ExternalWitness {
                     line: line.to_vec(),

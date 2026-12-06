@@ -440,6 +440,15 @@ impl RecordSnapshot for JsonlSnapshot {
     fn next_with_scratch(&mut self, line: &mut Vec<u8>) -> Result<Option<JournalRecord>> {
         self.next_decoding(line, codec::decode)
     }
+    fn next_replaying(
+        &mut self,
+        line: &mut Vec<u8>,
+        history: &mut HistoryDecodeCache,
+    ) -> Result<Option<JournalRecord>> {
+        self.next_decoding(line, |dir, id, payload| {
+            codec::decode_replaying(dir, id, payload, history)
+        })
+    }
     fn next_capturing_external(
         &mut self,
         line: &mut Vec<u8>,
