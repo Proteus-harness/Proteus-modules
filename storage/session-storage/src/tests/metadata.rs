@@ -68,6 +68,53 @@ fn metadata_cas_receipts_survive_reopen_and_reject_conflicts() {
 }
 
 #[test]
+fn existing_session_metadata_uses_ownership_without_replaying_the_journal() {
+    use std::io::Write;
+
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    f.append(vec![text("saved history")]);
+    let session = f.descriptor.session.clone();
+    let journal = f.descriptor.local_path.unwrap().join("journal.jsonl");
+    let request = SessionStorageRequest::CompareExchangeSessionMetadata {
+        session: session.clone(),
+        operation_id: uuid::Uuid::new_v4(),
+        key: "settings".into(),
+        expected_etag: None,
+        value: Some(serde_json::json!({"model": "example"})),
+    };
+    let cold = StorageService::new(BackendKind::Jsonl);
+    let conflict = cold.execute(request.clone()).unwrap_err();
+    assert!(conflict.to_string().contains("active writer"));
+    f.service
+        .execute(SessionStorageRequest::ReleaseWriter { lease: f.lease })
+        .unwrap();
+
+    // A complete invalid record must still fail ordinary writer recovery.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(b"corruption\n")
+        .unwrap();
+    let original = std::fs::read(&journal).unwrap();
+    let ack = cold.execute(request.clone()).unwrap();
+    assert_eq!(ack, cold.execute(request).unwrap());
+    assert_eq!(
+        ack,
+        cold.execute(SessionStorageRequest::ReadMetadata {
+            session: session.clone(),
+            key: "settings".into(),
+        })
+        .unwrap()
+    );
+    assert!(
+        cold.execute(SessionStorageRequest::AcquireWriter { session })
+            .is_err()
+    );
+    assert_eq!(std::fs::read(journal).unwrap(), original);
+}
+
+#[test]
 fn metadata_receipt_keeps_the_original_tuple_fingerprint() {
     for kind in backends() {
         let f = Fixture::new(kind);

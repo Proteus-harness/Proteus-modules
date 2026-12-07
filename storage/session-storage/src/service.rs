@@ -383,6 +383,38 @@ impl State {
                     )?,
                 })
             }
+            CompareExchangeSessionMetadata {
+                session,
+                operation_id,
+                key,
+                expected_etag,
+                value,
+            } => {
+                let path = locator::parse(&session)?.path;
+                ensure!(path.is_dir(), "session has not been materialized");
+                // State is locked through the write, so a resident writer's
+                // ownership cannot disappear while this call is in flight.
+                let _temporary = if self.writers.contains_key(&session) {
+                    None
+                } else {
+                    Some(SessionWriteOwnership::acquire(&path, session.session_id)?)
+                };
+                let dir = self.checked_path(&session)?;
+                let control = control::load(&dir)?;
+                ensure!(
+                    !control.deleted && !control.deletes.values().any(|delete| !delete.complete),
+                    "session has been retired or has an unfinished deletion"
+                );
+                Ok(SessionStorageResponse::Metadata {
+                    document: crate::metadata::compare_exchange(
+                        &dir,
+                        operation_id,
+                        key,
+                        expected_etag,
+                        value,
+                    )?,
+                })
+            }
             PutBlob {
                 lease,
                 operation_id,
