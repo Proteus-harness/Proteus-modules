@@ -117,6 +117,37 @@ fn catalog_omits_non_chat_and_sampling_uses_model_flags() {
 }
 
 #[tokio::test]
+async fn new_workers_can_describe_a_discovered_model_without_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().join("catalog.json");
+    let mut discovering = Go::with_snapshot(Some(snapshot.clone())).unwrap();
+    Arc::get_mut(&mut discovering).unwrap().http = Client::builder().no_proxy().build().unwrap();
+    let older = Go::with_snapshot(Some(snapshot.clone())).unwrap();
+    let id = "fixture-new-model";
+    assert!(!older.contains(id));
+    let fixture = json!({"data":[{"id":id,"type":"chat","limit":{"input":900,"output":100}}]});
+    let (url, server) =
+        test_http::server(vec![(200, "application/json", fixture.to_string())]).await;
+    assert_eq!(
+        discovering.catalog_from(&url).await.unwrap().models[0].id,
+        id
+    );
+    assert_eq!(server.await.unwrap().len(), 1);
+
+    let restarted = Go::with_snapshot(Some(snapshot.clone())).unwrap();
+    assert_eq!(
+        restarted.capabilities(id).unwrap().max_output_tokens,
+        Some(100)
+    );
+    assert!(older.load_snapshot_for_model(id));
+    assert_eq!(older.capabilities(id).unwrap().max_input_tokens, Some(900));
+
+    std::fs::write(&snapshot, b"{incomplete").unwrap();
+    let fallback = Go::with_snapshot(Some(snapshot)).unwrap();
+    assert!(fallback.contains("minimax-m4"));
+}
+
+#[tokio::test]
 async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
     let mut go = Go::new().unwrap();
     Arc::get_mut(&mut go).unwrap().http = Client::builder().no_proxy().build().unwrap();

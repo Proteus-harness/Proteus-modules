@@ -654,6 +654,42 @@
       }
     },
     {
+      "id": "minimax-m4",
+      "name": "MiniMax M4",
+      "description": "MiniMax flagship multimodal model for long coding and agent tasks",
+      "type": "chat",
+      "modalities": {
+        "input": [
+          "text",
+          "image/jpeg",
+          "image/png",
+          "image/gif",
+          "image/webp"
+        ]
+      },
+      "capabilities": {
+        "tools": {
+          "supported": true
+        },
+        "reasoning": {
+          "supported": true,
+          "effort": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        "temperature": false,
+        "top_p": false
+      },
+      "limit": {
+        "context": 1000000,
+        "output": 262144
+      }
+    },
+    {
       "id": "step-5-preview",
       "name": "Step 5 Preview",
       "description": "StepFun's next-generation flagship base model for coding and professional knowledge work, with native text, image, and video input and a 1M-token context window",

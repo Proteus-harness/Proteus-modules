@@ -136,7 +136,8 @@ impl ModelModule for ProviderModule {
         if let Provider::Responses(client) = &self.provider
             && let Some(go) = client.go_catalog_to_refresh(&model)
         {
-            self.runtime.block_on(go.refresh_catalog());
+            self.runtime
+                .block_on(go.refresh_model_catalog(&model.model));
         }
         let client = self.provider.model();
         Ok(ProcessModelDescriptor {
