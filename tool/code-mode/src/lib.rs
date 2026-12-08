@@ -28,6 +28,8 @@ impl ToolModule for CodeModeTool {
     fn spec_json(&self) -> String {
         serde_json::to_string(&ToolSpec::new("code_mode", concat!(
             "Run JavaScript for multi-call workflows with top-level await, loops and Promise.all. ",
+            "Call a tool directly for a single simple operation. Use code_mode to batch related calls (often 5–10 when the task needs them), loop over inputs, or filter bulky results. Never add calls just to reach a batch size. ",
+            "Run only independent calls in parallel within the same script; await dependent steps in order. Collect and check the child results inside the script, then print one bounded, useful summary. Do not split a batch into separate code_mode calls or print each raw child result by default. ",
             "tools.call(name, args) takes exactly two arguments and returns a raw ToolResult: .output is a string; .content and .metadata are separate fields. ",
             "Check .ok on EVERY result; stop on failure unless an explicit recovery handles and verifies it. Parse .output as JSON only when the tool contract says it contains JSON. ",
             "Before automating an unfamiliar response, make one small read-only probe and print a bounded sample; use the observed shape in the next script. ",
@@ -35,7 +37,7 @@ impl ToolModule for CodeModeTool {
             "When changing a selected set, enumerate and validate that selection before writes; stop on incomplete coverage, duplicates, cursor loops or unexpected data. ",
             "After writes, read back and verify task-required postconditions before any final submit/send/publish. Make one-time finalization the last effect, after coverage and verification pass; do not submit a placeholder or incomplete success report. ",
             "Exceptions do not roll back earlier effects: inspect current state before retrying mutations. Script success alone does not prove task completion. ",
-            "Only text(value) and console.log(...values) enter model context; print a concise coverage/verification summary. Child results remain in the execution journal. ",
+            "The model receives one result after the script finishes, not a stream of child outputs. Only text(value) and console.log(...values) contribute to that output; raw child results remain in the execution journal. ",
             "Use existing tool descriptions; workflow-owned discovery tools cannot be called from this script. ",
             "Pass registered argument objects, e.g. tools.call('apply_patch', {patch:patchText}). ",
             "No filesystem, network, process, imports, timers, persistent state or background jobs are available in JavaScript. ",
