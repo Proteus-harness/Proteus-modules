@@ -1,8 +1,9 @@
 //! Общая sandbox/workdir policy для one-shot и unified shell execution.
 
 use std::{
+    io::Read as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -38,7 +39,7 @@ enum SandboxAvailability {
     Available(PathBuf),
     Disabled,
     Missing,
-    Unavailable,
+    Unavailable(String),
 }
 
 /// Process-level sandbox policy. Detection is kept separate from selection so
@@ -63,10 +64,10 @@ impl SandboxPolicy {
             SandboxAvailability::Disabled
         } else {
             match trusted_executable_in_path("bwrap", workspace) {
-                Some(executable) if bwrap_is_usable(&executable, workspace) => {
-                    SandboxAvailability::Available(executable)
-                }
-                Some(_) => SandboxAvailability::Unavailable,
+                Some(executable) => match probe_bwrap(&executable, workspace) {
+                    Ok(()) => SandboxAvailability::Available(executable),
+                    Err(error) => SandboxAvailability::Unavailable(error.to_string()),
+                },
                 None => SandboxAvailability::Missing,
             }
         };
@@ -99,9 +100,9 @@ impl SandboxPolicy {
                 "sandboxed shell execution requires executable 'bwrap' in PATH; retry with \
                  with_escalated_permissions=true to request an unsandboxed run"
             )),
-            SandboxAvailability::Unavailable => Err(anyhow!(
+            SandboxAvailability::Unavailable(reason) => Err(anyhow!(
                 "sandboxed shell execution found 'bwrap', but it cannot establish the required \
-                 isolation; retry with with_escalated_permissions=true to request an unsandboxed run"
+                 isolation ({reason}); retry with with_escalated_permissions=true to request an unsandboxed run"
             )),
         }
     }
@@ -123,7 +124,7 @@ impl SandboxPolicy {
     #[cfg(test)]
     pub(crate) fn unusable_for_test() -> Self {
         Self {
-            availability: SandboxAvailability::Unavailable,
+            availability: SandboxAvailability::Unavailable("test probe failure".to_owned()),
         }
     }
 }
@@ -131,32 +132,64 @@ impl SandboxPolicy {
 /// A `bwrap` binary is available only when it can create the same namespace
 /// and mount layout used for an actual non-escalated command. Presence in PATH
 /// alone is insufficient on hosts that disable unprivileged namespaces.
-fn bwrap_is_usable(executable: &Path, workspace: &str) -> bool {
-    let Ok(mut child) = Command::new(executable)
-        .args(bwrap_args("true", workspace, workspace))
+fn probe_bwrap(executable: &Path, workspace: &str) -> Result<()> {
+    // A login shell also tests /etc/profile and ~/.profile, which can do
+    // unrelated work, fail without networking, or outlive the probe budget.
+    let mut child = Command::new(executable)
+        .args(bwrap_shell_args("true", workspace, workspace, "-c"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-    else {
-        return false;
-    };
+        .map_err(|error| anyhow!("failed to start sandbox probe: {error}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(1);
     let exit_wake = ChildExitWake::new(Some(child.id()));
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                let stderr = probe_stderr(&mut child);
+                return Err(anyhow!("sandbox probe {status}{stderr}"));
+            }
             Ok(None) if Instant::now() < deadline => {
                 exit_wake.wait_for(deadline.saturating_duration_since(Instant::now()));
             }
-            Ok(None) | Err(_) => {
+            result => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                let stderr = probe_stderr(&mut child);
+                return Err(match result {
+                    Err(error) => anyhow!("waiting for sandbox probe failed: {error}{stderr}"),
+                    _ => anyhow!("sandbox probe timed out after 1 s{stderr}"),
+                });
             }
         }
     }
+}
+
+fn probe_stderr(child: &mut Child) -> String {
+    #[cfg(unix)]
+    if let Some(mut pipe) = child.stderr.take()
+        && crate::pipe_io::set_nonblocking(&pipe).is_ok()
+    {
+        // A descendant may still hold the write end. Read only bytes ready
+        // now, and never make diagnostics bigger than the fixed buffer.
+        let mut bytes = [0; 512];
+        if let Ok(count) = pipe.read(&mut bytes) {
+            let text = String::from_utf8_lossy(&bytes[..count]);
+            let detail: String = text
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            if !detail.trim().is_empty() {
+                return format!(": {}", detail.trim());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child;
+    String::new()
 }
 
 #[cfg(unix)]
@@ -276,6 +309,15 @@ pub(crate) const EXEC_COMMAND_ENV: [(&str, &str); 10] = [
 /// с отдельным PID namespace и свежими /dev,/proc,/tmp. Внешний workdir сюда
 /// попасть не может: policy отклоняет его до spawn.
 pub(crate) fn bwrap_args(command: &str, workspace: &str, workdir: &str) -> Vec<String> {
+    bwrap_shell_args(command, workspace, workdir, "-lc")
+}
+
+fn bwrap_shell_args(
+    command: &str,
+    workspace: &str,
+    workdir: &str,
+    shell_flag: &str,
+) -> Vec<String> {
     vec![
         "--die-with-parent".to_owned(),
         "--unshare-net".to_owned(),
@@ -295,7 +337,7 @@ pub(crate) fn bwrap_args(command: &str, workspace: &str, workdir: &str) -> Vec<S
         "--chdir".to_owned(),
         workdir.to_owned(),
         EXEC_SHELL.to_owned(),
-        "-lc".to_owned(),
+        shell_flag.to_owned(),
         command.to_owned(),
     ]
 }
@@ -325,23 +367,31 @@ mod tests {
 
         let directory = tempfile::tempdir().expect("directory");
         let executable = directory.path().join("bwrap");
-        fs::write(&executable, "#!/bin/sh\nexit 1\n").expect("shim");
+        fs::write(&executable, "#!/bin/sh\nfor arg do\n  [ \"$arg\" = -c ] && found=yes\ndone\n[ \"$found\" = yes ] || exit 2\nprintf 'bwrap: namespace refused\\n' >&2\nexit 1\n").expect("shim");
         let mut permissions = fs::metadata(&executable).expect("metadata").permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&executable, permissions).expect("permissions");
 
-        assert!(!bwrap_is_usable(
+        let failure = probe_bwrap(
             &executable,
-            directory.path().to_str().expect("workspace path")
-        ));
+            directory.path().to_str().expect("workspace path"),
+        )
+        .expect_err("namespace setup must fail");
+        let policy = SandboxPolicy {
+            availability: SandboxAvailability::Unavailable(failure.to_string()),
+        };
 
-        let error = SandboxPolicy::unusable_for_test()
+        let error = policy
             .select(false, false)
             .expect_err("unusable bwrap must fail closed");
         assert!(
             error
                 .to_string()
                 .contains("cannot establish the required isolation"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("bwrap: namespace refused"),
             "{error}"
         );
         assert_eq!(
@@ -365,10 +415,12 @@ mod tests {
         fs::set_permissions(&executable, permissions).expect("permissions");
 
         let started = Instant::now();
-        assert!(!bwrap_is_usable(
+        let error = probe_bwrap(
             &executable,
-            directory.path().to_str().expect("workspace path")
-        ));
+            directory.path().to_str().expect("workspace path"),
+        )
+        .expect_err("hanging probe must fail");
+        assert!(error.to_string().contains("timed out after 1 s"), "{error}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "bwrap probe was not bounded: {:?}",
