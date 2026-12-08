@@ -133,17 +133,11 @@ impl ModelModule for ProviderModule {
     }
 
     fn describe(&self, model: ModelRef) -> ProcessModuleResult<ProcessModelDescriptor> {
-        if let Provider::Responses(client) = &self.provider
-            && let Some(go) = client.go_catalog_to_refresh(&model)
-        {
-            self.runtime
-                .block_on(go.refresh_model_catalog(&model.model));
-        }
         let client = self.provider.model();
         Ok(ProcessModelDescriptor {
             adapter_id: client.id().into_owned(),
             capabilities: client.capabilities(&model).map_err(error)?,
-            hosted_tools: client.provider_hosted_tools(&model).map_err(error)?,
+            hosted_tools: client.provider_hosted_tools(&model).map_err(error)?, session_options: vec![],
         })
     }
 

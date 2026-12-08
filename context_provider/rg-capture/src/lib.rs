@@ -10,11 +10,24 @@ use std::{
 /// Run the existing rg command with concurrent stderr draining (retain 8 KiB).
 /// The parser returns its result and whether it reached its result cap.
 pub fn capture<T: Send + 'static>(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     stdout_owner: &'static str,
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<(T, bool)> + Send + 'static,
 ) -> io::Result<T> {
+    capture_cancellable(command, timeout, stdout_owner, || Ok(false), read)
+}
+
+pub fn capture_cancellable<T: Send + 'static>(
+    mut command: Command,
+    timeout: Duration,
+    stdout_owner: &'static str,
+    cancelled: impl Fn() -> io::Result<bool>,
+    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<(T, bool)> + Send + 'static,
+) -> io::Result<T> {
+    if cancelled()? {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "rg canceled"));
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -48,6 +61,16 @@ pub fn capture<T: Send + 'static>(
     let mut pending_chunks = None;
     let mut received = None;
     let result = loop {
+        match cancelled() {
+            Ok(false) => {}
+            canceled => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(canceled
+                    .err()
+                    .unwrap_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "rg canceled")));
+            }
+        }
         match received.take().map_or_else(|| rx.try_recv(), Ok) {
             Ok(Ok((chunks, true))) => match child.try_wait()? {
                 Some(status) if !status.success() && status.code() != Some(1) => {
@@ -159,6 +182,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, ["first\n"]);
+    }
+
+    #[test]
+    fn canceling_one_capture_does_not_interrupt_the_other() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (ready, started) = mpsc::channel();
+            let canceled = scope.spawn(|| {
+                capture_cancellable(
+                    shell("printf 'started\\n'; while :; do :; done"),
+                    Duration::from_secs(2),
+                    "rg",
+                    || Ok(stop.load(Ordering::Acquire)),
+                    move |mut reader| {
+                        let mut line = String::new();
+                        reader.read_line(&mut line)?;
+                        ready.send(()).unwrap();
+                        reader.read_to_string(&mut line)?;
+                        Ok((line, false))
+                    },
+                )
+            });
+            let sibling = scope.spawn(|| {
+                capture(
+                    shell("sleep 0.15; printf other"),
+                    Duration::from_secs(2),
+                    "rg",
+                    |mut reader| {
+                        let mut output = String::new();
+                        reader.read_to_string(&mut output)?;
+                        Ok((output, false))
+                    },
+                )
+            });
+            started.recv_timeout(Duration::from_secs(1)).unwrap();
+            let before = Instant::now();
+            stop.store(true, Ordering::Release);
+            assert_eq!(
+                canceled.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(before.elapsed() < Duration::from_millis(250));
+            assert_eq!(sibling.join().unwrap().unwrap(), "other");
+        });
     }
 
     #[test]

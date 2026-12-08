@@ -277,10 +277,6 @@ impl Model for OpenAiResponsesClient {
 }
 
 impl OpenAiResponsesClient {
-    pub(crate) fn go_catalog_to_refresh(&self, model: &ModelRef) -> Option<&go::Go> {
-        self.go.as_deref().filter(|go| !go.contains(&model.model))
-    }
-
     pub(crate) async fn stream_with_mode(
         &self,
         request: CanonicalModelRequest,

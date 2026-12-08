@@ -1,7 +1,9 @@
 use proteus_contracts::{
     contracts::ProcessContextProviderRequest,
     domain::{ContextChunk, SearchQuery},
-    process_module::{ContextProviderModule, ProcessModuleError, ProcessModuleResult},
+    process_module::{
+        ContextProviderModule, ModuleInvocation, ProcessModuleError, ProcessModuleResult,
+    },
 };
 
 pub(crate) struct SearchProvider;
@@ -17,16 +19,31 @@ impl ContextProviderModule for SearchProvider {
 
     fn provide(
         &self,
-        mut request: ProcessContextProviderRequest,
+        request: ProcessContextProviderRequest,
     ) -> ProcessModuleResult<Vec<ContextChunk>> {
-        let query = request.input.metadata.take();
-        // Only the typed search query is needed during subprocess capture.
-        drop(request);
-        let query: SearchQuery = serde_json::from_value(query).map_err(|error| {
-            ProcessModuleError::new(format!("invalid search provider query: {error}"))
-        })?;
-        super::run_rg(query).map_err(ProcessModuleError::new)
+        search(request, || Ok(false))
     }
+
+    fn provide_for_invocation(
+        &self,
+        request: ProcessContextProviderRequest,
+        invocation: &dyn ModuleInvocation,
+    ) -> ProcessModuleResult<Vec<ContextChunk>> {
+        search(request, || Ok(invocation.is_cancelled()))
+    }
+}
+
+fn search(
+    mut request: ProcessContextProviderRequest,
+    cancelled: impl Fn() -> std::io::Result<bool>,
+) -> ProcessModuleResult<Vec<ContextChunk>> {
+    let query = request.input.metadata.take();
+    // Only the typed search query is needed during subprocess capture.
+    drop(request);
+    let query: SearchQuery = serde_json::from_value(query).map_err(|error| {
+        ProcessModuleError::new(format!("invalid search provider query: {error}"))
+    })?;
+    super::run_rg_cancellable(query, cancelled).map_err(ProcessModuleError::new)
 }
 
 #[cfg(test)]

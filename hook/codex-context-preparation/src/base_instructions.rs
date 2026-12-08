@@ -58,12 +58,24 @@ fn model_instructions(model: &str, tools: &[ToolSpec]) -> Cow<'static, str> {
 }
 
 impl HookModule for CodexBaseInstructions {
+    fn needs_conversation(&self) -> bool {
+        false
+    }
+
     fn invoke_json(
         &self,
         input: String,
         host: &mut dyn HookModuleHost,
     ) -> Result<String, ProcessModuleError> {
         let input: HookInput = serde_json::from_str(&input).map_err(super::error)?;
+        serde_json::to_string(&self.invoke(&input, host)?).map_err(super::error)
+    }
+
+    fn invoke(
+        &self,
+        input: &HookInput,
+        host: &mut dyn HookModuleHost,
+    ) -> Result<HookResponse, ProcessModuleError> {
         let estimates = match &input.event {
             HookEvent::BeforeModel { request, .. }
                 if request.operation == ModelOperation::Compact =>
@@ -72,26 +84,26 @@ impl HookModule for CodexBaseInstructions {
             }
             _ => Default::default(),
         };
-        serde_json::to_string(&prepare_with_estimates(input.event, &estimates))
-            .map_err(super::error)
+        Ok(prepare_with_estimates(&input.event, &estimates))
     }
 }
 
 #[cfg(test)]
 fn prepare(event: HookEvent) -> HookResponse {
-    prepare_with_estimates(event, &Default::default())
+    prepare_with_estimates(&event, &Default::default())
 }
 
 fn prepare_with_estimates(
-    event: HookEvent,
+    event: &HookEvent,
     estimates: &proteus_contracts::model_standard::input_estimates::ModelInputEstimate,
 ) -> HookResponse {
     match event {
-        HookEvent::BeforeModel {
-            origin,
-            mut request,
-        } if origin == ModelCallOrigin::Direct || request.operation == ModelOperation::Compact => {
-            request.instructions.insert(
+        HookEvent::BeforeModel { origin, request }
+            if *origin == ModelCallOrigin::Direct
+                || request.operation == ModelOperation::Compact =>
+        {
+            let mut instructions = request.instructions.clone();
+            instructions.insert(
                 0,
                 InstructionBlock::new(
                     InstructionKind::Developer,
@@ -103,16 +115,19 @@ fn prepare_with_estimates(
                 // The initial compaction hook sees the pending request before
                 // this configured transform. Recheck with the actual base
                 // instructions and the final host-shaped context limit.
+                let mut messages = request.messages.clone();
                 crate::remote_window::trim_trailing_tool_outputs_with_estimates(
-                    &mut request.messages,
-                    &request.instructions,
+                    &mut messages,
+                    &instructions,
                     request.limits.max_input_tokens,
                     estimates,
                 );
-            }
-            HookResponse::ModelContext {
-                messages: request.messages,
-                instructions: request.instructions,
+                HookResponse::ModelContext {
+                    messages,
+                    instructions,
+                }
+            } else {
+                HookResponse::ModelInstructions { instructions }
             }
         }
         _ => HookResponse::Continue,
@@ -135,6 +150,19 @@ mod tests {
             origin: ModelCallOrigin::Auxiliary,
             request: request.with_operation(ModelOperation::Compact),
         });
+        let HookResponse::ModelInstructions {
+            instructions: direct,
+        } = direct
+        else {
+            panic!("expected instruction-only response");
+        };
+        let HookResponse::ModelContext {
+            instructions: auxiliary,
+            ..
+        } = auxiliary
+        else {
+            panic!("expected compaction context");
+        };
         assert_eq!(direct, auxiliary);
     }
 
@@ -242,10 +270,12 @@ mod tests {
             let request =
                 CanonicalModelRequest::new(ModelRef::new("fake", "deepseek-v4.1-flash"), vec![])
                     .with_tools(vec![tool.clone()]);
-            let HookResponse::ModelContext { instructions, .. } = prepare(HookEvent::BeforeModel {
-                origin: ModelCallOrigin::Direct,
-                request,
-            }) else {
+            let HookResponse::ModelInstructions { instructions } =
+                prepare(HookEvent::BeforeModel {
+                    origin: ModelCallOrigin::Direct,
+                    request,
+                })
+            else {
                 panic!("expected model context")
             };
             let text = &instructions[0].text;

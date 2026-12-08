@@ -17,13 +17,21 @@ mod provider;
 mod tool;
 const RG_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[cfg(test)]
 fn run_rg(query: SearchQuery) -> Result<Vec<ContextChunk>, String> {
+    run_rg_cancellable(query, || Ok(false))
+}
+
+fn run_rg_cancellable(
+    query: SearchQuery,
+    cancelled: impl Fn() -> std::io::Result<bool>,
+) -> Result<Vec<ContextChunk>, String> {
     if query.text.trim().is_empty() || query.max_results == 0 {
         return Ok(Vec::new());
     }
 
     let command = build_rg_command(&query);
-    match run_rg_limited(command, query, RG_TIMEOUT) {
+    match run_rg_limited(command, query, RG_TIMEOUT, cancelled) {
         Ok(chunks) => Ok(chunks),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Err("ripgrep executable 'rg' was not found in PATH".to_owned())
@@ -133,11 +141,12 @@ fn run_rg_limited(
     command: Command,
     query: SearchQuery,
     timeout: Duration,
+    cancelled: impl Fn() -> std::io::Result<bool>,
 ) -> std::io::Result<Vec<ContextChunk>> {
     if query.max_results == 0 {
         return Ok(Vec::new());
     }
-    rg_capture::capture(command, timeout, "rg", move |reader| {
+    rg_capture::capture_cancellable(command, timeout, "rg", cancelled, move |reader| {
         read_rg_matches(reader, &query)
     })
 }

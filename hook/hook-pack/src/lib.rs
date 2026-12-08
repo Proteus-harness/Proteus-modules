@@ -40,28 +40,36 @@ fn decode_hook_input(input_json: String) -> ProcessModuleResult<HookInput> {
 }
 
 impl HookModule for Instructions {
+    fn needs_conversation(&self) -> bool {
+        false
+    }
+
     fn invoke_json(
         &self,
         input_json: String,
-        _host: &mut dyn HookModuleHost,
+        host: &mut dyn HookModuleHost,
     ) -> ProcessModuleResult<String> {
         let input = decode_hook_input(input_json)?;
-        let result = match input.event {
+        serde_json::to_string(&self.invoke(&input, host)?).map_err(error)
+    }
+
+    fn invoke(
+        &self,
+        input: &HookInput,
+        _host: &mut dyn HookModuleHost,
+    ) -> ProcessModuleResult<HookResponse> {
+        Ok(match &input.event {
             HookEvent::BeforeModel { request, .. } => {
-                let mut instructions = request.instructions;
+                let mut instructions = request.instructions.clone();
                 let block = InstructionBlock::new(InstructionKind::Developer, &self.0.text, 128);
                 match self.0.placement {
                     Placement::Prepend => instructions.insert(0, block),
                     Placement::Append => instructions.push(block),
                 }
-                HookResponse::ModelContext {
-                    messages: request.messages,
-                    instructions,
-                }
+                HookResponse::ModelInstructions { instructions }
             }
             _ => HookResponse::Continue,
-        };
-        serde_json::to_string(&result).map_err(error)
+        })
     }
 }
 impl HookModule for OutputBudget {

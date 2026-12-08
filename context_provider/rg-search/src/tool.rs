@@ -65,7 +65,10 @@ impl ToolModule for SearchTool {
         }
         // The metadata owns a JSON copy; release typed rows before encoding it.
         let result = {
-            let chunks = super::run_rg(query).map_err(ProcessModuleError::new)?;
+            let chunks = super::run_rg_cancellable(query, || {
+                host.is_cancelled().map_err(std::io::Error::other)
+            })
+            .map_err(ProcessModuleError::new)?;
             ToolResult::new(
                 call.id,
                 true,

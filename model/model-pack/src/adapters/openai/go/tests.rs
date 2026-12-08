@@ -139,7 +139,6 @@ async fn new_workers_can_describe_a_discovered_model_without_network() {
         restarted.capabilities(id).unwrap().max_output_tokens,
         Some(100)
     );
-    assert!(older.load_snapshot_for_model(id));
     assert_eq!(older.capabilities(id).unwrap().max_input_tokens, Some(900));
 
     std::fs::write(&snapshot, b"{incomplete").unwrap();

@@ -41,6 +41,10 @@ mod input_estimate_tests;
 mod hook_diagnostics_tests;
 
 // The optional wire feature also works with the existing hook SDK pin.
+use proteus_contracts::contracts::{
+    HOOK_MODEL_INSTRUCTIONS_FEATURE, HOOK_NO_CONVERSATION_FEATURE, HookResponse,
+};
+
 const HOOK_SHARED_CONTEXT_MESSAGES_FEATURE: &str = "hook_shared_context_messages_v1";
 
 /// Registration validates the package, then a bound export owns only its
@@ -129,7 +133,12 @@ impl ModuleExport {
                             feature.as_str(),
                             HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE
                                 | HOOK_SHARED_CONTEXT_MESSAGES_FEATURE
+                                | HOOK_MODEL_INSTRUCTIONS_FEATURE
                         ))
+                        || matches!(&self.selected, BoundExport::Hook(Some(hook))
+                            if feature.as_str() == HOOK_NO_CONVERSATION_FEATURE && !hook.needs_conversation())
+                        || matches!(&self.selected, BoundExport::Policy(Some(_))
+                            if feature.as_str() == proteus_contracts::contracts::POLICY_VISIBILITY_BATCH_FEATURE)
                         || matches!(&self.selected, BoundExport::Tool { tools, .. }
                             if feature.as_str() == TOOL_TERMINAL_FEATURE
                                 && tools.iter().any(|tool| tool.supports_terminal_control()))
@@ -138,6 +147,7 @@ impl ModuleExport {
                                 feature.as_str(),
                                 proteus_contracts::contracts::MODEL_CATALOG_FEATURE
                                     | proteus_contracts::contracts::MODEL_QUOTA_FEATURE
+                                    | proteus_contracts::contracts::MODEL_SESSION_OPTIONS_FEATURE
                             ) || (feature.as_str()
                                 == proteus_contracts::contracts::MODEL_INPUT_ESTIMATE_FEATURE
                                 && model.as_ref().is_some_and(|model| model.supports_input_estimate())))
@@ -169,10 +179,10 @@ impl ModuleExport {
             BoundExport::Tool { tools, catalog } => {
                 self.tool(tools, catalog, method, params, bridge)
             }
-            BoundExport::Policy(policy) => self.policy(policy.as_deref(), method, params),
+            BoundExport::Policy(policy) => self.policy(policy.as_deref(), method, params, bridge),
             BoundExport::Context(builder) => self.context(builder.as_deref(), params, bridge),
             BoundExport::ContextProvider(provider) => {
-                self.context_provider(provider.as_deref(), method, params)
+                self.context_provider(provider.as_deref(), method, params, bridge)
             }
             BoundExport::Workflow(workflow) => self.workflow(workflow.as_deref(), params, bridge),
             BoundExport::Unsupported => bail!(
@@ -196,11 +206,27 @@ impl ModuleExport {
                 .any(|feature| feature == HOOK_SHARED_CONTEXT_MESSAGES_FEATURE),
         )?;
         let hook = hook.ok_or_else(|| anyhow!("hook module missing"))?;
-        let output = hook.invoke_json(
-            serde_json::to_string(&input)?,
-            &mut HookHostBridge(bridge.clone()),
-        )?;
-        let response: proteus_contracts::contracts::HookResponse = serde_json::from_str(&output)?;
+        let response = hook.invoke(&input, &mut HookHostBridge(bridge.clone()))?;
+        if let HookResponse::ModelInstructions { instructions } = response {
+            let proteus_contracts::contracts::HookEvent::BeforeModel { request, .. } = input.event
+            else {
+                bail!("model instructions are only allowed before a model call");
+            };
+            let result = if self
+                .binding
+                .host_features
+                .iter()
+                .any(|feature| feature == HOOK_MODEL_INSTRUCTIONS_FEATURE)
+            {
+                HookResponse::ModelInstructions { instructions }
+            } else {
+                HookResponse::ModelContext {
+                    instructions,
+                    messages: request.messages,
+                }
+            };
+            return encode(proteus_contracts::contracts::ProcessHookResponse { result });
+        }
         // Legacy diagnostic expansion already applies and validates the response.
         // All other responses keep their existing variant after one validation.
         let response = if matches!(
@@ -316,7 +342,11 @@ impl ModuleExport {
             PROCESS_MODEL_DESCRIBE_METHOD => {
                 let input: proteus_contracts::contracts::ProcessModelDescribeRequest =
                     decode(params)?;
-                encode(model.describe(input.model)?)
+                let mut descriptor = model.describe(input.model)?;
+                if !self.binding.host_features.iter().any(|feature| feature == proteus_contracts::contracts::MODEL_SESSION_OPTIONS_FEATURE) {
+                    descriptor.session_options.clear();
+                }
+                encode(descriptor)
             }
             PROCESS_MODEL_CATALOG_METHOD => {
                 if !params.is_null() {
@@ -343,36 +373,56 @@ impl ModuleExport {
         policy: Option<&dyn PolicyModule>,
         method: &str,
         params: Value,
+        bridge: &HostBridge,
     ) -> Result<Value> {
+        use proteus_contracts::contracts::{
+            PROCESS_POLICY_VISIBILITY_BATCH_METHOD, ProcessPolicyVisibilityBatchInput,
+        };
         let policy = policy.ok_or_else(|| anyhow!("policy module was not registered"))?;
-        let output = match method {
+        let evaluate_visibility = |cwd: &std::path::Path, tool_spec| {
+            if bridge.is_cancelled() {
+                bail!("policy evaluation canceled");
+            }
+            Ok(
+                policy.evaluate_tool_visibility(&PolicyModuleVisibilityContext {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    tool_spec,
+                    config: self.binding.module_config.clone(),
+                })?,
+            )
+        };
+        match method {
+            PROCESS_POLICY_VISIBILITY_BATCH_METHOD => {
+                let input: ProcessPolicyVisibilityBatchInput = decode(params)?;
+                let decisions = input
+                    .tools
+                    .into_iter()
+                    .map(|tool| evaluate_visibility(&input.cwd, tool))
+                    .collect::<Result<Vec<_>>>()?;
+                encode(ProcessModuleResponse::new(decisions))
+            }
             PROCESS_POLICY_EVALUATE_METHOD => {
                 let input: ProcessPolicyEvaluateInput = decode(params)?;
-                policy.evaluate_json(
-                    serde_json::to_string(&input.call)?,
-                    serde_json::to_string(&PolicyModuleInvocationContext {
+                let decision = policy.evaluate_call(
+                    &input.call,
+                    &PolicyModuleInvocationContext {
                         cwd: input.cwd.to_string_lossy().into_owned(),
                         tool_spec: input.tool_spec,
                         config: self.binding.module_config.clone(),
                         granted_permissions: input.granted_permissions,
-                    })?,
-                )
+                    },
+                )?;
+                encode(ProcessPolicyResponse::new(decision))
             }
             PROCESS_POLICY_VISIBILITY_METHOD => {
                 let input: ProcessPolicyVisibilityInput = decode(params)?;
-                policy.evaluate_visibility_json(serde_json::to_string(
-                    &PolicyModuleVisibilityContext {
-                        cwd: input.cwd.to_string_lossy().into_owned(),
-                        tool_spec: input.tool_spec,
-                        config: self.binding.module_config.clone(),
-                    },
-                )?)
+                encode(ProcessPolicyResponse::new(evaluate_visibility(
+                    &input.cwd,
+                    input.tool_spec,
+                )?))
             }
             _ => unreachable!(),
-        }?;
-        encode(ProcessPolicyResponse::new(serde_json::from_str(
-            output.as_str(),
-        )?))
+        }
     }
 
     fn context(
@@ -400,6 +450,7 @@ impl ModuleExport {
         provider: Option<&dyn ContextProviderModule>,
         method: &str,
         params: Value,
+        bridge: &HostBridge,
     ) -> Result<Value> {
         let provider =
             provider.ok_or_else(|| anyhow!("context provider module was not registered"))?;
@@ -407,12 +458,14 @@ impl ModuleExport {
             let input = decode(params)?;
             return encode(
                 proteus_contracts::contracts::ProcessSkillCatalogResponse::new(
-                    provider.skill_catalog(input)?,
+                    provider.skill_catalog_for_invocation(input, bridge)?,
                 ),
             );
         }
         let input: proteus_contracts::contracts::ProcessContextProviderRequest = decode(params)?;
-        encode(ProcessContextChunksResponse::new(provider.provide(input)?))
+        encode(ProcessContextChunksResponse::new(
+            provider.provide_for_invocation(input, bridge)?,
+        ))
     }
 
     fn workflow(

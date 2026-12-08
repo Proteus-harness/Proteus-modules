@@ -14,11 +14,12 @@ pub(crate) fn run_lines_limited(
     max_results: usize,
     timeout: Duration,
     render_line: fn(&str) -> &str,
+    cancelled: impl Fn() -> std::io::Result<bool>,
 ) -> std::io::Result<(String, usize)> {
     let (mut output, count) = if max_results == 0 {
         (String::new(), 0)
     } else {
-        rg_capture::capture(command, timeout, "command", move |reader| {
+        rg_capture::capture_cancellable(command, timeout, "command", cancelled, move |reader| {
             let (output, count) = collect_lines(reader, max_results, render_line)?;
             Ok(((output, count), count >= max_results))
         })?

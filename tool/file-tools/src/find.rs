@@ -63,7 +63,7 @@ impl ToolModule for FindFilesTool {
         &self,
         call_json: String,
         context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
+        host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
         let call = match parse_call(call_json.as_str()) {
             Ok(c) => c,
@@ -122,17 +122,22 @@ impl ToolModule for FindFilesTool {
             .arg(&root_relative)
             .stdin(std::process::Stdio::null());
 
-        let (output, match_count) =
-            match run_lines_limited(command, max_results, FIND_TIMEOUT, normalize_rg_file_path) {
-                Ok(result) => result,
-                Err(e) => {
-                    return err_result(
-                        &call.id,
-                        &call.name,
-                        format!("failed to run ripgrep files search: {e} (is 'rg' installed?)"),
-                    );
-                }
-            };
+        let (output, match_count) = match run_lines_limited(
+            command,
+            max_results,
+            FIND_TIMEOUT,
+            normalize_rg_file_path,
+            || host.is_cancelled().map_err(std::io::Error::other),
+        ) {
+            Ok(result) => result,
+            Err(e) => {
+                return err_result(
+                    &call.id,
+                    &call.name,
+                    format!("failed to run ripgrep files search: {e} (is 'rg' installed?)"),
+                );
+            }
+        };
         ok_result(
             &call.id,
             &call.name,

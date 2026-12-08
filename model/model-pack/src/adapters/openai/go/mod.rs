@@ -59,17 +59,23 @@ impl Go {
     pub(super) fn key(&self, config: &Value) -> Result<String> {
         credentials::key(config)
     }
-    pub(crate) fn contains(&self, id: &str) -> bool {
+    #[cfg(test)]
+    fn contains(&self, id: &str) -> bool {
         self.models.read().unwrap().get(id).is_some()
     }
     pub(super) fn capabilities(&self, id: &str) -> Result<ModelCapabilities> {
-        Ok(self
-            .models
-            .read()
-            .unwrap()
-            .get(id)
-            .context("unknown OpenCode Go chat model")?
-            .descriptor())
+        let describe = || {
+            self.models
+                .read()
+                .unwrap()
+                .get(id)
+                .map(|model| model.descriptor())
+        };
+        // An existing worker can pick up a snapshot published by the catalog
+        // worker. Only the explicit catalog operation performs network I/O.
+        describe()
+            .or_else(|| self.load_snapshot_for_model(id).then(describe).flatten())
+            .context("unknown OpenCode Go chat model; refresh the model catalog")
     }
     pub(super) fn filter_sampling(&self, id: &str, body: &mut Value) -> Result<()> {
         let models = self.models.read().unwrap();
@@ -86,17 +92,6 @@ impl Go {
     }
     pub(crate) async fn catalog(&self) -> Result<ModelCatalog> {
         self.catalog_from(MODELS).await
-    }
-
-    pub(crate) async fn refresh_model_catalog(&self, model: &str) {
-        if self.load_snapshot_for_model(model) {
-            return;
-        }
-        let catalog = {
-            let mut refresh_after = self.refresh_after.lock().await;
-            self.refresh_if_due(MODELS, &mut refresh_after).await
-        };
-        drop(catalog);
     }
 
     fn load_snapshot_for_model(&self, model: &str) -> bool {

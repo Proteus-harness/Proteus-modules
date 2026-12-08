@@ -181,7 +181,7 @@ async fn empty_reasoning_does_not_create_a_phantom_completed_prefix_through_boun
                 "active_provider":"fixture", "providers":{"fixture":{"provider":"translated","model":"fixture","stream":true}},
                 "components":{"translated":{"command":"python3","args":["-B",fixture],"exports":{"model":{"translated":{}}}}},
                 "module_config":{"model":{"translated":{
-                    "descriptor":ProcessModelDescriptor { adapter_id:"translated".into(), capabilities:crate::model_standard::ModelCapabilities::basic_text_and_tools().with_streaming(true),hosted_tools:vec![] },
+                    "descriptor":ProcessModelDescriptor { adapter_id:"translated".into(), capabilities:crate::model_standard::ModelCapabilities::basic_text_and_tools().with_streaming(true),hosted_tools:vec![], session_options: vec![], },
                     "events":events,"terminal":{"kind":"response","response":response}
                 }}}
             })).unwrap();

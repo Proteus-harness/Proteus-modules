@@ -60,7 +60,7 @@ impl ToolModule for GrepTool {
         &self,
         call_json: String,
         context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
+        host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
         let call = match parse_call(call_json.as_str()) {
             Ok(c) => c,
@@ -100,17 +100,22 @@ impl ToolModule for GrepTool {
             .arg(&search_path)
             .stdin(std::process::Stdio::null());
 
-        let (output_text, match_count) =
-            match run_lines_limited(command, max_results, RG_TIMEOUT, |line| line) {
-                Ok(result) => result,
-                Err(e) => {
-                    return err_result(
-                        &call.id,
-                        &call.name,
-                        format!("failed to run ripgrep: {e} (is 'rg' installed?)"),
-                    );
-                }
-            };
+        let (output_text, match_count) = match run_lines_limited(
+            command,
+            max_results,
+            RG_TIMEOUT,
+            |line| line,
+            || host.is_cancelled().map_err(std::io::Error::other),
+        ) {
+            Ok(result) => result,
+            Err(e) => {
+                return err_result(
+                    &call.id,
+                    &call.name,
+                    format!("failed to run ripgrep: {e} (is 'rg' installed?)"),
+                );
+            }
+        };
 
         let truncated = match_count >= max_results;
 
