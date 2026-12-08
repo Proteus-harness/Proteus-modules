@@ -342,6 +342,7 @@ mod tests {
     #[test]
     fn selection_preserves_user_messages_and_custom_instructions() {
         use proteus_contracts::{
+            contracts::apply_hook_response_owned,
             domain::ModelRef,
             model_standard::{CanonicalMessage, CanonicalModelRequest, MessageRole},
         };
@@ -359,18 +360,19 @@ mod tests {
             )
             .with_instructions(vec![custom.clone()]);
             let expected_messages = request.messages.clone();
-            let response = prepare(HookEvent::BeforeModel {
+            let event = HookEvent::BeforeModel {
                 origin: ModelCallOrigin::Direct,
                 request,
-            });
-            let HookResponse::ModelContext {
-                messages,
-                instructions,
-            } = response
-            else {
-                panic!("expected model context")
             };
-            assert_eq!(messages, expected_messages);
+            let response = prepare_with_estimates(&event, &Default::default());
+            assert!(matches!(response, HookResponse::ModelInstructions { .. }));
+            let HookEvent::BeforeModel { request, .. } =
+                apply_hook_response_owned(event, &response).unwrap()
+            else {
+                panic!("expected the original model event");
+            };
+            assert_eq!(request.messages, expected_messages);
+            let instructions = request.instructions;
             assert_eq!(instructions.len(), 2);
             assert_eq!(instructions[0].text, template(model));
             assert_eq!(instructions[0].kind, InstructionKind::Developer);
