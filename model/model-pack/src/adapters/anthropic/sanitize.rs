@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 // Both block and loose-tag delimiters contain this literal in full.
 const DSML_MARKER: &str = "｜｜DSML｜｜";
 
@@ -131,7 +133,7 @@ fn longest_marker_suffix_len(text: &str, markers: &[&str]) -> usize {
     longest
 }
 
-fn strip_dsml_tool_blocks(text: &str) -> String {
+fn strip_dsml_tool_blocks(text: &str) -> Cow<'_, str> {
     const OPEN: &str = "<｜｜DSML｜｜tool_calls>";
     const CLOSE: &str = "</｜｜DSML｜｜tool_calls>";
 
@@ -143,11 +145,16 @@ fn strip_dsml_tool_blocks(text: &str) -> String {
         if let Some(end) = after_open.find(CLOSE) {
             rest = &after_open[end + CLOSE.len()..];
         } else {
-            return out;
+            return Cow::Owned(out);
         }
     }
+    // A marker may be a loose tag or literal text. Without a tool block
+    // the next pass can read the original bytes.
+    if rest.len() == text.len() {
+        return Cow::Borrowed(text);
+    }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// Find the first open or close tag without searching the unconsumed tail

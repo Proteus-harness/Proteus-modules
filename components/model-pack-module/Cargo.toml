@@ -1,6 +1,7 @@
 [package]
 name = "proteus-model-pack-module"
 version = "0.1.0-alpha.3"
+description = "Провайдеры моделей и авторизация."
 edition = "2024"
 license = "MIT"
 publish = false

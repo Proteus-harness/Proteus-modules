@@ -22,7 +22,7 @@ pub(crate) struct DiagnosticRange {
 
 #[derive(Clone, Debug)]
 pub(crate) struct RustDiagnostic {
-    severity: String,
+    severity: &'static str,
     code: Option<String>,
     source: Option<String>,
     message: String,
@@ -43,7 +43,7 @@ impl RustDiagnostic {
     fn into_metadata(self) -> Value {
         Value::Object(
             [
-                ("severity", Value::String(self.severity)),
+                ("severity", self.severity.into()),
                 ("code", self.code.into()),
                 ("source", self.source.into()),
                 ("message", Value::String(self.message)),
@@ -72,7 +72,7 @@ impl DiagnosticReport {
         let mut line = String::new();
         for diagnostic in &self.diagnostics {
             line.clear();
-            line.push_str(&diagnostic.severity);
+            line.push_str(diagnostic.severity);
             if let Some(code) = &diagnostic.code {
                 write!(line, "[{code}]").expect("writing to a String");
             }
@@ -105,7 +105,10 @@ impl DiagnosticReport {
             )
             .expect("writing to a String");
         }
-        output.trim_end().to_owned()
+        output.truncate(output.trim_end().len());
+        // Keep the reply compact while its structured metadata is built.
+        output.shrink_to_fit();
+        output
     }
 
     pub(crate) fn metadata(self, path: &Path, uri: &str) -> Value {
@@ -246,7 +249,7 @@ fn parse_position(value: &Value) -> Result<DiagnosticPosition> {
     Ok(DiagnosticPosition { line, character })
 }
 
-fn severity_name(value: Option<&Value>) -> String {
+fn severity_name(value: Option<&Value>) -> &'static str {
     match value.and_then(Value::as_u64) {
         Some(1) => "error",
         Some(2) => "warning",
@@ -254,7 +257,6 @@ fn severity_name(value: Option<&Value>) -> String {
         Some(4) => "hint",
         _ => "diagnostic",
     }
-    .to_owned()
 }
 
 fn render_code(value: &Value) -> Option<String> {

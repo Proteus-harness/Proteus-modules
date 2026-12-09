@@ -1,6 +1,7 @@
 [package]
 name = "proteus-policy-pack-module"
 version = "0.1.0-alpha.3"
+description = "Политики разрешений и подтверждений инструментов."
 edition = "2024"
 license = "MIT"
 publish = false

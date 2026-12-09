@@ -4,7 +4,7 @@ use proteus_module_sdk::contracts::{
     contracts::SessionStorageResponse,
     domain::{ToolContent, ToolResult},
     model_standard::{CanonicalMessage, ContentPart},
-    storage::journal::{JournalEntry, ModelResponseOutcome},
+    storage::journal::{JournalEntry, JournalRecord, ModelResponseOutcome},
 };
 use serde_json::Value;
 use std::mem;
@@ -42,56 +42,11 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
         } => mem::take(&mut projection.state.conversation.messages),
         SessionStorageResponse::Records { page } => {
             let records = mem::take(&mut page.records);
-            let mut result = serde_json::to_value(response)?;
-            let output = result
-                .get_mut("page")
-                .and_then(|value| value.get_mut("records"))
-                .and_then(Value::as_array_mut)
-                .context("serialized display page omitted its records array")?;
-            output.reserve_exact(records.len());
-            for mut record in records {
-                let owned_messages: Option<(_, &[&str], _)> = match &mut record.entry {
-                    JournalEntry::HistoryMutated(mutation) => Some((
-                        mem::take(&mut mutation.messages),
-                        &["entry", "payload", "messages"],
-                        "serialized display history mutation omitted its messages array",
-                    )),
-                    JournalEntry::ModelRequestRecorded(recorded) => Some((
-                        mem::take(&mut recorded.request.messages),
-                        &["entry", "payload", "request", "messages"],
-                        "serialized recorded model request omitted its messages array",
-                    )),
-                    JournalEntry::ModelResponseRecorded(recorded) => match &mut recorded.outcome {
-                        ModelResponseOutcome::Response { response } => Some((
-                            mem::take(&mut response.messages),
-                            &["entry", "payload", "outcome", "response", "messages"],
-                            "serialized recorded model response omitted its messages array",
-                        )),
-                        ModelResponseOutcome::Error { .. } => None,
-                    },
-                    _ => None,
-                };
-                if let Some((messages, path, missing)) = owned_messages {
-                    let mut value = serde_json::to_value(record)?;
-                    let output_messages = path
-                        .iter()
-                        .try_fold(&mut value, |node, field| node.get_mut(*field))
-                        .and_then(Value::as_array_mut)
-                        .context(missing)?;
-                    move_messages(output_messages, messages)?;
-                    output.push(value);
-                } else if let JournalEntry::ToolResultRecorded(recorded)
-                | JournalEntry::ToolEffectRecorded(recorded) = &mut record.entry
-                {
-                    let strings = ToolResultStrings::take(&mut recorded.result);
-                    let mut value = serde_json::to_value(record)?;
-                    strings.restore(&mut value, &["entry", "payload", "result"])?;
-                    output.push(value);
-                } else {
-                    output.push(serde_json::to_value(record)?);
-                }
-            }
-            return Ok(result);
+            return records_into_value(response, records, &["page", "records"]);
+        }
+        SessionStorageResponse::DisplayTail { records, .. } => {
+            let records = mem::take(records);
+            return records_into_value(response, records, &["records"]);
         }
         _ => return Ok(serde_json::to_value(response)?),
     };
@@ -104,6 +59,63 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
         .and_then(Value::as_array_mut)
         .context("serialized display snapshot omitted its messages array")?;
     move_messages(serialized_messages, messages)?;
+    Ok(result)
+}
+
+fn records_into_value(
+    response: SessionStorageResponse,
+    records: Vec<JournalRecord>,
+    path: &[&str],
+) -> Result<Value> {
+    let mut result = serde_json::to_value(response)?;
+    let output = path
+        .iter()
+        .try_fold(&mut result, |node, field| node.get_mut(*field))
+        .and_then(Value::as_array_mut)
+        .context("serialized storage reply omitted its records array")?;
+    output.reserve_exact(records.len());
+    for mut record in records {
+        let owned_messages: Option<(_, &[&str], _)> = match &mut record.entry {
+            JournalEntry::HistoryMutated(mutation) => Some((
+                mem::take(&mut mutation.messages),
+                &["entry", "payload", "messages"],
+                "serialized display history mutation omitted its messages array",
+            )),
+            JournalEntry::ModelRequestRecorded(recorded) => Some((
+                mem::take(&mut recorded.request.messages),
+                &["entry", "payload", "request", "messages"],
+                "serialized recorded model request omitted its messages array",
+            )),
+            JournalEntry::ModelResponseRecorded(recorded) => match &mut recorded.outcome {
+                ModelResponseOutcome::Response { response } => Some((
+                    mem::take(&mut response.messages),
+                    &["entry", "payload", "outcome", "response", "messages"],
+                    "serialized recorded model response omitted its messages array",
+                )),
+                ModelResponseOutcome::Error { .. } => None,
+            },
+            _ => None,
+        };
+        if let Some((messages, path, missing)) = owned_messages {
+            let mut value = serde_json::to_value(record)?;
+            let output_messages = path
+                .iter()
+                .try_fold(&mut value, |node, field| node.get_mut(*field))
+                .and_then(Value::as_array_mut)
+                .context(missing)?;
+            move_messages(output_messages, messages)?;
+            output.push(value);
+        } else if let JournalEntry::ToolResultRecorded(recorded)
+        | JournalEntry::ToolEffectRecorded(recorded) = &mut record.entry
+        {
+            let strings = ToolResultStrings::take(&mut recorded.result);
+            let mut value = serde_json::to_value(record)?;
+            strings.restore(&mut value, &["entry", "payload", "result"])?;
+            output.push(value);
+        } else {
+            output.push(serde_json::to_value(record)?);
+        }
+    }
     Ok(result)
 }
 
@@ -152,6 +164,20 @@ fn take_compact_opaque_leaf(format: &str, data: &mut Value) -> Option<(&'static 
     take_compact_string(text).map(|text| (field, text))
 }
 
+// Fill only an existing empty slot emitted by the DTO serializer. Never
+// insert a key (which could change wire order) or overwrite another value.
+fn restore_string(
+    slot: Option<&mut Value>,
+    text: String,
+    missing: &'static str,
+    changed: &'static str,
+) -> Result<()> {
+    let slot = slot.context(missing)?;
+    ensure!(slot.as_str() == Some(""), "{changed}");
+    *slot = Value::String(text);
+    Ok(())
+}
+
 struct ToolResultStrings([Option<String>; 2], Vec<(usize, String)>);
 
 impl ToolResultStrings {
@@ -187,14 +213,12 @@ impl ToolResultStrings {
         }
         for (field, text) in ["output", "error"].into_iter().zip(self.0) {
             if let Some(text) = text {
-                let slot = result
-                    .get_mut(field)
-                    .context("serialized display tool result omitted its string slot")?;
-                ensure!(
-                    slot.as_str() == Some(""),
-                    "serialized display tool result string slot changed"
-                );
-                *slot = Value::String(text);
+                restore_string(
+                    result.get_mut(field),
+                    text,
+                    "serialized display tool result omitted its string slot",
+                    "serialized display tool result string slot changed",
+                )?;
             }
         }
         if !self.1.is_empty() {
@@ -203,15 +227,12 @@ impl ToolResultStrings {
                 .and_then(Value::as_array_mut)
                 .context("serialized display tool result omitted its content array")?;
             for (index, data) in self.1 {
-                let slot = content
-                    .get_mut(index)
-                    .and_then(|item| item.get_mut("data"))
-                    .context("serialized display tool content omitted its data slot")?;
-                ensure!(
-                    slot.as_str() == Some(""),
-                    "serialized display tool content data slot changed"
-                );
-                *slot = Value::String(data);
+                restore_string(
+                    content.get_mut(index).and_then(|item| item.get_mut("data")),
+                    data,
+                    "serialized display tool content omitted its data slot",
+                    "serialized display tool content data slot changed",
+                )?;
             }
         }
         Ok(())
@@ -258,40 +279,35 @@ fn move_messages(
                     .context("serialized display reasoning omitted its payload")?;
                 for (field, text) in ["text", "signature"].into_iter().zip(strings) {
                     if let Some(text) = text {
-                        let slot = payload
-                            .get_mut(field)
-                            .context("serialized display reasoning omitted its string slot")?;
-                        ensure!(
-                            slot.as_str() == Some(""),
-                            "serialized display reasoning string slot changed"
-                        );
-                        *slot = Value::String(text);
+                        restore_string(
+                            payload.get_mut(field),
+                            text,
+                            "serialized display reasoning omitted its string slot",
+                            "serialized display reasoning string slot changed",
+                        )?;
                     }
                 }
             }
             if let Some((text, path)) = owned_text {
-                let slot = path
-                    .iter()
-                    .try_fold(&mut value, |node, field| node.get_mut(*field))
-                    .context("serialized display text omitted its string slot")?;
-                ensure!(
-                    slot.as_str() == Some(""),
-                    "serialized display text slot changed"
-                );
-                *slot = Value::String(text);
+                restore_string(
+                    path.iter()
+                        .try_fold(&mut value, |node, field| node.get_mut(*field)),
+                    text,
+                    "serialized display text omitted its string slot",
+                    "serialized display text slot changed",
+                )?;
             }
             if let Some((field, text)) = opaque_leaf {
-                let slot = value
-                    .get_mut("payload")
-                    .and_then(|value| value.get_mut("Opaque"))
-                    .and_then(|value| value.get_mut("data"))
-                    .and_then(|value| value.get_mut(field))
-                    .context("serialized opaque display part omitted its string slot")?;
-                ensure!(
-                    slot.as_str() == Some(""),
-                    "serialized opaque display string slot changed"
-                );
-                *slot = Value::String(text);
+                restore_string(
+                    value
+                        .get_mut("payload")
+                        .and_then(|value| value.get_mut("Opaque"))
+                        .and_then(|value| value.get_mut("data"))
+                        .and_then(|value| value.get_mut(field)),
+                    text,
+                    "serialized opaque display part omitted its string slot",
+                    "serialized opaque display string slot changed",
+                )?;
             }
             if let Some(strings) = tool_result {
                 strings.restore(&mut value, &["payload", "ToolResult", "result"])?;

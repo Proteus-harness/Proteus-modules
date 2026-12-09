@@ -63,24 +63,21 @@ impl Go {
     fn contains(&self, id: &str) -> bool {
         self.models.read().unwrap().get(id).is_some()
     }
+    fn model_property<T>(&self, id: &str, property: fn(&catalog::Entry) -> T) -> Option<T> {
+        let lookup = || self.models.read().unwrap().get(id).map(property);
+        // A separate catalog worker can publish a snapshot after this worker
+        // starts. Neither describe nor request encoding should require the other.
+        lookup().or_else(|| self.load_snapshot_for_model(id).then(lookup).flatten())
+    }
+
     pub(super) fn capabilities(&self, id: &str) -> Result<ModelCapabilities> {
-        let describe = || {
-            self.models
-                .read()
-                .unwrap()
-                .get(id)
-                .map(|model| model.descriptor())
-        };
-        // An existing worker can pick up a snapshot published by the catalog
-        // worker. Only the explicit catalog operation performs network I/O.
-        describe()
-            .or_else(|| self.load_snapshot_for_model(id).then(describe).flatten())
+        self.model_property(id, catalog::Entry::descriptor)
             .context("unknown OpenCode Go chat model; refresh the model catalog")
     }
     pub(super) fn filter_sampling(&self, id: &str, body: &mut Value) -> Result<()> {
-        let models = self.models.read().unwrap();
-        let entry = models.get(id).context("unknown OpenCode Go chat model")?;
-        let (temperature, top_p) = entry.sampling();
+        let (temperature, top_p) = self
+            .model_property(id, catalog::Entry::sampling)
+            .context("unknown OpenCode Go chat model")?;
         let object = body.as_object_mut().unwrap();
         if !temperature {
             object.remove("temperature");

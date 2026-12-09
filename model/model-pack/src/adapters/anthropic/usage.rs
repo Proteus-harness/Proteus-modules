@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::model_standard::TokenUsage;
+use crate::{adapters::token_counter, model_standard::TokenUsage};
 
 /// Anthropic reports cumulative counters in SSE events. A delta may omit
 /// input/cache counters, so only fields present in that event replace state.
@@ -14,22 +14,16 @@ pub(super) struct AnthropicUsage {
 
 impl AnthropicUsage {
     pub(super) fn merge(&mut self, usage: &Value) {
-        fn counter(usage: &Value, key: &str) -> Option<u32> {
-            usage
-                .get(key)
-                .and_then(Value::as_u64)
-                .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
-        }
-        if let Some(value) = counter(usage, "input_tokens") {
+        if let Some(value) = token_counter(usage.get("input_tokens")) {
             self.input = Some(value);
         }
-        if let Some(value) = counter(usage, "output_tokens") {
+        if let Some(value) = token_counter(usage.get("output_tokens")) {
             self.output = Some(value);
         }
-        if let Some(value) = counter(usage, "cache_creation_input_tokens") {
+        if let Some(value) = token_counter(usage.get("cache_creation_input_tokens")) {
             self.cache_creation = Some(value);
         }
-        if let Some(value) = counter(usage, "cache_read_input_tokens") {
+        if let Some(value) = token_counter(usage.get("cache_read_input_tokens")) {
             self.cache_read = Some(value);
         }
     }

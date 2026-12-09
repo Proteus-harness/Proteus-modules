@@ -13,6 +13,7 @@ mod codex_stream_recovery;
 mod codex_tool_dispatch;
 mod dynamic_tool_surface;
 mod failure_history;
+mod final_result;
 mod instruction_propagation;
 mod intents;
 mod output_helpers;
@@ -40,6 +41,8 @@ use proteus_contracts::{
 struct FakeHost {
     stream_items: Mutex<VecDeque<proteus_contracts::contracts::WorkflowModelStreamItem>>,
     checkpoints: Mutex<Vec<proteus_contracts::contracts::WorkflowHistoryCheckpoint>>,
+    checkpoint_prefix: Option<Vec<CanonicalMessage>>,
+    checkpoints_at_finish: Mutex<Vec<usize>>,
     events: Mutex<Vec<Event>>,
     requests: Mutex<Vec<CanonicalModelRequest>>,
     responses: Mutex<VecDeque<CanonicalModelResponse>>,
@@ -104,7 +107,11 @@ impl WorkflowModuleHost for FakeHost {
         &self,
         checkpoint: &proteus_contracts::contracts::WorkflowHistoryCheckpoint,
     ) -> Result<proteus_contracts::contracts::WorkflowCheckpointAck, ProcessModuleError> {
-        self.checkpoints.lock().unwrap().push(checkpoint.clone());
+        let checkpoint_count = {
+            let mut observed = self.checkpoints.lock().unwrap();
+            observed.push(checkpoint.clone());
+            observed.len()
+        };
         if let Some(error) = &self.checkpoint_failure {
             return Err(error.clone());
         }
@@ -118,12 +125,16 @@ impl WorkflowModuleHost for FakeHost {
                     .history
                     .history_replacement
                     .clone()
+                    .or_else(|| self.checkpoint_prefix.clone())
                     .unwrap_or_default();
                 messages.extend(checkpoint.history.new_messages.clone());
                 proteus_contracts::contracts::WorkflowCheckpointAck {
                     history: checkpoint.history.clone(),
                     messages,
-                    revision: None,
+                    revision: self
+                        .checkpoint_prefix
+                        .as_ref()
+                        .map(|_| checkpoint_count as u64),
                 }
             });
         Ok(ack)
@@ -305,6 +316,10 @@ impl WorkflowModuleHost for FakeHost {
     }
 
     fn emit_event(&self, event: &Event) -> Result<(), ProcessModuleError> {
+        if matches!(event, Event::TurnFinished { .. }) {
+            let count = self.checkpoints.lock().unwrap().len();
+            self.checkpoints_at_finish.lock().unwrap().push(count);
+        }
         self.events.lock().expect("events").push(event.clone());
         Ok(())
     }

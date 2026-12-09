@@ -1,6 +1,7 @@
 [package]
 name = "proteus-session-storage-module"
 version = "0.1.0-alpha.3"
+description = "Хранение истории сессий в JSONL или SQLite."
 edition = "2024"
 license = "MIT"
 publish = false

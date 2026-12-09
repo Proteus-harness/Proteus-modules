@@ -1,6 +1,7 @@
 [package]
 name = "proteus-codex-context-preparation-module"
 version = "0.1.0-alpha.3"
+description = "Подготовка и сжатие истории по правилам Codex."
 edition = "2024"
 license = "MIT"
 publish = false

@@ -3,8 +3,12 @@ use std::collections::HashMap;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
-use crate::model_standard::{
-    CanonicalMessage, CanonicalModelResponse, ContentPart, FinishReason, MessageRole, TokenUsage,
+use crate::{
+    adapters::token_counter,
+    model_standard::{
+        CanonicalMessage, CanonicalModelResponse, ContentPart, FinishReason, MessageRole,
+        TokenUsage,
+    },
 };
 
 #[path = "response/item.rs"]
@@ -87,23 +91,16 @@ pub(super) fn from_openai_response_with_ids(
 
 fn parse_usage(response: &Value) -> Option<TokenUsage> {
     let usage = response.get("usage")?;
-    let input_tokens = usage.get("input_tokens")?.as_u64()? as u32;
-    let output_tokens = usage.get("output_tokens")?.as_u64()? as u32;
-    let cached_input_tokens = usage
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .map(|tokens| tokens as u32);
-    let cache_creation_input_tokens = usage
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .map(|tokens| tokens as u32);
-    let reasoning_output_tokens = usage
-        .get("output_tokens_details")
-        .and_then(|details| details.get("reasoning_tokens"))
-        .and_then(Value::as_u64)
-        .map(|tokens| tokens as u32);
+    let input_tokens = token_counter(usage.get("input_tokens"))?;
+    let output_tokens = token_counter(usage.get("output_tokens"))?;
+    let input_details = usage.get("input_tokens_details");
+    let output_details = usage.get("output_tokens_details");
+    let cached_input_tokens =
+        token_counter(input_details.and_then(|details| details.get("cached_tokens")));
+    let cache_creation_input_tokens =
+        token_counter(input_details.and_then(|details| details.get("cache_write_tokens")));
+    let reasoning_output_tokens =
+        token_counter(output_details.and_then(|details| details.get("reasoning_tokens")));
 
     Some(
         TokenUsage::new(input_tokens, output_tokens)

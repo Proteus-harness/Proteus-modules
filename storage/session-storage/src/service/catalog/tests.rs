@@ -3,6 +3,49 @@ use super::*;
 use crate::tests::{Fixture, backends, text};
 
 #[test]
+fn metadata_survives_refreshing_the_descriptor_without_reinterpreting_history() {
+    use proteus_contracts::{
+        contracts::SessionLocator, domain::new_session_id, model_standard::MessageRole,
+    };
+
+    let descriptor = StorageSessionDescriptor {
+        session: SessionLocator {
+            session_id: new_session_id(),
+            key: "fixture".into(),
+        },
+        parent_session_id: None,
+        workspace_path: "fixture-root".into(),
+        local_path: None,
+        record_location: None,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+    };
+    let messages = [
+        CanonicalMessage::text(MessageRole::Assistant, "fallback"),
+        CanonicalMessage::text(MessageRole::User, " \n "),
+        CanonicalMessage::text(MessageRole::User, "  Пример  "),
+    ];
+    let summary = SessionListFacts::from_history(&messages).with_descriptor(descriptor.clone());
+    assert_eq!(summary.descriptor, descriptor);
+    assert_eq!(summary.message_count, 3);
+    assert_eq!(summary.preview.as_deref(), Some("Пример"));
+
+    let current = StorageSessionDescriptor {
+        updated_at_ms: 3,
+        ..descriptor
+    };
+    let cached = SessionListFacts::from_cached(&summary).with_descriptor(current.clone());
+    assert_eq!(
+        cached,
+        SessionListFacts::from_history(&messages).with_descriptor(current.clone())
+    );
+
+    let empty = SessionListFacts::from_history(&[]).with_descriptor(current);
+    assert_eq!(empty.message_count, 0);
+    assert_eq!(empty.preview, None);
+}
+
+#[test]
 fn list_can_be_canceled_while_waiting_for_the_catalog() {
     use std::{
         cell::Cell,
@@ -235,7 +278,7 @@ fn intervening_commit_revalidates_before_publishing_a_cold_catalog() {
         let mut f = Fixture::new(kind);
         f.append(vec![text("old")]);
         let (dir, read, old) = pending(&f);
-        assert_eq!(old.message_count, 1);
+        assert_eq!(old.facts.message_count, 1);
         f.append(vec![text("new")]);
         let current = f
             .service

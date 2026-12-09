@@ -21,6 +21,8 @@ class Package:
     exports: dict
     requirements: tuple[str, ...] = ()
     model_connections: tuple[dict, ...] = ()
+    # Human-facing source catalog copy; not part of the installed manifest.
+    description: str = ""
 
 
 def model_connections(path, exports):
@@ -87,18 +89,21 @@ def package_index(root):
         if (not isinstance(requirements, list)
                 or not all(isinstance(value, str) and value.strip() for value in requirements)):
             raise SystemExit(f"Invalid build requirements for module package: {identity}")
+        description = spec.get("description")
         found[identity] = (manifest, spec["name"], spec["version"],
-                           root / metadata["implementation"], tuple(dict.fromkeys(requirements)))
+                           root / metadata["implementation"], tuple(dict.fromkeys(requirements)),
+                           description.strip() if isinstance(description, str) else "")
     if not found:
         raise SystemExit(f"No module packages in {root}")
     return found
 
 
 def load_package(identity, indexed):
-    manifest, binary, version, implementation, requirements = indexed
+    manifest, binary, version, implementation, requirements, description = indexed
     exports = json.loads(manifest.with_name("exports.json").read_text())
     return Package(identity, binary, version, manifest.resolve(), implementation, exports,
-                   requirements, model_connections(manifest.with_name("model-connections.json"), exports))
+                   requirements, model_connections(manifest.with_name("model-connections.json"), exports),
+                   description=description)
 
 
 def packages(root=ROOT):

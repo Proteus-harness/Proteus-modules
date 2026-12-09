@@ -275,6 +275,26 @@ fn response_usage_includes_cache_and_reasoning_details() {
 }
 
 #[test]
+fn response_usage_does_not_wrap_counters_larger_than_the_canonical_width() {
+    let over = u64::from(u32::MAX) + 1;
+    let response = json!({
+        "output": [],
+        "usage": {
+            "input_tokens": over,
+            "output_tokens": over + 1,
+            "input_tokens_details": {"cached_tokens": over + 2, "cache_write_tokens": over + 3},
+            "output_tokens_details": {"reasoning_tokens": over + 4}
+        }
+    });
+    let usage = from_openai_response(response).unwrap().usage.unwrap();
+    assert_eq!(usage.input_tokens, u32::MAX);
+    assert_eq!(usage.output_tokens, u32::MAX);
+    assert_eq!(usage.cached_input_tokens, Some(u32::MAX));
+    assert_eq!(usage.cache_creation_input_tokens, Some(u32::MAX));
+    assert_eq!(usage.reasoning_output_tokens, Some(u32::MAX));
+}
+
+#[test]
 fn response_cache_usage_preserves_missing_and_explicit_zero_independently() {
     for (details, cached, created) in [
         (None, None, None),

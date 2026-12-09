@@ -1,6 +1,7 @@
 [package]
 name = "proteus-skill-pack-module"
 version = "0.1.0-alpha.3"
+description = "Обнаружение и чтение навыков агента."
 edition = "2024"
 license = "MIT"
 publish = false

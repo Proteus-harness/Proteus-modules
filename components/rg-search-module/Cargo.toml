@@ -1,6 +1,7 @@
 [package]
 name = "proteus-rg-search-module"
 version = "0.1.0-alpha.3"
+description = "Поиск по рабочей области через ripgrep."
 edition = "2024"
 license = "MIT"
 publish = false

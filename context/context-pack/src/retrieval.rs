@@ -2,26 +2,23 @@ use super::*;
 use crate::search_queries::extract_search_queries;
 
 use std::{
-    borrow::Cow,
     collections::{HashMap, hash_map::RandomState},
-    hash::{BuildHasher, Hash, Hasher},
+    ffi::OsStr,
+    hash::BuildHasher,
 };
 const SEARCH_SOURCE_PREFIX: &str = "repo_aware:search:";
-fn search_path(chunk: &ContextChunk) -> Cow<'_, str> {
+fn search_path(chunk: &ContextChunk) -> &OsStr {
     chunk
         .path
         .as_deref()
-        .map(Path::to_string_lossy)
+        .map(Path::as_os_str)
         .unwrap_or_default()
 }
-type SearchKey<'a> = (&'a str, &'a str, &'a str);
-// Splitting between fields as well as within them preserves the old
-// path + newline + content + newline + source equality, even for LF in a path.
-fn key_lines((path, content, source): SearchKey<'_>) -> impl Iterator<Item = &str> {
-    path.split('\n')
-        .chain(content.split('\n'))
-        .chain(source.split('\n'))
-}
+
+// Compare real fields, not their concatenation: a newline in a path or
+// result body must not move the boundary between two fields.
+type SearchKey<'a> = (&'a OsStr, &'a str, &'a str);
+
 fn remember_search_key(
     bucket: &mut Vec<usize>,
     chunks: &[ContextChunk],
@@ -34,7 +31,7 @@ fn remember_search_key(
             .source
             .strip_prefix(SEARCH_SOURCE_PREFIX)
             .expect("accepted search chunk carries its prefix");
-        key_lines((&path, &prior.content, source)).eq(key_lines(key))
+        (path, prior.content.as_str(), source) == key
     }) {
         return false;
     }
@@ -84,14 +81,13 @@ pub(super) fn search_chunks(
             "repo_aware_context",
         )?;
         for mut chunk in results {
-            let path = search_path(&chunk);
-            let key = (&*path, chunk.content.as_str(), chunk.source.as_str());
-            let mut hash = seed.build_hasher();
-            for line in key_lines(key) {
-                line.hash(&mut hash);
-            }
-            // Hash only picks a bucket: the actual lines still decide equality.
-            let bucket = seen.entry(hash.finish()).or_default();
+            let key = (
+                search_path(&chunk),
+                chunk.content.as_str(),
+                chunk.source.as_str(),
+            );
+            // Hash only picks a bucket: the exact tuple still decides equality.
+            let bucket = seen.entry(seed.hash_one(key)).or_default();
             if !remember_search_key(bucket, &chunks, key) {
                 continue;
             }
@@ -172,30 +168,19 @@ pub(super) fn recall_memory(
 }
 
 #[test]
-fn search_dedup_uses_exact_lines_after_a_fingerprint_collision() {
-    let prior = ContextChunk::new(format!("{SEARCH_SOURCE_PREFIX}raw\nsource"), "body")
-        .with_path("src\npart".into());
-    let mut chunks = vec![prior];
+fn search_dedup_respects_field_boundaries_after_a_fingerprint_collision() {
+    let source = format!("{SEARCH_SOURCE_PREFIX}raw\nsource");
+    let mut chunks = vec![ContextChunk::new(source.clone(), "body").with_path("src\npart".into())];
     let mut bucket = vec![0];
-    assert!(remember_search_key(
-        &mut bucket,
-        &chunks,
-        ("src", "part\nbody!", "raw\nsource")
-    ));
-    assert_eq!(bucket, [0, 1]);
-    chunks.push(
-        ContextChunk::new(format!("{SEARCH_SOURCE_PREFIX}raw\nsource"), "part\nbody!")
-            .with_path("src".into()),
-    );
+    // These two distinct hits used to share a key after LF-joining the fields.
+    let alias = (OsStr::new("src"), "part\nbody", "raw\nsource");
+    assert!(remember_search_key(&mut bucket, &chunks, alias));
+    chunks.push(ContextChunk::new(source, "part\nbody").with_path("src".into()));
+    assert!(!remember_search_key(&mut bucket, &chunks, alias));
     assert!(!remember_search_key(
         &mut bucket,
         &chunks,
-        ("src", "part\nbody", "raw\nsource")
-    ));
-    assert!(!remember_search_key(
-        &mut bucket,
-        &chunks,
-        ("src\npart", "body!", "raw\nsource")
+        (OsStr::new("src\npart"), "body", "raw\nsource")
     ));
     assert_eq!(bucket, [0, 1]);
 }

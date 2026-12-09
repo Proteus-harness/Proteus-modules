@@ -1,6 +1,7 @@
 [package]
 name = "proteus-direct-patch-module"
 version = "0.1.0-alpha.3"
+description = "Применение прямых изменений файлов."
 edition = "2024"
 license = "MIT"
 publish = false

@@ -1,6 +1,7 @@
 [package]
 name = "proteus-codex-patch-module"
 version = "0.1.0-alpha.3"
+description = "Применение изменений файлов в формате Codex apply_patch."
 edition = "2024"
 license = "MIT"
 publish = false

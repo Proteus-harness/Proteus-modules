@@ -28,6 +28,7 @@ enum Reply {
     Display,
     Records,
     Conversation,
+    Tail(bool),
 }
 
 impl Reply {
@@ -51,6 +52,24 @@ impl Reply {
             revision,
             model_context: vec![],
         };
+        let record = |messages| JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq: 1,
+            timestamp_ms: 42,
+            session_id,
+            execution_id: None,
+            thread_id: None,
+            turn_id: None,
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: 0,
+                new_revision: 1,
+                mutation: HistoryMutationKind::Append,
+                messages,
+                compaction: None,
+                tool_results: vec![],
+            }),
+        };
         match self {
             Self::Display => SessionStorageResponse::DisplaySnapshot {
                 projection: Some(StorageDisplaySnapshot {
@@ -71,27 +90,14 @@ impl Reply {
             Self::Conversation => SessionStorageResponse::Conversation {
                 conversation: conversation(),
             },
+            Self::Tail(source_matches) => SessionStorageResponse::DisplayTail {
+                records: vec![record(conversation().messages)],
+                source_matches,
+            },
             Self::Records => SessionStorageResponse::Records {
                 page: StorageRecordPage {
                     snapshot,
-                    records: vec![JournalRecord {
-                        schema_version: JOURNAL_SCHEMA_VERSION,
-                        record_id: new_record_id(),
-                        session_seq: 1,
-                        timestamp_ms: 42,
-                        session_id,
-                        execution_id: None,
-                        thread_id: None,
-                        turn_id: None,
-                        entry: JournalEntry::HistoryMutated(HistoryMutated {
-                            previous_revision: 0,
-                            new_revision: 1,
-                            mutation: HistoryMutationKind::Append,
-                            messages: conversation().messages,
-                            compaction: None,
-                            tool_results: vec![],
-                        }),
-                    }],
+                    records: vec![record(conversation().messages)],
                     next_after_seq: None,
                 },
             },
@@ -103,13 +109,20 @@ impl Reply {
             Self::Display => &wire["projection"]["state"]["conversation"]["messages"],
             Self::Records => &wire["page"]["records"][0]["entry"]["payload"]["messages"],
             Self::Conversation => &wire["conversation"]["messages"],
+            Self::Tail(_) => &wire["records"][0]["entry"]["payload"]["messages"],
         }
     }
 }
 
 #[test]
 fn reasoning_reply_moves_only_compact_strings_and_preserves_exact_wire() {
-    for reply in [Reply::Display, Reply::Records, Reply::Conversation] {
+    for reply in [
+        Reply::Display,
+        Reply::Records,
+        Reply::Conversation,
+        Reply::Tail(true),
+        Reply::Tail(false),
+    ] {
         let text = compact(4096);
         let signature = compact(8192);
         let signature_only = compact(4096);

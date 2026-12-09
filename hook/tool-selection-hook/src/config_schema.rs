@@ -1,6 +1,5 @@
 use proteus_contracts::domain::{ConfigField, ConfigValueSchema, ModuleConfigSchema};
 pub fn config_schema() -> ModuleConfigSchema {
-    let defaults = crate::config::DynamicSelectionConfig::default();
     ModuleConfigSchema {
         fields: vec![
             ConfigField::new(
@@ -9,7 +8,7 @@ pub fn config_schema() -> ModuleConfigSchema {
                 "Размер набора инструментов, доступного модели на текущем шаге.",
                 ConfigValueSchema::integer(1),
             )
-            .with_default(defaults.max_hot_tools as u64),
+            .with_default(crate::DEFAULT_MAX_HOT_TOOLS as u64),
             ConfigField::new(
                 "always_include",
                 "Всегда доступные",
@@ -17,7 +16,7 @@ pub fn config_schema() -> ModuleConfigSchema {
                 ConfigValueSchema::strings(),
             )
             .suggest_tools()
-            .with_default(serde_json::json!(defaults.always_include)),
+            .with_default(serde_json::json!(crate::DEFAULT_ALWAYS_INCLUDE)),
         ],
     }
 }

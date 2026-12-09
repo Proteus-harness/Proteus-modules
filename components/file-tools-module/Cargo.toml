@@ -1,6 +1,7 @@
 [package]
 name = "proteus-file-tools-module"
 version = "0.1.0-alpha.3"
+description = "Чтение, запись и просмотр файлов рабочей области."
 edition = "2024"
 license = "MIT"
 publish = false

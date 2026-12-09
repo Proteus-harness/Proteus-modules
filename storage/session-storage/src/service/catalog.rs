@@ -1,5 +1,6 @@
 //! Metadata-invalidated bounded catalog cache; never used to authorize execution.
 use super::*;
+use proteus_contracts::model_standard::CanonicalMessage;
 use std::{collections::hash_map::Entry, fs::Metadata, time::UNIX_EPOCH};
 pub(super) mod durable;
 #[cfg(test)]
@@ -86,6 +87,40 @@ fn source_stamp_items(dir: &Path, kind: BackendKind) -> Result<[Option<FileStamp
         stamp(&dir.join("session.json"))?,
     ])
 }
+
+/// History-derived list fields, independent of the current descriptor.
+pub(super) struct SessionListFacts {
+    message_count: usize,
+    preview: Option<String>,
+}
+
+impl SessionListFacts {
+    pub(super) fn from_history(messages: &[CanonicalMessage]) -> Self {
+        Self {
+            message_count: messages.len(),
+            preview: proteus_session_semantics::session_preview::canonical(messages),
+        }
+    }
+
+    pub(super) fn from_cached(summary: &StorageSessionSummary) -> Self {
+        Self {
+            message_count: summary.message_count,
+            preview: summary.preview.clone(),
+        }
+    }
+
+    pub(super) fn with_descriptor(
+        self,
+        descriptor: StorageSessionDescriptor,
+    ) -> StorageSessionSummary {
+        StorageSessionSummary {
+            descriptor,
+            message_count: self.message_count,
+            preview: self.preview,
+        }
+    }
+}
+
 pub(super) struct CachedSummary {
     stamps: Vec<Option<FileStamp>>,
     summary: StorageSessionSummary,
@@ -188,7 +223,7 @@ impl State {
         session: &SessionLocator,
         stamps: &[Option<FileStamp>],
         cancelled: &dyn Fn() -> bool,
-    ) -> Option<(usize, Option<String>)> {
+    ) -> Option<SessionListFacts> {
         let cached = self.catalog.get(session)?;
         if cached.stamps != stamps
             || !self
@@ -198,7 +233,7 @@ impl State {
         {
             return None;
         }
-        Some((cached.summary.message_count, cached.summary.preview.clone()))
+        Some(SessionListFacts::from_cached(&cached.summary))
     }
 
     fn durable_summary(
@@ -295,8 +330,7 @@ struct CatalogRead {
 }
 
 struct Projection {
-    message_count: usize,
-    preview: Option<String>,
+    facts: SessionListFacts,
     revision: StorageRevision,
     hint: crate::backend::PrefixHint,
     blob_digest: Option<durable::BlobStampDigest>,
@@ -338,10 +372,8 @@ impl CatalogRead {
             }
         };
         check_cancelled(cancelled)?;
-        let messages = fold.validation.history();
         Ok(Projection {
-            message_count: messages.len(),
-            preview: proteus_session_semantics::session_preview::canonical(messages),
+            facts: SessionListFacts::from_history(fold.validation.history()),
             revision: fold.revision(),
             hint,
             blob_digest: self.blobs.as_ref().map(durable::blob_stamp_digest),
@@ -355,11 +387,7 @@ impl CatalogRead {
         result: Projection,
         audit: bool,
     ) -> StorageSessionSummary {
-        let summary = StorageSessionSummary {
-            descriptor: self.descriptor,
-            message_count: result.message_count,
-            preview: result.preview,
-        };
+        let summary = result.facts.with_descriptor(self.descriptor);
         let session = summary.descriptor.session.clone();
         let prefix = super::views::PrefixCache {
             stamps: self.stamps,
@@ -396,14 +424,9 @@ impl StorageService {
         // Ordinary resident hits only compare these three stamps.
         let stamps = source_stamp_items(dir, self.kind)?;
         if !audit {
-            if let Some((message_count, preview)) =
-                state.resident_facts(dir, &descriptor.session, &stamps, cancelled)
+            if let Some(facts) = state.resident_facts(dir, &descriptor.session, &stamps, cancelled)
             {
-                return Ok(StorageSessionSummary {
-                    descriptor,
-                    message_count,
-                    preview,
-                });
+                return Ok(facts.with_descriptor(descriptor));
             }
             check_cancelled(cancelled)?;
             if let Some(summary) = state.durable_summary(dir, &descriptor, &stamps, cancelled) {

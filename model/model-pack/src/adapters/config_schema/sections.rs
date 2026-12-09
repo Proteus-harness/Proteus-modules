@@ -12,7 +12,7 @@ pub(super) fn group(mut fields: Vec<Field>) -> ModuleConfigSchema {
                 "Провайдер и адрес его API. Именованные настройки моделей задаются отдельно.",
             ),
             "auth_file" | "api_key_env" | "api_key_file" | "api_key_json_key" | "api_key"
-            | "auth" | "oauth_issuer" => (
+            | "auth" | "oauth_issuer" | "database_path" => (
                 "authentication",
                 "Авторизация",
                 "Если явный ключ пустой, используется файл ключа или окружение. Для подписки используется существующий файл авторизации. Создание записи не подтверждает авторизацию.",

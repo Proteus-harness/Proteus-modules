@@ -117,6 +117,35 @@ fn catalog_omits_non_chat_and_sampling_uses_model_flags() {
 }
 
 #[tokio::test]
+async fn existing_worker_can_encode_a_discovered_model_before_describe() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().join("catalog.json");
+    let go = Go::with_snapshot(Some(snapshot.clone())).unwrap();
+    let client = OpenAiResponsesClient::from_opencode_go_config(
+        &go,
+        json!({"implementation":"opencode_go","api_key":"test-only"}),
+        true,
+    )
+    .unwrap();
+    let id = "fixture-sampling-first";
+    assert!(!go.contains(id));
+    let discovered = json!({"data":[{
+        "id": id, "type":"chat", "capabilities":{"temperature":true}
+    }]});
+    std::fs::write(snapshot, serde_json::to_vec(&discovered).unwrap()).unwrap();
+
+    let mut request = CanonicalModelRequest::new(
+        ModelRef::new("opencode", id),
+        vec![CanonicalMessage::text(MessageRole::User, "fixture")],
+    );
+    request.sampling.temperature = Some(0.5);
+    request.sampling.top_p = Some(0.25);
+    let body = client.request_body(&request, true).unwrap();
+    assert_eq!(body.get("temperature"), Some(&json!(0.5)));
+    assert!(body.get("top_p").is_none());
+}
+
+#[tokio::test]
 async fn new_workers_can_describe_a_discovered_model_without_network() {
     let dir = tempfile::tempdir().unwrap();
     let snapshot = dir.path().join("catalog.json");

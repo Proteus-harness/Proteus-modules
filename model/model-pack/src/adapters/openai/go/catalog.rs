@@ -94,7 +94,12 @@ impl Models {
                 .iter()
                 .map(|entry| ModelCatalogEntry {
                     id: entry.id.clone(),
-                    display_name: entry.name.clone().unwrap_or_else(|| entry.id.clone()),
+                    display_name: entry
+                        .name
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or(&entry.id)
+                        .to_owned(),
                     description: entry.description.clone(),
                     hidden: entry.status.as_deref() == Some("deprecated"),
                     reasoning_efforts: entry.capabilities.reasoning.effort.clone(),
@@ -129,6 +134,31 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unusable_display_names_fall_back_to_the_model_id() {
+        let raw = br#"{"data":[
+            {"id":"missing","type":"chat"},
+            {"id":"empty","name":"","type":"chat"},
+            {"id":"blank","name":"  \t","type":"chat"},
+            {"id":"named","name":"  Model Name  ","type":"chat"}
+        ]}"#;
+        let (_, catalog) = Models::parse_with_catalog(raw).unwrap();
+        let labels: Vec<_> = catalog
+            .models
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.display_name.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("missing", "missing"),
+                ("empty", "empty"),
+                ("blank", "blank"),
+                ("named", "  Model Name  "),
+            ]
+        );
+    }
 
     #[test]
     fn image_input_is_projected_without_relaxing_catalog_decoding() {

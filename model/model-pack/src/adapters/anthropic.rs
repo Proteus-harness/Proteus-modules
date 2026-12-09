@@ -117,14 +117,21 @@ struct AnthropicPromptCacheConfig {
     ttl: Option<String>,
 }
 
+// The editable field and the adapter use the same fallback when the canonical key is absent.
+pub(super) fn prompt_cache_default(config: &Value) -> bool {
+    config
+        .get("prompt_caching")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 impl AnthropicPromptCacheConfig {
     fn from_provider_config(config: &Value) -> Self {
         Self {
-            enabled: config
-                .get("prompt_cache")
-                .or_else(|| config.get("prompt_caching"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
+            enabled: match config.get("prompt_cache") {
+                Some(value) => value.as_bool().unwrap_or(true),
+                None => prompt_cache_default(config),
+            },
             ttl: non_empty_config_string(config, "prompt_cache_ttl"),
         }
     }

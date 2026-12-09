@@ -1,6 +1,7 @@
 [package]
 name = "proteus-plan-tool-module"
 version = "0.1.0-alpha.3"
+description = "План задачи и состояние его шагов."
 edition = "2024"
 license = "MIT"
 publish = false

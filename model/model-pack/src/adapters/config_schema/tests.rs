@@ -76,17 +76,58 @@ fn flat_capability_values_remain_visible_as_nested_defaults_until_overridden() {
 }
 
 #[test]
-fn an_invalid_explicit_nested_value_is_not_masked_by_flat_fallback() {
-    let config = json!({
-        "implementation": "openai_codex",
-        "supports_image_input": true,
-        "capabilities": {"supports_image_input": null}
-    });
-    let fields = schema_fields(&config);
-    assert_eq!(
-        field(capability_fields(&fields), "supports_image_input").default,
-        Some(Value::Null)
-    );
+fn invalid_config_values_do_not_break_the_schema_or_use_a_flat_fallback() {
+    for config in [
+        json!({
+            "implementation": "openai_codex",
+            "supports_image_input": true,
+            "capabilities": {"supports_image_input": "invalid", "hosted_tools": ["unknown"]}
+        }),
+        json!({
+            "implementation": "openai_compatible",
+            "supports_image_input": "not a boolean",
+            "capabilities": {"hosted_tools": {"web_search": true}}
+        }),
+    ] {
+        let original = config.clone();
+        let schema = config_schema(&config);
+        let on_wire: super::ModuleConfigSchema =
+            serde_json::from_value(serde_json::to_value(&schema).unwrap()).unwrap();
+        on_wire.validate().unwrap();
+        schema.validate().unwrap();
+        let nested = capability_fields(&schema.fields);
+        for key in ["supports_image_input", "hosted_tools"] {
+            let field = field(nested, key);
+            assert_eq!(field.default, None);
+            assert!(field.description.contains("некорректно"));
+        }
+        assert_eq!(config, original);
+    }
+}
+
+#[test]
+fn provider_rejects_invalid_capabilities_separately_from_the_form() {
+    use crate::adapters::openai::OpenAiResponsesClient;
+
+    for (capabilities, expected) in [
+        (
+            json!({"supports_image_input": "invalid"}),
+            "openai capabilities.supports_image_input must be a boolean",
+        ),
+        (
+            json!({"hosted_tools": ["unknown"]}),
+            "openai capabilities.hosted_tools contains unsupported kind",
+        ),
+    ] {
+        // These errors occur during config parsing, before building the HTTP
+        // client. A literal address avoids consulting any environment data.
+        let error = OpenAiResponsesClient::from_provider_config(json!({
+            "base_url": "https://fixture.invalid/v1",
+            "capabilities": capabilities,
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 }
 
 #[test]
@@ -119,6 +160,19 @@ fn hosted_tool_capabilities_and_tool_configuration_remain_distinct() {
 }
 
 #[test]
+fn prompt_cache_fallback_respects_only_the_providers_own_legacy_setting() {
+    for (implementation, expected) in [("anthropic", false), ("openai", true)] {
+        let config = json!({"implementation": implementation, "prompt_caching": false});
+        let fields = schema_fields(&config);
+        assert_eq!(
+            field(&fields, "prompt_cache").default,
+            Some(json!(expected))
+        );
+        assert!(fields.iter().all(|field| field.key != "prompt_caching"));
+    }
+}
+
+#[test]
 fn technical_transport_authentication_and_cache_metadata_stay_advanced() {
     for implementation in ["openai", "openai_compatible", "openai_codex", "anthropic"] {
         let fields = schema_fields(&json!({"implementation":implementation}));
@@ -146,18 +200,24 @@ fn technical_transport_authentication_and_cache_metadata_stay_advanced() {
 
 #[test]
 fn provider_sections_keep_paths_defaults_and_normal_authentication_visible() {
-    for implementation in [
-        "openai",
-        "openai_compatible",
-        "openai_codex",
-        "anthropic",
-        "fake",
-    ] {
+    let selector = schema_fields(&json!({}));
+    let Kind::Enum { options } = &field(&selector, "implementation").value else {
+        panic!("implementation must offer provider choices");
+    };
+    assert!(!options.is_empty());
+    for option in options {
+        let implementation = option.value.as_str().expect("string provider id");
         let config = json!({"implementation": implementation});
         let original = config.clone();
         let schema = config_schema(&config);
         schema.validate().unwrap();
-        assert!(schema.fields.iter().all(|field| field.section.is_some()));
+        for item in &schema.fields {
+            assert!(
+                item.section.is_some(),
+                "{implementation}.{} is ungrouped",
+                item.key
+            );
+        }
         assert_eq!(
             field(&schema.fields, "implementation")
                 .section
@@ -166,7 +226,15 @@ fn provider_sections_keep_paths_defaults_and_normal_authentication_visible() {
                 .id,
             "connection"
         );
-        if implementation != "fake" {
+        if implementation == "opencode_go" {
+            let db = field(&schema.fields, "database_path");
+            assert!(db.advanced);
+            assert_eq!(db.section.as_ref().unwrap().id, "authentication");
+        }
+        if matches!(
+            implementation,
+            "openai" | "openai_compatible" | "openai_codex" | "anthropic"
+        ) {
             let auth = if implementation == "openai_codex" {
                 "auth_file"
             } else {

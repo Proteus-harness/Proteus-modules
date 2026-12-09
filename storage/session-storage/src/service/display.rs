@@ -214,12 +214,8 @@ impl StorageService {
                 },
                 blob_digest: Some(catalog::durable::blob_stamp_digest(&blobs)),
             };
-            let messages = state.validation.history();
-            let summary = StorageSessionSummary {
-                descriptor,
-                message_count: messages.len(),
-                preview: proteus_session_semantics::session_preview::canonical(messages),
-            };
+            let summary = catalog::SessionListFacts::from_history(state.validation.history())
+                .with_descriptor(descriptor);
             (prefix, summary, blobs)
         });
         let suspended = if prepare_writer && let Some((prefix, _, blobs)) = &head {

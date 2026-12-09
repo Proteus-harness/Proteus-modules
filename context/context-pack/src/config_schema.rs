@@ -1,14 +1,17 @@
-use crate::config::{CodexContextConfig, RepoAwareContextConfig, SimpleContextConfig};
+use crate::{
+    CODEX_CONTEXT_MODULE_ID, REPO_AWARE_MODULE_ID, SIMPLE_MODULE_ID,
+    config::{CodexContextConfig, RepoAwareContextConfig, SimpleContextConfig},
+};
 use proteus_contracts::domain::{
     ConfigField as Field, ConfigValueSchema as Kind, ModuleConfigSchema,
 };
 use serde_json::Value;
 
 pub fn config_schema(id: &str) -> ModuleConfigSchema {
-    let defaults = match id {
-        "simple" => serde_json::to_value(SimpleContextConfig::default()),
-        "repo_aware" => serde_json::to_value(RepoAwareContextConfig::default()),
-        "codex_context" => serde_json::to_value(CodexContextConfig::default()),
+    let mut defaults = match id {
+        SIMPLE_MODULE_ID => serde_json::to_value(SimpleContextConfig::default()),
+        REPO_AWARE_MODULE_ID => serde_json::to_value(RepoAwareContextConfig::default()),
+        CODEX_CONTEXT_MODULE_ID => serde_json::to_value(CodexContextConfig::default()),
         _ => return ModuleConfigSchema::default(),
     }
     .expect("context defaults");
@@ -29,7 +32,7 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
             Kind::text(),
         ));
     }
-    if id != "simple" {
+    if id != SIMPLE_MODULE_ID {
         fields.insert(
             0,
             Field::new(
@@ -60,7 +63,11 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
             (
                 "max_bytes_per_file",
                 "Объём одного файла",
-                "Лимит чтения файлов проекта.",
+                if id == crate::CODEX_CONTEXT_MODULE_ID {
+                    "Сколько байтов читать из каждого файла в списке «Файлы проекта». Для инструкций действует отдельный общий бюджет."
+                } else {
+                    "Сколько байтов читать из каждого файла проекта и каждого файла инструкций."
+                },
                 Some("байт"),
             ),
             (
@@ -116,11 +123,11 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
             fields.push(Field::new(key, title, description, Kind::strings()).advanced());
         }
     }
+    let defaults = defaults
+        .as_object_mut()
+        .expect("context defaults are structs");
     for field in &mut fields {
-        field.default = defaults
-            .get(&field.key)
-            .cloned()
-            .filter(|v| *v != Value::Null);
+        field.default = defaults.remove(&field.key).filter(|v| *v != Value::Null);
     }
     ModuleConfigSchema { fields }
 }
@@ -132,7 +139,7 @@ mod tests {
 
     #[test]
     fn ordered_context_sources_discover_exports_without_restricting_the_default_names() {
-        for module in ["repo_aware", "codex_context"] {
+        for module in [REPO_AWARE_MODULE_ID, CODEX_CONTEXT_MODULE_ID] {
             let schema = config_schema(module);
             schema.validate().unwrap();
             let sources = schema
@@ -148,6 +155,44 @@ mod tests {
             );
             assert!(matches!(sources.value, Kind::Array { .. }));
             assert!(sources.default.as_ref().and_then(Value::as_array).is_some());
+        }
+    }
+}
+
+#[cfg(test)]
+mod budget_help_tests {
+    use super::*;
+
+    #[test]
+    fn per_file_help_distinguishes_codex_instruction_budget() {
+        let cases = [
+            (
+                crate::REPO_AWARE_MODULE_ID,
+                "Сколько байтов читать из каждого файла проекта и каждого файла инструкций.",
+                false,
+            ),
+            (
+                crate::CODEX_CONTEXT_MODULE_ID,
+                "Сколько байтов читать из каждого файла в списке «Файлы проекта». Для инструкций действует отдельный общий бюджет.",
+                true,
+            ),
+        ];
+        for (id, expected, separate_instruction_budget) in cases {
+            let schema = config_schema(id);
+            schema.validate().unwrap();
+            let field = schema
+                .fields
+                .iter()
+                .find(|f| f.key == "max_bytes_per_file")
+                .unwrap();
+            assert_eq!(field.description, expected);
+            assert_eq!(
+                schema
+                    .fields
+                    .iter()
+                    .any(|f| f.key == "project_doc_max_bytes"),
+                separate_instruction_budget,
+            );
         }
     }
 }

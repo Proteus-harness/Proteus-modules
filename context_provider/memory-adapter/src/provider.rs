@@ -1,6 +1,6 @@
 use proteus_contracts::{
     contracts::ProcessContextProviderRequest,
-    domain::{ContextChunk, MemoryQuery},
+    domain::{ContextChunk, MemoryItem, MemoryQuery},
     process_module::{ContextProviderModule, ProcessModuleError, ProcessModuleResult},
 };
 use std::sync::Arc;
@@ -20,17 +20,26 @@ impl<S: super::MemoryStore> ContextProviderModule for MemoryProvider<S> {
                 ProcessModuleError::new(format!("invalid memory provider query: {error}"))
             })?
         };
-        let chunks = self
-            .store
-            .recall(&query)?
-            .into_iter()
-            .map(|item| {
-                ContextChunk::new(format!("memory:{}", item.kind), item.content)
-                    .with_metadata(item.metadata)
-            })
-            .collect::<Vec<_>>();
-        serde_json::to_string(&chunks).map_err(|error| ProcessModuleError::new(error.to_string()))
+        recalled_chunks_json(self.store.recall(&query)?)
     }
+}
+
+fn recalled_chunks_json(items: Vec<MemoryItem>) -> ProcessModuleResult<String> {
+    let mut json = Vec::new();
+    json.push(b'[');
+    for (index, item) in items.into_iter().enumerate() {
+        if index != 0 {
+            json.push(b',');
+        }
+        // Encode and drop each owned chunk instead of holding the entire
+        // projected batch alongside its final response bytes.
+        let chunk = ContextChunk::new(format!("memory:{}", item.kind), item.content)
+            .with_metadata(item.metadata);
+        serde_json::to_writer(&mut json, &chunk)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    }
+    json.push(b']');
+    String::from_utf8(json).map_err(|error| ProcessModuleError::new(error.to_string()))
 }
 
 #[cfg(test)]
@@ -60,6 +69,30 @@ mod tests {
                 json!({"source": "test"}),
             )])
         }
+    }
+
+    #[test]
+    fn recalled_chunks_keep_exact_wire_order_and_metadata() {
+        let items = vec![
+            MemoryItem::new(
+                "факт",
+                "текст 🦀\n\"",
+                json!({"source": ["fixture", 0, null]}),
+            ),
+            MemoryItem::new("", "", serde_json::Value::Null),
+            MemoryItem::new("note", "second", json!(false)),
+        ];
+        let expected = [
+            ContextChunk::new("memory:факт", "текст 🦀\n\"")
+                .with_metadata(json!({"source": ["fixture", 0, null]})),
+            ContextChunk::new("memory:", ""),
+            ContextChunk::new("memory:note", "second").with_metadata(json!(false)),
+        ];
+        assert_eq!(
+            recalled_chunks_json(items).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+        assert_eq!(recalled_chunks_json(Vec::new()).unwrap(), "[]");
     }
 
     #[test]

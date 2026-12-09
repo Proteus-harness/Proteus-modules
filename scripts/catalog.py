@@ -24,32 +24,6 @@ CATEGORIES = {
     "storage": "Хранение сессий",
 }
 
-# Human-facing copy only. Versions, paths, selection and exports come from
-# the same manifests used by package.py; new packages work without this map.
-DESCRIPTIONS = {
-    "code-mode": "JavaScript-сценарии с вызовами инструментов и коротким итогом для модели.",
-    "codex-context-preparation": "Подготовка и сжатие истории по правилам Codex.",
-    "codex-patch": "Применение изменений файлов в формате Codex apply_patch.",
-    "coding-workflow": "Циклы выполнения задач, планирования и проверки кода.",
-    "context-pack": "Построение контекста задачи и рабочей области.",
-    "direct-patch": "Применение прямых изменений файлов.",
-    "file-tools": "Чтение, запись и просмотр файлов рабочей области.",
-    "git-tools": "Инструменты работы с Git-репозиторием.",
-    "hook-pack": "Инструкции и ограничение объёма результатов инструментов.",
-    "memory-pack": "Память в JSONL с инструментами и поставщиком контекста.",
-    "model-pack": "Провайдеры моделей и авторизация.",
-    "plan-tool": "План задачи и состояние его шагов.",
-    "policy-pack": "Политики разрешений и подтверждений инструментов.",
-    "rg-search": "Поиск по рабочей области через ripgrep.",
-    "rust-lsp": "Инструменты работы с Rust language server.",
-    "shell-tool": "Запуск команд и интерактивный терминал.",
-    "session-storage": "Хранение истории сессий в JSONL или SQLite.",
-    "skill-pack": "Обнаружение и чтение навыков агента.",
-    "sqlite-memory": "Память в SQLite с инструментами и поставщиком контекста.",
-    "tool-selection-hook": "Динамический отбор доступных инструментов.",
-}
-
-
 def exported_names(exports):
     if not isinstance(exports, dict) or not exports:
         raise ValueError("У пакета нет exports")
@@ -68,10 +42,19 @@ def catalog(root=ROOT):
     categories = set()
     for identity, selected in sorted(_package_manifest.packages(root).items()):
         slot = selected.implementation.relative_to(root).parts[0]
+        exports = exported_names(selected.exports)
+        # A single known export already says what the package does, regardless
+        # of its implementation's location. The source layout still names the
+        # author's primary responsibility for multi-export or custom packages.
+        if len(selected.exports) == 1:
+            declared_slot = next(iter(selected.exports))
+            if declared_slot == "session_storage":
+                declared_slot = "storage"  # Preserve the public category ID.
+            if declared_slot in CATEGORIES:
+                slot = declared_slot
         category = slot.replace("_", "-")
         categories.add((category, CATEGORIES.get(slot, slot)))
-        exports = exported_names(selected.exports)
-        description = DESCRIPTIONS.get(identity, "Реализация процессного модуля Proteus.")
+        description = selected.description or "Реализация процессного модуля Proteus."
         entries.append({
             "id": identity,
             "kind": "process_module",

@@ -68,6 +68,26 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("tool/memory_write", entry["description"])
         self.assertEqual(entry["kind"], "process_module")
 
+    def test_single_export_category_follows_registered_slot_not_implementation_layout(self):
+        for implementation_dir, slot, expected in [
+            ("relocated", "workflow", "workflow"),
+            ("tool", "context_provider", "context-provider"),
+            ("internal", "session_storage", "storage"),
+        ]:
+            with self.subTest(slot=slot):
+                identity = f"demo-{slot}"
+                component = self.add_package(identity, slot=implementation_dir,
+                                             exports={slot: [identity]})
+                entries = catalog.catalog(self.root)["entries"]
+                entry = next(entry for entry in entries if entry["id"] == identity)
+                self.assertEqual(entry["category"], expected)
+                self.assertEqual(entry["path"], component.relative_to(self.root).as_posix())
+
+    def test_unknown_single_export_keeps_custom_layout_category(self):
+        self.add_package("custom", slot="custom_layout", exports={"future_slot": ["custom"]})
+        entry = catalog.catalog(self.root)["entries"][0]
+        self.assertEqual(entry["category"], "custom-layout")
+
     def test_check_reports_stale_metadata_and_write_never_builds(self):
         component = self.add_package("example")
         with (contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
@@ -107,6 +127,35 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("session_storage/jsonl", entry["description"])
         self.assertIn("session_storage/sqlite", entry["description"])
         self.assertIn({"id": "storage", "title": "Хранение сессий"}, value["categories"])
+
+    def test_package_author_description_changes_only_catalog_display_copy(self):
+        component = self.add_package("author-copy")
+        manifest = component / "Cargo.toml"
+        before = catalog.catalog(self.root)["entries"][0]
+        manifest.write_text(manifest.read_text().replace(
+            "[package.metadata.proteus]",
+            'description = "Сводка от автора."\n[package.metadata.proteus]',
+        ))
+        with patch("subprocess.run", side_effect=AssertionError("must not build")):
+            after = catalog.catalog(self.root)["entries"][0]
+        self.assertEqual(after, {
+            **before,
+            "description": "Сводка от автора. Exports: tool/author-copy.",
+        })
+
+    def test_package_without_local_description_keeps_neutral_copy(self):
+        component = self.add_package("no-copy")
+        manifest = component / "Cargo.toml"
+        original = manifest.read_text()
+        for optional_field in ("", 'description = "  "\n', 'description.workspace = true\n'):
+            with self.subTest(optional_field=optional_field):
+                manifest.write_text(original.replace(
+                    "[package.metadata.proteus]", optional_field + "[package.metadata.proteus]",
+                ))
+                self.assertEqual(
+                    catalog.catalog(self.root)["entries"][0]["description"],
+                    "Реализация процессного модуля Proteus. Exports: tool/no-copy.",
+                )
 
     def test_committed_index_is_current(self):
         with contextlib.redirect_stdout(io.StringIO()):

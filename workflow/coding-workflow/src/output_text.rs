@@ -3,7 +3,14 @@ use proteus_contracts::{
     model_standard::{CanonicalMessage, ContentPart},
 };
 
+const EMPTY_MODEL_RESPONSE: &str = "<empty model response>";
+
 pub(crate) fn message_text(message: &CanonicalMessage) -> String {
+    rendered_message_text(message).unwrap_or_else(|| EMPTY_MODEL_RESPONSE.to_owned())
+}
+
+/// Keep the absence of display text separate from text supplied by the model.
+pub(crate) fn rendered_message_text(message: &CanonicalMessage) -> Option<String> {
     let mut text_parts = message.parts.iter().filter_map(|part| match &part.payload {
         ContentPart::Text { text } => Some(text.as_str()),
         _ => None,
@@ -30,29 +37,28 @@ pub(crate) fn message_text(message: &CanonicalMessage) -> String {
             }
         },
     };
-    if text.is_empty() {
-        "<empty model response>".to_owned()
-    } else {
-        text
-    }
+    (!text.is_empty()).then_some(text)
 }
 
 pub(crate) fn output_text(message: &CanonicalMessage, messages: &[CanonicalMessage]) -> String {
-    output_text_from_rendered(message_text(message), messages)
+    output_text_from_rendered(rendered_message_text(message), messages)
 }
 
-pub(crate) fn output_text_from_rendered(text: String, messages: &[CanonicalMessage]) -> String {
-    if text != "<empty model response>" {
+pub(crate) fn output_text_from_rendered(
+    text: Option<String>,
+    messages: &[CanonicalMessage],
+) -> String {
+    if let Some(text) = text {
         return text;
     }
 
     let Some(result) = latest_tool_result(messages) else {
-        return text;
+        return EMPTY_MODEL_RESPONSE.to_owned();
     };
     let output = result.output.trim();
     let error = result.error.as_deref().unwrap_or_default().trim();
     if output.is_empty() && error.is_empty() {
-        return text;
+        return EMPTY_MODEL_RESPONSE.to_owned();
     }
 
     // The separator counts toward the same scalar limit as the tool text.

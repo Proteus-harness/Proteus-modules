@@ -6,6 +6,9 @@ import * as KV from '../../workflow/opencode-runtime/node_modules/@opencode/core
 import * as Bus from '../../workflow/opencode-runtime/node_modules/@opencode/core/dist/bus.js';
 import { mergeOverlay } from '../../workflow/opencode-runtime/node_modules/@opencode/core/dist/provider.js';
 import { hasPackageCatalogSeed, readPackageCatalogSeed } from './catalog-seed.mjs';
+import { catalogEntry, reasoningFields } from './catalog-presentation.mjs';
+
+export { catalogEntry };
 
 let nativeResolveModel, loadingNativeResolveModel;
 function loadNativeResolveModel() {
@@ -81,12 +84,6 @@ export function descriptor(model) {
         supports_image_input: model.capabilities.input.includes('image'), supports_file_input: false,
         provider_hosted_tools: [], max_input_tokens: model.limit.input ?? model.limit.context, max_output_tokens: model.limit.output,
     } };
-}
-export function catalogEntry(model) {
-    const efforts = model.variants.map(variant => variant.id);
-    return { id: model.id, display_name: model.name, description: null,
-        hidden: !model.enabled || model.status === 'deprecated', reasoning_efforts: efforts,
-        default_reasoning_effort: efforts.includes(model.settings?.reasoningEffort) ? model.settings.reasoningEffort : null };
 }
 // Private path token: only the in-memory scoped FSUtil below can open it.
 const seedFile = 'proteus:opencode:packaged-model-catalog';
@@ -211,7 +208,7 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
                     // Keep live discovery, ordering, labels and visibility. Core
                     // validates effort here, so these two fields match describe/resolve.
                     if (effective && eligible(effective, entry.id)) {
-                        const { reasoning_efforts, default_reasoning_effort } = catalogEntry(effective);
+                        const { reasoning_efforts, default_reasoning_effort } = reasoningFields(effective);
                         entry.reasoning_efforts = reasoning_efforts;
                         entry.default_reasoning_effort = default_reasoning_effort;
                     }

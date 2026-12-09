@@ -13,3 +13,11 @@ mod test_http;
 pub use anthropic::*;
 pub use openai::*;
 mod images;
+
+// The canonical usage DTO stores u32 counters; a larger provider count
+// saturates instead of wrapping. Invalid and absent values remain unknown.
+fn token_counter(value: Option<&serde_json::Value>) -> Option<u32> {
+    value?
+        .as_u64()
+        .map(|count| u32::try_from(count).unwrap_or(u32::MAX))
+}

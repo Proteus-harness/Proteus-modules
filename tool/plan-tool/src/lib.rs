@@ -37,7 +37,7 @@ impl ToolModule for PlanTool {
                                 "step": { "type": "string" },
                                 "status": {
                                     "type": "string",
-                                    "enum": ["pending", "in_progress", "completed"]
+                                    "enum": PlanStepStatus::SPEC_OPTIONS
                                 }
                             },
                             "required": ["step", "status"],
@@ -118,6 +118,10 @@ enum PlanStepStatus {
     Pending,
     InProgress,
     Completed,
+}
+
+impl PlanStepStatus {
+    const SPEC_OPTIONS: [Self; 3] = [Self::Pending, Self::InProgress, Self::Completed];
 }
 
 fn invoke_impl(call_json: String) -> Result<String, String> {

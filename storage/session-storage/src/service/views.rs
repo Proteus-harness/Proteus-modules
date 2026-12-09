@@ -59,7 +59,6 @@ impl State {
             && head.stamps == stamps
             && catalog::durable::matches_blob_stamps(&dir, &head.blobs) == Some(true)
         {
-            let messages = fold.validation.history();
             let prefix = PrefixCache {
                 stamps,
                 revision: fold.revision(),
@@ -69,11 +68,8 @@ impl State {
                 },
                 blob_digest: Some(catalog::durable::blob_stamp_digest(&head.blobs)),
             };
-            let summary = StorageSessionSummary {
-                descriptor,
-                message_count: messages.len(),
-                preview: proteus_session_semantics::session_preview::canonical(messages),
-            };
+            let summary = catalog::SessionListFacts::from_history(fold.validation.history())
+                .with_descriptor(descriptor);
             catalog::durable::save(kind, &dir, &summary, &prefix, &head.blobs);
             self.remember_catalog_head(summary, &prefix);
             verified = true;
@@ -131,12 +127,8 @@ impl State {
             if let Some(blobs) = blobs
                 && catalog::source_matches(&dir, self.kind, &prefix.stamps)?
             {
-                let messages = state.validation.history();
-                let summary = StorageSessionSummary {
-                    descriptor,
-                    message_count: messages.len(),
-                    preview: proteus_session_semantics::session_preview::canonical(messages),
-                };
+                let summary = catalog::SessionListFacts::from_history(state.validation.history())
+                    .with_descriptor(descriptor);
                 self.save_catalog_head(&dir, summary, &prefix, blobs);
             }
             verified = true;

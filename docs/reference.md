@@ -20,11 +20,15 @@ Reference-модуль использует тот же публичный proce
 расположению исходников. Каждый самостоятельный пакет использует тот же protocol/SDK и не получает
 исключений по имени или расположению исходников.
 
-Model exports подтверждают только предложенные `model.catalog.v1` и
-`model.quota.v1`. Неизвестные optional host features пропускаются; отсутствие
-feature не мешает обязательным describe/stream. Корневой handshake принимает
-описательные `_meta` с авторскими ключами `namespace/name`; данные не меняют
-slot authority.
+Для model exports стандартный Rust module-runtime подтверждает
+`model.catalog.v1`, `model.quota.v1` и `model.session_options.v1`, только если
+хост предложил эти features. Для `model.input_estimate.v1` дополнительно нужен
+зарегистрированный model-обработчик, объявивший поддержку оценки.
+Подтверждение feature не гарантирует непустых данных. Без согласованного
+`model.session_options.v1` поле `session_options` в `describe` остаётся пустым.
+Неизвестные optional host features пропускаются; без них обязательные
+`describe` и `stream` работают. Корневой handshake принимает описательные
+`_meta` с авторскими ключами `namespace/name`; данные не меняют slot authority.
 
 ## Native OpenCode Model
 

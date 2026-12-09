@@ -1,6 +1,7 @@
 [package]
 name = "proteus-git-tools-module"
 version = "0.1.0-alpha.3"
+description = "Инструменты работы с Git-репозиторием."
 edition = "2024"
 license = "MIT"
 publish = false

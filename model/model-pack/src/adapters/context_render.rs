@@ -65,8 +65,17 @@ pub(super) fn context_text(chunk: &ContextChunk) -> String {
 /// remain provider-specific. Preserve equal-priority order and nonblank bytes.
 pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
     const SEPARATOR: &str = "\n\n";
-    let mut instructions: Vec<_> = instructions.iter().collect();
-    instructions.retain(|instruction| !instruction.text.trim().is_empty());
+    let mut nonblank = instructions
+        .iter()
+        .filter(|instruction| !instruction.text.trim().is_empty());
+    let Some(first) = nonblank.next() else {
+        return String::new();
+    };
+    let Some(second) = nonblank.next() else {
+        return first.text.clone();
+    };
+    let mut instructions = Vec::with_capacity(instructions.len());
+    instructions.extend([first, second].into_iter().chain(nonblank));
     instructions.sort_by_key(|instruction| std::cmp::Reverse(instruction.priority));
 
     let bytes = instructions
@@ -89,4 +98,27 @@ pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
         text.push_str(&instruction.text);
     }
     text
+}
+
+#[test]
+fn instruction_text_only_orders_nonblank_multiple_blocks() {
+    use crate::model_standard::InstructionKind;
+
+    let block = |text, priority| InstructionBlock::new(InstructionKind::Project, text, priority);
+    assert_eq!(instruction_text(&[]), "");
+    assert_eq!(instruction_text(&[block("\u{2003}\n\t", 100)]), "");
+    assert_eq!(
+        instruction_text(&[block(" ", 255), block("  only 🦀\r\n", 50), block("\t", 1)]),
+        "  only 🦀\r\n"
+    );
+    assert_eq!(
+        instruction_text(&[
+            block(" first ", 50),
+            block(" ", 255),
+            block("higher", 100),
+            block("second", 50),
+            block("low", 0),
+        ]),
+        "higher\n\n first \n\nsecond\n\nlow"
+    );
 }

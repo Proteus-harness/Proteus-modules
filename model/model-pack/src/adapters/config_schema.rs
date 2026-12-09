@@ -170,7 +170,7 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
             "Передавать провайдеру подсказки кэширования входного контекста. Попадание определяет сервер; это не локальное хранение готовых ответов, и включение не гарантирует cache hit.",
             Kind::Boolean {},
         )
-        .with_default(true),
+        .with_default(!anthropic || super::anthropic::prompt_cache_default(config)),
     );
     if anthropic {
         fields.push(
@@ -310,31 +310,50 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
         ]
         .into_iter()
         .map(|(key, title, description)| {
-            // Match the adapter's existing precedence without changing config:
-            // an explicit nested value wins, otherwise the existing flat key.
-            let default = capabilities
+            // Match the adapter's precedence, but never make invalid stored
+            // data a default in the typed presentation schema.
+            let configured = capabilities
                 .and_then(|capabilities| capabilities.get(key))
-                .or_else(|| config.get(key))
-                .cloned()
-                .unwrap_or_else(|| Value::Bool(key == "supports_compaction" && (codex || super::openai::default_compaction_support(config))));
-            Field::new(key, title, description, Kind::Boolean {}).with_default(default)
+                .or_else(|| config.get(key));
+            let default = match configured {
+                Some(value) => value.as_bool().map(Value::Bool),
+                None => Some(Value::Bool(
+                    key == "supports_compaction"
+                        && (codex || super::openai::default_compaction_support(config)),
+                )),
+            };
+            with_presentable_default(Field::new(key, title, description, Kind::Boolean {}), default)
         })
         .collect();
-        let hosted_kinds = capabilities
-            .and_then(|capabilities| capabilities.get("hosted_tools"))
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([]));
-        nested.push(Field::new(
-            "hosted_tools",
-            "Поддерживаемые инструменты провайдера",
-            "Вручную объявленные семейства инструментов. Их параметры задаются отдельно в разделе инструментов провайдера; доступность на сервере автоматически не проверяется.",
-            Kind::Array {
-                items: Box::new(Kind::choices(&[
-                    ("web_search", "Поиск в интернете"),
-                    ("file_search", "Поиск в файлах"),
-                ])),
-            },
-        ).with_default(hosted_kinds));
+        let hosted_tool_choices = [
+            ("web_search", "Поиск в интернете"),
+            ("file_search", "Поиск в файлах"),
+        ];
+        let hosted_default = match capabilities.and_then(|value| value.get("hosted_tools")) {
+            None => Some(Value::Array(Vec::new())),
+            Some(value) => value
+                .as_array()
+                .filter(|values| {
+                    values.iter().all(|value| {
+                        hosted_tool_choices
+                            .iter()
+                            .any(|(key, _)| value.as_str() == Some(*key))
+                    })
+                })
+                .cloned()
+                .map(Value::Array),
+        };
+        nested.push(with_presentable_default(
+            Field::new(
+                "hosted_tools",
+                "Поддерживаемые инструменты провайдера",
+                "Вручную объявленные семейства инструментов. Их параметры задаются отдельно в разделе инструментов провайдера; доступность на сервере автоматически не проверяется.",
+                Kind::Array {
+                    items: Box::new(Kind::choices(&hosted_tool_choices)),
+                },
+            ),
+            hosted_default,
+        ));
         fields.push(
             Field::new(
                 "capabilities",
@@ -398,6 +417,18 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
         ] }).advanced());
     }
     sections::group(fields)
+}
+
+// A rejected presentation default neither rewrites the file nor makes an
+// invalid explicit value fall through to another configured or default value.
+fn with_presentable_default(mut field: Field, default: Option<Value>) -> Field {
+    if default.is_none() {
+        field.description.push_str(
+            " Сохранённое значение некорректно. Исходное значение осталось в конфигурации.",
+        );
+    }
+    field.default = default;
+    field
 }
 
 #[cfg(test)]
