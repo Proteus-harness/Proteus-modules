@@ -211,14 +211,96 @@ impl State {
             "session generation is retired"
         );
         // Keep ownership until both directory removal and durable receipt finish.
-        self.discard_suspended_writer(&lease.session);
         let writer = self.writers.remove(&lease.session);
+        let response = self.finish_delete(&dir, &lease.session, control, operation_id);
+        drop((writer, recovered_ownership));
+        response
+    }
+
+    pub(super) fn delete_closed(
+        &mut self,
+        config_root: &Path,
+        session: SessionLocator,
+        operation_id: Uuid,
+    ) -> Result<SessionStorageResponse> {
+        let key = super::locator::parse(&session)?;
+        let dir = key.path;
+        let workspace_dir = canonicalize_unmaterialized_path(config_root)?
+            .join("sessions")
+            .join(workspace_dir::encode_workspace_path(&key.workspace)?);
+        ensure!(
+            dir.parent() == Some(workspace_dir.as_path()),
+            "session is outside the configured workspace catalog"
+        );
+        ensure!(
+            !self.writers.contains_key(&session),
+            "session has an active writer; deletion requires exclusive ownership"
+        );
+        let _ownership = SessionWriteOwnership::acquire_slot(&dir)?;
+        let mut control = control::load(&dir)?;
+        if let Some(receipt) = control.deletes.get(&operation_id) {
+            ensure!(
+                receipt.session_id == session.session_id,
+                "delete operation id conflicts with earlier identity"
+            );
+            if receipt.complete {
+                return Ok(SessionStorageResponse::Done);
+            }
+            ensure!(
+                receipt.generation == control.generation,
+                "session generation is retired"
+            );
+        }
+        ensure!(
+            !control.deleted && key.incarnation == control::locator_incarnation(&control),
+            "session locator incarnation is retired"
+        );
         if dir.try_exists()? {
             ensure!(
-                identity::resolve_session_identity(&dir)?.session_id == lease.session.session_id,
+                self.open(&dir)?.session == session,
                 "delete target identity changed"
             );
-            std::fs::remove_dir_all(&dir)?;
+        } else if !control.deletes.contains_key(&operation_id) {
+            return Ok(SessionStorageResponse::Done);
+        }
+        // A user retry can finish an interrupted deletion of the same generation.
+        let pending = control.deletes.iter().find_map(|(id, receipt)| {
+            (!receipt.complete
+                && receipt.generation == control.generation
+                && receipt.session_id == session.session_id)
+                .then_some(*id)
+        });
+        let operation_id = if let Some(pending) = pending {
+            pending
+        } else {
+            control.deletes.insert(
+                operation_id,
+                super::control::DeleteReceipt {
+                    generation: control.generation,
+                    session_id: session.session_id,
+                    complete: false,
+                },
+            );
+            control::save(&dir, &control)?;
+            operation_id
+        };
+        self.finish_delete(&dir, &session, control, operation_id)
+    }
+
+    fn finish_delete(
+        &mut self,
+        dir: &Path,
+        session: &SessionLocator,
+        mut control: control::Control,
+        operation_id: Uuid,
+    ) -> Result<SessionStorageResponse> {
+        self.discard_suspended_writer(session);
+        if dir.try_exists()? {
+            ensure!(
+                identity::resolve_session_identity(dir)?.session_id == session.session_id,
+                "delete target identity changed"
+            );
+            std::fs::remove_dir_all(dir)?;
             crate::io::sync_directory(dir.parent().context("session has no parent")?)?;
         }
         control.deleted = true;
@@ -227,14 +309,13 @@ impl State {
             .get_mut(&operation_id)
             .expect("receipt inserted")
             .complete = true;
-        super::control::save(&dir, &control)?;
-        self.prefixes.remove(&lease.session);
-        self.catalog.remove(&lease.session);
+        super::control::save(dir, &control)?;
+        self.prefixes.remove(session);
+        self.catalog.remove(session);
         self.snapshots
-            .retain(|_, snapshot| snapshot.identity.session != lease.session);
+            .retain(|_, snapshot| &snapshot.identity.session != session);
         self.snapshot_order
             .retain(|key| self.snapshots.contains_key(key));
-        drop((writer, recovered_ownership));
         Ok(SessionStorageResponse::Done)
     }
 }
@@ -339,6 +420,58 @@ mod tests {
                 panic!("expected recreated session");
             };
             assert_eq!(opened.session, descriptor.session);
+        }
+    }
+
+    #[test]
+    fn closed_delete_checks_scope_and_exclusivity_without_reading_records() {
+        use SessionStorageRequest::*;
+
+        for kind in [BackendKind::Jsonl, BackendKind::Sqlite] {
+            let f = Fixture::new(kind);
+            let path = f.descriptor.local_path.as_deref().unwrap();
+            let other = StorageService::new(kind);
+            let request = DeleteClosed {
+                config_root: f.root.path().to_owned(),
+                session: f.descriptor.session.clone(),
+                operation_id: Uuid::new_v4(),
+            };
+            assert!(f.service.execute(request.clone()).is_err());
+            assert!(other.execute(request.clone()).is_err());
+            f.service
+                .execute(ReleaseWriter {
+                    lease: f.lease.clone(),
+                })
+                .unwrap();
+
+            let foreign = DeleteClosed {
+                config_root: f.root.path().join("other-profile"),
+                session: f.descriptor.session.clone(),
+                operation_id: Uuid::new_v4(),
+            };
+            assert!(other.execute(foreign).is_err());
+            assert!(path.is_dir());
+            std::fs::write(
+                f.descriptor.record_location.as_ref().unwrap(),
+                b"broken journal\n",
+            )
+            .unwrap();
+            assert!(
+                other
+                    .execute(AcquireWriter {
+                        session: f.descriptor.session.clone()
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                other.execute(request.clone()).unwrap(),
+                SessionStorageResponse::Done
+            );
+            assert!(!path.exists());
+            assert_eq!(
+                f.service.execute(request).unwrap(),
+                SessionStorageResponse::Done
+            );
         }
     }
 }

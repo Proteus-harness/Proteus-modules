@@ -431,6 +431,11 @@ impl State {
                 lease,
                 operation_id,
             } => self.delete(lease, operation_id),
+            DeleteClosed {
+                config_root,
+                session,
+                operation_id,
+            } => self.delete_closed(&config_root, session, operation_id),
         }
     }
     fn checked_path(&self, session: &SessionLocator) -> Result<PathBuf> {

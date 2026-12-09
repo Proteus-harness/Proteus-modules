@@ -27,6 +27,10 @@ impl SessionStorageModule for Backend {
         self.0.supports_display_tail()
     }
 
+    fn supports_delete_closed(&self) -> bool {
+        true
+    }
+
     fn execute(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
         self.0.execute(request)
     }
