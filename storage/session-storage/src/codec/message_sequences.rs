@@ -4,6 +4,7 @@ use crate::io::{
     sha256_matches,
 };
 use anyhow::{Context, Result, ensure};
+use hashlink::LinkedHashMap;
 use proteus_contracts::storage::journal::{
     JournalEntry, JournalKind, SharedJournalBlock, SharedJournalSequence,
 };
@@ -38,7 +39,7 @@ struct Node<M> {
 
 #[derive(Default)]
 pub(super) struct NodeCache {
-    nodes: HashMap<String, CachedNode>,
+    nodes: LinkedHashMap<String, CachedNode>,
     bytes: usize,
 }
 
@@ -48,6 +49,7 @@ pub(crate) struct VerifiedNodes(HashMap<String, NodeStamp>);
 struct CachedNode {
     stamp: NodeStamp,
     node: Node<SharedJournalBlock>,
+    bytes: usize,
 }
 
 #[derive(PartialEq, Eq)]
@@ -262,13 +264,16 @@ impl NodeCache {
         let hash = cursor.as_str();
         let path = session.join("blobs").join(node_path(hash)?);
         let before = NodeStamp::of(&std::fs::metadata(&path)?);
-        if let Some(cached) = self.nodes.get(hash)
+        if let Some(cached) = self.nodes.to_back(hash)
             && before.as_ref() == Some(&cached.stamp)
         {
             return Ok((
                 cached.node.messages.clone(),
                 follow_previous(cursor, cached.node.previous.as_deref()),
             ));
+        }
+        if let Some(stale) = self.nodes.remove(hash) {
+            self.bytes -= stale.bytes;
         }
         let bytes = bounded_read(&path, MAX_PAYLOAD_BYTES)?;
         ensure!(
@@ -280,15 +285,29 @@ impl NodeCache {
             previous: node.previous,
             messages: SharedJournalBlock::decode(node.messages)?,
         };
-        if self.nodes.len() < MAX_CACHED_NODES
-            && self.bytes + bytes.len() <= MAX_CACHED_BYTES
+        if bytes.len() <= MAX_CACHED_BYTES
             && let Some(stamp) = before
             && NodeStamp::of(&std::fs::metadata(&path)?).as_ref() == Some(&stamp)
         {
+            // Repeated snapshots keep reading the working prefix near the
+            // current turn. Let it displace blocks from older turns.
+            while self.nodes.len() >= MAX_CACHED_NODES
+                || self.bytes > MAX_CACHED_BYTES - bytes.len()
+            {
+                let (_, evicted) = self.nodes.pop_front().expect("cache has an entry");
+                self.bytes -= evicted.bytes;
+            }
             let key = hash.to_owned();
             let messages = node.messages.clone();
             let has_previous = follow_previous(cursor, node.previous.as_deref());
-            self.nodes.insert(key, CachedNode { stamp, node });
+            self.nodes.insert(
+                key,
+                CachedNode {
+                    stamp,
+                    node,
+                    bytes: bytes.len(),
+                },
+            );
             self.bytes += bytes.len();
             return Ok((messages, has_previous));
         }
@@ -311,4 +330,53 @@ fn node_path(hash: &str) -> Result<PathBuf> {
         "invalid shared journal message hash"
     );
     Ok(Path::new("shared").join(format!("{hash}.bin")))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use proteus_contracts::model_standard::{CanonicalMessage, MessageRole};
+
+    #[test]
+    fn replay_cache_reuses_recent_nodes_after_reaching_the_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs");
+        std::fs::create_dir_all(blobs.join("shared")).unwrap();
+        let nodes: Vec<_> = (0..4)
+            .map(|index| {
+                let message = CanonicalMessage::text(
+                    MessageRole::User,
+                    format!("{index}{}", "x".repeat(1024 * 1024)),
+                );
+                let bytes = serde_json::to_vec(&Node {
+                    previous: None,
+                    messages: vec![message],
+                })
+                .unwrap();
+                let hash = sha256_hex(&bytes);
+                std::fs::write(blobs.join(node_path(&hash).unwrap()), bytes).unwrap();
+                hash
+            })
+            .collect();
+        let mut cache = NodeCache::default();
+        let read = |index: usize, cache: &mut NodeCache| {
+            cache.read(dir.path(), &mut nodes[index].clone()).unwrap();
+        };
+        for index in [0, 1, 2, 0, 3] {
+            read(index, &mut cache);
+        }
+        assert!(cache.nodes.contains_key(&nodes[0]));
+        assert!(!cache.nodes.contains_key(&nodes[1]));
+        assert!(cache.nodes.contains_key(&nodes[2]));
+        assert!(cache.nodes.contains_key(&nodes[3]));
+        assert!(cache.bytes <= MAX_CACHED_BYTES);
+
+        std::fs::write(blobs.join(node_path(&nodes[0]).unwrap()), b"changed").unwrap();
+        assert!(cache.read(dir.path(), &mut nodes[0].clone()).is_err());
+        assert!(!cache.nodes.contains_key(&nodes[0]));
+        assert_eq!(
+            cache.bytes,
+            cache.nodes.values().map(|node| node.bytes).sum::<usize>()
+        );
+    }
 }

@@ -2941,6 +2941,7 @@ version = "0.1.0-alpha.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "hashlink",
  "memchr",
  "proteus-contracts",
  "proteus-session-semantics",
