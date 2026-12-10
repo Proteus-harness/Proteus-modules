@@ -175,20 +175,22 @@ fn recall_rows(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<Vec<Memo
     let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
     let c = conn.lock().map_err(|_| anyhow!("sqlite mutex poisoned"))?;
 
+    // The bound is always an i64. Applying unary + keeps the same limit,
+    // without asking SQLite to replan these ordered reads on each rebind.
     let match_expr = fts_match_expression(&query.text);
     let items: Vec<MemoryItem> = if match_expr.is_empty() {
-        let mut stmt = c.prepare(
-            "SELECT kind, content, metadata FROM memory_items ORDER BY id DESC LIMIT ?1",
+        let mut stmt = c.prepare_cached(
+            "SELECT kind, content, metadata FROM memory_items ORDER BY id DESC LIMIT +?1",
         )?;
         stmt.query_map([limit], row_to_item)?
             .collect::<std::result::Result<Vec<_>, _>>()?
     } else {
-        let mut stmt = c.prepare(
+        let mut stmt = c.prepare_cached(
             "SELECT memory_items.kind, memory_items.content, memory_items.metadata \
              FROM memory_items \
              JOIN memory_fts ON memory_items.id = memory_fts.rowid \
              WHERE memory_fts MATCH ?1 \
-             ORDER BY rank LIMIT ?2",
+             ORDER BY rank LIMIT +?2",
         )?;
         stmt.query_map(params![match_expr, limit], row_to_item)?
             .collect::<std::result::Result<Vec<_>, _>>()?
@@ -233,7 +235,11 @@ fn fts_match_expression(text: &str) -> String {
             .any(|c| c.is_alphanumeric() || c == '_' || c == '-')
     });
     for token in tokens {
-        if !expression.is_empty() {
+        if expression.is_empty() {
+            // The first accepted phrase needs its bytes, both quotes and the star.
+            // Ignored spans must not influence the allocation.
+            expression.reserve(token.len() + 3);
+        } else {
             expression.push_str(" AND ");
         }
         expression.push('"');
@@ -307,6 +313,15 @@ mod tests {
         for text in ["", "dark"] {
             let error = recall_impl(&conn, &MemoryQuery::new(text, 5)).unwrap_err();
             assert!(error.to_string().contains("Conversion error"), "{error:#}");
+        }
+        conn.lock()
+            .unwrap()
+            .execute("UPDATE memory_items SET metadata = 'null'", [])
+            .unwrap();
+        for text in ["", "React"] {
+            let items = recall_rows(&conn, &MemoryQuery::new(text, 1)).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].content, "React Router v6 is in use");
         }
     }
 

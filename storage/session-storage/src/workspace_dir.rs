@@ -8,7 +8,8 @@ use anyhow::{Context, Result, anyhow, bail};
 const ROOT_WORKSPACE_DIR: &str = "%2F";
 
 pub fn encode_workspace_path(path: &Path) -> Result<String> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = std::fs::canonicalize(path).ok();
+    let path = canonical.as_deref().unwrap_or(path);
     if !path.is_absolute() {
         bail!("workspace path must be absolute: {}", path.display());
     }

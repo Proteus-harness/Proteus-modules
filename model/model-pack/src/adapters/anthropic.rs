@@ -34,6 +34,7 @@ mod request;
 mod request_tests;
 mod response;
 mod sanitize;
+mod stop;
 mod stream;
 #[cfg(test)]
 mod transport_tests;
@@ -260,6 +261,8 @@ impl AnthropicMessagesClient {
                 match chunk {
                     Ok(event) => {
                         let mapped = state.translate(&event.event, &event.data);
+                        // The mapped events are owned; release the raw SSE frame before yielding.
+                        drop(event);
                         for mut mapped in mapped {
                             if let ModelStreamEvent::Error { failure } = &mut mapped {
                                 failure.kind = errors::stream_failure_kind(status, failure.kind);

@@ -19,10 +19,14 @@ pub fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
 }
 
 pub fn digest_matches(digest: ring::digest::Digest, expected: &str) -> bool {
+    lower_hex_matches(digest.as_ref(), expected)
+}
+
+/// Compare binary bytes to their canonical lowercase hexadecimal representation.
+pub fn lower_hex_matches(bytes: &[u8], expected: &str) -> bool {
     let expected = expected.as_bytes();
-    expected.len() == digest.as_ref().len() * 2
-        && digest
-            .as_ref()
+    expected.len() == bytes.len() * 2
+        && bytes
             .iter()
             .zip(expected.chunks_exact(2))
             .all(|(&byte, hex)| {

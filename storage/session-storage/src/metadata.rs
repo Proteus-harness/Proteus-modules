@@ -1,5 +1,8 @@
 //! Metadata CAS and its operation receipt commit in one atomic document.
-use crate::io::{atomic_write, bounded_file_eq, bounded_read, digest_hex, sha256_hex};
+use crate::io::{
+    atomic_write, bounded_file_eq, bounded_read, bounded_read_with_size_hint, digest_hex,
+    sha256_hex,
+};
 use anyhow::{Result, ensure};
 use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_MAX_METADATA_BYTES, StorageMetadataDocument,
@@ -14,6 +17,8 @@ use std::{
 use uuid::Uuid;
 const FILE: &str = ".storage-metadata.json";
 const MAX_ENVELOPE: usize = 16 * 1024 * 1024;
+// Capacity hint only for ordinary small ledgers; the read still enforces MAX_ENVELOPE.
+const ENVELOPE_READ_HINT: usize = 64 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(
@@ -58,7 +63,7 @@ fn missing(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 fn envelope_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
-    match bounded_read(&dir.join(FILE), MAX_ENVELOPE) {
+    match bounded_read_with_size_hint(&dir.join(FILE), MAX_ENVELOPE, ENVELOPE_READ_HINT) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if missing(&error) => Ok(None),
         Err(error) => Err(error),
@@ -229,12 +234,15 @@ pub(crate) fn compare_exchange(
 ) -> Result<Option<StorageMetadataDocument>> {
     let request_hash = hash_request(&(&key, &expected, &value))?;
     let mut envelope: Envelope = load(dir)?;
-    if let Some(receipt) = envelope.receipts.get(&operation_id) {
+    if let Some(receipt) = envelope.receipts.remove(&operation_id) {
         ensure!(
             receipt.request_sha256 == request_hash,
             "metadata operation id conflicts with earlier content"
         );
-        return hydrate(dir, receipt.document.as_ref().map(Cow::Borrowed));
+        // This request was already committed. Keep only the recorded result
+        // while reading its object, not the request body and the whole ledger.
+        drop((envelope, value));
+        return hydrate(dir, receipt.document.map(Cow::Owned));
     }
     let actual = if let Some(document) = envelope.documents.get(&key) {
         hydrate(dir, document.as_ref().map(Cow::Borrowed))?
@@ -260,6 +268,9 @@ pub(crate) fn compare_exchange(
         bytes.len() <= MAX_ENVELOPE,
         "metadata document/operation ledger exceeds maximum"
     );
+    // The encoded bytes now own the ledger. Do not retain its decoded tree
+    // through the object and ledger writes and their durability barriers.
+    drop(envelope);
     // A rejected envelope must not leave an unreferenced object. On success,
     // the object is still published before the ledger can reference it.
     let document = prepared.map(PreparedMetadata::publish).transpose()?;
@@ -424,6 +435,33 @@ mod tests {
             assert_eq!(actual.to_string(), owned_error.to_string());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
         }
+    }
+
+    #[test]
+    fn repeated_metadata_write_returns_original_object_without_rewriting_latest() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = Uuid::from_u128(1);
+        let original = serde_json::json!({"page": "original".repeat(4096)});
+        let saved = compare_exchange(dir, first, "key".into(), None, Some(original.clone()))
+            .unwrap()
+            .unwrap();
+        let latest = compare_exchange(
+            dir,
+            Uuid::from_u128(2),
+            "key".into(),
+            Some(saved.etag.clone()),
+            Some(serde_json::json!("newer")),
+        )
+        .unwrap()
+        .unwrap();
+        let ledger = std::fs::read(dir.join(FILE)).unwrap();
+        let replayed = compare_exchange(dir, first, "key".into(), None, Some(original))
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed, saved);
+        assert_eq!(read(dir, "key").unwrap(), Some(latest));
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), ledger);
     }
 
     #[test]

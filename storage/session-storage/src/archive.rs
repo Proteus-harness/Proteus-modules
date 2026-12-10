@@ -122,18 +122,18 @@ pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
     for (hash, expected_bytes) in payloads {
         let path = session.join("blobs").join(format!("{hash}.json"));
         let stored = bounded_read(&path, MAX_PAYLOAD_BYTES)?;
-        let original = blob_codec::unpack_expected(&session, &stored, &hash, expected_bytes)?;
+        let format = blob_codec::verify_expected(&session, &stored, &hash, expected_bytes)?;
         report.payloads += 1;
-        report.original_bytes += original.len() as u64;
-        // An owned result was reconstructed from an already verified manifest.
-        if matches!(original, std::borrow::Cow::Owned(_)) {
+        report.original_bytes += expected_bytes;
+        // A verified manifest is already compact: no expanded payload is needed.
+        if matches!(format, blob_codec::BlobFormat::Chunked) {
             report.stored_bytes += stored.len() as u64;
             continue;
         }
-        let packed = blob_codec::pack(&session, &original)?;
+        let packed = blob_codec::pack(&session, &stored)?;
         if packed.len() < stored.len() {
             ensure!(
-                blob_codec::unpack(&session, &packed)? == original,
+                blob_codec::unpack(&session, &packed)?.as_ref() == stored.as_slice(),
                 "compacted payload differs from the original"
             );
             atomic_write(&path, &packed)

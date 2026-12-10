@@ -845,6 +845,10 @@ fn candidate_discovery_never_decodes_history_and_strict_list_still_validates() {
             config_root: f.root.path().into(),
             workspace_path: Some(f.descriptor.workspace_path.clone()),
         };
+        let canceled = service
+            .execute_with_cancellation(request.clone(), &|| true)
+            .expect_err("canceled candidate discovery must not return a partial catalog");
+        assert_eq!(canceled.to_string(), "storage catalog scan canceled");
         let response = service.execute(request.clone()).unwrap();
         request.validate_response(&response).unwrap();
         let SessionStorageResponse::Candidates { sessions } = response else {

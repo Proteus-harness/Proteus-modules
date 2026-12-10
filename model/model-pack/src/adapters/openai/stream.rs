@@ -86,10 +86,10 @@ pub(super) fn translate_non_message_event(
 /// неполный `output` дополняется завершёнными output item-ами, затем уже
 /// полученными text deltas. Provider-specific repair остаётся в adapter-е,
 /// поэтому generic ModelService получает полный canonical Response.
-pub(super) fn finalize_completed_event(
+pub(super) fn finalize_completed_event<I: IntoIterator<Item = Value>>(
     mut parsed: Value,
     fallback_items: Vec<Value>,
-    streamed_items: impl FnOnce() -> Vec<Value>,
+    streamed_items: impl FnOnce() -> I,
     ids: &std::collections::HashMap<String, crate::domain::MessageId>,
 ) -> Vec<ModelStreamEvent> {
     let mut response_value = parsed
@@ -110,9 +110,8 @@ pub(super) fn finalize_completed_event(
         // Reconstruct deltas only when terminal output and completed items
         // cannot supply emittable text or a tool call.
         for streamed in streamed_items() {
-            if let Some(existing) = output
-                .iter_mut()
-                .find(|item| item.get("id").is_some() && item.get("id") == streamed.get("id"))
+            if let Some(id) = streamed.get("id")
+                && let Some(existing) = output.iter_mut().find(|item| item.get("id") == Some(id))
             {
                 *existing = streamed;
             } else {
@@ -140,15 +139,13 @@ fn has_emittable_text_or_tool_call(items: &[Value]) -> bool {
                 .into_iter()
                 .flatten()
                 .any(|content| {
-                    matches!(
-                        content.get("type").and_then(Value::as_str),
-                        Some("output_text" | "refusal")
-                    ) && content
-                        .get(if content["type"] == "refusal" {
-                            "refusal"
-                        } else {
-                            "text"
-                        })
+                    let field = match content.get("type").and_then(Value::as_str) {
+                        Some("output_text") => "text",
+                        Some("refusal") => "refusal",
+                        _ => return false,
+                    };
+                    content
+                        .get(field)
                         .and_then(Value::as_str)
                         .is_some_and(|text| !text.trim().is_empty())
                 }),

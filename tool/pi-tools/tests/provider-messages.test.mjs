@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { canonicalAnswer } from "../../../model/pi-provider/response.mjs";
-import { piMessages } from "../../../components/pi-runtime-js/messages.mjs";
+import { piMessage, piMessages } from "../../../components/pi-runtime-js/messages.mjs";
 
 test("canonical content owns the text and arguments while Pi provider signatures round-trip", () => {
     const original = {
@@ -41,4 +41,22 @@ test("canonical content owns the text and arguments while Pi provider signatures
     message.metadata.pi_native = structuredClone(original);
     message.parts[1].payload.Text.text = "updated";
     assert.equal(piMessages([message], {})[0].content[1].text, "updated");
+});
+
+test("local Pi user images bind to emitted blocks, not source offsets", () => {
+    const payloads = [
+        { Opaque: { format: "unrelated", data: {} } },
+        { Image: { image: { path: "first.png", mime_type: "image/png" } } },
+        { Text: { text: "caption" } },
+        { Image: { image: { data: "AQ==", mime_type: "image/png" } } },
+        { Image: { image: { path: "second.png", mime_type: "image/png" } } },
+    ];
+    const parts = payloads.map(payload => ({ payload }));
+    const files = [];
+    const row = piMessage({ role: "User", parts }, {}, new Map(), (block, path) => files.push([block, path]));
+    assert.deepEqual(files.map(([,path]) => path), ["first.png", "second.png"]);
+    assert.equal(files[0][0], row.content[0]);
+    assert.equal(files[1][0], row.content[3]);
+    assert.deepEqual(row.content[1], { type: "text", text: "caption" });
+    assert.equal(row.content[2].data, "AQ==");
 });

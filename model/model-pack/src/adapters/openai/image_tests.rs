@@ -41,6 +41,12 @@ fn local_image_is_encoded_as_image_input_and_missing_file_fails_explicitly() {
         format!("data:image/png;base64,{data}")
     );
     assert_eq!(body["input"][0]["content"][1]["text"], "Describe");
+    // A saved assistant caption keeps its phase when the image precedes the text.
+    let mut assistant = request.clone();
+    assistant.messages[0].role = MessageRole::Assistant;
+    assistant.messages[0].phase = Some(crate::model_standard::MessagePhase::Commentary);
+    let body = to_openai_request(&assistant).unwrap();
+    assert_eq!(body["input"][0]["phase"], "commentary");
     std::fs::remove_file(path).unwrap();
     assert!(
         format!("{:#}", to_openai_request(&request).unwrap_err())

@@ -58,7 +58,7 @@ impl Export for StorageExport {
             // require projection negotiation.
             Some(
                 "read_records" | "read_conversation" | "read_usage" | "read_metadata"
-                | "read_cache" | "write_cache" | "commit_status" | "list",
+                | "read_cache" | "write_cache" | "commit_status" | "list" | "list_candidates",
             ) => {}
             Some("open_display_snapshot" | "read_display_records")
                 if self.projection_negotiated => {}

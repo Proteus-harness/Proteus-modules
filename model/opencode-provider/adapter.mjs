@@ -109,10 +109,9 @@ export function modelExport(binding, dependencies = {}) {
                     const eventType = event.type;
                     if (!started && STREAM_START_EVENTS.includes(eventType)) started = true;
                     const events = collector.push(event);
-                    for (const event of events) if (event.MessageCompleted) {
-                        started = true;
-                        completedMessages.push(event.MessageCompleted.message);
-                    }
+                    // A native end can supply the first visible text without a start event.
+                    if (events.length) started = true;
+                    for (const event of events) if (event.MessageCompleted) completedMessages.push(event.MessageCompleted.message);
                     if (params.stream) for (const event of events) {
                         // Process model callbacks start at zero. Count only
                         // acknowledged deliveries so terminal event_count is

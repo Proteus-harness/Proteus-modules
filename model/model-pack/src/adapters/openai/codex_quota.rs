@@ -82,23 +82,20 @@ fn bucket(id: String, name: Option<String>, limit: Option<RateLimit>) -> ModelQu
 
 impl QuotaResponse {
     fn into_snapshot(self) -> Result<ModelQuotaSnapshot> {
-        let mut buckets = vec![bucket(
+        let additional = self.additional_rate_limits.unwrap_or_default();
+        let mut buckets = Vec::with_capacity(1 + additional.len());
+        buckets.push(bucket(
             "codex".into(),
             Some("Codex".into()),
             self.rate_limit,
-        )];
-        buckets.extend(
-            self.additional_rate_limits
-                .into_iter()
-                .flatten()
-                .map(|limit| {
-                    bucket(
-                        limit.metered_feature,
-                        Some(limit.limit_name),
-                        limit.rate_limit,
-                    )
-                }),
-        );
+        ));
+        buckets.extend(additional.into_iter().map(|limit| {
+            bucket(
+                limit.metered_feature,
+                Some(limit.limit_name),
+                limit.rate_limit,
+            )
+        }));
         let snapshot = ModelQuotaSnapshot {
             observed_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             plan: Some(self.plan_type),

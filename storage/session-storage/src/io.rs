@@ -2,7 +2,8 @@
 use anyhow::Result;
 pub(crate) use record_store::object_io::{
     append_digest_hex, atomic_write, bounded_file_eq, bounded_read, bounded_read_into,
-    bounded_read_with_size_hint, digest_hex, digest_matches, sha256_hex, sha256_matches,
+    bounded_read_with_size_hint, digest_hex, digest_matches, lower_hex_matches, sha256_hex,
+    sha256_matches,
 };
 pub(crate) use record_store::{create_dir_all_durable, sync_directory};
 

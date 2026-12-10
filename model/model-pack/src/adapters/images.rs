@@ -1,10 +1,19 @@
-use crate::domain::{ImageRef, MAX_IMAGE_BYTES, image_mime_type};
+use crate::domain::{ImageRef, MAX_IMAGE_BYTES, ToolContent, image_mime_type};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     fs::File,
     io::{self, Read},
 };
+
+/// Inline tool images in canonical order. The adapter owns the capability
+/// decision and the provider-specific wire representation.
+pub(super) fn tool_images(content: &[ToolContent]) -> impl Iterator<Item = (&str, &str)> {
+    content.iter().filter_map(|part| match part {
+        ToolContent::Image { mime_type, data } => Some((mime_type.as_str(), data.as_str())),
+        _ => None,
+    })
+}
 
 // Only the last block may need padding.
 const ENCODE_BLOCK: usize = 3 * 64 * 1024;

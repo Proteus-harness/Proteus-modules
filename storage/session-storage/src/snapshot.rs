@@ -228,6 +228,18 @@ impl SnapshotState {
     pub fn source_is_unchanged(&self) -> Result<bool> {
         Ok(self.source.source_version()? == self.verified_version)
     }
+    fn recheck_version(
+        &mut self,
+        observed: Option<crate::backend::SourceVersion>,
+        fully_verified: bool,
+    ) -> Result<()> {
+        self.verified = false;
+        self.source.verify_fixed_prefix()?;
+        let stable = self.source.source_version()? == observed;
+        self.verified_version = observed;
+        self.verified = fully_verified && stable;
+        Ok(())
+    }
     pub(crate) fn released_large_payload(&self) -> bool {
         self.served_record_bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET
             || self
@@ -431,11 +443,16 @@ impl SnapshotState {
             state.revision() == self.identity.revision,
             "snapshot revision changed"
         );
-        if self.source.source_version()? != version {
-            self.source.verify_fixed_prefix()?;
+        let observed = self.source.source_version()?;
+        // Bind the reusable fold to the version we actually checked. An
+        // append during rechecking does not invalidate this pinned result,
+        // but the newer version must not inherit its verification.
+        if observed == version {
+            self.verified_version = observed;
+            self.verified = true;
+        } else {
+            self.recheck_version(observed, true)?;
         }
-        self.verified = true;
-        self.verified_version = self.source.source_version()?;
         Ok((state, terminal))
     }
     pub fn page(
@@ -545,9 +562,9 @@ impl SnapshotState {
             bytes += record_bytes;
             records.push(record);
         }
-        if self.source.source_version()? != page_version {
-            self.source.verify_fixed_prefix()?;
-            self.verified_version = self.source.source_version()?;
+        let observed = self.source.source_version()?;
+        if observed != page_version {
+            self.recheck_version(observed, self.verified)?;
         }
         let last = records.last().map_or(after, |record| record.session_seq);
         self.served_record_bytes = self.served_record_bytes.saturating_add(bytes);
@@ -587,17 +604,16 @@ impl SnapshotState {
     ) -> Result<(Vec<JournalRecord>, Option<u64>)> {
         let version = self.source.source_version()?;
         if version != self.verified_version {
-            self.source.verify_fixed_prefix()?;
-            self.verified_version = self.source.source_version()?;
+            self.recheck_version(version, self.verified)?;
         }
         let page = self
             .display
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("snapshot has no display projection"))?
             .page(self.identity.revision.session_seq, after, limit)?;
-        if self.source.source_version()? != self.verified_version {
-            self.source.verify_fixed_prefix()?;
-            self.verified_version = self.source.source_version()?;
+        let observed = self.source.source_version()?;
+        if observed != self.verified_version {
+            self.recheck_version(observed, self.verified)?;
         }
         Ok(page)
     }

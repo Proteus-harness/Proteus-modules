@@ -180,3 +180,24 @@ fn nonstream_decoder_keeps_error_precedence_and_stop_metadata() {
         }
     }
 }
+
+#[test]
+fn non_string_delta_keeps_the_last_stop_but_an_unknown_string_replaces_it() {
+    for (next, expected) in [
+        (serde_json::Value::Null, FinishReason::Stop),
+        (json!(7), FinishReason::Stop),
+        (json!("future"), FinishReason::Unknown),
+    ] {
+        let mut state = AnthropicStreamState::default();
+        state.translate("message_delta", r#"{"delta":{"stop_reason":"end_turn"}}"#);
+        state.translate(
+            "message_delta",
+            &json!({"delta":{"stop_reason":next}}).to_string(),
+        );
+        let events = state.translate("message_stop", "{}");
+        let [ModelStreamEvent::Response { response }] = &events[..] else {
+            panic!("expected terminal response");
+        };
+        assert_eq!(response.finish_reason, expected);
+    }
+}

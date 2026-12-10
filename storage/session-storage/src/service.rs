@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
@@ -55,8 +55,8 @@ struct State {
     writers: HashMap<SessionLocator, Writer>,
     suspended: Option<suspended::SuspendedWriter>,
     preparing_writer: Option<SessionLocator>,
-    snapshots: HashMap<String, SnapshotState>,
-    snapshot_order: VecDeque<String>,
+    snapshots: HashMap<Arc<str>, SnapshotState>,
+    snapshot_order: VecDeque<Arc<str>>,
     catalog: catalog::CatalogCache<catalog::CachedSummary>,
     prefixes: catalog::CatalogCache<views::PrefixCache>,
 }
@@ -112,7 +112,12 @@ impl StorageService {
                 config_root,
                 workspace_path,
             } => Ok(SessionStorageResponse::Candidates {
-                sessions: sessions::candidates(self.kind, &config_root, workspace_path.as_deref())?,
+                sessions: sessions::candidates(
+                    self.kind,
+                    &config_root,
+                    workspace_path.as_deref(),
+                    cancelled,
+                )?,
             }),
             List {
                 config_root,
@@ -166,10 +171,10 @@ impl StorageService {
                 let mut state = self.lock_state()?;
                 let released_large_payload =
                     state.get_snapshot(&snapshot)?.released_large_payload();
-                state.snapshots.remove(&snapshot.snapshot_id);
+                state.snapshots.remove(snapshot.snapshot_id.as_str());
                 state
                     .snapshot_order
-                    .retain(|id| id != &snapshot.snapshot_id);
+                    .retain(|id| id.as_ref() != snapshot.snapshot_id.as_str());
                 drop(state);
                 // Large snapshot replies have left the wire by the time their
                 // reader releases its handle. Return their free glibc pages once,
@@ -529,9 +534,9 @@ impl Writer {
 
 fn checked_path(session: &SessionLocator) -> Result<PathBuf> {
     let key = locator::parse(session)?;
-    let control = control::load(&key.path)?;
+    let control = control::load_locator_state(&key.path)?;
     ensure!(
-        key.incarnation == control::locator_incarnation(&control),
+        key.incarnation == control.incarnation,
         "session locator incarnation is retired"
     );
     if !key.path.try_exists()? {

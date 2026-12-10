@@ -53,19 +53,15 @@ async function context(request, model) {
             if (p.payload.ToolCall) names.set(p.payload.ToolCall.call.id, p.payload.ToolCall.call.name);
         // Keep the projector's per-row named calls separate from the full prescan above.
         rowNames ??= new Map();
-        const native = piMessage(m, model, rowNames);
+        let localImages;
+        // Keep the actual projected block: opaque parts can be omitted from Pi history.
+        const native = piMessage(m, model, rowNames, (block, path) => {
+            (localImages ??= []).push([block, path]);
+        });
         if (rowNames.size) rowNames.clear();
         if (native.role === "toolResult") native.toolName = names.get(native.toolCallId) ?? native.toolName;
-        if (native.role === "user") {
-            for (let i = 0; i < m.parts.length; i++) {
-                const image = m.parts[i].payload.Image?.image;
-                if (image?.path)
-                    native.content[i] = {
-                        type: "image",
-                        data: (await readFile(image.path)).toString("base64"),
-                        mimeType: image.mime_type,
-                    };
-            }
+        if (native.role === "user" && localImages) {
+            for (const [block, path] of localImages) block.data = (await readFile(path)).toString("base64");
         }
         history.push(native);
     }
@@ -98,6 +94,9 @@ const transportCodes = new Set([
     "ERR_STREAM_PREMATURE_CLOSE",
 ]);
 
+// These fixed identifiers are ASCII word tokens; match the same whole tokens as cause.code.
+const transportCodeInMessage = new RegExp(`\\b(?:${[...transportCodes].join("|")})\\b`);
+
 export function modelFailure(error, { signal, started = false, nativeMessage } = {}) {
     const message = String(nativeMessage?.errorMessage ?? error?.message ?? error);
     let kind = "other";
@@ -110,21 +109,43 @@ export function modelFailure(error, { signal, started = false, nativeMessage } =
         const terminal = /\b(?:401|403|authentication|unauthorized|forbidden|invalid[_ ]api[_ ]key)\b/i.test(
             message,
         );
-        const codes = message.match(/\b(?:UND_ERR_[A-Z_]+|E[A-Z_]+)\b/g) ?? [];
+        let transport = transportCodeInMessage.test(message);
         let cause = error;
         for (let depth = 0; cause && depth < 6; depth++, cause = cause.cause) {
-            if (typeof cause.code === "string") codes.push(cause.code);
+            if (typeof cause.code === "string" && transportCodes.has(cause.code)) transport = true;
         }
         // A socket can also close cleanly at HTTP level, leaving the provider
         // parser without a protocol terminator and without an OS error code.
         const prematureEnd =
             nativeMessage?.stopReason === "error" &&
             /^(?:stream ended without finish_reason|OpenAI Responses stream ended without a stop reason|stream ended before a terminal response event|stream disconnected before completion(?::.*)?)$/i.test(message);
-        if (retryable && !terminal && (prematureEnd || codes.some((code) => transportCodes.has(code)))) {
+        if (retryable && !terminal && (prematureEnd || transport)) {
             kind = started ? "stream_disconnected" : { retryable: { retry_delay_ms: null } };
         }
     }
     return { kind, message, completed_messages: [] };
+}
+
+// Core's display_text and reasoning_text share join_visible_parts: discard
+// wholly blank blocks, preserve whitespace of visible blocks, separate with LF.
+class VisibleDeltas {
+    seen = new Set();
+    pending = new Map();
+
+    push(index, delta) {
+        if (this.seen.has(index)) return delta;
+        const prefix = this.pending.get(index) ?? "";
+        if (!/\P{White_Space}/u.test(delta)) {
+            this.pending.set(index, prefix + delta);
+            return undefined;
+        }
+        this.pending.delete(index);
+        const text = (this.seen.size ? "\n" : "") + prefix + delta;
+        this.seen.add(index);
+        return text;
+    }
+
+    end(index) { this.pending.delete(index); }
 }
 
 export function modelExport(binding) {
@@ -183,35 +204,22 @@ export function modelExport(binding) {
                     sessionId: r.cache.routing_key ?? undefined,
                     cacheRetention: r.cache.cache_context ? undefined : "none",
                 });
-                const readableThinking = new Set();
-                const pendingThinking = new Map();
+                let visibleText, visibleThinking;
                 for await (const e of stream) {
                     if (e.type === "start") started = true;
                     if (!params.stream) continue;
                     let event;
-                    if (e.type === "text_delta")
-                        event = { TextDelta: { message_id: id, phase: null, text: e.delta } };
+                    if (e.type === "text_delta") {
+                        const text = (visibleText ??= new VisibleDeltas()).push(e.contentIndex, e.delta);
+                        if (text !== undefined) event = { TextDelta: { message_id: id, phase: null, text } };
+                    } else if (e.type === "text_end") visibleText?.end(e.contentIndex);
                     else if (e.type === "thinking_delta") {
                         const block = e.partial?.content?.[e.contentIndex];
                         if (block?.type === "thinking" && !block.redacted) {
-                            let text = e.delta;
-                            if (!readableThinking.has(e.contentIndex)) {
-                                const prefix = pendingThinking.get(e.contentIndex) ?? "";
-                                // Match CanonicalMessage.reasoning_text: blank
-                                // blocks disappear; readable blocks keep their
-                                // whitespace and are separated by a newline.
-                                if (!/\P{White_Space}/u.test(text)) {
-                                    pendingThinking.set(e.contentIndex, prefix + text);
-                                    continue;
-                                }
-                                text = prefix + text;
-                                pendingThinking.delete(e.contentIndex);
-                                if (readableThinking.size) text = "\n" + text;
-                                readableThinking.add(e.contentIndex);
-                            }
-                            event = { ReasoningDelta: { message_id: id, text } };
+                            const text = (visibleThinking ??= new VisibleDeltas()).push(e.contentIndex, e.delta);
+                            if (text !== undefined) event = { ReasoningDelta: { message_id: id, text } };
                         }
-                    } else if (e.type === "thinking_end") pendingThinking.delete(e.contentIndex);
+                    } else if (e.type === "thinking_end") visibleThinking?.end(e.contentIndex);
                     if (event)
                         await hostCall("host.model.emit", {
                             sequence: sequence++,

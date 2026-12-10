@@ -552,6 +552,7 @@ fn jsonl_terminal_fold_discards_its_capture_on_append_during_validation() {
     struct AppendAtEof {
         inner: Box<dyn RecordSnapshot>,
         append: Option<std::fs::File>,
+        after_prefix_check: std::cell::RefCell<Option<std::fs::File>>,
     }
     impl RecordSnapshot for AppendAtEof {
         fn page_cursor(&self) -> crate::backend::PageCursor {
@@ -579,7 +580,11 @@ fn jsonl_terminal_fold_discards_its_capture_on_append_during_validation() {
             self.inner.source_version()
         }
         fn verify_fixed_prefix(&self) -> anyhow::Result<()> {
-            self.inner.verify_fixed_prefix()
+            self.inner.verify_fixed_prefix()?;
+            if let Some(mut file) = self.after_prefix_check.take() {
+                file.write_all(b"second concurrent suffix\n")?;
+            }
+            Ok(())
         }
         fn confirm_verified_data(&self) -> anyhow::Result<bool> {
             self.inner.confirm_verified_data()
@@ -612,9 +617,15 @@ fn jsonl_terminal_fold_discards_its_capture_on_append_during_validation() {
             .open(f.descriptor.record_location.as_ref().unwrap())
             .unwrap(),
     );
+    let after_prefix_check =
+        std::cell::RefCell::new(Some(append.as_ref().unwrap().try_clone().unwrap()));
     let mut snapshot = crate::snapshot::SnapshotState::new(
         identity,
-        Box::new(AppendAtEof { inner, append }),
+        Box::new(AppendAtEof {
+            inner,
+            append,
+            after_prefix_check,
+        }),
         false,
         None,
     )
@@ -623,6 +634,10 @@ fn jsonl_terminal_fold_discards_its_capture_on_append_during_validation() {
     assert_eq!(
         snapshot.page(1, 1, true).unwrap(),
         (expected.records, expected.next_after_seq)
+    );
+    assert!(
+        !snapshot.is_verified_unchanged().unwrap(),
+        "the append after prefix verification still needs a fresh check"
     );
     assert_eq!(
         crate::diagnostics::get().decoded,

@@ -312,3 +312,29 @@ test('terminal state rejects duplicate IDs, contradictory finish and invalid usa
     const final = new NativeResponseCollector(randomUUID()); final.push(finish());
     assert.throws(() => final.push(finish()), { code: 'OPENCODE_MALFORMED_OUTPUT' });
 });
+
+test('a projected partial block makes EOF a stream failure even without native start', async () => {
+    const { modelExport } = await import('../adapter.mjs');
+    for (const [event, delta] of [
+        [{ type: 'text-end', id: 'one', text: 'answer' }, 'TextDelta'],
+        [{ type: 'reasoning-end', id: 'one', text: 'idea' }, 'ReasoningDelta'],
+        [{ type: 'tool-input-delta', id: 'one', name: 'fixture', text: '{}' }, 'ToolCallDelta'],
+    ]) {
+        const adapter = modelExport({ slot: 'model', module_id: 'opencode', contract_version: 'v14',
+            module_config: { provider: 'fixture' } }, {
+            runtime: { resolve: async () => ({ model }) }, credential: async () => ({}),
+            stream: async (_request, _signal, accept) => { await accept(event); },
+        });
+        const seen = [];
+        const result = await adapter.invoke('stream', { request: request(), stream: true }, {
+            signal: new AbortController().signal,
+            hostCall: async (method, value) => { assert.equal(method, 'host.model.emit'); seen.push(value); },
+        });
+        assert.equal(seen.length, 1);
+        assert.ok(seen[0].event[delta]); assert.equal(seen[0].sequence, 0);
+        assert.equal(result.event_count, 1);
+        assert.equal(result.terminal.kind, 'stream_error');
+        assert.equal(result.terminal.failure.kind, 'stream_disconnected');
+        assert.deepEqual(result.terminal.failure.completed_messages, []);
+    }
+});

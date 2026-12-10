@@ -80,3 +80,26 @@ fn cache_name_filter_preserves_quota_keep_and_normal_missing_directory_error() {
         std::io::ErrorKind::NotFound
     );
 }
+
+#[test]
+fn quota_does_not_evict_a_second_page_after_a_peer_removed_the_oldest() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = OsStr::new(".storage-cache-old.json");
+    let next = OsStr::new(".storage-cache-next.json");
+    let keep = OsStr::new(".storage-cache-new.json");
+    let page = 48 * 1024 * 1024;
+    for (name, age) in [(old, 1), (next, 2), (keep, 3)] {
+        size_and_age(dir.path(), name, page, age);
+    }
+    let inventory = [old, next]
+        .into_iter()
+        .map(|name| {
+            let meta = fs::metadata(dir.path().join(name)).unwrap();
+            (meta.modified().unwrap(), name.to_owned(), meta.len())
+        })
+        .collect();
+    fs::remove_file(dir.path().join(old)).unwrap();
+    evict_oldest(dir.path(), 3 * page, inventory).unwrap();
+    assert!(dir.path().join(next).is_file());
+    assert!(dir.path().join(keep).is_file());
+}

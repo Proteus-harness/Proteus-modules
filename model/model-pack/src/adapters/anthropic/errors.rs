@@ -8,14 +8,7 @@ pub(super) fn context_window_stop_failure(
     status: reqwest::StatusCode,
     stop_reason: Option<&str>,
 ) -> Option<ModelFailure> {
-    if status == reqwest::StatusCode::OK && stop_reason == Some("model_context_window_exceeded") {
-        Some(ModelFailure::new(
-            ModelFailureKind::ContextWindowExceeded,
-            "Anthropic response filled the model context window before finishing the turn",
-        ))
-    } else {
-        None
-    }
+    super::stop::StopReason::parse(stop_reason.unwrap_or_default()).context_window_failure(status)
 }
 
 pub(super) fn http_failure(status: reqwest::StatusCode, body: &str) -> ModelFailure {

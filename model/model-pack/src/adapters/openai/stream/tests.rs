@@ -62,7 +62,9 @@ fn authoritative_terminal_or_completed_items_do_not_build_streamed_items() {
             let events = finalize_completed_event(
                 parsed,
                 fallback,
-                || panic!("authoritative output must not reconstruct streamed items"),
+                || -> Vec<Value> {
+                    panic!("authoritative output must not reconstruct streamed items")
+                },
                 &ids,
             );
             let response = response(&events);
@@ -200,6 +202,7 @@ fn streamed_repair_preserves_first_same_id_replacement_and_append_order() {
     let reasoning =
         json!({"id":"same", "type":"reasoning", "summary":[], "encrypted_content":"opaque"});
     let unknown = json!({"type":"provider-specific", "untouched":true});
+    let no_id = json!({"type":"provider-specific", "appended":true});
     let first = json!({"id":"same", "type":"message", "role":"assistant",
         "content":[{"type":"output_text", "text":"first"}]});
     let last = json!({"id":"same", "type":"message", "role":"assistant", "phase":"final_answer",
@@ -214,7 +217,7 @@ fn streamed_repair_preserves_first_same_id_replacement_and_append_order() {
             json!(initial)
         });
         let mut expected = parsed["response"].clone();
-        expected["output"] = json!([last, reasoning, unknown, appended]);
+        expected["output"] = json!([last, reasoning, unknown, appended, no_id]);
         let fallback = if completed_fallback {
             initial
         } else {
@@ -226,7 +229,7 @@ fn streamed_repair_preserves_first_same_id_replacement_and_append_order() {
             fallback,
             || {
                 calls += 1;
-                vec![first.clone(), appended.clone(), last.clone()]
+                vec![first.clone(), appended.clone(), last.clone(), no_id.clone()]
             },
             &HashMap::new(),
         );
@@ -267,7 +270,7 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
         let events = finalize_completed_event(
             parsed,
             Vec::new(),
-            || panic!("the unchanged emittable guard wins before parsing errors"),
+            || -> Vec<Value> { panic!("the unchanged emittable guard wins before parsing errors") },
             &HashMap::new(),
         );
         let [ModelStreamEvent::Error { failure }] = events.as_slice() else {

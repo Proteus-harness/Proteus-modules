@@ -22,3 +22,25 @@ test("Pi preserves canonical context mode, source, optional path and exact conte
     assert.deepEqual(piMessages(input, {})[0].content.map(item => item.text), ["before", ...expected, "after"]);
     assert.deepEqual(input, original);
 });
+
+test("Pi tool results expose structured JSON as ordered text without losing scalars", () => {
+    const result = {
+        call_id: "call", ok: true, output: "summary", metadata: { "pi/details": { count: 2 } },
+        content: [
+            { type: "json", value: { rows: [1, false] } },
+            { type: "image", mime_type: "image/png", data: "AQID" },
+            { type: "json", value: null },
+            { type: "text", text: "after" },
+        ],
+    };
+    const history = [{ role: "Tool", name: "rows", parts: [{ payload: { ToolResult: { result } } }] }];
+    assert.deepEqual(piMessages(history, {})[0], {
+        role: "toolResult", toolName: "rows", toolCallId: "call", isError: false, timestamp: 0,
+        details: { count: 2 },
+        content: [
+            { type: "text", text: "summary" }, { type: "text", text: '{"rows":[1,false]}' },
+            { type: "image", data: "AQID", mimeType: "image/png" },
+            { type: "text", text: "null" }, { type: "text", text: "after" },
+        ],
+    });
+});

@@ -18,13 +18,17 @@ const MAX_CHUNKS: usize = MAX_PAYLOAD_BYTES / MIN_CHUNK + 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest<'a> {
+struct ManifestFields<'a, 'chunks> {
     bytes: usize,
     #[serde(borrow)]
     sha256: Cow<'a, str>,
     #[serde(borrow)]
-    chunks: Vec<Chunk<'a>>,
+    chunks: Vec<Chunk<'chunks>>,
 }
+
+// Parsed fields borrow the same input. A writer can instead own its chunk list
+// while borrowing the already-verified whole-body digest for serialization.
+type Manifest<'a> = ManifestFields<'a, 'a>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,7 +125,7 @@ impl<'a> BlobIdentity<'a> {
     }
 
     pub(crate) fn pack(&self, session: &Path) -> Result<PackedBlob> {
-        pack_inner(session, self.bytes, Some(&self.sha256))
+        pack_inner(session, self.bytes, Some(self))
     }
 }
 
@@ -152,7 +156,11 @@ pub fn pack(session: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(pack_inner(session, bytes, None)?.stored)
 }
 
-fn pack_inner(session: &Path, bytes: &[u8], known_sha256: Option<&str>) -> Result<PackedBlob> {
+fn pack_inner(
+    session: &Path,
+    bytes: &[u8],
+    identity: Option<&BlobIdentity<'_>>,
+) -> Result<PackedBlob> {
     ensure!(bytes.len() <= MAX_PAYLOAD_BYTES, "blob exceeds maximum");
     if bytes.len() < MIN_CHUNK {
         return Ok(PackedBlob {
@@ -165,12 +173,21 @@ fn pack_inner(session: &Path, bytes: &[u8], known_sha256: Option<&str>) -> Resul
     let mut remaining = bytes;
     while !remaining.is_empty() {
         let (chunk, rest) = remaining.split_at(chunk_len(remaining));
-        chunks.push(store_chunk(&mut path, chunk)?);
+        chunks.push(store_chunk(&mut path, chunk, identity)?);
         remaining = rest;
     }
-    let manifest = Manifest {
+    // If the whole body was one chunk, its checked identity is already ours.
+    let sha256 = match (
+        identity.filter(|id| std::ptr::eq(id.bytes, bytes)),
+        chunks.as_slice(),
+    ) {
+        (Some(id), _) => Cow::Borrowed(id.sha256()),
+        (None, [only]) => Cow::Owned(only.sha256.as_ref().to_owned()),
+        (None, _) => Cow::Owned(sha256_hex(bytes)),
+    };
+    let manifest = ManifestFields {
         bytes: bytes.len(),
-        sha256: Cow::Owned(known_sha256.map_or_else(|| sha256_hex(bytes), str::to_owned)),
+        sha256,
         chunks,
     };
     let mut packed = MAGIC.to_vec();
@@ -185,8 +202,19 @@ fn pack_inner(session: &Path, bytes: &[u8], known_sha256: Option<&str>) -> Resul
     })
 }
 
-fn store_chunk(path: &mut PathBuf, bytes: &[u8]) -> Result<Chunk<'static>> {
-    let sha256 = sha256_hex(bytes);
+// Only the same immutable slice, including its length, carries this digest.
+fn packing_digest(bytes: &[u8], identity: Option<&BlobIdentity<'_>>) -> String {
+    identity
+        .filter(|id| std::ptr::eq(id.bytes, bytes))
+        .map_or_else(|| sha256_hex(bytes), |id| id.sha256.clone())
+}
+
+fn store_chunk(
+    path: &mut PathBuf,
+    bytes: &[u8],
+    identity: Option<&BlobIdentity<'_>>,
+) -> Result<Chunk<'static>> {
+    let sha256 = packing_digest(bytes, identity);
     push_chunk_file(path, &sha256)?;
     if path.try_exists()? {
         ensure!(
@@ -306,13 +334,35 @@ fn read_verified_chunk(path: &mut PathBuf, chunk: &Chunk<'_>, content: &mut [u8]
     Ok(())
 }
 
+/// Physical encoding determined only after successful verification.
+#[derive(Debug)]
+pub(crate) enum BlobFormat {
+    Plain,
+    Chunked,
+}
+
 /// Verify exactly the same bytes as unpack_expected without keeping the body.
 /// A repeated chunk must use the first observed bytes, even if its file later
 /// changes; keep only chunks with another occurrence, and free after last use.
-pub(crate) fn verify_expected(session: &Path, stored: &[u8], hash: &str, bytes: u64) -> Result<()> {
+pub(crate) fn verify_expected(
+    session: &Path,
+    stored: &[u8],
+    hash: &str,
+    bytes: u64,
+) -> Result<BlobFormat> {
     let Some(manifest) = checked_manifest(stored, Some((hash, bytes)))? else {
-        return Ok(());
+        return Ok(BlobFormat::Plain);
     };
+    if let [chunk] = manifest.chunks.as_slice() {
+        let end = chunk_end(chunk, 0, manifest.bytes)?;
+        let mut content = vec![0; end];
+        read_verified_chunk(&mut chunk_directory(session), chunk, &mut content)?;
+        ensure!(end == manifest.bytes, "shared blob size mismatch");
+        // The verified chunk is the entire payload. Bind its authenticated
+        // digest to the manifest rather than hashing the same bytes twice.
+        ensure!(chunk.sha256 == manifest.sha256, "shared blob hash mismatch");
+        return Ok(());
+    }
     let mut last = HashMap::new();
     for (i, chunk) in manifest.chunks.iter().enumerate() {
         last.insert(chunk.sha256.as_ref(), i);
@@ -347,7 +397,7 @@ pub(crate) fn verify_expected(session: &Path, stored: &[u8], hash: &str, bytes: 
             }
             Entry::Vacant(_) => {
                 if scratch.is_empty() {
-                    scratch.resize(MAX_CHUNK, 0);
+                    scratch.resize(MAX_CHUNK.min(manifest.bytes), 0);
                 }
                 let content = &mut scratch[..chunk.bytes];
                 read_verified_chunk(&mut path, chunk, content)?;
@@ -360,7 +410,7 @@ pub(crate) fn verify_expected(session: &Path, stored: &[u8], hash: &str, bytes: 
         digest_matches(digest.finish(), &manifest.sha256),
         "shared blob hash mismatch"
     );
-    Ok(())
+    Ok(BlobFormat::Chunked)
 }
 
 fn unpack_checked<'a>(
@@ -503,6 +553,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sole_verified_chunk_must_still_cover_the_manifest_and_match_its_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = vec![7; MIN_CHUNK];
+        let packed = pack(dir.path(), &content).unwrap();
+        let mut manifest: Manifest<'_> = serde_json::from_slice(&packed[MAGIC.len()..]).unwrap();
+        assert_eq!(manifest.chunks.len(), 1);
+        let check = |m: &Manifest<'_>| {
+            let mut stored = MAGIC.to_vec();
+            serde_json::to_writer(&mut stored, m).unwrap();
+            verify_expected(dir.path(), &stored, &m.sha256, m.bytes as u64)
+        };
+        check(&manifest).unwrap();
+        manifest.sha256 = Cow::Owned(sha256_hex(b"different body"));
+        assert_eq!(
+            check(&manifest).unwrap_err().to_string(),
+            "shared blob hash mismatch"
+        );
+        manifest.bytes += 1;
+        assert_eq!(
+            check(&manifest).unwrap_err().to_string(),
+            "shared blob size mismatch"
+        );
+    }
+
     fn payload() -> Vec<u8> {
         let mut state = 7_u64;
         (0..1024 * 1024)
@@ -557,7 +632,8 @@ mod tests {
                 unpack_expected(dir.path(), stored, &hash, length).map(|bytes| bytes.into_owned())
             };
             assert_eq!(unpack(&packed).unwrap(), bytes);
-            verify(&packed).unwrap();
+            assert!(matches!(verify(&packed).unwrap(), BlobFormat::Chunked));
+            assert!(matches!(verify(&bytes).unwrap(), BlobFormat::Plain));
             let mut manifest: Manifest<'_> =
                 serde_json::from_slice(&packed[MAGIC.len()..]).unwrap();
             assert_eq!(manifest.chunks.len(), layout.len());

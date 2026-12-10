@@ -14,11 +14,46 @@ pub(super) struct Models {
 
 // Keep wire type names, including serde diagnostics, separate from cached state.
 mod wire {
-    use super::{Capabilities, Deserialize, Limits, Modalities};
+    use super::{Capabilities, Deserialize, Limits, Modalities, ModelCatalogEntry};
 
     #[derive(Debug, Deserialize)]
     pub(super) struct Models {
-        pub(super) data: Vec<Entry>,
+        #[serde(deserialize_with = "read_chat_entries")]
+        pub(super) data: (Vec<ModelCatalogEntry>, Vec<super::Entry>),
+    }
+
+    fn read_chat_entries<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<(Vec<ModelCatalogEntry>, Vec<super::Entry>), D::Error> {
+        struct Rows;
+
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = (Vec<ModelCatalogEntry>, Vec<super::Entry>);
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut rows: A,
+            ) -> Result<Self::Value, A::Error> {
+                let (mut models, mut entries) = (Vec::new(), Vec::new());
+                // Decode every row, even when its kind is filtered out.
+                while let Some(row) = rows.next_element::<Entry>()? {
+                    if row.kind == "chat" {
+                        let (model, entry) = row.project();
+                        models.push(model);
+                        entries.push(entry);
+                    }
+                }
+                models.shrink_to_fit();
+                entries.shrink_to_fit();
+                Ok((models, entries))
+            }
+        }
+
+        deserializer.deserialize_seq(Rows)
     }
 
     #[derive(Debug, Deserialize)]
@@ -107,14 +142,13 @@ struct Feature {
 
 impl Models {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
-        let wire::Models { mut data } =
-            serde_json::from_slice(bytes).context("invalid OpenCode Go model list")?;
-        data.retain(|entry| entry.kind == "chat");
+        let wire::Models {
+            data: (models, entries),
+        } = serde_json::from_slice(bytes).context("invalid OpenCode Go model list")?;
         ensure!(
-            !data.is_empty(),
+            !models.is_empty(),
             "OpenCode Go model list has no chat models"
         );
-        let (models, entries) = data.into_iter().map(wire::Entry::project).unzip();
         let catalog = ModelCatalog { models };
         catalog.validate().map_err(anyhow::Error::msg)?;
         Ok(Self { catalog, entries })

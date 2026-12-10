@@ -57,12 +57,13 @@ impl OpenAiStreamState {
                 let Some(item) = parsed.get_mut("item") else {
                     return Vec::new();
                 };
-                // Retain the original item for terminal fallback, even when its type is unknown.
-                let item: &Value = if done {
-                    self.completed_items.push_mut(item.take())
-                } else {
-                    item
-                };
+                // Ordinary responses can recover any item; compaction recovers only checkpoints.
+                let item: &Value =
+                    if done && (!self.compact || super::compaction::is_checkpoint(item)) {
+                        self.completed_items.push_mut(item.take())
+                    } else {
+                        item
+                    };
                 if !matches!(
                     item.get("type").and_then(Value::as_str),
                     Some(
@@ -96,7 +97,7 @@ impl OpenAiStreamState {
                     }
                 }
                 if done {
-                    match parse_output_item(item) {
+                    match parse_output_item(item, None) {
                         Ok(Some(mut message)) => {
                             message.id = message_id;
                             return vec![ModelStreamEvent::MessageCompleted { message }];
@@ -124,6 +125,13 @@ impl OpenAiStreamState {
                     Some(Value::String(key)) => key,
                     _ => format!("output:{index}"),
                 };
+                if self.compact {
+                    // Compact exposes only terminal responses/errors, and uses the
+                    // completed checkpoint, never text/refusal deltas, as output.
+                    // Keep the ID in case the terminal item resolves to this key.
+                    self.ids.entry(key).or_insert_with(new_message_id);
+                    return Vec::new();
+                }
                 let message_id = self.ids.get(key.as_str()).copied().unwrap_or_else(|| {
                     let id = new_message_id();
                     self.ids.insert(key.clone(), id);
@@ -236,7 +244,6 @@ impl OpenAiStreamState {
                             );
                             item
                         })
-                        .collect::<Vec<_>>()
                 };
                 let completed_items = std::mem::take(&mut self.completed_items);
                 finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)

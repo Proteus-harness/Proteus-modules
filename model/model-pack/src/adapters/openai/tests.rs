@@ -461,7 +461,7 @@ fn nonempty_completed_output_ignores_fallback_items() {
     let events = finalize_completed_event(
         completed,
         fallback_items,
-        || panic!("authoritative output must not reconstruct streamed items"),
+        || -> Vec<Value> { panic!("authoritative output must not reconstruct streamed items") },
         &Default::default(),
     );
     let [ModelStreamEvent::Response { response }] = events.as_slice() else {
@@ -833,13 +833,15 @@ fn request_rejects_unknown_named_tool_choice() {
     )])
     .with_tool_choice(ToolChoice::Tool("missing".to_owned()));
 
-    let error = to_openai_request(&request).expect_err("unknown tool choice should fail");
-
-    assert!(
-        error
-            .to_string()
-            .contains("tool_choice references unknown tool")
-    );
+    // A named choice must not silently become "auto" if no tools are offered.
+    for request in [request.clone().with_tools(vec![]), request] {
+        let error = to_openai_request(&request).expect_err("unknown tool choice should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("tool_choice references unknown tool")
+        );
+    }
 }
 
 #[test]

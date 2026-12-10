@@ -10,6 +10,10 @@ use std::{
 /// Read-only discovery never repairs an interrupted final JSONL line.
 pub fn complete_jsonl_offset(file: &mut File) -> Result<u64> {
     let len = file.metadata()?.len();
+    complete_jsonl_offset_within(file, len)
+}
+
+fn complete_jsonl_offset_within(file: &mut File, len: u64) -> Result<u64> {
     if len == 0 {
         return Ok(0);
     }
@@ -27,7 +31,7 @@ pub fn complete_jsonl_offset(file: &mut File) -> Result<u64> {
         file.seek(SeekFrom::Start(start))?;
         let count = (end - start) as usize;
         file.read_exact(&mut block[..count])?;
-        if let Some(index) = block[..count].iter().rposition(|b| *b == b'\n') {
+        if let Some(index) = memchr::memrchr(b'\n', &block[..count]) {
             return Ok(start + index as u64 + 1);
         }
         end = start;
@@ -115,7 +119,9 @@ impl PinnedLfFrames {
                 );
                 extent
             } else {
-                complete_jsonl_offset(file)?
+                // Pin EOF at the same observation as the source version.
+                // A concurrent append belongs to the next snapshot.
+                complete_jsonl_offset_within(file, metadata.len())?
             }
         } else {
             0
@@ -247,4 +253,25 @@ impl PinnedLfFrames {
             }
         }
     }
+}
+
+#[test]
+fn cold_pin_does_not_adopt_an_append_after_observing_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frames");
+    std::fs::write(&path, b"one\npartial").unwrap();
+
+    let (source, observed_bytes) = PinnedLfFrames::pin(&path, None, |metadata| {
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"\n")?;
+        Ok(metadata.len())
+    })
+    .unwrap();
+
+    assert_eq!(observed_bytes, Some(11));
+    assert_eq!(source.length(), 4);
+    let (next, _) = PinnedLfFrames::pin(&path, None, |_| Ok(())).unwrap();
+    assert_eq!(next.length(), 12);
 }

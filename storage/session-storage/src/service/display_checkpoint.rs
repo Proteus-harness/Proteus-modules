@@ -18,8 +18,10 @@ const HEADER_BYTES: usize = FINGERPRINT_BYTES + CHECKSUM_BYTES;
 
 fn has_fingerprint(dir: &Path, expected: &str) -> bool {
     File::open(dir.join(FILE)).is_ok_and(|mut file| {
-        let mut fingerprint = [0; FINGERPRINT_BYTES];
-        file.read_exact(&mut fingerprint).is_ok() && fingerprint == expected.as_bytes()
+        // A matching fingerprint alone can survive truncation. Do not skip a
+        // writer checkpoint when even the envelope or its payload is missing.
+        let mut prefix = [0; HEADER_BYTES + 1];
+        file.read_exact(&mut prefix).is_ok() && &prefix[..FINGERPRINT_BYTES] == expected.as_bytes()
     })
 }
 
@@ -130,6 +132,40 @@ impl<W: Write> Write for CheckpointWriter<W> {
     }
 }
 
+fn read_state(
+    dir: &Path,
+    expected: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(SessionLocator, StorageResumeState)> {
+    // Inspect the header on the same regular file that supplies the payload.
+    // A checkpoint for an older journal is disposable without reading its body.
+    let mut file = File::open(dir.join(FILE)).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut header = [0; HEADER_BYTES];
+    file.read_exact(&mut header).ok()?;
+    let (fingerprint, checksum) = header.split_at(FINGERPRINT_BYTES);
+    if fingerprint != expected.as_bytes() {
+        return None;
+    }
+
+    let mut payload = Vec::new();
+    file.take(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64 + 1)
+        .read_to_end(&mut payload)
+        .ok()?;
+    if payload.len() > SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES || cancelled() {
+        return None;
+    }
+    let mut hash = Digest::new(&SHA256);
+    hash.update(fingerprint);
+    hash.update(&payload);
+    if hash.finish().as_ref() != checksum {
+        return None;
+    }
+    serde_json::from_slice(&payload).ok()
+}
+
 pub(super) fn project(
     dir: &Path,
     session: &SessionLocator,
@@ -147,25 +183,7 @@ pub(super) fn project(
         stamps,
         cancelled,
     )?;
-    let bytes = crate::io::bounded_read(
-        &dir.join(FILE),
-        HEADER_BYTES + SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
-    )
-    .ok()?;
-    let (fingerprint, envelope) = bytes.split_at_checked(FINGERPRINT_BYTES)?;
-    let (checksum, payload) = envelope.split_at_checked(CHECKSUM_BYTES)?;
-    if fingerprint != prefix.hint.fingerprint.as_bytes() || cancelled() {
-        return None;
-    }
-    let mut hash = Digest::new(&SHA256);
-    hash.update(fingerprint);
-    hash.update(payload);
-    if hash.finish().as_ref() != checksum {
-        return None;
-    }
-    let (saved_session, state): (SessionLocator, StorageResumeState) =
-        serde_json::from_slice(payload).ok()?;
-    drop(bytes);
+    let (saved_session, state) = read_state(dir, &prefix.hint.fingerprint, cancelled)?;
     if &saved_session != session
         || state.conversation.revision != prefix.revision
         || state.usage.session_id != session.session_id

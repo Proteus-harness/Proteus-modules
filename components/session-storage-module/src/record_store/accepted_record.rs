@@ -10,7 +10,7 @@ use uuid::Uuid;
 pub(super) const MAX_ROWS: u64 = 4096;
 const MAX_ROW_BYTES: usize = 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredAccepted {
     expected_sequence: u64,
@@ -69,17 +69,22 @@ pub(super) fn decide_append(
         expected_sequence: request.expected_sequence,
         accepted: request.accepted,
     };
-    let bytes = serde_json::to_vec(&requested)?;
-    ensure!(bytes.len() <= MAX_ROW_BYTES, "RecordStore row too large");
-    if let Some((sequence, stored)) = existing {
-        ensure!(
-            serde_json::to_vec(&stored)? == bytes,
-            "RecordStore retry conflicts with the original accepted result"
-        );
+    // A decoded stored row already passed the size and canonical-encoding checks.
+    // An equal retry has exactly that encoding and needs no temporary bytes.
+    let is_retry = existing.is_some();
+    if let Some((sequence, stored)) = existing
+        && stored == requested
+    {
         return Ok(Append::Retry(
             stored.receipt(request.operation_id, sequence),
         ));
     }
+    let bytes = serde_json::to_vec(&requested)?;
+    ensure!(bytes.len() <= MAX_ROW_BYTES, "RecordStore row too large");
+    ensure!(
+        !is_retry,
+        "RecordStore retry conflicts with the original accepted result"
+    );
     ensure!(
         requested.expected_sequence == head && head < MAX_ROWS,
         "RecordStore expected sequence conflict or log limit"

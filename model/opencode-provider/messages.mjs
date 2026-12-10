@@ -140,7 +140,8 @@ export async function toNativeRequest(request, model, { signal, modelInfo } = {}
                 native = { type: 'tool-result', id: result.call_id, name, result: toolResult(result) };
             } else unsupported('Unsupported canonical model content: ' + Object.keys(payload).join(','));
             const extra = nativeExtras(message, index, native.type);
-            content.push(extra === undefined ? native : { ...extra, ...native });
+            // nativeExtras owns its filtered object; canonical fields still win on overlap.
+            content.push(extra === undefined ? native : Object.assign(extra, native));
         }
         const header = message.metadata?.opencode_native?.header;
         messages.push({ id: message.id, role, content,

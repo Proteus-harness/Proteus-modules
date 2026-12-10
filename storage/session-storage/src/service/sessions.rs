@@ -78,14 +78,18 @@ pub(super) fn candidates(
     kind: BackendKind,
     root: &Path,
     workspace: Option<&Path>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<StorageSessionDescriptor>> {
+    catalog::check_cancelled(cancelled)?;
     let mut result = Vec::new();
-    visit_candidate_paths(root, workspace, false, &|| false, |path| {
+    visit_candidate_paths(root, workspace, false, cancelled, |path| {
         if let Ok(descriptor) = open(kind, &path) {
             result.push(descriptor);
         }
     })?;
+    catalog::check_cancelled(cancelled)?;
     result.sort_by(catalog_order);
+    catalog::check_cancelled(cancelled)?;
     Ok(result)
 }
 
@@ -101,6 +105,16 @@ fn catalog_entry<T>(entry: std::io::Result<T>, audit: bool) -> Result<Option<T>>
         Ok(entry) => Ok(Some(entry)),
         Err(error) if audit => Err(error.into()),
         Err(_) => Ok(None),
+    }
+}
+
+// A path can disappear after read_dir. Other metadata failures mean an
+// audit could not establish whether a listed entry contained session data.
+fn catalog_directory(path: &Path, audit: bool) -> Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(error) if audit && error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        Err(_) => Ok(false),
     }
 }
 
@@ -124,7 +138,7 @@ fn visit_candidate_paths(
                         continue;
                     };
                     let path = entry.path();
-                    if path.is_dir() {
+                    if catalog_directory(&path, audit)? {
                         directories.push(path);
                     }
                 }
@@ -147,7 +161,7 @@ fn visit_candidate_paths(
                 continue;
             };
             let path = entry.path();
-            if !path.is_dir() {
+            if !catalog_directory(&path, audit)? {
                 continue;
             }
             visit(path);
@@ -232,14 +246,8 @@ impl State {
         )?;
         check_selected_format(self.kind, &path)?;
         let may_create = identity::validate_new_session_target(&path, id)?;
-        let control = super::control::load(&path)?;
-        let session = super::locator::make(
-            &path,
-            &workspace,
-            id,
-            parent,
-            super::control::locator_incarnation(&control),
-        )?;
+        let control = super::control::load_locator_state(&path)?;
+        let session = super::locator::make(&path, &workspace, id, parent, control.incarnation)?;
         let descriptor = if may_create || control.deleted {
             StorageSessionDescriptor {
                 session,
@@ -375,6 +383,40 @@ mod tests {
             ErrorKind::PermissionDenied
         );
         assert_eq!(catalog_entry(Ok(3), true).unwrap(), Some(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_reports_unclassifiable_directory_entries_at_either_depth() {
+        use std::os::unix::fs::symlink;
+        for at_workspace_depth in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let sessions = root.path().join("sessions");
+            let workspace = sessions.join("workspace");
+            std::fs::create_dir_all(workspace.join("ordinary")).unwrap();
+            let dir = if at_workspace_depth {
+                &sessions
+            } else {
+                &workspace
+            };
+            let bad = dir.join("loop");
+            symlink("loop", &bad).unwrap();
+            let expected = std::fs::metadata(&bad).unwrap_err();
+            let collect = |audit| {
+                let mut paths = Vec::new();
+                visit_candidate_paths(root.path(), None, audit, &|| false, |p| paths.push(p))?;
+                Ok::<_, anyhow::Error>(paths)
+            };
+            assert_eq!(collect(false).unwrap(), vec![workspace.join("ordinary")]);
+            let error = collect(true).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                expected.kind()
+            );
+            std::fs::remove_file(&bad).unwrap();
+            symlink("absent", &bad).unwrap();
+            assert_eq!(collect(true).unwrap(), vec![workspace.join("ordinary")]);
+        }
     }
 
     #[test]

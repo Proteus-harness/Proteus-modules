@@ -140,11 +140,19 @@ impl VerifiedNodes {
                     bounded_file_eq(path, bytes, MAX_PAYLOAD_BYTES)?,
                     "shared journal message node has changed"
                 );
-                if let Some(stamp) = stamp
-                    && self.0.len() < MAX_VERIFIED_WRITE_NODES
-                    && NodeStamp::of(&std::fs::metadata(path)?).as_ref() == Some(&stamp)
-                {
-                    self.0.insert(hash.to_owned(), stamp);
+                if let Some(stamp) = stamp {
+                    let after = if self.0.len() < MAX_VERIFIED_WRITE_NODES {
+                        Some(std::fs::metadata(path)?)
+                    } else if self.0.contains_key(hash) {
+                        // Refreshing an occupied slot needs no new space. At capacity
+                        // this re-stat is optional: the bytes already matched.
+                        std::fs::metadata(path).ok()
+                    } else {
+                        None
+                    };
+                    if after.as_ref().and_then(NodeStamp::of).as_ref() == Some(&stamp) {
+                        self.0.insert(hash.to_owned(), stamp);
+                    }
                 }
                 false
             }
@@ -336,6 +344,28 @@ fn node_path(hash: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use proteus_contracts::model_standard::{CanonicalMessage, MessageRole};
+
+    #[test]
+    fn verified_writer_refreshes_an_occupied_slot_when_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let bytes = b"same node contents";
+        let hash = sha256_hex(bytes);
+        let mut verified = VerifiedNodes::default();
+        assert!(verified.ensure_node(&path, &hash, bytes).unwrap());
+        for i in 1..MAX_VERIFIED_WRITE_NODES {
+            verified.0.insert(i.to_string(), NodeStamp(0, 0, 0, 0, 0));
+        }
+
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, bytes).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let current = NodeStamp::of(&path.metadata().unwrap());
+        assert!(verified.0.get(&hash) != current.as_ref());
+        assert!(!verified.ensure_node(&path, &hash, bytes).unwrap());
+        assert!(verified.0.get(&hash) == current.as_ref());
+        assert_eq!(verified.0.len(), MAX_VERIFIED_WRITE_NODES);
+    }
 
     #[test]
     fn replay_cache_reuses_recent_nodes_after_reaching_the_byte_limit() {

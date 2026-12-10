@@ -141,6 +141,25 @@ fn unterminated_dsml_in_one_text_block_does_not_erase_the_next_block() {
 }
 
 #[test]
+fn unfinished_dsml_block_does_not_flush_a_partial_closing_tag() {
+    for suffix in ["<", "</"] {
+        for explicit_stop in [true, false] {
+            let mut state = AnthropicStreamState::default();
+            let source = format!("answer<｜｜DSML｜｜tool_calls>hidden{suffix}");
+            let mut events = start(&mut state, 0, json!({"type":"text", "text":source}));
+            if explicit_stop {
+                events.extend(stop(&mut state, 0));
+            }
+            assert_eq!(text(&events), "answer");
+            assert_eq!(
+                finish(&mut state, "end_turn").messages[0].display_text(),
+                "answer"
+            );
+        }
+    }
+}
+
+#[test]
 fn final_fallback_keeps_an_unstopped_suffix_in_its_source_block() {
     let mut state = AnthropicStreamState::default();
     start(&mut state, 0, json!({"type": "text", "text": "x <"}));
@@ -262,6 +281,39 @@ fn text_delta_without_a_text_owner_is_ignored_without_touching_other_blocks() {
             },
         ]
     );
+}
+
+#[test]
+fn thinking_delta_requires_a_thinking_block_at_the_same_index() {
+    let mut state = AnthropicStreamState::default();
+    start(&mut state, 0, json!({"type":"text","text":"answer"}));
+    start(
+        &mut state,
+        1,
+        json!({"type":"redacted_thinking","data":"opaque"}),
+    );
+    start(&mut state, 3, json!({"type":"thinking","thinking":""}));
+    for index in [0, 1, 2, 4] {
+        assert!(
+            translate(
+                &mut state,
+                "content_block_delta",
+                json!({"index":index, "delta":{"type":"thinking_delta","thinking":"unowned"}}),
+            )
+            .is_empty()
+        );
+    }
+    let owned = translate(
+        &mut state,
+        "content_block_delta",
+        json!({"index":3, "delta":{"type":"thinking_delta","thinking":"owned"}}),
+    );
+    assert!(
+        matches!(&owned[..], [ModelStreamEvent::ReasoningSummaryDelta { text }] if text == "owned")
+    );
+    let response = finish(&mut state, "end_turn");
+    assert_eq!(response.messages[0].display_text(), "answer");
+    assert_eq!(response.messages[0].reasoning_text(), "owned");
 }
 
 #[test]

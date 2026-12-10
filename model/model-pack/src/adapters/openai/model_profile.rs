@@ -17,7 +17,6 @@ pub(super) struct OpenAiModelProfile {
     pub supports_compaction: bool,
     verbosity: Option<&'static str>,
     pub service_tier: Option<String>,
-    pub store: bool,
     pub client_metadata: BTreeMap<String, String>,
     pub hosted_tools: OpenAiHostedToolsProfile,
 }
@@ -74,7 +73,6 @@ impl OpenAiModelProfile {
                 .unwrap_or_else(|| super::default_compaction_support(config)),
             verbosity: verbosity.or(default_verbosity),
             service_tier: optional_non_empty_string(config, "service_tier")?.map(str::to_owned),
-            store: false,
             client_metadata: string_map(config, "client_metadata")?,
             hosted_tools,
         })
@@ -184,7 +182,6 @@ mod tests {
         assert!(!profile.supports_json_schema);
         assert!(!profile.supports_reasoning_config);
         assert_eq!(profile.effective_verbosity(), None);
-        assert!(!profile.store);
     }
 
     #[test]

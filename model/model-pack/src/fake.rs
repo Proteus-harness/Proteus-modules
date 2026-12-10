@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -81,7 +81,7 @@ impl FakeModelClient {
         // Split only as the consumer asks for each delta.
         let stream = async_stream::stream! {
             for message in &response.messages {
-                let text = message.display_text();
+                let text = text_for_deltas(message);
                 for word in text.split_inclusive(char::is_whitespace) {
                     if let Some(delay) = delay {
                         tokio::time::sleep(delay).await;
@@ -97,6 +97,22 @@ impl FakeModelClient {
         };
         Ok(Box::pin(stream))
     }
+}
+
+// A normal fake reply has one visible text part. Borrow it across polls rather
+// than keeping a second complete answer alive while emitting individual words.
+// Delegate multipart and non-text content to the canonical display projection.
+fn text_for_deltas(message: &CanonicalMessage) -> Cow<'_, str> {
+    if let [part] = message.parts.as_slice()
+        && let ContentPart::Text { text } = &part.payload
+    {
+        return Cow::Borrowed(if text.trim_start().is_empty() {
+            ""
+        } else {
+            text
+        });
+    }
+    Cow::Owned(message.display_text())
 }
 
 impl FakeModelClient {
@@ -125,7 +141,8 @@ impl FakeModelClient {
         // only when the request explicitly exposes that process tool, which
         // makes it useful for installed/component integration evidence without
         // inventing a hidden builtin fallback.
-        if let Some(path) = parse_read_file_request(user_text)
+        let trigger = user_text.trim();
+        if let Some(path) = parse_read_file_request(trigger)
             && request.tools.iter().any(|tool| tool.name == "read_file")
         {
             let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": path }));
@@ -138,8 +155,12 @@ impl FakeModelClient {
                     .with_provider_metadata(json!({"provider": "fake"})),
             );
         }
-        if let Some(patch) = parse_apply_patch_request(user_text) {
-            let call = ToolCall::new(new_call_id(), "apply_patch", json!({ "patch": patch }));
+        if is_apply_patch_request(trigger) {
+            let call = ToolCall::new(
+                new_call_id(),
+                "apply_patch",
+                json!({ "patch": "*** Begin Patch\n*** Add File: smoke.txt\n+smoke\n*** End Patch" }),
+            );
             let message = CanonicalMessage::new(
                 MessageRole::Assistant,
                 vec![ContentPart::ToolCall { call: call.clone() }],
@@ -149,14 +170,14 @@ impl FakeModelClient {
                     .with_provider_metadata(json!({"provider": "fake"})),
             );
         }
-        if let Some(question) = parse_request_user_input_request(user_text) {
+        if is_request_user_input_request(trigger) {
             let call = ToolCall::new(
                 new_call_id(),
                 "request_user_input",
                 json!({
                     "title": "Smoke input",
                     "header": "Choice",
-                    "question": question,
+                    "question": "Which smoke path should continue?",
                     "options": [
                         { "label": "Approve", "description": "approve the smoke request" },
                         { "label": "Deny", "description": "deny the smoke request" }
@@ -172,7 +193,7 @@ impl FakeModelClient {
                     .with_provider_metadata(json!({"provider": "fake"})),
             );
         }
-        if let Some(fact) = parse_remember_fact_request(user_text) {
+        if let Some(fact) = parse_remember_fact_request(trigger) {
             let call = ToolCall::new(
                 new_call_id(),
                 "remember_fact",
@@ -240,44 +261,30 @@ fn latest_turn_input(request: &CanonicalModelRequest) -> LatestTurnInput<'_> {
     LatestTurnInput::Other
 }
 
-fn parse_remember_fact_request(text: &str) -> Option<String> {
-    let trimmed = text.trim();
+fn parse_remember_fact_request(trimmed: &str) -> Option<&str> {
     trimmed
         .strip_prefix("remember_fact ")
         .or_else(|| trimmed.strip_prefix("remember_fact:"))
         .map(str::trim)
         .filter(|content| !content.is_empty())
-        .map(str::to_owned)
 }
 
-fn parse_apply_patch_request(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.eq_ignore_ascii_case("apply_patch")
+fn is_apply_patch_request(trimmed: &str) -> bool {
+    trimmed.eq_ignore_ascii_case("apply_patch")
         || trimmed.starts_with("apply_patch ")
         || trimmed.starts_with("apply_patch:")
-    {
-        Some("*** Begin Patch\n*** Add File: smoke.txt\n+smoke\n*** End Patch".to_owned())
-    } else {
-        None
-    }
 }
 
-fn parse_read_file_request(text: &str) -> Option<String> {
-    let path = text.trim().strip_prefix("read_file ")?.trim();
-    (!path.is_empty()).then(|| path.to_owned())
+fn parse_read_file_request(trimmed: &str) -> Option<&str> {
+    let path = trimmed.strip_prefix("read_file ")?.trim();
+    (!path.is_empty()).then_some(path)
 }
 
-fn parse_request_user_input_request(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.eq_ignore_ascii_case("request_user_input")
+fn is_request_user_input_request(trimmed: &str) -> bool {
+    trimmed.eq_ignore_ascii_case("request_user_input")
         || trimmed.starts_with("request_user_input ")
         || trimmed.starts_with("request_user_input:")
         || trimmed.eq_ignore_ascii_case("ask_user_input")
-    {
-        Some("Which smoke path should continue?".to_owned())
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -294,6 +301,33 @@ mod tests {
             ModelRef::new("fake", "x"),
             vec![CanonicalMessage::text(MessageRole::User, "explain tcp")],
         )
+    }
+
+    #[test]
+    fn borrowed_delta_text_preserves_the_canonical_display_projection() {
+        let single = CanonicalMessage::text(MessageRole::Assistant, "  visible 🦀  ");
+        assert!(matches!(text_for_deltas(&single), Cow::Borrowed(_)));
+        let mixed = CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![
+                ContentPart::Text {
+                    text: "first".into(),
+                },
+                ContentPart::ReasoningSummary {
+                    text: "not visible".into(),
+                },
+                ContentPart::Text {
+                    text: "second".into(),
+                },
+            ],
+        );
+        for message in [
+            single,
+            mixed,
+            CanonicalMessage::text(MessageRole::Assistant, "\u{2003}"),
+        ] {
+            assert_eq!(text_for_deltas(&message).as_ref(), message.display_text());
+        }
     }
 
     #[test]
@@ -393,12 +427,10 @@ mod tests {
         assert_eq!(response.tool_calls[0].name, "read_file");
         assert_eq!(response.tool_calls[0].args["path"], "probe.txt");
 
+        let padded = "  read_file probe.txt  ";
         let without_tool = CanonicalModelRequest::new(
             ModelRef::new("fake", "x"),
-            vec![CanonicalMessage::text(
-                MessageRole::User,
-                "read_file probe.txt",
-            )],
+            vec![CanonicalMessage::text(MessageRole::User, padded)],
         );
         let mut stream = client.stream(without_tool).await.unwrap();
         let response = match stream.next().await.unwrap().unwrap() {
@@ -406,6 +438,10 @@ mod tests {
             other => panic!("expected response event, got {other:?}"),
         };
         assert!(response.tool_calls.is_empty());
+        assert_eq!(
+            response.messages[0].display_text(),
+            format!("Fake final answer. task={padded:?}; context_chunks=0; tools=0"),
+        );
     }
 
     #[tokio::test]

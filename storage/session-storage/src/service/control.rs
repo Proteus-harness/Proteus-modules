@@ -39,24 +39,25 @@ fn path(dir: &Path) -> Result<PathBuf> {
         .context("session has no parent")?
         .join(format!(".{name}.storage-control.json")))
 }
-fn read<Deletes: serde::de::DeserializeOwned + Default>(dir: &Path) -> Result<Control<Deletes>> {
+fn read<Deletes: serde::de::DeserializeOwned>(dir: &Path) -> Result<Option<Control<Deletes>>> {
     let path = path(dir)?;
     match crate::io::bounded_read(&path, 1024 * 1024) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
         {
-            Ok(Control::default())
+            Ok(None)
         }
         Err(error) => Err(error),
     }
 }
 pub(super) fn load(dir: &Path) -> Result<Control> {
-    read(dir)
+    Ok(read(dir)?.unwrap_or_default())
 }
 
+#[derive(Default)]
 pub(super) struct LocatorState {
     pub deleted: bool,
     pub incarnation: Option<Uuid>,
@@ -64,7 +65,11 @@ pub(super) struct LocatorState {
 
 /// A read-only descriptor needs the retirement fence, not the receipts.
 pub(super) fn load_locator_state(dir: &Path) -> Result<LocatorState> {
-    let control: Control<crate::io::CheckedMap<Uuid, DeleteReceipt>> = read(dir)?;
+    let Some(control) = read::<crate::io::CheckedMap<Uuid, DeleteReceipt>>(dir)? else {
+        // A missing ledger has no active incarnation. Only a full control
+        // load needs a new generation for a prospective writer.
+        return Ok(LocatorState::default());
+    };
     Ok(LocatorState {
         deleted: control.deleted,
         incarnation: locator_incarnation(&control),
@@ -88,4 +93,17 @@ pub(super) fn locator_incarnation<Deletes>(control: &Control<Deletes>) -> Option
     } else {
         control.incarnation
     }
+}
+
+#[cfg(test)]
+#[test]
+fn missing_control_is_unmaterialized_on_read_and_has_a_generation_on_full_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("0000000001");
+    let state = load_locator_state(&session).unwrap();
+    assert!(!state.deleted && state.incarnation.is_none());
+    let full = load(&session).unwrap();
+    assert_eq!(full.generation.get_version_num(), 4);
+    assert!(!full.deleted && full.incarnation.is_none() && full.deletes.is_empty());
+    assert!(!path(&session).unwrap().exists());
 }

@@ -13,7 +13,12 @@ fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
         bytes <= SESSION_STORAGE_MAX_BLOB_BYTES,
         "blob exceeds maximum"
     );
-    Ok(dir.join("images").join(sha256))
+    const IMAGES: &str = "images";
+    let mut path = PathBuf::with_capacity(dir.as_os_str().len() + IMAGES.len() + sha256.len() + 2);
+    path.as_mut_os_string().push(dir.as_os_str());
+    path.push(IMAGES);
+    path.push(sha256);
+    Ok(path)
 }
 
 // Match the size-hint window used for small journal objects.
@@ -332,6 +337,16 @@ impl State {
 mod tests {
     use super::*;
     use crate::tests::Fixture;
+
+    #[cfg(unix)]
+    #[test]
+    fn blob_path_preserves_non_utf8_session_directory() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let dir = Path::new(OsStr::from_bytes(b"/tmp/session-\xff"));
+        let hash = "ab".repeat(32);
+        let path = object_path(dir, &hash, 0).unwrap();
+        assert_eq!(path.as_os_str(), dir.join("images").join(hash).as_os_str());
+    }
 
     #[test]
     fn reused_base64_matches_standard_across_padding_and_block_boundaries() {

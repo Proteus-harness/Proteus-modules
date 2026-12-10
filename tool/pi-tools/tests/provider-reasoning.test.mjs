@@ -184,3 +184,29 @@ test("Go Responses omits Core default sampling rejected by GPT", async () => {
     assert.ok(!("temperature" in payload));
     assert.ok(!("top_p" in payload));
 });
+
+test("ordered Pi text blocks stream the same display text as a reopened answer", async () => {
+    const content = [
+        { type: "text", text: " A " }, { type: "text", text: "\t\u0085" },
+        { type: "thinking", thinking: "idea" }, { type: "text", text: "\nB!" },
+    ];
+    const message = { role: "assistant", provider: model.provider, api: model.api, model: model.id,
+        timestamp: 0, stopReason: "stop", content,
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 } };
+    const { frames, result } = await invoke(() => ({
+        async *[Symbol.asyncIterator]() {
+            for (const [contentIndex, block] of content.entries()) {
+                for (const delta of (block.text ?? block.thinking))
+                    yield { type: block.type + "_delta", delta, contentIndex, partial: message };
+                yield { type: block.type + "_end", contentIndex, partial: message };
+            }
+        },
+        async result() { return message; },
+    }));
+    assert.equal(result.terminal.kind, "response");
+    assert.equal(frames.map(f => f.event.TextDelta?.text ?? "").join(""), " A \n\nB!");
+    assert.equal(frames.map(f => f.event.ReasoningDelta?.text ?? "").join(""), "idea");
+    assert.deepEqual(result.terminal.response.messages[0].parts.filter(p => p.payload.Text)
+        .map(p => p.payload.Text.text), [" A ", "\t\u0085", "\nB!"]);
+    assert.deepEqual(frames.map(f => f.sequence), frames.map((_, i) => i));
+});

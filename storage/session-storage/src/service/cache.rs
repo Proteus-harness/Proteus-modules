@@ -68,7 +68,8 @@ pub(super) fn read_cache(
         Ok(expected) => expected,
         Err(_) => return Ok(SessionStorageResponse::Metadata { document: None }),
     };
-    drop(bytes);
+    // The source snapshots were only needed for the prefix comparison above.
+    drop((bytes, cached_source, source));
     let etag = storage_value_etag(&value)?;
     if expected.is_some_and(|expected| expected.as_slice() != etag.as_bytes()) {
         return Ok(SessionStorageResponse::Metadata { document: None });
@@ -135,6 +136,9 @@ impl State {
                 serde_json::to_writer(&mut writer, &cache)?;
                 writer.flush()?;
             }
+            // The complete envelope is on the open file. Do not keep the JSON
+            // tree alive through the identity recheck, rename and quota scan.
+            drop(cache);
             // Publish the complete value for live readers. A crash may lose
             // this derived file and the client can rebuild it from the journal.
             ensure!(
@@ -186,6 +190,14 @@ fn evict(dir: &Path, keep: &Path) -> Result<()> {
             files.push((meta.modified()?, name, meta.len()));
         }
     }
+    evict_oldest(dir, total, files)
+}
+
+fn evict_oldest(
+    dir: &Path,
+    mut total: u64,
+    mut files: Vec<(std::time::SystemTime, std::ffi::OsString, u64)>,
+) -> Result<()> {
     if total <= CACHE_QUOTA_BYTES {
         return Ok(());
     }
@@ -195,10 +207,13 @@ fn evict(dir: &Path, keep: &Path) -> Result<()> {
             break;
         }
         match std::fs::remove_file(dir.join(name)) {
-            Ok(()) => total = total.saturating_sub(bytes),
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        // The inventory included this page. If a peer already removed it,
+        // its bytes are gone just as surely as after our own unlink.
+        total = total.saturating_sub(bytes);
     }
     Ok(())
 }

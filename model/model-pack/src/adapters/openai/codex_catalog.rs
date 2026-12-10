@@ -15,12 +15,12 @@ const CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Accepts a plain `MAJOR.MINOR.PATCH` version, as upstream sends it.
 pub(super) fn validate_client_version(version: &str) -> Result<()> {
-    let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() != 3
-        || parts
-            .iter()
-            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
-    {
+    // An extra dot stays in the third field, which then fails the digit check.
+    let valid_parts = version
+        .splitn(3, '.')
+        .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        .count();
+    if valid_parts != 3 {
         bail!("openai_codex client_version must look like 0.163.0");
     }
     Ok(())

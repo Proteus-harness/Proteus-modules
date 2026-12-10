@@ -64,10 +64,16 @@ impl Go {
         self.models.read().unwrap().get(id).is_some()
     }
     fn model_property<T>(&self, id: &str, property: fn(&catalog::Entry) -> T) -> Option<T> {
-        let lookup = || self.models.read().unwrap().get(id).map(property);
-        // A separate catalog worker can publish a snapshot after this worker
-        // starts. Neither describe nor request encoding should require the other.
-        lookup().or_else(|| self.load_snapshot_for_model(id).then(lookup).flatten())
+        if let Some(value) = self.models.read().unwrap().get(id).map(property) {
+            return Some(value);
+        }
+        // Another catalog worker may have published a snapshot since startup.
+        // Return the property from the exact generation we install, not a
+        // second lookup after a concurrent refresh could replace it.
+        let models = read_catalog_snapshot(self.catalog_snapshot.as_deref()?)?;
+        let value = property(models.get(id)?);
+        *self.models.write().unwrap() = models;
+        Some(value)
     }
 
     pub(super) fn capabilities(&self, id: &str) -> Result<ModelCapabilities> {
@@ -89,21 +95,6 @@ impl Go {
     }
     pub(crate) async fn catalog(&self) -> Result<ModelCatalog> {
         self.catalog_from(MODELS).await
-    }
-
-    fn load_snapshot_for_model(&self, model: &str) -> bool {
-        let Some(models) = self
-            .catalog_snapshot
-            .as_deref()
-            .and_then(read_catalog_snapshot)
-        else {
-            return false;
-        };
-        if models.get(model).is_none() {
-            return false;
-        }
-        *self.models.write().unwrap() = models;
-        true
     }
 
     async fn catalog_from(&self, url: &str) -> Result<ModelCatalog> {

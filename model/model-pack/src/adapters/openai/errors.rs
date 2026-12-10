@@ -136,7 +136,8 @@ struct FailedResponseError {
     message: Option<String>,
     plan_type: Option<String>,
     resets_at: Option<i64>,
-    misalignment: Option<Value>,
+    // Preserve the envelope field without cloning its already-parsed JSON subtree.
+    misalignment: Option<serde::de::IgnoredAny>,
 }
 
 fn retry_delay_ms(error: &FailedResponseError) -> Option<u64> {

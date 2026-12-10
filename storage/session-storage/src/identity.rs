@@ -124,7 +124,7 @@ pub(crate) fn ensure_writable_identity(
     let metadata_path = metadata_path(session_dir);
     match std::fs::read_to_string(&metadata_path) {
         Ok(content) => {
-            let metadata = parse_metadata(&metadata_path, &content)?;
+            let metadata = parse_session_identity(&metadata_path, &content)?;
             if metadata.session_id != session_id {
                 bail!(
                     "short session directory collision at {}: metadata belongs to {}, attempted {}",
@@ -182,13 +182,13 @@ fn read_required_metadata(session_dir: &Path) -> Result<ResolvedSessionIdentity>
 fn read_optional_metadata(session_dir: &Path) -> Result<Option<ResolvedSessionIdentity>> {
     let path = metadata_path(session_dir);
     match std::fs::read_to_string(&path) {
-        Ok(content) => parse_read_metadata(&path, &content).map(Some),
+        Ok(content) => parse_session_identity(&path, &content).map(Some),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
     }
 }
 
-fn parse_read_metadata(path: &Path, content: &str) -> Result<ResolvedSessionIdentity> {
+fn parse_session_identity(path: &Path, content: &str) -> Result<ResolvedSessionIdentity> {
     // serde can decode structs from positional arrays too; the persisted
     // format has always required an object with a named schema_version.
     if content.trim_start().starts_with('{')
@@ -199,10 +199,10 @@ fn parse_read_metadata(path: &Path, content: &str) -> Result<ResolvedSessionIden
         return validate_metadata(path, metadata);
     }
     // Keep legacy duplicate-key handling and schema/error precedence.
-    parse_metadata(path, content)
+    parse_legacy_metadata(path, content)
 }
 
-fn parse_metadata(path: &Path, content: &str) -> Result<ResolvedSessionIdentity> {
+fn parse_legacy_metadata(path: &Path, content: &str) -> Result<ResolvedSessionIdentity> {
     let value: serde_json::Value = serde_json::from_str(content)
         .with_context(|| format!("failed to parse {}", path.display()))?;
     let schema_version = value
@@ -343,12 +343,12 @@ mod tests {
             |result: Result<ResolvedSessionIdentity>| result.map_err(|error| format!("{error:#}"));
         for input in &inputs {
             assert_eq!(
-                normalized(parse_read_metadata(path, input)),
-                normalized(parse_metadata(path, input)),
+                normalized(parse_session_identity(path, input)),
+                normalized(parse_legacy_metadata(path, input)),
                 "{input}"
             );
         }
-        assert!(parse_read_metadata(path, &good).is_ok());
-        assert!(parse_read_metadata(path, &inputs[1]).is_ok());
+        assert!(parse_session_identity(path, &good).is_ok());
+        assert!(parse_session_identity(path, &inputs[1]).is_ok());
     }
 }

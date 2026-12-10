@@ -8,6 +8,7 @@ use std::{
 
 const FILE: &str = ".storage-catalog-v1.json";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const SMALL_INDEX_HINT: usize = 16 * 1024;
 const MAX_BLOBS: usize = 16_384;
 const STREAM_CHECKSUM_AT_CAPACITY: usize = 64 * 1024;
 const CHECKSUM_BUFFER_BYTES: usize = 4 * 1024;
@@ -55,14 +56,19 @@ fn walk_blob_stamps(
     cancelled: &dyn Fn() -> bool,
     mut observe: impl FnMut(&Path, FileStamp) -> usize,
 ) -> Option<()> {
-    let root = dir.join("blobs");
+    // Visit the root directly. Flat or absent inventories need no work stack.
+    let mut path = PathBuf::new();
+    let mut next = Some((PathBuf::new(), 0));
     let mut observed = 0;
-    let mut pending = vec![(PathBuf::new(), 0)];
-    while let Some((mut relative, depth)) = pending.pop() {
+    let mut pending = Vec::new();
+    while let Some((mut relative, depth)) = next {
         if cancelled() {
             return None;
         }
-        let mut path = root.join(&relative);
+        path.clear();
+        path.push(dir);
+        path.push("blobs");
+        path.push(&relative);
         let entries = match std::fs::read_dir(&path) {
             Ok(entries) => entries,
             Err(error) if depth == 0 && error.kind() == std::io::ErrorKind::NotFound => {
@@ -91,6 +97,7 @@ fn walk_blob_stamps(
             observed = observe(&relative, file_stamp(&meta).ok()?);
             relative.pop();
         }
+        next = pending.pop();
     }
     Some(())
 }
@@ -98,7 +105,9 @@ fn walk_blob_stamps(
 struct BlobStampMatch<'a> {
     // Index keys are already sorted under the same Path ordering. Borrow
     // their stamps and keep only the outcome of the last observation.
-    paths: Vec<(&'a PathBuf, &'a FileStamp, Option<bool>)>,
+    paths: Vec<(&'a PathBuf, &'a FileStamp)>,
+    // Keep one densely packed last-observation byte per sorted entry.
+    last: Vec<Option<bool>>,
     seen_expected: usize,
     saw_mismatch: bool,
     unexpected: BTreeSet<PathBuf>,
@@ -107,7 +116,8 @@ struct BlobStampMatch<'a> {
 impl<'a> BlobStampMatch<'a> {
     fn new(expected: &'a BlobStamps) -> Self {
         Self {
-            paths: expected.iter().map(|(p, s)| (p, s, None)).collect(),
+            paths: expected.iter().collect(),
+            last: vec![None; expected.len()],
             seen_expected: 0,
             saw_mismatch: false,
             unexpected: BTreeSet::new(),
@@ -115,14 +125,12 @@ impl<'a> BlobStampMatch<'a> {
     }
 
     fn observe(&mut self, name: &Path, stamp: FileStamp) -> usize {
-        match self
-            .paths
-            .binary_search_by(|(p, _, _)| p.as_path().cmp(name))
-        {
+        match self.paths.binary_search_by(|(p, _)| p.as_path().cmp(name)) {
             Ok(index) => {
-                let (_, expected, last) = &mut self.paths[index];
+                let (_, expected) = self.paths[index];
+                let last = &mut self.last[index];
                 self.seen_expected += usize::from(last.is_none());
-                let matches = **expected == stamp;
+                let matches = *expected == stamp;
                 self.saw_mismatch |= !matches;
                 *last = Some(matches);
             }
@@ -141,7 +149,7 @@ impl<'a> BlobStampMatch<'a> {
         // after any disagreement use the same last-observation rule as before.
         self.unexpected.is_empty()
             && self.seen_expected == self.paths.len()
-            && (!self.saw_mismatch || self.paths.iter().all(|(_, _, last)| *last == Some(true)))
+            && (!self.saw_mismatch || self.last.iter().all(|last| *last == Some(true)))
     }
 }
 
@@ -228,6 +236,13 @@ pub(super) fn refresh_blob_stamps(
 ) -> Option<bool> {
     let mut refresh = BlobRefresh::new(previous);
     walk_blob_stamps(dir, cancelled, |path, stamp| refresh.observe(path, stamp))?;
+    if refresh.seen == 0 {
+        // No old path survived. The changed map already owns the entire
+        // observed inventory; do not clone missing keys or reinsert new ones.
+        let unchanged = previous.is_empty() && refresh.changed.is_empty();
+        *previous = refresh.changed;
+        return Some(unchanged);
+    }
     let Some((missing, changed)) = refresh.finish() else {
         return Some(true);
     };
@@ -353,7 +368,9 @@ pub(in crate::service) fn load_facts_with_cancellation(
     stamps: &SourceStamp,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<(SessionListFacts, super::super::views::PrefixCache)> {
-    let bytes = crate::io::bounded_read(&dir.join(FILE), MAX_BYTES).ok()?;
+    let bytes =
+        crate::io::bounded_read_with_size_hint(&dir.join(FILE), MAX_BYTES, SMALL_INDEX_HINT)
+            .ok()?;
     let Envelope {
         checksum: expected,
         data: index,
@@ -403,10 +420,12 @@ fn encode<S: Serialize, T: Serialize, F: Serialize, B: Serialize>(
     bytes.extend_from_slice(br#"","data":"#);
     let data_start = bytes.len();
     serde_json::to_writer(&mut bytes, data)?;
+    // The closing brace costs one more byte. Reject the non-publishable
+    // envelope before hashing it or growing a full buffer for that last byte.
+    ensure!(bytes.len() < MAX_BYTES, "catalog index exceeds maximum");
     let hash = crate::io::sha256_hex(&bytes[data_start..]);
     bytes[checksum].copy_from_slice(hash.as_bytes());
     bytes.push(b'}');
-    ensure!(bytes.len() <= MAX_BYTES, "catalog index exceeds maximum");
     Ok(bytes)
 }
 
@@ -722,5 +741,16 @@ mod refresh_tests {
             Some(false)
         );
         assert!(previous.is_empty());
+
+        // The next complete inventory has no paths in common with the old one.
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("replacement"), b"new inventory").unwrap();
+        for mut prior in [previous, expected] {
+            assert_eq!(
+                refresh_blob_stamps(t.path(), &mut prior, &|| false),
+                Some(false)
+            );
+            assert!(Some(prior) == blob_stamps(t.path()));
+        }
     }
 }

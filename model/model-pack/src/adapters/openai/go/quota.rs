@@ -6,21 +6,26 @@ use serde::Deserialize;
 use std::borrow::Cow;
 
 #[derive(Deserialize)]
-struct Meter {
-    status: String,
+struct Meter<'a> {
+    #[serde(borrow)]
+    status: Cow<'a, str>,
     percent: f64,
-    #[serde(rename = "resetsAt")]
-    resets_at: String,
+    #[serde(rename = "resetsAt", borrow)]
+    resets_at: Cow<'a, str>,
 }
 #[derive(Deserialize)]
-struct Usage {
-    rolling: Meter,
-    weekly: Meter,
-    monthly: Meter,
+struct Usage<'a> {
+    #[serde(borrow)]
+    rolling: Meter<'a>,
+    #[serde(borrow)]
+    weekly: Meter<'a>,
+    #[serde(borrow)]
+    monthly: Meter<'a>,
 }
 #[derive(Deserialize)]
-struct Report {
-    usage: Usage,
+struct Report<'a> {
+    #[serde(borrow)]
+    usage: Usage<'a>,
 }
 
 fn timestamp(s: &str) -> Result<u64> {
@@ -39,7 +44,7 @@ pub(super) fn usage(body: &[u8], observed_at: u64) -> Result<ModelQuotaSnapshot>
         ("monthly", usage.monthly, None),
     ] {
         ensure!(
-            matches!(meter.status.as_str(), "ok" | "rate-limited")
+            matches!(meter.status.as_ref(), "ok" | "rate-limited")
                 && meter.percent.is_finite()
                 && meter.percent >= 0.0,
             "invalid OpenCode meter"

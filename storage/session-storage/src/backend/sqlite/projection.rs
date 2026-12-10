@@ -51,10 +51,7 @@ pub(super) struct Head {
     suffix_bytes: usize,
 }
 
-fn supports_projections(conn: &Connection) -> Result<bool> {
-    if !is_writer_journal(conn) {
-        return Ok(false);
-    }
+fn has_invalidation_triggers(conn: &Connection) -> Result<bool> {
     let mut query =
         conn.prepare_cached("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?1")?;
     for (name, expected) in INVALIDATORS {
@@ -67,7 +64,28 @@ fn supports_projections(conn: &Connection) -> Result<bool> {
 }
 
 pub(super) fn read_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
-    if !supports_projections(conn)? {
+    if !is_writer_journal(conn) {
+        return Ok(None);
+    }
+    read_writer_head(conn, end)
+}
+
+/// A foreign journal has no projection requirement. Once the immediate append
+/// transaction recognizes the writer schema, its previous head is mandatory.
+pub(super) fn read_append_head(
+    tx: &rusqlite::Transaction<'_>,
+    next_seq: u64,
+) -> Result<Option<Head>> {
+    if !is_writer_journal(tx) {
+        return Ok(None);
+    }
+    Ok(Some(read_writer_head(tx, next_seq - 1)?.context(
+        "SQLite projection head changed before append; recover the writer",
+    )?))
+}
+
+fn read_writer_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
+    if !has_invalidation_triggers(conn)? {
         return Ok(None);
     }
     let Some((history_revision, fingerprint, hash, suffix_bytes, checkpoint_seq)) = conn
@@ -80,7 +98,7 @@ pub(super) fn read_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, StoredHash>(2)?.0,
                     r.get::<_, i64>(3)?,
                     r.get::<_, Option<i64>>(4)?,
                 ))
@@ -90,12 +108,7 @@ pub(super) fn read_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
     else {
         return Ok(None);
     };
-    let Some(hash) = hash
-        .as_slice()
-        .try_into()
-        .ok()
-        .and_then(|raw| Sha256::deserialize(&raw).ok())
-    else {
+    let Some(hash) = hash else {
         return Ok(None);
     };
     let Ok(history_revision) = u64::try_from(history_revision) else {
@@ -107,7 +120,10 @@ pub(super) fn read_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
     let Ok(suffix_bytes) = usize::try_from(suffix_bytes) else {
         return Ok(None);
     };
-    if history_revision > end || checkpoint_seq > end || fingerprint_hex(&hash) != fingerprint {
+    if history_revision > end
+        || checkpoint_seq > end
+        || !crate::io::lower_hex_matches(&hash.clone().finalize(), &fingerprint)
+    {
         return Ok(None);
     }
     Ok(Some(Head {
@@ -120,6 +136,22 @@ pub(super) fn read_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
         checkpoint_seq,
         suffix_bytes,
     }))
+}
+
+// Decode the fixed-width SHA state while SQLite still owns the blob. FromSql
+// preserves Row::get's ordinary column/type errors for non-blob values.
+struct StoredHash(Option<Sha256>);
+
+impl rusqlite::types::FromSql for StoredHash {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Ok(Self(
+            value
+                .as_blob()?
+                .try_into()
+                .ok()
+                .and_then(|raw| Sha256::deserialize(&raw).ok()),
+        ))
+    }
 }
 
 fn fingerprint_hex(hash: &Sha256) -> String {
@@ -163,19 +195,23 @@ fn save_checkpoint(conn: &Connection, id: SessionId, fold: &Fold) -> Result<()> 
             i64::try_from(fold.session_seq)?,
             bytes,
             usage,
-            checkpoint_checksum(id, fold.session_seq, &bytes),
-            checkpoint_checksum(id, fold.session_seq, &usage)
+            crate::io::digest_hex(checkpoint_digest(id, fold.session_seq, &bytes)),
+            crate::io::digest_hex(checkpoint_digest(id, fold.session_seq, &usage))
         ],
     )?;
     Ok(())
 }
 
-fn checkpoint_checksum(id: SessionId, seq: u64, bytes: &[u8]) -> String {
+fn checkpoint_digest(id: SessionId, seq: u64, bytes: &[u8]) -> ring::digest::Digest {
     let mut hash = HashContext::new(&SHA256);
     hash.update(id.as_bytes());
     hash.update(&seq.to_le_bytes());
     hash.update(bytes);
-    crate::io::digest_hex(hash.finish())
+    hash.finish()
+}
+
+fn checkpoint_matches(expected: &str, id: SessionId, seq: u64, bytes: &[u8]) -> bool {
+    crate::io::digest_matches(checkpoint_digest(id, seq, bytes), expected)
 }
 
 fn bounded_json(fold: &Fold) -> Result<Option<Vec<u8>>> {
@@ -213,7 +249,7 @@ pub(super) fn restore(conn: &Connection, id: SessionId, head: &Head) -> Result<O
                 let bytes = payload_bytes(row, 1)?;
                 let checksum = row.get_ref(2)?;
                 if seq != head.checkpoint_seq
-                    || checksum.as_str()? != checkpoint_checksum(id, seq, bytes)
+                    || !checkpoint_matches(checksum.as_str()?, id, seq, bytes)
                 {
                     return Ok(None);
                 }
@@ -264,8 +300,7 @@ pub(super) fn usage(
             let bytes = payload_bytes(row, 1)?;
             let checksum = row.get_ref(2)?;
             let seq = row.get::<_, i64>(0)? as u64;
-            if seq != head.checkpoint_seq
-                || checksum.as_str()? != checkpoint_checksum(id, seq, bytes)
+            if seq != head.checkpoint_seq || !checkpoint_matches(checksum.as_str()?, id, seq, bytes)
             {
                 return Ok(None);
             }
@@ -394,7 +429,7 @@ pub(super) fn seed(
     drop(query);
     drop(index);
     ensure!(
-        fingerprint_hex(&hash) == expected,
+        crate::io::lower_hex_matches(&hash.clone().finalize(), expected),
         "SQLite journal changed after validation"
     );
     save_checkpoint(&tx, id, fold)?;

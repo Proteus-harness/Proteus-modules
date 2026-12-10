@@ -27,3 +27,13 @@ test('native usage preserves zero and rejects malformed optional fields on parti
         assert.throws(() => partial.finish(), malformed);
     }
 });
+
+test('finish reasons require exact native enum strings', () => {
+    const invalid = { code: 'OPENCODE_MALFORMED_OUTPUT', message: 'Native model has no valid finish reason' };
+    for (const normalized of [['stop'], ['length'], { kind: 'stop' }, 1, 'future']) {
+        const collector = new NativeResponseCollector('synthetic');
+        const event = { type: 'finish', reason: { normalized } };
+        assert.throws(() => collector.push(event), invalid);
+        assert.throws(() => collector.finish(), invalid);
+    }
+});

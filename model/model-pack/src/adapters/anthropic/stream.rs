@@ -1,6 +1,8 @@
 use serde_json::Value;
 
+use super::response::thinking_part;
 use super::sanitize::{DsmlStreamFilter, sanitize_owned_provider_text};
+use super::stop::StopReason;
 use super::usage::AnthropicUsage;
 use crate::{
     domain::ToolCall,
@@ -18,7 +20,7 @@ pub(super) struct AnthropicStreamState {
     message_id: crate::domain::MessageId,
     blocks: Vec<AnthropicBlock>,
     usage: AnthropicUsage,
-    stop_reason: Option<String>,
+    stop_reason: StopReason,
     // Anthropic SSE референсит блоки по index, так что нужен index → block mapping.
 }
 
@@ -29,12 +31,12 @@ impl Default for AnthropicStreamState {
             message_id: crate::domain::new_message_id(),
             blocks: Vec::new(),
             usage: AnthropicUsage::default(),
-            stop_reason: None,
+            stop_reason: StopReason::Unknown,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum AnthropicBlock {
     Thinking {
         text: String,
@@ -119,16 +121,18 @@ impl AnthropicStreamState {
                     _ => None,
                 };
                 if let Some(block) = new_block {
-                    if self.blocks.len() <= index {
-                        self.blocks.resize(
-                            index + 1,
-                            AnthropicBlock::Text {
-                                text: String::new(),
-                                filter: DsmlStreamFilter::default(),
-                            },
-                        );
+                    if index > self.blocks.len() {
+                        // Leave room for the actual block when filling a gap.
+                        self.blocks.reserve(index + 1 - self.blocks.len());
+                        self.blocks.resize_with(index, || AnthropicBlock::Text {
+                            text: String::new(),
+                            filter: DsmlStreamFilter::default(),
+                        });
                     }
-                    self.blocks[index] = block;
+                    match self.blocks.get_mut(index) {
+                        Some(slot) => *slot = block,
+                        None => self.blocks.push(block),
+                    }
                 }
                 if is_text
                     && let Some(text) = take_string(block, "text")
@@ -148,19 +152,19 @@ impl AnthropicStreamState {
                     .unwrap_or("");
                 match delta_type {
                     "thinking_delta" => {
-                        let text = delta
-                            .and_then(|d| take_string(d, "thinking"))
-                            .unwrap_or_default();
-                        if let Some(AnthropicBlock::Thinking { text: buf, .. }) =
+                        let Some(AnthropicBlock::Thinking { text: buf, .. }) =
                             self.blocks.get_mut(index)
-                        {
-                            buf.push_str(&text);
-                        }
-                        if text.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![ModelStreamEvent::ReasoningSummaryDelta { text }]
-                        }
+                        else {
+                            return Vec::new();
+                        };
+                        let Some(text) = delta
+                            .and_then(|d| take_string(d, "thinking"))
+                            .filter(|text| !text.is_empty())
+                        else {
+                            return Vec::new();
+                        };
+                        buf.push_str(&text);
+                        vec![ModelStreamEvent::ReasoningSummaryDelta { text }]
                     }
                     "signature_delta" => {
                         if let Some(AnthropicBlock::Thinking { signature, .. }) =
@@ -227,7 +231,7 @@ impl AnthropicStreamState {
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(Value::as_str)
                 {
-                    self.stop_reason = Some(stop.to_owned());
+                    self.stop_reason = StopReason::parse(stop);
                 }
                 if let Some(usage) = parsed.get("usage") {
                     self.usage.merge(usage);
@@ -273,16 +277,13 @@ impl AnthropicStreamState {
     }
 
     fn finalise(&mut self) -> ModelStreamEvent {
-        if let Some(failure) = super::errors::context_window_stop_failure(
-            self.http_status,
-            self.stop_reason.as_deref(),
-        ) {
+        if let Some(failure) = self.stop_reason.context_window_failure(self.http_status) {
             return ModelStreamEvent::Error { failure };
         }
 
         let mut parts = Vec::new();
         let mut tool_calls = Vec::new();
-        let accept_tool_calls = self.stop_reason.as_deref() == Some("tool_use");
+        let accept_tool_calls = self.stop_reason == StopReason::ToolUse;
         for block in self.blocks.drain(..) {
             match block {
                 AnthropicBlock::Opaque { data } => parts.push(ContentPart::Opaque {
@@ -290,9 +291,7 @@ impl AnthropicStreamState {
                     data,
                 }),
                 AnthropicBlock::Thinking { text, signature } => {
-                    if !text.trim().is_empty() || signature.is_some() {
-                        parts.push(ContentPart::Reasoning { text, signature });
-                    }
+                    parts.extend(thinking_part(text, signature));
                 }
                 AnthropicBlock::Text {
                     mut text,
@@ -337,11 +336,10 @@ impl AnthropicStreamState {
         }
 
         // ToolCall parts and tool_calls are populated together, only for tool_use.
-        let finish_reason = match self.stop_reason.as_deref() {
-            Some("end_turn") | Some("stop_sequence") => FinishReason::Stop,
-            Some("max_tokens") | Some("model_context_window_exceeded") => FinishReason::Length,
-            Some("tool_use") if !tool_calls.is_empty() => FinishReason::ToolCalls,
-            _ => FinishReason::Unknown,
+        let finish_reason = if accept_tool_calls && tool_calls.is_empty() {
+            FinishReason::Unknown
+        } else {
+            self.stop_reason.finish_reason()
         };
         let mut message = CanonicalMessage::new(MessageRole::Assistant, parts);
         message.id = self.message_id;

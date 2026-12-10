@@ -6,7 +6,7 @@ use crate::{
     adapters::context_render::{
         context_text_block, file_reference_block, instruction_text, text_block,
     },
-    domain::{ToolCallSurface, ToolChoice, ToolContent, ToolSurface},
+    domain::{ToolCallSurface, ToolChoice, ToolSurface},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, InstructionBlock, MessageRole,
         ModelOperation,
@@ -37,39 +37,27 @@ pub(super) fn to_anthropic_request_with_cache(
     let (messages, system_parts) = to_anthropic_messages(&request.messages)?;
     body["messages"] = Value::Array(messages);
 
-    let cache_control = anthropic_cache_control(&request, prompt_cache);
-    let system = joined_instructions(&request.instructions, &system_parts);
-    let system_cache_control = cache_control
-        .as_ref()
-        .filter(|_| request.cache.cache_instructions && system.is_some());
-    let mut has_stable_cache_breakpoint = system_cache_control.is_some();
-    if let Some(system) = system {
-        body["system"] = anthropic_system_value(system, system_cache_control);
+    // Exactly one breakpoint: system prefix, last tool, then request-level context.
+    let mut cache = prompt_cache.enabled.then_some(prompt_cache);
+    if let Some(system) = joined_instructions(&request.instructions, &system_parts) {
+        body["system"] =
+            anthropic_system_value(system, cache.take_if(|_| request.cache.cache_instructions));
     }
 
     if !request.tools.is_empty() {
-        let tool_cache_index = if request.cache.cache_instructions && system_cache_control.is_none()
-        {
-            Some(request.tools.len().saturating_sub(1))
-        } else {
-            None
-        };
-        has_stable_cache_breakpoint |= tool_cache_index.is_some();
+        let last_tool = request.tools.len() - 1;
         body["tools"] = Value::Array(
             request
                 .tools
                 .into_iter()
                 .enumerate()
                 .map(|(index, tool)| {
-                    let tool_cache_control = cache_control
-                        .as_ref()
-                        .filter(|_| tool_cache_index == Some(index));
                     to_anthropic_tool(
                         tool.name,
                         tool.description,
                         tool.input_schema,
                         tool.surface,
-                        tool_cache_control,
+                        cache.take_if(|_| request.cache.cache_instructions && index == last_tool),
                     )
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -83,10 +71,9 @@ pub(super) fn to_anthropic_request_with_cache(
         };
     }
     if request.cache.cache_context
-        && !has_stable_cache_breakpoint
-        && let Some(cache_control) = cache_control.as_ref()
+        && let Some(cache) = cache
     {
-        body["cache_control"] = cache_control.clone();
+        body["cache_control"] = anthropic_cache_control(cache);
     }
 
     let thinking_requested = request.reasoning.budget_tokens.is_some() || request.reasoning.summary;
@@ -125,30 +112,22 @@ pub(super) fn to_anthropic_request_with_cache(
     Ok(body)
 }
 
-fn anthropic_cache_control(
-    request: &CanonicalModelRequest,
-    prompt_cache: &AnthropicPromptCacheConfig,
-) -> Option<Value> {
-    if !prompt_cache.enabled || !(request.cache.cache_instructions || request.cache.cache_context) {
-        return None;
-    }
+fn anthropic_cache_control(prompt_cache: &AnthropicPromptCacheConfig) -> Value {
     let mut cache = serde_json::Map::new();
     cache.insert("type".to_owned(), Value::String("ephemeral".to_owned()));
     if let Some(ttl) = prompt_cache.ttl.as_deref().filter(|ttl| *ttl != "5m") {
         cache.insert("ttl".to_owned(), Value::String(ttl.to_owned()));
     }
-    Some(Value::Object(cache))
+    Value::Object(cache)
 }
 
-fn anthropic_system_value(system: String, cache_control: Option<&Value>) -> Value {
-    if let Some(cache_control) = cache_control {
-        let mut blocks = json!([{
-            "type": "text",
-            "text": null,
-            "cache_control": cache_control,
-        }]);
-        blocks[0]["text"] = Value::String(system);
-        blocks
+fn anthropic_system_value(system: String, cache: Option<&AnthropicPromptCacheConfig>) -> Value {
+    if let Some(cache) = cache {
+        let mut block = serde_json::Map::with_capacity(3);
+        block.insert("type".to_owned(), Value::String("text".to_owned()));
+        block.insert("text".to_owned(), Value::String(system));
+        block.insert("cache_control".to_owned(), anthropic_cache_control(cache));
+        Value::Array(vec![Value::Object(block)])
     } else {
         Value::String(system)
     }
@@ -182,18 +161,17 @@ fn to_anthropic_tool(
     description: String,
     input_schema: Value,
     surface: ToolSurface,
-    cache_control: Option<&Value>,
+    cache: Option<&AnthropicPromptCacheConfig>,
 ) -> Result<Value> {
     match surface {
         ToolSurface::Function { .. } | ToolSurface::WorkflowFunction { .. } => {
             // These fields are already owned; move their strings and schema into the wire object.
-            let mut value =
-                serde_json::Map::with_capacity(3 + usize::from(cache_control.is_some()));
+            let mut value = serde_json::Map::with_capacity(3 + usize::from(cache.is_some()));
             value.insert("name".to_owned(), Value::String(name));
             value.insert("description".to_owned(), Value::String(description));
             value.insert("input_schema".to_owned(), input_schema);
-            if let Some(cache_control) = cache_control {
-                value.insert("cache_control".to_owned(), cache_control.clone());
+            if let Some(cache) = cache {
+                value.insert("cache_control".to_owned(), anthropic_cache_control(cache));
             }
             Ok(Value::Object(value))
         }
@@ -222,7 +200,16 @@ fn to_anthropic_messages(messages: &[CanonicalMessage]) -> Result<(Vec<Value>, V
             continue;
         }
         if message.role == MessageRole::Tool {
-            pending_tool_results.extend(tool_result_blocks(message));
+            // Reuse spare final slots; a pending batch must still flush in order.
+            let target = if pending_tool_results.is_empty()
+                && let Some(blocks) = last_role_content(&mut out, "user")
+                && message.parts.len() <= blocks.capacity() - blocks.len()
+            {
+                blocks
+            } else {
+                &mut pending_tool_results
+            };
+            target.extend(tool_result_blocks(message));
             continue;
         }
 
@@ -249,17 +236,16 @@ fn to_anthropic_messages(messages: &[CanonicalMessage]) -> Result<(Vec<Value>, V
 }
 
 fn anthropic_role(message: &CanonicalMessage) -> &'static str {
-    if message
-        .parts
-        .iter()
-        .any(|part| matches!(&part.payload, ContentPart::ToolResult { .. }))
+    // A tool result changes only an assistant message's wire role.
+    if message.role == MessageRole::Assistant
+        && !message
+            .parts
+            .iter()
+            .any(|part| matches!(&part.payload, ContentPart::ToolResult { .. }))
     {
-        return "user";
-    }
-
-    match message.role {
-        MessageRole::Assistant => "assistant",
-        _ => "user",
+        "assistant"
+    } else {
+        "user"
     }
 }
 
@@ -363,21 +349,14 @@ fn image_block_moves_the_encoded_payload_and_keeps_the_wire_layout() {
 }
 
 fn tool_result_block(result: &crate::domain::ToolResult) -> Value {
-    let mut images = result
-        .content
-        .iter()
-        .filter_map(|content| match content {
-            ToolContent::Image { mime_type, data } => Some((mime_type, data)),
-            _ => None,
-        })
-        .peekable();
+    let mut images = super::super::images::tool_images(&result.content).peekable();
     let content = if images.peek().is_some() {
         // Retain the existing text/error projection, then preserve inline images.
         let mut text = json!({ "type": "text", "text": null });
         text["text"] = Value::String(result.text_or_status());
         let mut blocks = vec![text];
         for (mime_type, data) in images {
-            blocks.push(image_block(mime_type, data.clone()));
+            blocks.push(image_block(mime_type, data.to_owned()));
         }
         Value::Array(blocks)
     } else {

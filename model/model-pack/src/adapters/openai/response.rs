@@ -6,8 +6,7 @@ use serde_json::Value;
 use crate::{
     adapters::token_counter,
     model_standard::{
-        CanonicalMessage, CanonicalModelResponse, ContentPart, FinishReason, MessageRole,
-        TokenUsage,
+        CanonicalMessage, CanonicalModelResponse, FinishReason, MessageRole, TokenUsage,
     },
 };
 
@@ -52,7 +51,7 @@ pub(super) fn from_openai_response_with_ids(
         .iter()
         .enumerate()
     {
-        if let Some(mut message) = parse_output_item(item)? {
+        if let Some(mut message) = parse_output_item(item, Some(&mut tool_calls))? {
             if !ids.is_empty() {
                 let id = match item.get("id").and_then(Value::as_str) {
                     Some(key) => ids.get(key),
@@ -62,10 +61,6 @@ pub(super) fn from_openai_response_with_ids(
                     message.id = *id;
                 }
             }
-            tool_calls.extend(message.parts.iter().filter_map(|part| match &part.payload {
-                ContentPart::ToolCall { call } => Some(call.clone()),
-                _ => None,
-            }));
             messages.push(message);
         }
     }

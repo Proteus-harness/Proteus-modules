@@ -83,6 +83,12 @@ pub struct FrameView<'a> {
     pub body: &'a [u8],
 }
 
+// The sealed byte extent is fixed before the scan. Keep one byte of read-ahead
+// even for an empty prefix: visit_verified must still observe the real EOF.
+fn frame_reader(file: &mut File, frame_bytes: u64) -> BufReader<&mut File> {
+    BufReader::with_capacity(frame_bytes.clamp(1, 8 * 1024) as usize, file)
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -126,8 +132,12 @@ fn parse_seal(raw: &[u8], id: &SealBinding) -> Result<(u64, u64, String)> {
     Ok((n, end, f.prefix.to_owned()))
 }
 
-fn frame_prefix(id: Uuid, sequence: u64) -> String {
-    format!(r#"{{"id":"{id}","seq":{sequence},"record":"#)
+// The longest canonical prefix has one hyphenated UUID and one decimal u64.
+const MAX_FRAME_PREFIX: usize =
+    br#"{"id":"00000000-0000-0000-0000-000000000000","seq":18446744073709551615,"record":"#.len();
+
+fn write_frame_prefix(out: &mut impl Write, id: Uuid, sequence: u64) -> std::io::Result<()> {
+    write!(out, r#"{{"id":"{id}","seq":{sequence},"record":"#)
 }
 
 fn frame_view(line: &[u8], sequence: u64, layout: SealedLayout) -> Result<FrameView<'_>> {
@@ -141,9 +151,12 @@ fn frame_view(line: &[u8], sequence: u64, layout: SealedLayout) -> Result<FrameV
         .context("invalid RecordStore frame key")?;
     let key = Uuid::try_parse_ascii(key)?;
     ensure!(!key.is_nil(), "nil RecordStore frame key");
-    let prefix = frame_prefix(key, sequence);
+    let mut prefix = [0; MAX_FRAME_PREFIX];
+    let mut unused = &mut prefix[..];
+    write_frame_prefix(&mut unused, key, sequence)?;
+    let used = MAX_FRAME_PREFIX - unused.len();
     let payload = line
-        .strip_prefix(prefix.as_bytes())
+        .strip_prefix(&prefix[..used])
         .and_then(|s| s.strip_suffix(b"}\n"))
         .context("invalid RecordStore frame sequence or encoding")?;
     Ok(FrameView {
@@ -278,7 +291,7 @@ impl RecordFile {
         );
         let mut frames = HashMap::new();
         let mut offset = header.len() as u64;
-        let mut input = BufReader::new(&mut file);
+        let mut input = frame_reader(&mut file, end - offset);
         let mut line = Vec::new();
         for sequence in 1..=n {
             with_bounded_lf_frame(&mut input, &mut line, id.layout.max_frame_bytes, |line| {
@@ -342,10 +355,16 @@ impl RecordFile {
             self.stamp == stamp(&self.path, &self.file)?,
             "RecordStore changed during lease"
         );
-        let mut header = vec![0; self.seal.len()];
         self.file.rewind()?;
-        self.file.read_exact(&mut header)?;
-        ensure!(self.seal == header, "RecordStore seal changed during lease");
+        let mut buffer = [0; 512];
+        let mut matches = true;
+        for expected in self.seal.chunks(buffer.len()) {
+            let bytes = &mut buffer[..expected.len()];
+            self.file.read_exact(bytes)?;
+            // Finish reading even after a mismatch: an I/O error takes precedence.
+            matches &= bytes == expected;
+        }
+        ensure!(matches, "RecordStore seal changed during lease");
         Ok(())
     }
 
@@ -394,7 +413,8 @@ impl RecordFile {
         let result = (|| {
             self.current()?; // pins identity/extent and positions just after the seal
             let head = self.head();
-            let mut input = BufReader::new(&mut self.file);
+            let frame_bytes = self.stamp.len - self.seal.len() as u64;
+            let mut input = frame_reader(&mut self.file, frame_bytes);
             let mut hash = digest::Context::new(&SHA256);
             let mut line = Vec::new();
             for sequence in 1..=head {
@@ -469,7 +489,8 @@ impl RecordFile {
         );
         validate(bytes, n)?;
         let sequence = n + 1;
-        let mut line = frame_prefix(key, sequence).into_bytes();
+        let mut line = Vec::with_capacity(MAX_FRAME_PREFIX);
+        write_frame_prefix(&mut line, key, sequence)?;
         line.extend_from_slice(bytes);
         line.extend_from_slice(b"}\n");
         ensure!(

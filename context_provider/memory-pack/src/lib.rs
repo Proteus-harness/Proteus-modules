@@ -88,11 +88,28 @@ impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
     }
 }
 
+// These shapes have neither floating-point normalization nor unbounded nesting.
+// Keep dollar-prefixed map keys on the old path: serde_json can reserve them
+// for special representations depending on the enabled feature set.
+fn stable_metadata(metadata: &serde_json::Value) -> bool {
+    let scalar = |value: &serde_json::Value| {
+        matches!(
+            value,
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_)
+        )
+    };
+    match metadata {
+        serde_json::Value::Object(fields) => {
+            fields.iter().all(|(k, v)| !k.starts_with('$') && scalar(v))
+        }
+        value => scalar(value),
+    }
+}
+
 fn remember_impl(path: &PathBuf, lock: &Mutex<()>, item: &MemoryItem) -> Result<()> {
     let item_json = serde_json::to_string(item)?;
-    // The default metadata is null, so this record has only strings and null.
-    // Their compact JSON is unchanged by the legacy round trip.
-    let normalized = if item.metadata.is_null() {
+    // Plain tags (e.g. {"source":"user"}) are already in their final spelling.
+    let normalized = if stable_metadata(&item.metadata) {
         None
     } else {
         Some(serde_json::from_str::<MemoryItem>(&item_json).context("invalid MemoryItem JSON")?)
@@ -229,6 +246,11 @@ mod tests {
                 }),
             ),
             MemoryItem::new("empty", "", Value::Null),
+            MemoryItem::new(
+                "fact",
+                "quoted \" text\n".repeat(1024),
+                serde_json::json!({"source":"user", "origin":"cli", "active":true}),
+            ),
         ] {
             let payload = serde_json::to_string(&item).unwrap();
             let normalized: MemoryItem = serde_json::from_str(&payload).unwrap();

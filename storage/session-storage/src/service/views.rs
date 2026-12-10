@@ -102,19 +102,19 @@ impl State {
             });
             let blobs = blobs
                 .filter(|blobs| catalog::durable::matches_blob_stamps(&dir, blobs) == Some(true));
-            let prefix = PrefixCache {
-                stamps: Box::new(stamps),
-                revision: state.revision(),
-                hint: PrefixHint {
-                    extent: source.extent(),
-                    fingerprint: source.fingerprint().to_owned(),
-                },
-                blob_digest: blobs.as_ref().map(catalog::durable::blob_stamp_digest),
-            };
-            let revision = prefix.revision;
+            let revision = state.revision();
             if let Some(blobs) = blobs
-                && catalog::source_matches(&dir, self.kind, &prefix.stamps)?
+                && catalog::source_matches(&dir, self.kind, &stamps)?
             {
+                let prefix = PrefixCache {
+                    stamps: Box::new(stamps),
+                    revision,
+                    hint: PrefixHint {
+                        extent: source.extent(),
+                        fingerprint: source.fingerprint().to_owned(),
+                    },
+                    blob_digest: Some(catalog::durable::blob_stamp_digest(&blobs)),
+                };
                 let summary = catalog::SessionListFacts::from_history(state.validation.history())
                     .with_descriptor(descriptor);
                 self.save_catalog_head(&dir, summary, &prefix, &blobs);
@@ -138,7 +138,6 @@ impl State {
         Ok(identity)
     }
     pub(super) fn remember_snapshot(&mut self, prepared: SnapshotState) {
-        let identity = &prepared.identity;
         while self.snapshots.len() >= MAX_SNAPSHOTS {
             if let Some(id) = self.snapshot_order.pop_front() {
                 self.snapshots.remove(&id);
@@ -146,9 +145,9 @@ impl State {
                 break;
             }
         }
-        self.snapshot_order.push_back(identity.snapshot_id.clone());
-        self.snapshots
-            .insert(identity.snapshot_id.clone(), prepared);
+        let id: Arc<str> = prepared.identity.snapshot_id.as_str().into();
+        self.snapshot_order.push_back(Arc::clone(&id));
+        self.snapshots.insert(id, prepared);
     }
     pub(super) fn read_model_context_before_turn(
         &mut self,
@@ -220,7 +219,7 @@ impl State {
     ) -> Result<&mut SnapshotState> {
         let source = self
             .snapshots
-            .get_mut(&snapshot.snapshot_id)
+            .get_mut(snapshot.snapshot_id.as_str())
             .context("snapshot handle expired or unknown")?;
         ensure!(
             source.identity == *snapshot,

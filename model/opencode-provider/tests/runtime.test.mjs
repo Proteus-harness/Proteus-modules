@@ -88,6 +88,27 @@ test('canceling one reader preserves another; canceling all aborts lookup and pe
     await new Promise(resolve => setImmediate(resolve)); controller.abort(); await assert.rejects(request);
 });
 
+test('a late catalog result is not traversed after its last reader cancels', async () => {
+    const loading = Promise.withResolvers(), started = Promise.withResolvers();
+    let loads = 0, staleReads = 0;
+    const fresh = { info: { id: 'fixture' }, models: [], environment: ['fresh'] };
+    const runtime = createNativeRuntime({ provider: 'fixture' }, { loadSnapshots: async () => {
+        if (++loads > 1) return [fresh];
+        started.resolve();
+        return loading.promise;
+    } });
+    const owner = new AbortController(), old = runtime.environment(owner.signal);
+    await started.promise;
+    owner.abort();
+    await assert.rejects(old, { name: 'AbortError' });
+    assert.deepEqual(await runtime.environment(), ['fresh']);
+    loading.resolve([{ info: { id: 'fixture' }, get models() { staleReads++; return []; } }]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(staleReads, 0);
+    assert.deepEqual(await runtime.environment(), ['fresh']);
+    assert.equal(loads, 2);
+});
+
 test('catalog errors never become unsupported feature or fake fallback entries', async () => {
     const runtime = createNativeRuntime({ provider: 'opencode-go' }, { loadSnapshots: async () => { throw new Error('synthetic failure'); } });
     await assert.rejects(runtime.catalog(signal()), /synthetic failure/);

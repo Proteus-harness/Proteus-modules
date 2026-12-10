@@ -165,6 +165,10 @@ fn display_checkpoint_survives_worker_restart_and_does_not_authorize_writes() {
     assert_eq!(crate::diagnostics::get().decoded, 2);
     f.lease = lease;
     f.append(vec![text("text committed after the checkpoint")]);
+    // Simulate a torn display checkpoint with the *current* journal's identity.
+    // Hibernate must restore it before a new worker tries the display fast path.
+    let fingerprint = crate::io::sha256_hex(&std::fs::read(&journal).unwrap());
+    std::fs::write(&checkpoint, fingerprint.as_bytes()).unwrap();
     f.service
         .execute(HibernateWriter {
             lease: f.lease.clone(),
@@ -646,6 +650,7 @@ fn display_capture_validates_once_and_pages_without_expanding_diagnostics_again(
         assert_eq!(first_page.next_after_seq, Some(1));
         let second_page = page(&f, &projection.snapshot, 1);
         assert_eq!(second_page.records[0].session_seq, 3);
+        assert_eq!(second_page.next_after_seq, None);
         let empty_tail = page(&f, &projection.snapshot, 3);
         assert!(empty_tail.records.is_empty());
         assert!(empty_tail.next_after_seq.is_none());

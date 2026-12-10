@@ -37,7 +37,7 @@ fn strip_dsml(text: &str) -> Cow<'_, str> {
     strip_dsml_tags(strip_dsml_tool_blocks(text))
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(super) struct DsmlStreamFilter {
     pending: String,
     in_tool_block: bool,
@@ -70,9 +70,11 @@ impl DsmlStreamFilter {
     }
 
     pub(super) fn finish(&mut self) -> String {
-        self.in_tool_block = false;
         let pending = std::mem::take(&mut self.pending);
-        if pending.starts_with("<｜") || pending.starts_with("</｜") {
+        if std::mem::take(&mut self.in_tool_block)
+            || pending.starts_with("<｜")
+            || pending.starts_with("</｜")
+        {
             String::new()
         } else {
             pending

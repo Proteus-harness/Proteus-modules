@@ -24,7 +24,13 @@ impl SuspendedWriter {
         dir: &Path,
         kind: BackendKind,
     ) -> Option<(catalog::WriterHead, Fold)> {
-        let unchanged = self.head.matches_source(dir, kind);
+        let unchanged = match catalog::source_stamp(dir, kind) {
+            Ok(observed) if &observed == self.head.stamps.as_ref() => true,
+            // The current file cannot extend this worker-owned fold. Don't
+            // deserialize it just to throw it away; the caller does a cold read.
+            Ok(observed) if !can_extend(kind, &self.head.stamps, &observed) => return None,
+            _ => false,
+        };
         let fold = serde_json::from_reader(BufReader::new(self.file)).ok()?;
         if unchanged
             && catalog::durable::matches_blob_stamps(dir, &self.head.blobs) == Some(true)
@@ -33,14 +39,7 @@ impl SuspendedWriter {
             return Some((self.head, fold));
         }
         let stamps = catalog::source_stamp(dir, kind).ok()?;
-        if !matches!(kind, BackendKind::Jsonl)
-            || !cfg!(unix)
-            || stamps[2] != self.head.stamps[2]
-            || !stamps[0]
-                .as_ref()
-                .zip(self.head.stamps[0].as_ref())
-                .is_some_and(|(new, old)| new.same_file(old))
-        {
+        if !can_extend(kind, &self.head.stamps, &stamps) {
             return None;
         }
         let blobs = catalog::durable::blob_stamps(dir)?;
@@ -77,6 +76,20 @@ impl SuspendedWriter {
             fold,
         ))
     }
+}
+
+fn can_extend(
+    kind: BackendKind,
+    previous: &catalog::SourceStamp,
+    current: &catalog::SourceStamp,
+) -> bool {
+    matches!(kind, BackendKind::Jsonl)
+        && cfg!(unix)
+        && current[2] == previous[2]
+        && current[0]
+            .as_ref()
+            .zip(previous[0].as_ref())
+            .is_some_and(|(new, old)| new.same_file(old))
 }
 
 // The staged fold does not keep a copy of the source inventory. Its owner

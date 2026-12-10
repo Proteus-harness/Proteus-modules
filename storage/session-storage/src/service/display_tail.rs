@@ -2,15 +2,12 @@
 use super::*;
 use crate::backend::{JSONL_JOURNAL_FILE, SQLITE_JOURNAL_FILE};
 use crate::{codec, io::compact_json_len};
-use memchr::{memchr, memrchr};
+use memchr::{memchr, memrchr, memrchr_iter};
 use proteus_contracts::{
     contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS,
     storage::journal::{HistoryMutationKind, JournalKind},
 };
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-};
+use std::fs::File;
 
 const WINDOW_BYTES: u64 = 512 * 1024;
 // Leave room for the response envelope, separators and process frame.
@@ -119,7 +116,7 @@ fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
 }
 
 fn read_window<'a>(path: &Path, data: &'a mut Vec<u8>) -> Result<&'a [u8]> {
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(&[]),
         Err(error) => return Err(error.into()),
@@ -132,8 +129,20 @@ fn read_window<'a>(path: &Path, data: &'a mut Vec<u8>) -> Result<&'a [u8]> {
     // aligned to its boundary from a partial line crossing it.
     let offset = start.saturating_sub(1);
     data.resize((end - offset) as usize, 0);
-    file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(data, offset)?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = file;
+        if offset != 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        file.read_exact(data)?;
+    }
     let first = if offset == start {
         0
     } else if let Some(newline) = memchr(b'\n', data) {
@@ -162,7 +171,12 @@ fn project_tail(
     let mut candidates = Vec::new();
     let mut history_candidates = 0;
     let mut next_seq = None;
-    for line in window.rsplit(|&byte| byte == b'\n') {
+    // Walk delimiters once, newest first. The final zero includes the first
+    // line (including an empty one, so malformed leading lines still fail).
+    let mut end = window.len();
+    for start in memrchr_iter(b'\n', window).map(|i| i + 1).chain([0]) {
+        let line = &window[start..end];
+        end = start.saturating_sub(1);
         check_cancelled(cancelled)?;
         // Serde skips unknown payload fields without materializing them. Blob
         // payloads are opened only once the corresponding row is selected.
@@ -208,9 +222,13 @@ fn project_tail(
     let mut checkpoint = None;
     // Prioritize the latest full history, plus newer appends. A skipped history
     // mutation could be a reset, so do not backtrack through it to an older base.
+    // Both class counts are exact after header validation. Once a class is
+    // exhausted its filter need not walk the remaining unrelated candidates.
+    let other_candidates = candidates.len() - history_candidates;
     for candidate in candidates
         .iter()
         .filter(|row| row.kind == JournalKind::HistoryMutated)
+        .take(history_candidates)
     {
         check_cancelled(cancelled)?;
         let Some(record) = hydrate(dir, session, candidate, &mut remaining)? else {
@@ -230,6 +248,7 @@ fn project_tail(
     for candidate in candidates
         .into_iter()
         .filter(|row| row.kind != JournalKind::HistoryMutated)
+        .take(other_candidates)
     {
         check_cancelled(cancelled)?;
         if records.len() == SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS {

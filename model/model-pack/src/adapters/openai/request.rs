@@ -11,7 +11,7 @@ use crate::{
     },
     domain::{
         FileSearchHostedToolConfig, HostedToolConfig, ResponseFormat, ToolCall, ToolCallSurface,
-        ToolChoice, ToolContent, ToolSurface, WebSearchHostedToolConfig,
+        ToolChoice, ToolSurface, WebSearchHostedToolConfig,
     },
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, MessagePhase, MessageRole,
@@ -59,7 +59,8 @@ pub(super) fn to_openai_request_with_cache(
             _ => "auto",
         },
         "parallel_tool_calls": profile.supports_parallel_tool_calls,
-        "store": profile.store,
+        // Provider response storage is off until canonical history carries provider item IDs.
+        "store": false,
     });
     // Replace the existing slot to preserve key order without reserializing
     // the already-built JSON array through json!.
@@ -94,13 +95,14 @@ pub(super) fn to_openai_request_with_cache(
             }
         }
         body["tools"] = Value::Array(tools);
-        if let ToolChoice::Tool(name) = &request.tool_choice {
-            let tools = request.tools.iter().map(ModelTool::from);
-            body["tool_choice"] = openai_named_tool_choice(tools, name)?;
-        }
         if has_hosted_tools && let Some(max_tool_calls) = profile.hosted_tools.max_tool_calls() {
             body["max_tool_calls"] = json!(max_tool_calls);
         }
+    }
+
+    if let ToolChoice::Tool(name) = &request.tool_choice {
+        let tools = request.tools.iter().map(ModelTool::from);
+        body["tool_choice"] = openai_named_tool_choice(tools, name)?;
     }
 
     if let Some(temperature) = request.sampling.temperature {
@@ -213,24 +215,24 @@ fn openai_client_metadata(
 ) -> Option<Value> {
     let configured = &profile.client_metadata;
     let overrides = &request.client_metadata;
-    if configured.is_empty() && overrides.is_empty() {
-        return None;
+    if overrides.is_empty() {
+        return (!configured.is_empty()).then(|| json!(configured));
     }
     let surviving_defaults = configured
         .iter()
         .filter(|(key, _)| !overrides.contains_key(*key));
-    let default_count = if overrides.is_empty() {
-        configured.len()
-    } else {
-        surviving_defaults.clone().count()
-    };
+    let default_count = surviving_defaults.clone().count();
+    if default_count == 0 {
+        return Some(json!(overrides));
+    }
     let mut metadata = serde_json::Map::with_capacity(default_count + overrides.len());
     metadata.extend(
         surviving_defaults
+            .take(default_count)
             .chain(overrides)
             .map(|(key, value)| (key.clone(), Value::String(value.clone()))),
     );
-    // Preserve the BTreeMap key order even with serde_json/preserve_order.
+    // Restore BTreeMap order after combining keys from both sources.
     metadata.sort_keys();
     Some(Value::Object(metadata))
 }
@@ -386,17 +388,8 @@ fn to_openai_input(
             }
             match &part.payload {
                 ContentPart::Text { text } => {
-                    if let Some(index) = text_message_index {
-                        let content = input[index]["content"]
-                            .as_array_mut()
-                            .expect("text content array");
-                        content.push(json!({
-                            "type": content_text_type(&message.role), "text": text,
-                        }));
-                    } else {
-                        text_message_index = Some(input.len());
-                        input.push(openai_text_message(message, text)?);
-                    }
+                    let block = json!({ "type": content_text_type(&message.role), "text": text });
+                    append_message_block(&mut input, &mut text_message_index, message, block);
                 }
                 ContentPart::Context { chunk } => {
                     input.push(user_input_message(context_text_block("input_text", chunk)));
@@ -472,18 +465,7 @@ fn to_openai_input(
                 }
                 ContentPart::Image { image } => {
                     let block = openai_image_block(super::super::images::data_url(image)?);
-                    if let Some(index) = text_message_index {
-                        input[index]["content"]
-                            .as_array_mut()
-                            .expect("message content array")
-                            .push(block);
-                    } else {
-                        text_message_index = Some(input.len());
-                        let mut item = json!({ "type":"message", "role":role_to_openai(&message.role), "content":null });
-                        *item.get_mut("content").expect("message content slot") =
-                            Value::Array(vec![block]);
-                        input.push(item);
-                    }
+                    append_message_block(&mut input, &mut text_message_index, message, block);
                 }
                 ContentPart::FileRef { path, content } => {
                     input.push(user_input_message(file_reference_block(
@@ -516,14 +498,7 @@ fn openai_tool_output(
     result: &crate::domain::ToolResult,
     supports_image_input: bool,
 ) -> Result<Value> {
-    let mut images = result
-        .content
-        .iter()
-        .filter_map(|content| match content {
-            ToolContent::Image { mime_type, data } => Some((mime_type, data)),
-            _ => None,
-        })
-        .peekable();
+    let mut images = super::super::images::tool_images(&result.content).peekable();
     if images.peek().is_none() {
         return Ok(Value::String(result.text_or_status()));
     }
@@ -551,12 +526,26 @@ fn openai_image_block(url: String) -> Value {
     Value::Object(block)
 }
 
-fn openai_text_message(message: &CanonicalMessage, text: &str) -> Result<Value> {
+/// The message role and phase belong to the whole run, not to its first block.
+fn append_message_block(
+    input: &mut Vec<Value>,
+    run: &mut Option<usize>,
+    message: &CanonicalMessage,
+    block: Value,
+) {
+    if let Some(index) = *run {
+        input[index]["content"]
+            .as_array_mut()
+            .expect("message content array")
+            .push(block);
+        return;
+    }
     let mut value = json!({
         "type": "message",
         "role": role_to_openai(&message.role),
-        "content": [{ "type": content_text_type(&message.role), "text": text }]
+        "content": null,
     });
+    value["content"] = Value::Array(vec![block]);
     if message.role == MessageRole::Assistant
         && let Some(phase) = message.phase
     {
@@ -566,7 +555,8 @@ fn openai_text_message(message: &CanonicalMessage, text: &str) -> Result<Value> 
         };
         value["phase"] = Value::String(phase.to_owned());
     }
-    Ok(value)
+    *run = Some(input.len());
+    input.push(value);
 }
 
 fn openai_reasoning_item(summary: &str, encrypted_content: Option<&str>) -> Value {

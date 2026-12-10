@@ -28,6 +28,7 @@ pub(crate) struct DisplayWriter {
     budget: u64,
     remaining: u64,
     append_records: u64,
+    last_staged_seq: u64,
     checkpoint: Option<CheckpointBaseline>,
     // These are capacity hints from bytes successfully staged, not an index
     // of record identities or trusted read sizes.
@@ -122,6 +123,7 @@ impl DisplayWriter {
             budget,
             remaining: budget,
             append_records: 0,
+            last_staged_seq: 0,
             checkpoint: None,
             large_lines: Vec::new(),
         })
@@ -183,6 +185,7 @@ impl DisplayWriter {
             "display record exceeds maximum"
         );
         self.write_all(b"\n")?;
+        self.last_staged_seq = record.session_seq;
         if let Some((owner, mutation)) = checkpoint {
             self.keep_checkpoint(owner, &mutation.messages, prefix, record_bytes);
         }
@@ -215,6 +218,12 @@ impl DisplayWriter {
                 });
             }
         } else if let Some(baseline) = &mut self.checkpoint {
+            if prefix == messages.len() {
+                // Only existing messages survived. The new record's envelope
+                // adds no retained message bytes, even if it carries tool results.
+                baseline.messages.truncate(prefix);
+                return;
+            }
             // Overcount discarded tails and envelopes to bound retained payload
             // without serializing the common prefix a second time.
             let staged_bytes = baseline.staged_bytes + record_bytes;
@@ -245,9 +254,18 @@ impl DisplayWriter {
     }
 
     fn finish(self) -> Option<DisplayRecords> {
+        let bytes = self.budget - self.remaining;
+        let file = self.writer.into_inner().ok()?;
+        // This private stage is complete. Small snapshots need no more read
+        // buffer than their entire contents; retain normal buffering for larger ones.
+        let reader = if bytes < 8 * 1024 {
+            BufReader::with_capacity((bytes as usize).max(1), file)
+        } else {
+            BufReader::new(file)
+        };
         Some(DisplayRecords {
-            reader: BufReader::new(self.writer.into_inner().ok()?),
-            bytes: self.budget - self.remaining,
+            reader,
+            bytes,
             after: None,
             pending: None,
             large_lines: (!self.large_lines.is_empty()).then(|| {
@@ -256,6 +274,7 @@ impl DisplayWriter {
                     offset: Some(0),
                 })
             }),
+            last_staged_seq: self.last_staged_seq,
         })
     }
 }
@@ -273,6 +292,21 @@ impl Write for DisplayWriter {
     fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unchanged_checkpoint_can_stay_at_the_baseline_limit() {
+    use proteus_contracts::{domain::*, model_standard::MessageRole};
+
+    let owner = (new_turn_id(), new_thread_id());
+    let messages = [CanonicalMessage::text(MessageRole::User, "same")];
+    let mut writer = DisplayWriter::new(4096).unwrap();
+    writer.keep_checkpoint(owner, &messages, 0, MAX_CHECKPOINT_BASELINE_BYTES);
+    writer.keep_checkpoint(owner, &messages, 1, 1);
+    let baseline = writer.checkpoint.as_ref().unwrap();
+    assert_eq!(baseline.staged_bytes, MAX_CHECKPOINT_BASELINE_BYTES);
+    assert_eq!(baseline.messages, messages);
 }
 
 #[cfg(test)]
@@ -371,6 +405,27 @@ fn display_checkpoint_staging_keeps_changed_messages_and_resets_at_barriers() {
         assert_eq!(display.next(&mut scratch).unwrap().unwrap().0, record);
     }
     assert!(display.next(&mut scratch).unwrap().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn finished_small_stages_bound_their_reader_without_losing_bytes() {
+    use std::io::Read;
+
+    let default = BufReader::new(tempfile::tempfile().unwrap()).capacity();
+    for size in [0, 1, 317, 8191, 8192, 12_345] {
+        let expected = vec![b'x'; size];
+        let mut writer = DisplayWriter::new(MAX_STAGING_BYTES).unwrap();
+        writer.write_all(&expected).unwrap();
+        let mut stage = writer.finish().unwrap();
+        assert_eq!(stage.bytes, size as u64);
+        let capacity = if size < 8192 { size.max(1) } else { default };
+        assert_eq!(stage.reader.capacity(), capacity);
+        stage.reader.rewind().unwrap();
+        let mut actual = Vec::new();
+        stage.reader.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[cfg(test)]
@@ -478,6 +533,7 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
             budget: MAX_STAGING_BYTES,
             remaining: MAX_STAGING_BYTES,
             append_records: 0,
+            last_staged_seq: 0,
             checkpoint: None,
             large_lines: Vec::new(),
         };
@@ -497,6 +553,7 @@ pub(crate) struct DisplayRecords {
     pub(crate) bytes: u64,
     after: Option<u64>,
     pending: Option<(JournalRecord, usize)>,
+    last_staged_seq: u64,
     large_lines: Option<Box<LargeStageLines>>,
 }
 
@@ -622,7 +679,10 @@ impl DisplayRecords {
         }
         let last = records.last().map_or(after, |record| record.session_seq);
         self.after = Some(last);
-        let next_after_seq = (!finished && last < final_seq).then_some(last);
+        // Trailing canonical records need not be visible. A full final
+        // display page should not send its caller back for an empty page.
+        let next_after_seq =
+            (!finished && last < final_seq.min(self.last_staged_seq)).then_some(last);
         Ok((records, next_after_seq))
     }
 }

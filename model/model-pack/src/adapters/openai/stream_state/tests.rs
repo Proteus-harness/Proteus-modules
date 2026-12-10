@@ -2,6 +2,19 @@ use super::*;
 use crate::model_standard::{ContentPart, ModelStreamEvent};
 
 #[test]
+fn compact_drops_completed_noncheckpoints_after_projecting_them() {
+    let mut state = OpenAiStreamState::for_compaction(true);
+    let text = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"visible"}]});
+    let done = |item| json!({"type":"response.output_item.done","item":item}).to_string();
+    assert!(matches!(state.translate(&done(text)).as_slice(),
+        [ModelStreamEvent::MessageCompleted { message }] if message.display_text() == "visible"));
+    assert!(state.completed_items.is_empty());
+    let checkpoint = json!({"type":"compaction_summary","encrypted_content":"example"});
+    assert!(state.translate(&done(checkpoint.clone())).is_empty());
+    assert_eq!(state.completed_items, [checkpoint]);
+}
+
+#[test]
 fn malformed_envelopes_and_multipart_deltas_preserve_terminal_text_and_identity() {
     let mut state = OpenAiStreamState::default();
     for malformed in ["{", "null", "{}", r#"{"type":"response.completed""#] {
@@ -306,4 +319,25 @@ fn terminal_fallback_retains_only_done_items_including_unknown_provider_fields()
         json!([unknown, message])
     );
     assert_eq!(response.messages[0].display_text(), "ok");
+}
+
+#[test]
+fn compact_preserves_checkpoint_identity_without_buffering_partial_text() {
+    let mut state = OpenAiStreamState::for_compaction(true);
+    for (kind, field, text) in [
+        ("response.output_text.delta", "delta", "a"),
+        ("response.refusal.delta", "delta", "b"),
+        ("response.refusal.done", "refusal", "ab"),
+    ] {
+        let data = json!({"type":kind, "item_id":"same", field:text}).to_string();
+        let _ = state.translate(&data);
+    }
+    assert!(state.streamed_items.is_empty());
+    let id = state.ids["same"];
+    let _ = state.translate(r#"{"type":"response.output_item.done","item":{"id":"same","type":"compaction","encrypted_content":"demo"}}"#);
+    let events =
+        state.translate(r#"{"type":"response.completed","response":{"status":"completed"}}"#);
+    assert!(
+        matches!(events.as_slice(), [ModelStreamEvent::Response { response }] if response.messages[0].id == id)
+    );
 }

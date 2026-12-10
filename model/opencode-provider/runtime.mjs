@@ -37,10 +37,18 @@ export function catalogStateReplacements(onNativeCatalogWrite) {
             remove: key => Effect.sync(() => { values.delete(key); }),
             scan: options => Effect.sync(() => {
                 const limit = Number.isNaN(options.limit) ? 100 : Math.min(Math.max(Math.floor(options.limit ?? 100), 1), 1000);
-                const rows = [...values].filter(([key]) => key.startsWith(options.prefix) &&
-                    (options.after === undefined || Buffer.compare(Buffer.from(key), Buffer.from(options.after)) > 0))
-                    .sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-                const entries = rows.slice(0, limit).map(([key, value]) => ({ key, value }));
+                const rows = [];
+                let after;
+                const bytes = row => row.bytes ??= Buffer.from(row.key);
+                for (const [key, value] of values) {
+                    if (!key.startsWith(options.prefix)) continue;
+                    const row = { key, value, bytes: undefined };
+                    if (options.after !== undefined &&
+                        Buffer.compare(bytes(row), after ??= Buffer.from(options.after)) <= 0) continue;
+                    rows.push(row);
+                }
+                rows.sort((a, b) => Buffer.compare(bytes(a), bytes(b)));
+                const entries = rows.slice(0, limit).map(({ key, value }) => ({ key, value }));
                 return rows.length <= limit ? { entries } : { entries, next: entries.at(-1).key };
             }),
         });
@@ -115,6 +123,8 @@ function snapshotReader(providerID, load, now, cacheMs, requiredCache = false, r
             flight.promise = Promise.resolve().then(() =>
                 resident ? load(controller.signal, resident) : load(controller.signal),
             ).then(snapshots => {
+                // Some loaders settle after their last reader has canceled.
+                controller.signal.throwIfAborted();
                 const value = snapshots.find(item => item.info.id === providerID);
                 if (!value) throw new Error('OpenCode provider is absent from the model catalog: ' + providerID);
                 const ids = new Set();
@@ -182,7 +192,7 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
         }
         return snapshot(signal);
     }
-    async function info(id, signal) {
+    async function projectModel(id, signal, project) {
         let snap = seed && id !== undefined ? await seed(signal) : undefined;
         let model = snap?.models.find(model => eligible(model, id));
         if (!model) {
@@ -191,18 +201,26 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
             if (!model || model.providerID !== providerID) throw new Error('OpenCode model unavailable: ' + id);
             if (!supportsChat(model)) throw new Error('OpenCode model does not support canonical chat: ' + id);
         }
-        return { ...model, package: model.package ?? snap.info.package,
-            settings: mergeOverlay(snap.info.settings, model.settings) };
+        return project(model, snap.info);
     }
+    function effectiveInfo(model, provider) {
+        return { ...model, package: model.package ?? provider.package,
+            settings: mergeOverlay(provider.settings, model.settings) };
+    }
+    function info(id, signal) { return projectModel(id, signal, effectiveInfo); }
     return {
         async catalog(signal) {
-            const models = (await snapshot(signal)).models
+            const live = await snapshot(signal);
+            const models = live.models
                 .filter(model => model.providerID === providerID && supportsChat(model));
             // Filter all rows before formatting, then reuse the private result vector.
             for (let index = 0, count = models.length; index < count; index++)
                 models[index] = catalogEntry(models[index]);
             if (seed && models.length) {
-                const local = new Map((await seed(signal)).models.map(model => [model.id, model]));
+                const bundled = await seed(signal);
+                // When refresh fell back to this resident snapshot, its efforts are already projected.
+                if (bundled === live) return { models };
+                const local = new Map(bundled.models.map(model => [model.id, model]));
                 for (const entry of models) {
                     const effective = local.get(entry.id);
                     // Keep live discovery, ordering, labels and visibility. Core
@@ -216,7 +234,7 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
             }
             return { models };
         },
-        async describe(id, signal) { return descriptor(await info(id, signal)); },
+        describe(id, signal) { return projectModel(id, signal, descriptor); },
         async environment(signal, id) { return (await modelSnapshot(id, signal)).environment; },
         info,
         async resolve(id, effort, credential, signal) {

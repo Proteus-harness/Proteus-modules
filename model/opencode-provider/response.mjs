@@ -4,10 +4,10 @@ const textEventTypes = ['text-start', 'text-delta', 'text-end'];
 const reasoningEventTypes = ['reasoning-start', 'reasoning-delta', 'reasoning-end'];
 const toolEventTypes = ['tool-input-start', 'tool-input-delta', 'tool-input-end', 'tool-call'];
 
-const finishReasons = {
-    stop: 'Stop', length: 'Length', 'tool-calls': 'ToolCalls',
-    'content-filter': 'ContentFilter', error: 'Error', unknown: 'Unknown',
-};
+const finishReasons = new Map([
+    ['stop', 'Stop'], ['length', 'Length'], ['tool-calls', 'ToolCalls'],
+    ['content-filter', 'ContentFilter'], ['error', 'Error'], ['unknown', 'Unknown'],
+]);
 
 function malformed(message, code = 'OPENCODE_MALFORMED_OUTPUT') {
     const error = new Error(message);
@@ -62,7 +62,6 @@ export class NativeResponseCollector {
         this.parts = [];
         this.blocks = new Map();
         this.usage = undefined;
-        this.reason = undefined;
         this.providerMetadata = undefined;
         this.response = undefined;
         this.failure = undefined;
@@ -104,16 +103,16 @@ export class NativeResponseCollector {
             } else { delta = suffix; block.text += suffix; }
         }
         if (event.type.endsWith('-end')) block.ended = true;
-        if (!delta) return [];
-        // Canonical text/reasoning projection separates distinct visible blocks.
-        // Do not expose signed/redacted provider metadata as readable reasoning.
+        // Core joins only nonblank blocks. Keep leading whitespace in block.text
+        // until there is something to show; an end can replace an unseen prefix.
         if (!block.visible) {
+            if (!suffix || !/\P{White_Space}/u.test(suffix)) return [];
             const seen = type === 'text' ? this.#seenText : this.#seenReasoning;
-            if (seen) delta = '\n' + delta;
+            delta = seen ? '\n' + block.text : block.text;
             if (type === 'text') this.#seenText = true;
             else this.#seenReasoning = true;
             block.visible = true;
-        }
+        } else if (!delta) return [];
         return type === 'text'
             ? [{ TextDelta: { message_id: this.messageId, phase: null, text: delta } }]
             : [{ ReasoningDelta: { message_id: this.messageId, text: delta } }];
@@ -163,9 +162,7 @@ export class NativeResponseCollector {
             if (event.usage !== undefined) this.usage = event.usage;
             if (event.providerMetadata !== undefined) this.providerMetadata = event.providerMetadata;
             if (event.type === 'step-finish') return [];
-            if (!finishReasons[event.reason?.normalized]) throw malformed('Native model has no valid finish reason');
-            this.reason = event.reason;
-            this.response = this.buildResponse();
+            this.response = this.buildResponse(event.reason);
             // The response owns the final parts; no more events can use the builder.
             this.parts.length = 0;
             this.blocks.clear();
@@ -178,7 +175,9 @@ export class NativeResponseCollector {
         } catch (error) { this.failure = error; throw error; }
     }
 
-    buildResponse() {
+    buildResponse(reason) {
+        const finish_reason = finishReasons.get(reason?.normalized);
+        if (!finish_reason) throw malformed('Native model has no valid finish reason');
         const calls = [], parts = [], nativeParts = [];
         for (const block of this.parts) {
             let payload;
@@ -195,14 +194,13 @@ export class NativeResponseCollector {
             nativeParts.push(extra);
             parts.push({ part_id: block.partId, provenance: 'model', scope: 'conversation', payload });
         }
-        const finish_reason = finishReasons[this.reason.normalized];
         if ((finish_reason === 'Stop' && calls.length) || (finish_reason === 'ToolCalls' && !calls.length))
             throw malformed('Native finish reason does not match tool calls');
         const message = { id: this.messageId, role: 'Assistant', phase: null, parts, name: null, tool_call_id: null,
             metadata: { opencode_native: { parts: nativeParts } } };
         return { messages: [message], tool_calls: calls, finish_reason, usage: canonicalUsage(this.usage),
             end_turn: finish_reason === 'Stop' ? true : finish_reason === 'ToolCalls' ? false : null,
-            provider_metadata: { finish_reason: this.reason,
+            provider_metadata: { finish_reason: reason,
                 ...(this.providerMetadata !== undefined ? { providerMetadata: this.providerMetadata } : {}),
                 ...(this.usage?.providerMetadata !== undefined ? { usage: this.usage.providerMetadata } : {}),
             } };

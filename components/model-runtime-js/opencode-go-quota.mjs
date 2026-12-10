@@ -49,6 +49,9 @@ export function budgetBuckets(body) {
             throw new Error("Invalid OpenCode budget rule");
         ids.add(rule.ruleID);
         const reset = timestamp(rule.resetsAt);
+        // Only a selected set displays member labels. Collect them while validating,
+        // in model-then-vendor order, rather than walking both lists again.
+        const coverageNames = rule.per === "set" && rule.coverage === "models" ? [] : null;
         const modelIds = new Set();
         for (const model of rule.models) {
             if (!object(model) || typeof model.providerID !== "string" || !model.providerID
@@ -57,10 +60,12 @@ export function budgetBuckets(body) {
                 || (model.spentDollars !== undefined && !nonnegative(model.spentDollars)))
                 throw new Error("Invalid OpenCode budget model");
             modelIds.add(model.providerID + "/" + model.modelID);
+            coverageNames?.push(model.name);
         }
         for (const vendor of rule.vendors) {
             if (!object(vendor) || typeof vendor.id !== "string" || !vendor.id
                 || typeof vendor.name !== "string" || !vendor.name) throw new Error("Invalid OpenCode budget vendor");
+            coverageNames?.push(vendor.name);
         }
         if (rule.inputPriceAtLeast !== undefined && !nonnegative(rule.inputPriceAtLeast))
             throw new Error("Invalid OpenCode budget price threshold");
@@ -76,8 +81,7 @@ export function budgetBuckets(body) {
             continue;
         }
         // Only a set-level bucket displays the aggregate coverage and price label.
-        const coverage = rule.coverage === "all" ? "все платные модели и сервисы"
-            : [...rule.models.map(m => m.name), ...rule.vendors.map(v => v.name)].join(", ") || "выбранные модели";
+        const coverage = coverageNames ? coverageNames.join(", ") || "выбранные модели" : "все платные модели и сервисы";
         const label = `${scope} · ${coverage}` + (rule.inputPriceAtLeast === undefined ? "" : ` · вход от $${rule.inputPriceAtLeast}/млн`);
         buckets.push(budgetBucket(`budget:${rule.ruleID}`, label, rule.spentDollars, rule.limitDollars, reset));
     }

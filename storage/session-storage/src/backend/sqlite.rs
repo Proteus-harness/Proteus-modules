@@ -30,13 +30,21 @@ fn open_read(dir: &Path) -> Result<Option<Connection>> {
 }
 
 fn validate_identity(conn: &Connection, expected: &str) -> Result<()> {
-    let (schema, session): (u32, String) = conn.query_row(
+    let (schema, same_session): (u32, bool) = conn.query_row(
         "SELECT schema_version, session_id FROM journal_identity WHERE singleton=1",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |row| {
+            let schema = row.get(0)?;
+            let same_session = match row.get_ref(1)?.as_str() {
+                Ok(session) => session == expected,
+                // Keep rusqlite's typed column index/name and UTF-8 errors.
+                Err(_) => row.get::<_, String>(1)? == expected,
+            };
+            Ok((schema, same_session))
+        },
     )?;
     ensure!(
-        schema == JOURNAL_SCHEMA_VERSION && session == expected,
+        schema == JOURNAL_SCHEMA_VERSION && same_session,
         "SQLite journal identity/schema mismatch"
     );
     Ok(())
@@ -87,45 +95,25 @@ fn snapshot_source(
     } else {
         crate::io::digest_hex(hash.finish())
     };
-    Ok(SqliteSnapshot {
-        conn,
-        end,
-        after: 0,
-        id,
-        fingerprint,
-        projection: None,
-        current_hash: HashContext::new(&SHA256),
-    })
+    Ok(SqliteSnapshot::at_start(conn, id, end, fingerprint, None))
 }
 
 impl Sqlite {
-    fn projected_source(dir: &Path, id: SessionId) -> Result<Option<SqliteSnapshot>> {
+    fn projected_head(dir: &Path, id: SessionId) -> Result<Option<(Connection, projection::Head)>> {
         let (conn, end) = open_source(dir, id)?;
         let Some(conn) = conn else {
             return Ok(None);
         };
-        let Some(head) = projection::read_head(&conn, end)? else {
-            return Ok(None);
-        };
-        let mut source = snapshot_source(
-            Some(conn),
-            id,
-            end,
-            Some(&PrefixHint {
-                extent: end,
-                fingerprint: head.fingerprint.clone(),
-            }),
-        )?;
-        source.projection = Some(head);
-        Ok(Some(source))
+        Ok(projection::read_head(&conn, end)?.map(|head| (conn, head)))
     }
 
     pub(crate) fn indexed_snapshot(
         dir: &Path,
         id: SessionId,
     ) -> Result<Option<(Box<dyn RecordSnapshot>, StorageRevision)>> {
-        Ok(Self::projected_source(dir, id)?.map(|source| {
-            let revision = source.projection.as_ref().expect("indexed source").revision;
+        Ok(Self::projected_head(dir, id)?.map(|(conn, head)| {
+            let revision = head.revision;
+            let source = SqliteSnapshot::projected(conn, id, head);
             (Box::new(source) as Box<dyn RecordSnapshot>, revision)
         }))
     }
@@ -142,21 +130,20 @@ impl Sqlite {
             crate::display::DisplayRecords,
         )>,
     > {
-        let Some(source) = Self::projected_source(dir, id)? else {
+        let Some((conn, head)) = Self::projected_head(dir, id)? else {
             return Ok(None);
         };
-        let conn = source.conn.as_ref().expect("indexed connection");
-        let head = source.projection.as_ref().expect("indexed source");
         if head.checkpoint_seq == 0 || budget == 0 {
             return Ok(None);
         }
-        let Some(fold) = projection::restore(conn, id, head)? else {
+        let Some(fold) = projection::restore(&conn, id, &head)? else {
             return Ok(None);
         };
-        let Some(display) = projection::stage_display(conn, id, head.revision, budget, cancelled)?
+        let Some(display) = projection::stage_display(&conn, id, head.revision, budget, cancelled)?
         else {
             return Ok(None);
         };
+        let source = SqliteSnapshot::projected(conn, id, head);
         Ok(Some((Box::new(source), fold, display)))
     }
 
@@ -166,10 +153,9 @@ impl Sqlite {
         cached: Option<&proteus_contracts::contracts::StorageSnapshot>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<JournalRecord>, bool)> {
-        let Some(source) = Self::projected_source(dir, session.session_id)? else {
+        let Some((conn, head)) = Self::projected_head(dir, session.session_id)? else {
             return Ok((Vec::new(), false));
         };
-        let head = source.projection.as_ref().expect("indexed source");
         if cached.is_some_and(|cached| {
             &cached.session == session
                 && cached.revision == head.revision
@@ -177,8 +163,12 @@ impl Sqlite {
         }) {
             return Ok((Vec::new(), true));
         }
-        let conn = source.conn.as_ref().expect("indexed connection");
-        let records = projection::display_tail(conn, session.session_id, source.end, cancelled)?;
+        let records = projection::display_tail(
+            &conn,
+            session.session_id,
+            head.revision.session_seq,
+            cancelled,
+        )?;
         Ok((records, false))
     }
 
@@ -418,11 +408,8 @@ impl Sqlite {
         tx.execute("INSERT OR IGNORE INTO journal_identity(singleton,schema_version,session_id) VALUES(1,?1,?2)",
             params![JOURNAL_SCHEMA_VERSION, session_id])?;
         validate_identity(&tx, session_id)?;
-        let head = if fold.is_some() && is_writer_journal(&tx) {
-            Some(
-                projection::read_head(&tx, record.session_seq - 1)?
-                    .context("SQLite projection head changed before append; recover the writer")?,
-            )
+        let head = if fold.is_some() {
+            projection::read_append_head(&tx, record.session_seq)?
         } else {
             None
         };
@@ -451,6 +438,34 @@ struct SqliteSnapshot {
     projection: Option<projection::Head>,
 }
 impl SqliteSnapshot {
+    fn projected(conn: Connection, id: SessionId, head: projection::Head) -> Self {
+        Self::at_start(
+            Some(conn),
+            id,
+            head.revision.session_seq,
+            head.fingerprint.clone(),
+            Some(head),
+        )
+    }
+
+    fn at_start(
+        conn: Option<Connection>,
+        id: SessionId,
+        end: u64,
+        fingerprint: String,
+        projection: Option<projection::Head>,
+    ) -> Self {
+        Self {
+            conn,
+            id,
+            end,
+            after: 0,
+            fingerprint,
+            current_hash: HashContext::new(&SHA256),
+            projection,
+        }
+    }
+
     // The public fingerprint stays lowercase hexadecimal. Compare the final
     // digest directly when the caller does not need another string.
     fn verify_consumed_fingerprint(&self) -> Result<()> {

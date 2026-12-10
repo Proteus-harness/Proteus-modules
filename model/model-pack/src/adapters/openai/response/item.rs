@@ -9,7 +9,17 @@ use crate::{
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
-pub(crate) fn parse_output_item(item: &Value) -> Result<Option<CanonicalMessage>> {
+pub(crate) fn parse_output_item(
+    item: &Value,
+    calls: Option<&mut Vec<ToolCall>>,
+) -> Result<Option<CanonicalMessage>> {
+    let tool_message = |call: ToolCall| {
+        // Only terminal responses need the separate ordered list of calls.
+        if let Some(calls) = calls {
+            calls.push(call.clone());
+        }
+        CanonicalMessage::new(MessageRole::Assistant, vec![ContentPart::ToolCall { call }])
+    };
     let message = match item.get("type").and_then(Value::as_str) {
         Some("message") => {
             if item.get("role").and_then(Value::as_str) != Some("assistant") {
@@ -73,7 +83,7 @@ pub(crate) fn parse_output_item(item: &Value) -> Result<Option<CanonicalMessage>
             let raw = item.get("arguments").and_then(Value::as_str).unwrap_or("");
             let args = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
             let call = ToolCall::new(call_id, name, args).with_raw_arguments(raw.to_owned());
-            CanonicalMessage::new(MessageRole::Assistant, vec![ContentPart::ToolCall { call }])
+            tool_message(call)
         }
         Some("custom_tool_call") => {
             let call_id = required_call_field(item, "call_id", "custom_tool_call")?;
@@ -81,7 +91,7 @@ pub(crate) fn parse_output_item(item: &Value) -> Result<Option<CanonicalMessage>
             let input = required_call_field(item, "input", "custom_tool_call")?;
             let call = ToolCall::new(call_id, name, json!({"input": input}))
                 .with_surface(ToolCallSurface::Freeform);
-            CanonicalMessage::new(MessageRole::Assistant, vec![ContentPart::ToolCall { call }])
+            tool_message(call)
         }
         Some("web_search_call") => CanonicalMessage::new(
             MessageRole::Assistant,
@@ -245,43 +255,36 @@ fn search_queries(action: &Value) -> Result<Vec<String>> {
 }
 
 fn parse_web_search_sources(action: &Value) -> Result<Vec<WebSearchSource>> {
-    let Some(sources) = action.get("sources") else {
-        return Ok(Vec::new());
-    };
-    if sources.is_null() {
-        return Ok(Vec::new());
-    }
-    let sources = sources
-        .as_array()
-        .ok_or_else(|| anyhow!("web_search_call action.sources must be an array"))?;
-    sources
-        .iter()
-        .map(|source| {
-            Ok(WebSearchSource::new(
-                required_string(source, "url", "web_search source")?,
-                optional_string(source, "title", "web_search source")?,
-                optional_string(source, "type", "web_search source")?,
-            ))
-        })
-        .collect()
+    optional_array(
+        action.get("sources"),
+        "web_search_call action.sources must be an array",
+    )?
+    .iter()
+    .map(|source| {
+        Ok(WebSearchSource::new(
+            required_string(source, "url", "web_search source")?,
+            optional_string(source, "title", "web_search source")?,
+            optional_string(source, "type", "web_search source")?,
+        ))
+    })
+    .collect()
 }
 
 fn parse_file_search_activity(item: &Value) -> Result<HostedToolActivity> {
     let id = required_string(item, "id", "file_search_call")?;
     let status = parse_hosted_status(item.get("status").and_then(Value::as_str));
-    let queries = match item.get("queries") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(values)) => values
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| anyhow!("file_search_call queries entries must be strings"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        Some(_) => return Err(anyhow!("file_search_call queries must be an array or null")),
-    };
+    let queries = optional_array(
+        item.get("queries"),
+        "file_search_call queries must be an array or null",
+    )?
+    .iter()
+    .map(|value| {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("file_search_call queries entries must be strings"))
+    })
+    .collect::<Result<Vec<_>>>()?;
     let results = parse_file_search_results(item.get("results"))?;
     Ok(HostedToolActivity::FileSearch {
         id,
@@ -292,16 +295,7 @@ fn parse_file_search_activity(item: &Value) -> Result<HostedToolActivity> {
 }
 
 fn parse_file_search_results(value: Option<&Value>) -> Result<Vec<FileSearchResult>> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let values = value
-        .as_array()
-        .ok_or_else(|| anyhow!("file_search_call results must be an array or null"))?;
-    values
+    optional_array(value, "file_search_call results must be an array or null")?
         .iter()
         .map(|result| {
             let score = result
@@ -330,6 +324,14 @@ fn parse_hosted_status(status: Option<&str>) -> HostedToolStatus {
         "completed" => HostedToolStatus::Completed,
         "failed" => HostedToolStatus::Failed,
         other => HostedToolStatus::Unknown(other.to_owned()),
+    }
+}
+
+fn optional_array<'a>(value: Option<&'a Value>, error: &'static str) -> Result<&'a [Value]> {
+    match value {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(values)) => Ok(values),
+        Some(_) => Err(anyhow!(error)),
     }
 }
 

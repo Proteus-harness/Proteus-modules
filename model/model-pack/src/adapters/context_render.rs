@@ -38,7 +38,7 @@ pub(super) fn context_text(chunk: &ContextChunk) -> String {
             let (before_path, path, after_path) = path
                 .as_deref()
                 .map_or(("", "", ""), |path| (" (", path, ")"));
-            let fields = [
+            [
                 "Context from ",
                 chunk.source.as_str(),
                 before_path,
@@ -46,16 +46,8 @@ pub(super) fn context_text(chunk: &ContextChunk) -> String {
                 after_path,
                 ":\n",
                 chunk.content.as_str(),
-            ];
-            let bytes = fields
-                .iter()
-                .try_fold(0usize, |sum, field| sum.checked_add(field.len()))
-                .expect("context text capacity overflow");
-            let mut text = String::with_capacity(bytes);
-            for field in fields {
-                text.push_str(field);
-            }
-            text
+            ]
+            .concat()
         }
     }
 }

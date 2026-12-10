@@ -1,7 +1,7 @@
 //! Metadata-invalidated bounded catalog cache; never used to authorize execution.
 use super::*;
 use proteus_contracts::model_standard::CanonicalMessage;
-use std::{fs::Metadata, sync::Arc, time::UNIX_EPOCH};
+use std::{borrow::Cow, fs::Metadata, sync::Arc, time::UNIX_EPOCH};
 pub(super) mod durable;
 #[cfg(test)]
 mod replay_tests;
@@ -62,23 +62,20 @@ pub(super) fn source_matches(dir: &Path, kind: BackendKind, stamps: &SourceStamp
 }
 
 pub(super) fn source_stamp(dir: &Path, kind: BackendKind) -> Result<SourceStamp> {
-    let mut journal = kind.description_path(dir);
-    let journal_stamp = stamp(&journal)?;
-    let wal = if journal.capacity() - journal.as_os_str().len() >= "-wal".len()
-        && journal.to_str().is_some()
-    {
-        journal.as_mut_os_string().push("-wal");
-        stamp(&journal)?
-    } else {
-        // Preserve the lossy sidecar name for non-UTF-8 paths.
-        stamp(Path::new(&format!("{}-wal", journal.to_string_lossy())))?
-    };
+    let mut path = kind.description_path(dir);
+    let journal_stamp = stamp(&path)?;
+    path.reserve_exact("-wal".len());
+    path.as_mut_os_string().push("-wal");
+    // Only the historical WAL lookup uses the lossy spelling.
+    let wal = stamp(Path::new(path.to_string_lossy().as_ref()))?;
+    dir.clone_into(&mut path);
+    path.push("session.json");
     Ok([
         journal_stamp,
         // Opening a read-only SQLite snapshot may create an empty WAL. It
         // carries no committed data and is equivalent to a missing WAL.
         wal.filter(|stamp| stamp.len != 0),
-        stamp(&dir.join("session.json"))?,
+        stamp(&path)?,
     ])
 }
 
@@ -178,7 +175,7 @@ impl State {
     ) -> Option<super::views::PrefixCache> {
         let (summary, prefix) = durable::load(self.kind, dir, descriptor, stamps)?;
         self.prefixes
-            .remember(descriptor.session.clone(), prefix.clone());
+            .remember(Cow::Borrowed(&descriptor.session), prefix.clone());
         self.remember_summary(Box::new(stamps.clone()), summary);
         Some(prefix)
     }
@@ -200,7 +197,7 @@ impl State {
         prefix: &super::views::PrefixCache,
     ) {
         self.prefixes
-            .remember(summary.descriptor.session.clone(), prefix.clone());
+            .remember(Cow::Borrowed(&summary.descriptor.session), prefix.clone());
         self.remember_summary(prefix.stamps.clone(), summary);
     }
 
@@ -234,7 +231,7 @@ impl State {
     fn remember_summary(&mut self, stamps: Box<SourceStamp>, summary: StorageSessionSummary) {
         let session = summary.descriptor.session.clone();
         self.catalog
-            .remember(session, CachedSummary { stamps, summary });
+            .remember(Cow::Owned(session), CachedSummary { stamps, summary });
     }
 }
 
@@ -282,21 +279,22 @@ impl<V> CatalogCache<V> {
         Some(entry)
     }
 
-    pub(super) fn remember(&mut self, session: SessionLocator, value: V) {
-        let key = if let Some(entry) = self.entries.get_mut(&session) {
+    pub(super) fn remember(&mut self, session: Cow<'_, SessionLocator>, value: V) {
+        let lookup = session.as_ref();
+        let key = if let Some(entry) = self.entries.get_mut(lookup) {
             *entry = value;
-            if self.order.back().map(Arc::as_ref) == Some(&session) {
+            if self.order.back().map(Arc::as_ref) == Some(lookup) {
                 return;
             }
-            self.remove_from_order(&session).unwrap_or_else(|| {
+            self.remove_from_order(lookup).unwrap_or_else(|| {
                 let (key, _) = self
                     .entries
-                    .get_key_value(&session)
+                    .get_key_value(lookup)
                     .expect("updated resident");
                 Arc::clone(key)
             })
         } else {
-            let key = Arc::new(session);
+            let key = Arc::new(session.into_owned());
             self.entries.insert(Arc::clone(&key), value);
             if self.order.len() == MAX_CATALOG_ENTRIES {
                 let oldest = self.order.pop_front().expect("full catalog queue");
@@ -374,7 +372,6 @@ impl CatalogRead {
         audit: bool,
     ) -> StorageSessionSummary {
         let summary = result.facts.with_descriptor(self.descriptor);
-        let session = summary.descriptor.session.clone();
         let prefix = super::views::PrefixCache {
             stamps: Box::new(self.stamps),
             revision: result.revision,
@@ -385,7 +382,9 @@ impl CatalogRead {
             durable::save(state.kind, dir, &summary, &prefix, &blobs);
         }
         let summary_stamps = (!audit).then(|| prefix.stamps.clone());
-        state.prefixes.remember(session, prefix);
+        state
+            .prefixes
+            .remember(Cow::Borrowed(&summary.descriptor.session), prefix);
         if let Some(stamps) = summary_stamps {
             state.remember_summary(stamps, summary.clone());
         }
@@ -422,7 +421,9 @@ impl StorageService {
                 &stamps,
                 cancelled,
             ) {
-                state.prefixes.remember(descriptor.session.clone(), prefix);
+                state
+                    .prefixes
+                    .remember(Cow::Borrowed(&descriptor.session), prefix);
                 let summary = facts.with_descriptor(descriptor);
                 state.remember_summary(Box::new(stamps.clone()), summary.clone());
                 return Ok(summary);

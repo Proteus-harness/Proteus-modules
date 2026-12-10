@@ -88,13 +88,11 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
                 format!("Remembered ({}): {}", item.kind, item.content),
             )
         } else {
-            let query = call
-                .args
-                .get("query")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    ProcessModuleError::new("recall_memory requires string arg 'query'")
-                })?;
+            let Some(Value::String(query)) = call.args.get_mut("query").map(Value::take) else {
+                return Err(ProcessModuleError::new(
+                    "recall_memory requires string arg 'query'",
+                ));
+            };
             let limit = call
                 .args
                 .get("limit")

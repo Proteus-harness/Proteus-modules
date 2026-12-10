@@ -343,6 +343,8 @@ impl OpenAiResponsesClient {
                 match chunk {
                     Ok(event) => {
                         let mapped = state.translate(&event.data);
+                        // The mapped events are owned; release the raw SSE frame before yielding.
+                        drop(event);
                         for mapped in mapped {
                             if compact && !matches!(mapped, ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }) {
                                 continue;
@@ -351,6 +353,8 @@ impl OpenAiResponsesClient {
                                 mapped,
                                 ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }
                             ) {
+                                // Nothing after this frame can use the accumulated repair data.
+                                state = OpenAiStreamState::default();
                                 saw_terminal_event = true;
                             }
                             yield Ok(mapped);

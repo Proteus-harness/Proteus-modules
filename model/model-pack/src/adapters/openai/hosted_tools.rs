@@ -129,21 +129,24 @@ fn parse_supported_kinds(capabilities: &Value) -> Result<Vec<HostedToolKind>> {
     let values = value
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("openai capabilities.hosted_tools must be an array"))?;
-    let mut kinds = BTreeSet::new();
+    // Capability order follows the canonical HostedToolKind order.
+    const KNOWN: &[HostedToolKind] = &[HostedToolKind::WebSearch, HostedToolKind::FileSearch];
+    let mut seen = [false; KNOWN.len()];
     for value in values {
         let value = value.as_str().ok_or_else(|| {
             anyhow::anyhow!("openai capabilities.hosted_tools entries must be strings")
         })?;
-        let kind = match value {
-            "web_search" => HostedToolKind::WebSearch,
-            "file_search" => HostedToolKind::FileSearch,
-            other => bail!("openai capabilities.hosted_tools contains unsupported kind '{other}'"),
+        let Some(index) = KNOWN.iter().position(|kind| kind.as_str() == value) else {
+            bail!("openai capabilities.hosted_tools contains unsupported kind '{value}'");
         };
-        if !kinds.insert(kind) {
+        if std::mem::replace(&mut seen[index], true) {
             bail!("openai capabilities.hosted_tools contains duplicate '{value}'");
         }
     }
-    Ok(kinds.into_iter().collect())
+    let mut kinds = Vec::with_capacity(values.len());
+    let selected = KNOWN.iter().copied().zip(seen);
+    kinds.extend(selected.filter_map(|(kind, seen)| seen.then_some(kind)));
+    Ok(kinds)
 }
 
 fn require_capability(supported: &[HostedToolKind], kind: HostedToolKind) -> Result<()> {
@@ -292,10 +295,14 @@ mod tests {
                     "file_search": { "vector_store_ids": ["vs_1"], "max_num_results": 3 }
                 }
             }),
-            &json!({ "hosted_tools": ["web_search", "file_search"] }),
+            &json!({ "hosted_tools": ["file_search", "web_search"] }),
         )
         .unwrap();
 
+        assert_eq!(
+            profile.supported_kinds(),
+            [HostedToolKind::WebSearch, HostedToolKind::FileSearch],
+        );
         assert_eq!(profile.max_tool_calls(), Some(2));
         assert_eq!(profile.specs().len(), 2);
         assert!(profile.specs().iter().all(|spec| {
