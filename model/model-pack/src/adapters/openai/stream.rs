@@ -109,15 +109,7 @@ pub(super) fn finalize_completed_event<I: IntoIterator<Item = Value>>(
     if !has_emittable_text_or_tool_call(&output) {
         // Reconstruct deltas only when terminal output and completed items
         // cannot supply emittable text or a tool call.
-        for streamed in streamed_items() {
-            if let Some(id) = streamed.get("id")
-                && let Some(existing) = output.iter_mut().find(|item| item.get("id") == Some(id))
-            {
-                *existing = streamed;
-            } else {
-                output.push(streamed);
-            }
-        }
+        merge_reconstructed(&mut output, streamed_items());
     }
     response_value["output"] = Value::Array(output);
     match from_openai_response_with_ids(response_value, ids) {
@@ -125,6 +117,53 @@ pub(super) fn finalize_completed_event<I: IntoIterator<Item = Value>>(
         Err(error) => vec![ModelStreamEvent::Error {
             failure: ModelFailure::other(format!("failed to parse final response: {error}")),
         }],
+    }
+}
+
+/// Index string IDs only after repeated long searches. Most repairs need no
+/// index. Non-string IDs still use full JSON equality; a missing ID never matches.
+fn merge_reconstructed(output: &mut Vec<Value>, streamed: impl IntoIterator<Item = Value>) {
+    let mut walked = 0usize;
+    let mut positions = None;
+    for item in streamed {
+        let Some(id) = item.get("id") else {
+            output.push(item);
+            continue;
+        };
+        if let Some(key) = id.as_str() {
+            if positions.is_none() && output.len() >= 16 && walked >= output.len().saturating_mul(2)
+            {
+                let mut index = std::collections::HashMap::new();
+                for (i, existing) in output.iter().enumerate() {
+                    if let Some(key) = existing.get("id").and_then(Value::as_str)
+                        && !index.contains_key(key)
+                    {
+                        index.insert(key.to_owned(), i);
+                    }
+                }
+                positions = Some(index);
+            }
+            if let Some(index) = &mut positions {
+                if let Some(&i) = index.get(key) {
+                    output[i] = item;
+                } else {
+                    index.insert(key.to_owned(), output.len());
+                    output.push(item);
+                }
+                continue;
+            }
+        }
+        let pos = output
+            .iter()
+            .position(|existing| existing.get("id") == Some(id));
+        if id.is_string() {
+            walked = walked.saturating_add(pos.unwrap_or(output.len()));
+        }
+        if let Some(i) = pos {
+            output[i] = item;
+        } else {
+            output.push(item);
+        }
     }
 }
 

@@ -174,12 +174,12 @@ impl State {
         dir: &Path,
         descriptor: &StorageSessionDescriptor,
         stamps: &SourceStamp,
-    ) -> Option<super::views::PrefixCache> {
+    ) -> Option<&super::views::PrefixCache> {
         let (summary, prefix) = durable::load(self.kind, dir, descriptor, stamps)?;
         self.prefixes
-            .remember(Cow::Borrowed(&descriptor.session), prefix.clone());
+            .remember(Cow::Borrowed(&descriptor.session), prefix);
         self.remember_summary(Box::new(stamps.clone()), summary);
-        Some(prefix)
+        self.prefixes.get(&descriptor.session)
     }
 
     pub(super) fn save_catalog_head(

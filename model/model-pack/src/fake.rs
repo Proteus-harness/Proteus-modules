@@ -145,34 +145,16 @@ impl FakeModelClient {
         if let Some(path) = parse_read_file_request(trigger)
             && request.tools.iter().any(|tool| tool.name == "read_file")
         {
-            let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": path }));
-            let message = CanonicalMessage::new(
-                MessageRole::Assistant,
-                vec![ContentPart::ToolCall { call: call.clone() }],
-            );
-            return Ok(
-                CanonicalModelResponse::new(message, vec![call], FinishReason::ToolCalls)
-                    .with_provider_metadata(json!({"provider": "fake"})),
-            );
+            return Ok(tool_response("read_file", json!({ "path": path })));
         }
         if is_apply_patch_request(trigger) {
-            let call = ToolCall::new(
-                new_call_id(),
+            return Ok(tool_response(
                 "apply_patch",
                 json!({ "patch": "*** Begin Patch\n*** Add File: smoke.txt\n+smoke\n*** End Patch" }),
-            );
-            let message = CanonicalMessage::new(
-                MessageRole::Assistant,
-                vec![ContentPart::ToolCall { call: call.clone() }],
-            );
-            return Ok(
-                CanonicalModelResponse::new(message, vec![call], FinishReason::ToolCalls)
-                    .with_provider_metadata(json!({"provider": "fake"})),
-            );
+            ));
         }
         if is_request_user_input_request(trigger) {
-            let call = ToolCall::new(
-                new_call_id(),
+            return Ok(tool_response(
                 "request_user_input",
                 json!({
                     "title": "Smoke input",
@@ -183,30 +165,13 @@ impl FakeModelClient {
                         { "label": "Deny", "description": "deny the smoke request" }
                     ]
                 }),
-            );
-            let message = CanonicalMessage::new(
-                MessageRole::Assistant,
-                vec![ContentPart::ToolCall { call: call.clone() }],
-            );
-            return Ok(
-                CanonicalModelResponse::new(message, vec![call], FinishReason::ToolCalls)
-                    .with_provider_metadata(json!({"provider": "fake"})),
-            );
+            ));
         }
         if let Some(fact) = parse_remember_fact_request(trigger) {
-            let call = ToolCall::new(
-                new_call_id(),
+            return Ok(tool_response(
                 "remember_fact",
                 json!({ "kind": "fact", "content": fact }),
-            );
-            let message = CanonicalMessage::new(
-                MessageRole::Assistant,
-                vec![ContentPart::ToolCall { call: call.clone() }],
-            );
-            return Ok(
-                CanonicalModelResponse::new(message, vec![call], FinishReason::ToolCalls)
-                    .with_provider_metadata(json!({"provider": "fake"})),
-            );
+            ));
         }
 
         let context_chunks = request
@@ -227,6 +192,16 @@ impl FakeModelClient {
                 .with_provider_metadata(json!({"provider": "fake"})),
         )
     }
+}
+
+fn tool_response(name: &str, args: serde_json::Value) -> CanonicalModelResponse {
+    let call = ToolCall::new(new_call_id(), name, args);
+    let message = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![ContentPart::ToolCall { call: call.clone() }],
+    );
+    CanonicalModelResponse::new(message, vec![call], FinishReason::ToolCalls)
+        .with_provider_metadata(json!({"provider": "fake"}))
 }
 
 enum LatestTurnInput<'a> {

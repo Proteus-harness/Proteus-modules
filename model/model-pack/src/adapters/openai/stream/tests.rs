@@ -362,3 +362,26 @@ fn repeated_terminal_repair_keeps_stream_state_and_ordered_parts() {
         );
     }
 }
+
+#[test]
+fn long_reconstruction_replaces_the_first_duplicate_and_keeps_non_string_ids() {
+    let mut output = vec![
+        json!({"id":"same","v":0}),
+        json!({"id":"same","v":1}),
+        json!({"id":null}),
+    ];
+    let mut incoming: Vec<_> = (0..40).map(|n| json!({"id":n.to_string(),"v":n})).collect();
+    incoming.extend([
+        json!({"id":"same","v":2}),
+        json!({"id":null,"v":3}),
+        json!({"v":4}),
+        json!({"v":5}),
+    ]);
+    super::merge_reconstructed(&mut output, incoming);
+    assert_eq!(output.len(), 45);
+    assert_eq!(output[0]["v"], 2);
+    assert_eq!(output[1]["v"], 1);
+    assert_eq!(output[2]["v"], 3);
+    assert_eq!(output[42]["id"], "39");
+    assert_eq!(&output[43..], &[json!({"v":4}), json!({"v":5})]);
+}

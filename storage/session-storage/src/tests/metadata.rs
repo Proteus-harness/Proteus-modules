@@ -982,12 +982,6 @@ fn empty_sqlite_wal_does_not_change_descriptor_recency() {
             .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(20)))
             .unwrap();
         assert_eq!(std::fs::metadata(wal).unwrap().len(), 0);
-        assert_eq!(
-            open(),
-            match kind {
-                BackendKind::Jsonl => 20_000, // Existing JSONL recency is unchanged.
-                BackendKind::Sqlite => 10_000,
-            }
-        );
+        assert_eq!(open(), 10_000);
     }
 }

@@ -75,7 +75,7 @@ impl State {
             verified = true;
             warm(&prefix)?
         } else if let Some(cached) = self.load_catalog_head(&dir, &descriptor, &stamps) {
-            warm(&cached)?
+            warm(cached)?
         } else if matches!(kind, BackendKind::Sqlite)
             && let Some(indexed) = Sqlite::indexed_snapshot(&dir, session_id)?
         {
@@ -156,7 +156,8 @@ impl State {
     ) -> Result<SessionStorageResponse> {
         // Validate the caller's exact live handle before considering resident
         // state. A writer can be newer than an older pinned snapshot.
-        let verified = self.get_snapshot(&snapshot)?.is_verified_unchanged()?;
+        let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
+        let verified = source.is_verified_unchanged()?;
         let resident = verified
             .then(|| self.writers.get(&snapshot.session))
             .flatten()
@@ -170,8 +171,7 @@ impl State {
         let observations = if let Some(fold) = resident {
             fold.model_context.before_turn(turn_id)
         } else {
-            self.get_snapshot(&snapshot)?
-                .model_context_before_turn(turn_id)?
+            source.model_context_before_turn(turn_id)?
         }
         .context("model context requested outside the latest admitted turn")?;
         Ok(SessionStorageResponse::ModelContext { observations })
@@ -182,11 +182,12 @@ impl State {
         snapshot: StorageSnapshot,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionStorageResponse> {
-        if let Some(usage) = self.get_snapshot(&snapshot)?.source.projected_usage()? {
+        let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
+        if let Some(usage) = source.source.projected_usage()? {
             ensure!(!cancelled(), "storage read canceled");
             return Ok(SessionStorageResponse::Usage { usage });
         }
-        let source_unchanged = self.get_snapshot(&snapshot)?.source_is_unchanged()?;
+        let source_unchanged = source.source_is_unchanged()?;
         let id = snapshot.session.session_id;
         if source_unchanged
             && matches!(self.kind, BackendKind::Jsonl)
@@ -198,7 +199,7 @@ impl State {
             // The writer has already validated this exact prefix. A warm
             // snapshot's own descriptor is only a hint, and an external blob
             // can change without touching the journal.
-            let dir = self.checked_path(&snapshot.session)?;
+            let dir = checked_path(&snapshot.session)?;
             if head.matches_source(&dir, self.kind)
                 && catalog::durable::matches_blob_stamps(&dir, &head.blobs) == Some(true)
             {
@@ -208,7 +209,7 @@ impl State {
                 });
             }
         }
-        let usage = self.get_snapshot(&snapshot)?.fold_usage(cancelled)?;
+        let usage = source.fold_usage(cancelled)?;
         Ok(SessionStorageResponse::Usage {
             usage: usage.into_snapshot(id),
         })
@@ -217,14 +218,20 @@ impl State {
         &mut self,
         snapshot: &StorageSnapshot,
     ) -> Result<&mut SnapshotState> {
-        let source = self
-            .snapshots
-            .get_mut(snapshot.snapshot_id.as_str())
-            .context("snapshot handle expired or unknown")?;
-        ensure!(
-            source.identity == *snapshot,
-            "snapshot identity/revision/fingerprint mismatch"
-        );
-        Ok(source)
+        checked_snapshot(&mut self.snapshots, snapshot)
     }
+}
+
+fn checked_snapshot<'a>(
+    snapshots: &'a mut HashMap<Arc<str>, SnapshotState>,
+    snapshot: &StorageSnapshot,
+) -> Result<&'a mut SnapshotState> {
+    let source = snapshots
+        .get_mut(snapshot.snapshot_id.as_str())
+        .context("snapshot handle expired or unknown")?;
+    ensure!(
+        source.identity == *snapshot,
+        "snapshot identity/revision/fingerprint mismatch"
+    );
+    Ok(source)
 }

@@ -368,6 +368,42 @@ pub(in crate::service) fn load_facts_with_cancellation(
     stamps: &SourceStamp,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<(SessionListFacts, super::super::views::PrefixCache)> {
+    let index = verified_index(kind, dir, session, stamps, cancelled)?;
+    let prefix = super::super::views::PrefixCache {
+        stamps: index.stamps,
+        revision: index.revision,
+        hint: crate::backend::PrefixHint {
+            extent: index.extent,
+            fingerprint: index.fingerprint,
+        },
+        blob_digest: Some(blob_stamp_digest(&index.blobs)),
+    };
+    let facts = SessionListFacts {
+        message_count: index.summary.message_count,
+        preview: index.summary.preview,
+    };
+    Some((facts, prefix))
+}
+
+pub(in crate::service) fn matches_display_snapshot(
+    kind: BackendKind,
+    dir: &Path,
+    source: &StorageSnapshot,
+    stamps: &SourceStamp,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    verified_index(kind, dir, &source.session, stamps, cancelled).is_some_and(|index| {
+        index.revision == source.revision && index.fingerprint == source.content_sha256
+    })
+}
+
+fn verified_index(
+    kind: BackendKind,
+    dir: &Path,
+    session: &SessionLocator,
+    stamps: &SourceStamp,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Index> {
     let bytes =
         crate::io::bounded_read_with_size_hint(&dir.join(FILE), MAX_BYTES, SMALL_INDEX_HINT)
             .ok()?;
@@ -392,20 +428,7 @@ pub(in crate::service) fn load_facts_with_cancellation(
     {
         return None;
     }
-    let prefix = super::super::views::PrefixCache {
-        stamps: index.stamps,
-        revision: index.revision,
-        hint: crate::backend::PrefixHint {
-            extent: index.extent,
-            fingerprint: index.fingerprint,
-        },
-        blob_digest: Some(blob_stamp_digest(&index.blobs)),
-    };
-    let facts = SessionListFacts {
-        message_count: index.summary.message_count,
-        preview: index.summary.preview,
-    };
-    Some((facts, prefix))
+    Some(index)
 }
 
 /// Write the compact v1 envelope in field order, leaving room to backfill

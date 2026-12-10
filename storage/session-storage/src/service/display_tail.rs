@@ -72,19 +72,11 @@ impl StorageService {
             source.session == session
                 && sessions::open(self.kind, &dir)
                     .ok()
-                    .filter(|descriptor| descriptor.session == session)
-                    .and_then(|descriptor| {
-                        catalog::durable::load_facts_with_cancellation(
-                            self.kind,
-                            &dir,
-                            &descriptor.session,
-                            &stamps,
-                            cancelled,
-                        )
-                    })
-                    .is_some_and(|(_, prefix)| {
-                        prefix.revision == source.revision
-                            && prefix.hint.fingerprint == source.content_sha256
+                    .is_some_and(|descriptor| {
+                        descriptor.session == session
+                            && catalog::durable::matches_display_snapshot(
+                                self.kind, &dir, &source, &stamps, cancelled,
+                            )
                     })
         });
         check_cancelled(cancelled)?;
