@@ -147,6 +147,8 @@ impl State {
     }
 
     pub(super) fn suspend_writer(&mut self, lease: &StorageWriterLease) -> Result<bool> {
+        self.writer(lease)?;
+        self.checkpoint_writer_display(&lease.session);
         let writer = self.writer(lease)?;
         let fold = writer.fold.take();
         let head = writer.head.take();

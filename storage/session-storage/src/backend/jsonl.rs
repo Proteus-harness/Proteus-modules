@@ -2,6 +2,7 @@ use super::*;
 use crate::codec;
 use ::record_store::jsonl_frames::{append_complete_frame, complete_jsonl_offset, restore_offset};
 use anyhow::{Context, ensure};
+use proteus_contracts::storage::journal::JournalKind;
 use ring::digest::{Context as HashContext, SHA256};
 use std::{fs::File, path::PathBuf};
 
@@ -73,6 +74,59 @@ impl Jsonl {
             );
         }
         Ok((Box::new(source), fold))
+    }
+
+    /// Read the visible records of an independently validated prefix. The
+    /// caller checks the blob inventory as well as the physical journal hash.
+    pub(crate) fn read_display_prefix(
+        dir: &Path,
+        id: SessionId,
+        hint: &PrefixHint,
+        last_seq: u64,
+        mut observe: impl FnMut(JournalReadRecord) -> Result<()>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn RecordSnapshot>> {
+        #[derive(serde::Deserialize)]
+        struct Header {
+            session_seq: u64,
+            kind: JournalKind,
+        }
+        ensure!(
+            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
+            "session contains a SQLite journal"
+        );
+        let (mut source, version) = JsonlSnapshot::pin(dir, id, Some(hint))?;
+        let mut line = Vec::new();
+        let mut cache = ReplayReadCache::default();
+        let mut sequence = 0;
+        while let Some(record) = source.next_decoding(&mut line, |dir, id, payload| {
+            ensure!(!cancelled(), "display snapshot capture canceled");
+            let header: Header = serde_json::from_slice(payload)?;
+            sequence += 1;
+            ensure!(
+                header.session_seq == sequence,
+                "unexpected sequence in display source"
+            );
+            if header.kind.is_display_record() {
+                let (record, _) = codec::decode_replaying(dir, id, payload, &mut cache)?;
+                Ok((Some(record), true))
+            } else {
+                // The catalog already verified this row. Its bytes still
+                // contribute to the pinned journal digest.
+                Ok((None, true))
+            }
+        })? {
+            if let Some(record) = record {
+                observe(record)?;
+            }
+        }
+        ensure!(sequence == last_seq, "display source revision changed");
+        ensure!(
+            source.source_version()? == version,
+            "journal changed during display read"
+        );
+        source.reset()?;
+        Ok(Box::new(source))
     }
 
     pub(crate) fn replay_after_prefix<T>(

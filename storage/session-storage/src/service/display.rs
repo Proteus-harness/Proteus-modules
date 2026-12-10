@@ -119,6 +119,21 @@ impl StorageService {
             .clone()
             .context("missing local session path")?;
         let stamps = catalog::source_stamp(&dir, self.kind)?;
+        if matches!(self.kind, BackendKind::Jsonl)
+            && let Some((snapshot, projection, prefix)) =
+                display_checkpoint::project(&dir, &session, &stamps, budget, cancelled)
+        {
+            let mut state = lock_for_read(&self.state, cancelled)?;
+            state.checked_path(&session)?;
+            if prefix.valid_at_with_cancellation(&dir, &stamps, cancelled)
+                && catalog::source_matches(&dir, self.kind, &stamps)?
+            {
+                state.remember_snapshot(snapshot);
+                return Ok(SessionStorageResponse::DisplaySnapshot {
+                    projection: Some(projection),
+                });
+            }
+        }
         let blobs = catalog::durable::blob_stamps(&dir);
         check_cancelled(cancelled)?;
         let initialize = |writer| {
@@ -256,6 +271,11 @@ impl StorageService {
             && catalog::durable::matches_blob_stamps(&dir, &blobs) == Some(true)
         {
             state.save_catalog_head(&dir, summary, &prefix, &blobs);
+            if matches!(self.kind, BackendKind::Jsonl)
+                && let Some((_, projection)) = &prepared
+            {
+                display_checkpoint::save(&dir, &session, &prefix, &projection.state);
+            }
             if let Some((fold, hash)) = suspended {
                 let verified = catalog::WriterHead {
                     stamps: prefix.stamps,

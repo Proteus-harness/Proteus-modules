@@ -32,6 +32,7 @@ mod catalog;
 mod commits;
 mod control;
 mod display;
+mod display_checkpoint;
 mod display_tail;
 mod locator;
 mod objects;
@@ -226,6 +227,7 @@ impl State {
                 let writer = self.writer(&lease)?;
                 writer.tokens.remove(&lease.token);
                 if writer.tokens.is_empty() {
+                    self.checkpoint_writer_display(&lease.session);
                     let writer = self.writers.remove(&lease.session).expect("writer exists");
                     self.close_writer(&lease.session, writer);
                 }

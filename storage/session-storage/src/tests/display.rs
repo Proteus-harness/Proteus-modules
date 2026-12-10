@@ -107,6 +107,116 @@ fn append_hook(f: &mut Fixture) {
     f.revision = ack.revision;
 }
 
+#[cfg(unix)]
+#[test]
+fn display_checkpoint_survives_worker_restart_and_does_not_authorize_writes() {
+    use SessionStorageRequest::*;
+
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    f.append(vec![text("initial text")]);
+    append_hook(&mut f);
+    f.service
+        .execute(ReleaseWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    let dir = f.descriptor.local_path.as_ref().unwrap();
+    let journal = dir.join("journal.jsonl");
+    let checkpoint = dir.join(".storage-display-v1");
+    let mut bytes = std::fs::read(&journal).unwrap();
+    let line_end = bytes.iter().position(|&byte| byte == b'\n').unwrap();
+    // Keep the fixture quick while crossing the physical journal threshold.
+    bytes.splice(line_end..line_end, std::iter::repeat_n(b' ', 1024 * 1024));
+    std::fs::write(&journal, &bytes).unwrap();
+    let hook: serde_json::Value =
+        serde_json::from_slice(bytes.split(|byte| *byte == b'\n').nth(1).unwrap()).unwrap();
+    let hook_blob = dir.join(hook["payload"]["relative_path"].as_str().unwrap());
+    let session = f.descriptor.session.clone();
+    let open = |service: &StorageService| {
+        let request = OpenDisplaySnapshot {
+            session: session.clone(),
+        };
+        let response = service.execute(request.clone()).unwrap();
+        request.validate_response(&response).unwrap();
+        let SessionStorageResponse::DisplaySnapshot {
+            projection: Some(projection),
+        } = response
+        else {
+            panic!("display projection expected");
+        };
+        projection
+    };
+    let old = open(&StorageService::new(BackendKind::Jsonl));
+    assert!(checkpoint.is_file());
+    assert_eq!(old.state.conversation.messages.len(), 1);
+
+    // Use a different worker for the first actual writer admission. A display
+    // checkpoint cannot replace validation of the hidden hook.
+    crate::diagnostics::reset();
+    let SessionStorageResponse::Writer { lease, .. } = f
+        .service
+        .execute(AcquireWriter {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("writer expected");
+    };
+    assert_eq!(crate::diagnostics::get().decoded, 2);
+    f.lease = lease;
+    f.append(vec![text("text committed after the checkpoint")]);
+    f.service
+        .execute(HibernateWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+
+    let reopened = StorageService::new(BackendKind::Jsonl);
+    crate::diagnostics::reset();
+    let fresh = open(&reopened);
+    assert_eq!(fresh.snapshot.revision, f.revision);
+    assert_eq!(fresh.state.conversation.messages.len(), 2);
+    let SessionStorageResponse::Records { page } = reopened
+        .execute(ReadDisplayRecords {
+            snapshot: fresh.snapshot.clone(),
+            after_seq: 0,
+            limit: 20,
+        })
+        .unwrap()
+    else {
+        panic!("display records expected");
+    };
+    assert_eq!(
+        page.records
+            .iter()
+            .map(|record| record.session_seq)
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert_eq!(crate::diagnostics::get().decoded, 2);
+
+    // Damaging the checkpoint makes it a miss. The canonical read restores it.
+    let original_checkpoint = std::fs::read(&checkpoint).unwrap();
+    let mut corrupt_checkpoint = original_checkpoint.clone();
+    *corrupt_checkpoint.last_mut().unwrap() ^= 1;
+    std::fs::write(&checkpoint, corrupt_checkpoint).unwrap();
+    crate::diagnostics::reset();
+    let repaired = open(&StorageService::new(BackendKind::Jsonl));
+    assert_eq!(crate::diagnostics::get().decoded, 3);
+    assert_eq!(
+        serde_json::to_value(repaired.state).unwrap(),
+        serde_json::to_value(fresh.state).unwrap()
+    );
+
+    // A hidden blob affects source validity even though it is never rendered.
+    std::fs::remove_file(hook_blob).unwrap();
+    assert!(
+        StorageService::new(BackendKind::Jsonl)
+            .execute(OpenDisplaySnapshot { session })
+            .is_err()
+    );
+}
+
 fn open(f: &Fixture) -> StorageDisplaySnapshot {
     let SessionStorageResponse::DisplaySnapshot {
         projection: Some(projection),
