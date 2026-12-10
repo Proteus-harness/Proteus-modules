@@ -17,6 +17,7 @@ test = false
 bench = false
 
 [features]
+default = ["private-record-store"]
 private-record-store = ["dep:record-store", "dep:rusqlite", "dep:uuid"]
 
 [[test]]
