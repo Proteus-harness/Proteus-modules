@@ -225,12 +225,15 @@ fn read_sequence(
     let mut remaining = sequence.count;
     let mut total_bytes: usize = 2;
     let mut groups = Vec::new();
+    let mut path = session.join("blobs").join("shared");
     loop {
         ensure!(
             remaining > 0,
             "shared journal message prefix has too many nodes"
         );
-        let (messages, has_previous) = cache.read(session, &mut next)?;
+        push_node_file(&mut path, &next)?;
+        let (messages, has_previous) = cache.read(&path, &mut next)?;
+        path.pop();
         let count = (remaining - 1) % GROUP_SIZE + 1;
         ensure!(
             messages.messages().len() == count,
@@ -268,10 +271,9 @@ fn follow_previous(cursor: &mut String, previous: Option<&str>) -> bool {
 }
 
 impl NodeCache {
-    fn read(&mut self, session: &Path, cursor: &mut String) -> Result<(SharedJournalBlock, bool)> {
+    fn read(&mut self, path: &Path, cursor: &mut String) -> Result<(SharedJournalBlock, bool)> {
         let hash = cursor.as_str();
-        let path = session.join("blobs").join(node_path(hash)?);
-        let before = NodeStamp::of(&std::fs::metadata(&path)?);
+        let before = NodeStamp::of(&std::fs::metadata(path)?);
         if let Some(cached) = self.nodes.to_back(hash)
             && before.as_ref() == Some(&cached.stamp)
         {
@@ -283,24 +285,26 @@ impl NodeCache {
         if let Some(stale) = self.nodes.remove(hash) {
             self.bytes -= stale.bytes;
         }
-        let bytes = bounded_read(&path, MAX_PAYLOAD_BYTES)?;
+        let bytes = bounded_read(path, MAX_PAYLOAD_BYTES)?;
         ensure!(
             sha256_matches(&bytes, hash),
             "shared journal message node hash mismatch"
         );
         let node: Node<Vec<Value>> = serde_json::from_slice(&bytes)?;
+        let encoded_bytes = bytes.len();
+        drop(bytes);
         let node = Node {
             previous: node.previous,
             messages: SharedJournalBlock::decode(node.messages)?,
         };
-        if bytes.len() <= MAX_CACHED_BYTES
+        if encoded_bytes <= MAX_CACHED_BYTES
             && let Some(stamp) = before
-            && NodeStamp::of(&std::fs::metadata(&path)?).as_ref() == Some(&stamp)
+            && NodeStamp::of(&std::fs::metadata(path)?).as_ref() == Some(&stamp)
         {
             // Repeated snapshots keep reading the working prefix near the
             // current turn. Let it displace blocks from older turns.
             while self.nodes.len() >= MAX_CACHED_NODES
-                || self.bytes > MAX_CACHED_BYTES - bytes.len()
+                || self.bytes > MAX_CACHED_BYTES - encoded_bytes
             {
                 let (_, evicted) = self.nodes.pop_front().expect("cache has an entry");
                 self.bytes -= evicted.bytes;
@@ -313,10 +317,10 @@ impl NodeCache {
                 CachedNode {
                     stamp,
                     node,
-                    bytes: bytes.len(),
+                    bytes: encoded_bytes,
                 },
             );
-            self.bytes += bytes.len();
+            self.bytes += encoded_bytes;
             return Ok((messages, has_previous));
         }
         let has_previous = if let Some(previous) = node.previous {
@@ -330,6 +334,12 @@ impl NodeCache {
 }
 
 fn node_path(hash: &str) -> Result<PathBuf> {
+    let mut path = PathBuf::from("shared");
+    push_node_file(&mut path, hash)?;
+    Ok(path)
+}
+
+fn push_node_file(path: &mut PathBuf, hash: &str) -> Result<()> {
     ensure!(
         hash.len() == 64
             && hash
@@ -337,7 +347,9 @@ fn node_path(hash: &str) -> Result<PathBuf> {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
         "invalid shared journal message hash"
     );
-    Ok(Path::new("shared").join(format!("{hash}.bin")))
+    path.push(hash);
+    path.set_extension("bin");
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -368,6 +380,24 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_verified_node_charges_only_the_latest_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = br#"{"previous":null,"messages":[]}"#;
+        let hash = sha256_hex(bytes);
+        let path = dir.path().join(node_path(&hash).unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut cache = NodeCache::default();
+        for _ in 0..3 {
+            let next = dir.path().join("replacement");
+            std::fs::write(&next, bytes).unwrap();
+            std::fs::rename(&next, &path).unwrap();
+            cache.read(&path, &mut hash.clone()).unwrap();
+            assert_eq!(cache.nodes.len(), 1);
+            assert_eq!(cache.bytes, bytes.len());
+        }
+    }
+
+    #[test]
     fn replay_cache_reuses_recent_nodes_after_reaching_the_byte_limit() {
         let dir = tempfile::tempdir().unwrap();
         let blobs = dir.path().join("blobs");
@@ -390,7 +420,10 @@ mod tests {
             .collect();
         let mut cache = NodeCache::default();
         let read = |index: usize, cache: &mut NodeCache| {
-            cache.read(dir.path(), &mut nodes[index].clone()).unwrap();
+            let hash = &nodes[index];
+            cache
+                .read(&blobs.join(node_path(hash).unwrap()), &mut hash.clone())
+                .unwrap();
         };
         for index in [0, 1, 2, 0, 3] {
             read(index, &mut cache);
@@ -402,7 +435,14 @@ mod tests {
         assert!(cache.bytes <= MAX_CACHED_BYTES);
 
         std::fs::write(blobs.join(node_path(&nodes[0]).unwrap()), b"changed").unwrap();
-        assert!(cache.read(dir.path(), &mut nodes[0].clone()).is_err());
+        assert!(
+            cache
+                .read(
+                    &blobs.join(node_path(&nodes[0]).unwrap()),
+                    &mut nodes[0].clone()
+                )
+                .is_err()
+        );
         assert!(!cache.nodes.contains_key(&nodes[0]));
         assert_eq!(
             cache.bytes,

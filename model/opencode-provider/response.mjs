@@ -84,25 +84,27 @@ export class NativeResponseCollector {
         return block;
     }
 
-    text(event, type) {
+    text(event, type, projectDelta) {
         const block = this.block(event, type);
         if (block.ended) throw malformed('Native content continued after its end');
-        if (event.type.endsWith('-start')) {
+        const ended = event.type.endsWith('-end');
+        if (!ended && !event.type.endsWith('-delta')) {
             if (block.started) throw malformed('Duplicate native content start');
             block.started = true;
+            return [];
         }
-        const suffix = event.type.endsWith('-delta') ? event.text : event.type.endsWith('-end') ? event.text : undefined;
+        const suffix = event.text;
         if (suffix !== undefined && typeof suffix !== 'string') throw malformed('Native text must be a string');
         let delta = '';
         if (suffix !== undefined) {
-            if (event.type.endsWith('-end')) {
+            if (ended) {
                 // Native end events may carry an authoritative completed value.
                 // A correction is published by MessageCompleted at finish.
                 if (suffix.length > block.text.length && suffix.startsWith(block.text)) delta = suffix.slice(block.text.length);
                 block.text = suffix;
             } else { delta = suffix; block.text += suffix; }
         }
-        if (event.type.endsWith('-end')) block.ended = true;
+        if (ended) block.ended = true;
         // Core joins only nonblank blocks. Keep leading whitespace in block.text
         // until there is something to show; an end can replace an unseen prefix.
         if (!block.visible) {
@@ -113,6 +115,7 @@ export class NativeResponseCollector {
             else this.#seenReasoning = true;
             block.visible = true;
         } else if (!delta) return [];
+        if (!projectDelta) return [];
         return type === 'text'
             ? [{ TextDelta: { message_id: this.messageId, phase: null, text: delta } }]
             : [{ ReasoningDelta: { message_id: this.messageId, text: delta } }];
@@ -143,12 +146,12 @@ export class NativeResponseCollector {
         return [{ ToolCallFinished: { call: block.call } }];
     }
 
-    push(event) {
+    push(event, projectTextDeltas = true) {
         if (this.failure) throw this.failure;
         if (this.response) throw malformed('Native events continued after finish');
         try {
-            if (textEventTypes.includes(event.type)) return this.text(event, 'text');
-            if (reasoningEventTypes.includes(event.type)) return this.text(event, 'reasoning');
+            if (textEventTypes.includes(event.type)) return this.text(event, 'text', projectTextDeltas);
+            if (reasoningEventTypes.includes(event.type)) return this.text(event, 'reasoning', projectTextDeltas);
             if (event.type === 'provider-error' || event.type === 'error') {
                 const error = malformed('Native model provider reported an error', 'OPENCODE_PROVIDER_ERROR');
                 error.classification = event.classification;

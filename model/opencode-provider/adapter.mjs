@@ -108,7 +108,7 @@ export function modelExport(binding, dependencies = {}) {
                 await stream(request, signal, async event => {
                     const eventType = event.type;
                     if (!started && STREAM_START_EVENTS.includes(eventType)) started = true;
-                    const events = collector.push(event);
+                    const events = collector.push(event, params.stream || !started);
                     // A native end can supply the first visible text without a start event.
                     if (events.length) started = true;
                     for (const event of events) if (event.MessageCompleted) completedMessages.push(event.MessageCompleted.message);

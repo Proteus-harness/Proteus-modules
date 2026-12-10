@@ -3,6 +3,44 @@ use super::*;
 use crate::tests::{Fixture, backends, text};
 
 #[test]
+fn catalog_and_recency_observe_only_the_selected_backend_wal() {
+    use std::{fs, time::Duration};
+    for kind in [BackendKind::Jsonl, BackendKind::Sqlite] {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        let session_id = Uuid::from_u128(17);
+        let dir = workspace
+            .join(workspace_dir::encode_workspace_path(&workspace).unwrap())
+            .join(identity::short_session_directory_name(session_id));
+        fs::create_dir_all(&dir).unwrap();
+        identity::ensure_writable_identity(&dir, session_id, None, &workspace, true).unwrap();
+        let journal = kind.description_path(&dir);
+        let file = fs::File::create(&journal).unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(100_000);
+        file.set_modified(old).unwrap();
+        let mut sidecar = journal.clone().into_os_string();
+        sidecar.push("-wal");
+        let before = source_stamp(&dir, kind).unwrap();
+        for len in [0, 8] {
+            let file = fs::File::create(&sidecar).unwrap();
+            file.set_len(len).unwrap();
+            let newer = old + Duration::from_secs(10);
+            file.set_modified(newer).unwrap();
+            drop(file);
+            let real_wal = matches!(kind, BackendKind::Sqlite) && len != 0;
+            assert_eq!(!source_matches(&dir, kind, &before).unwrap(), real_wal);
+            let descriptor = sessions::open(kind, &dir).unwrap();
+            assert_eq!(
+                descriptor.updated_at_ms,
+                if real_wal { 100_010_000 } else { 100_000_000 }
+            );
+        }
+        fs::remove_file(sidecar).unwrap();
+        assert!(source_matches(&dir, kind, &before).unwrap());
+    }
+}
+
+#[test]
 fn metadata_survives_refreshing_the_descriptor_without_reinterpreting_history() {
     use proteus_contracts::{
         contracts::SessionLocator, domain::new_session_id, model_standard::MessageRole,

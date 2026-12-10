@@ -229,12 +229,14 @@ mod tests {
     #[test]
     fn unusable_display_names_fall_back_to_the_model_id() {
         let raw = br#"{"data":[
-            {"id":"missing","type":"chat"},
+            {"id":"missing","type":"ch\u0061t","status":"deprecat\u0065d"},
             {"id":"empty","name":"","type":"chat"},
             {"id":"blank","name":"  \t","type":"chat"},
             {"id":"named","name":"  Model Name  ","type":"chat"}
         ]}"#;
         let (_, catalog) = Models::parse_with_catalog(raw).unwrap();
+        assert!(catalog.models[0].hidden);
+        assert!(!catalog.models[1].hidden);
         let labels: Vec<_> = catalog
             .models
             .iter()

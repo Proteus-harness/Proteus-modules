@@ -45,8 +45,9 @@ pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescr
         .or_else(|_| meta.modified())?;
     // Read-only SQLite snapshots can create an empty WAL without any change
     // to the session. Like source stamps, recency ignores that empty WAL.
-    if let Ok(wal) = std::fs::metadata(PathBuf::from(format!("{}-wal", journal.to_string_lossy())))
-        && (!matches!(kind, BackendKind::Sqlite) || wal.len() != 0)
+    if let Some(name) = kind.wal_file_name()
+        && let Ok(wal) = std::fs::metadata(path.join(name))
+        && wal.len() != 0
         && let Ok(wal_modified) = wal.modified()
     {
         modified = modified.max(wal_modified);

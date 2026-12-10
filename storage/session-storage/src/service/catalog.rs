@@ -54,7 +54,7 @@ fn file_stamp(meta: &Metadata) -> Result<FileStamp> {
         changed,
     })
 }
-// Every source observation covers the journal, its sidecar and session.json.
+// An observation covers the journal, its backend WAL (if any) and session.json.
 pub(super) type SourceStamp = [Option<FileStamp>; 3];
 
 pub(super) fn source_matches(dir: &Path, kind: BackendKind, stamps: &SourceStamp) -> Result<bool> {
@@ -64,10 +64,12 @@ pub(super) fn source_matches(dir: &Path, kind: BackendKind, stamps: &SourceStamp
 pub(super) fn source_stamp(dir: &Path, kind: BackendKind) -> Result<SourceStamp> {
     let mut path = kind.description_path(dir);
     let journal_stamp = stamp(&path)?;
-    path.reserve_exact("-wal".len());
-    path.as_mut_os_string().push("-wal");
-    // Only the historical WAL lookup uses the lossy spelling.
-    let wal = stamp(Path::new(path.to_string_lossy().as_ref()))?;
+    let wal = if let Some(name) = kind.wal_file_name() {
+        path.set_file_name(name);
+        stamp(&path)?
+    } else {
+        None
+    };
     dir.clone_into(&mut path);
     path.push("session.json");
     Ok([

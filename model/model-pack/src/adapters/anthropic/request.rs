@@ -34,12 +34,12 @@ pub(super) fn to_anthropic_request_with_cache(
     });
     // Replace the existing slot to preserve key order without reserializing
     // the already-built JSON array through json!.
-    let (messages, system_parts) = to_anthropic_messages(&request.messages)?;
+    let (messages, system_parts) = to_anthropic_messages(request.messages)?;
     body["messages"] = Value::Array(messages);
 
     // Exactly one breakpoint: system prefix, last tool, then request-level context.
     let mut cache = prompt_cache.enabled.then_some(prompt_cache);
-    if let Some(system) = joined_instructions(&request.instructions, &system_parts) {
+    if let Some(system) = joined_instructions(request.instructions, system_parts) {
         body["system"] =
             anthropic_system_value(system, cache.take_if(|_| request.cache.cache_instructions));
     }
@@ -143,11 +143,24 @@ fn anthropic_system_value(system: String, cache: Option<&AnthropicPromptCacheCon
     }
 }
 
-fn joined_instructions(instructions: &[InstructionBlock], systems: &[&str]) -> Option<String> {
-    let mut text = instruction_text(instructions);
+fn joined_instructions(
+    mut instructions: Vec<InstructionBlock>,
+    mut systems: Vec<String>,
+) -> Option<String> {
+    let mut text = match instructions.as_mut_slice() {
+        [only] if only.text.trim().is_empty() => String::new(),
+        [only] => std::mem::take(&mut only.text)
+            .into_boxed_str()
+            .into_string(),
+        many => instruction_text(many),
+    };
     // A single group is already the final system prefix.
     if text.is_empty() {
-        let systems = systems.join("\n\n");
+        let systems = if systems.len() == 1 {
+            systems.pop().expect("one system instruction")
+        } else {
+            systems.join("\n\n")
+        };
         return (!systems.is_empty()).then_some(systems);
     }
     if systems.len() > 1 || systems.first().is_some_and(|text| !text.is_empty()) {
@@ -160,7 +173,7 @@ fn joined_instructions(instructions: &[InstructionBlock], systems: &[&str]) -> O
         text.reserve_exact(bytes);
         for system in systems {
             text.push_str("\n\n");
-            text.push_str(system);
+            text.push_str(&system);
         }
     }
     Some(text)
@@ -196,17 +209,22 @@ fn to_anthropic_tool(
     }
 }
 
-fn to_anthropic_messages(messages: &[CanonicalMessage]) -> Result<(Vec<Value>, Vec<&str>)> {
+fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>, Vec<String>)> {
     let mut out = Vec::new();
     let mut system_parts = Vec::new();
     let mut pending_tool_results = Vec::new();
 
     for message in messages {
         if message.role == MessageRole::System {
-            system_parts.extend(message.parts.iter().filter_map(|part| match &part.payload {
-                ContentPart::Text { text } => Some(text.as_str()),
-                _ => None,
-            }));
+            system_parts.extend(
+                message
+                    .parts
+                    .into_iter()
+                    .filter_map(|part| match part.payload {
+                        ContentPart::Text { text } => Some(text),
+                        _ => None,
+                    }),
+            );
             continue;
         }
         if message.role == MessageRole::Tool {
@@ -219,7 +237,7 @@ fn to_anthropic_messages(messages: &[CanonicalMessage]) -> Result<(Vec<Value>, V
             } else {
                 &mut pending_tool_results
             };
-            target.extend(tool_result_blocks(message));
+            target.extend(tool_result_blocks(&message));
             continue;
         }
 
@@ -227,7 +245,7 @@ fn to_anthropic_messages(messages: &[CanonicalMessage]) -> Result<(Vec<Value>, V
             push_message(&mut out, "user", std::mem::take(&mut pending_tool_results));
         }
 
-        let role = anthropic_role(message);
+        let role = anthropic_role(&message);
         let mut blocks = Vec::new();
         append_content_blocks(
             message,
@@ -259,11 +277,11 @@ fn anthropic_role(message: &CanonicalMessage) -> &'static str {
     }
 }
 
-fn append_content_blocks(message: &CanonicalMessage, blocks: &mut Vec<Value>) -> Result<()> {
-    for part in &message.parts {
-        match &part.payload {
-            ContentPart::Text { text } => blocks.push(json!({ "type": "text", "text": text })),
-            ContentPart::Context { chunk } => blocks.push(context_text_block("text", chunk)),
+fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> Result<()> {
+    for part in message.parts {
+        match part.payload {
+            ContentPart::Text { text } => blocks.push(text_block("text", text)),
+            ContentPart::Context { chunk } => blocks.push(context_text_block("text", &chunk)),
             ContentPart::ToolCall { call } => match call.surface {
                 ToolCallSurface::Function => blocks.push(json!({
                     "type": "tool_use",
@@ -284,7 +302,7 @@ fn append_content_blocks(message: &CanonicalMessage, blocks: &mut Vec<Value>) ->
                     ));
                 }
             },
-            ContentPart::ToolResult { result } => blocks.push(tool_result_block(result)),
+            ContentPart::ToolResult { result } => blocks.push(tool_result_block(&result)),
             ContentPart::ReasoningSummary { text } => {
                 blocks.push(text_block("text", format!("Reasoning summary: {text}")));
             }
@@ -304,19 +322,16 @@ fn append_content_blocks(message: &CanonicalMessage, blocks: &mut Vec<Value>) ->
                 {
                     return Err(anyhow!("invalid opaque redacted_thinking block"));
                 }
-                blocks.push(data.clone());
+                blocks.push(data);
             }
             ContentPart::Image { image } => {
-                let data = super::super::images::encoded(image)?;
+                let data = super::super::images::encoded(&image)?;
                 blocks.push(image_block(&image.mime_type, data));
             }
             ContentPart::FileRef { path, content } => {
-                blocks.push(file_reference_block("text", path, content.as_deref()));
+                blocks.push(file_reference_block("text", &path, content.as_deref()));
             }
-            ContentPart::Patch { patch } => blocks.push(json!({
-                "type": "text",
-                "text": patch.content
-            })),
+            ContentPart::Patch { patch } => blocks.push(text_block("text", patch.content)),
             _ => {}
         }
     }

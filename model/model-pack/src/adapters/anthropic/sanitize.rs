@@ -37,21 +37,38 @@ fn strip_dsml(text: &str) -> Cow<'_, str> {
     strip_dsml_tags(strip_dsml_tool_blocks(text))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Markup {
+    #[default]
+    Text,
+    LooseTag,
+    ToolBlock,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DsmlStreamFilter {
     pending: String,
-    in_tool_block: bool,
+    markup: Markup,
 }
 
 impl DsmlStreamFilter {
     pub(super) fn filter(&mut self, text: String) -> String {
+        if self.markup == Markup::LooseTag {
+            let Some((_, rest)) = text.split_once('>') else {
+                return String::new();
+            };
+            self.markup = Markup::Text;
+            let (out, pending) = self.process(rest);
+            self.pending = pending;
+            return out;
+        }
         // Markers need a fullwidth bar. Without one, only a trailing '<'
         // or '</' can join a marker in the next delta.
         if self.pending.is_empty()
             && (!text.contains('<')
                 || (!text.ends_with('<') && !text.ends_with("</") && !text.contains('｜')))
         {
-            return if self.in_tool_block {
+            return if self.markup == Markup::ToolBlock {
                 String::new()
             } else {
                 text
@@ -71,7 +88,7 @@ impl DsmlStreamFilter {
 
     pub(super) fn finish(&mut self) -> String {
         let pending = std::mem::take(&mut self.pending);
-        if std::mem::take(&mut self.in_tool_block)
+        if std::mem::take(&mut self.markup) != Markup::Text
             || pending.starts_with("<｜")
             || pending.starts_with("</｜")
         {
@@ -90,10 +107,10 @@ impl DsmlStreamFilter {
 
         let mut out = String::new();
         loop {
-            if self.in_tool_block {
+            if self.markup == Markup::ToolBlock {
                 if let Some(end) = rest.find(CLOSE_BLOCK) {
                     rest = &rest[end + CLOSE_BLOCK.len()..];
-                    self.in_tool_block = false;
+                    self.markup = Markup::Text;
                     continue;
                 }
                 let keep = longest_marker_suffix_len(rest, &[CLOSE_BLOCK]);
@@ -112,12 +129,17 @@ impl DsmlStreamFilter {
             let after_marker = &rest[end_marker..];
             if rest[start..].starts_with(OPEN_BLOCK) {
                 rest = &rest[start + OPEN_BLOCK.len()..];
-                self.in_tool_block = true;
+                self.markup = Markup::ToolBlock;
                 continue;
             }
 
             let Some(end) = after_marker.find('>') else {
-                return (out, rest[start..].to_owned());
+                let tag = &rest[start..];
+                if OPEN_BLOCK.starts_with(tag) {
+                    return (out, tag.to_owned());
+                }
+                self.markup = Markup::LooseTag;
+                return (out, String::new());
             };
             rest = &after_marker[end + 1..];
         }
@@ -197,4 +219,17 @@ fn strip_dsml_tags(text: Cow<'_, str>) -> Cow<'_, str> {
         };
         rest = &after_marker[end + 1..];
     }
+}
+
+#[cfg(test)]
+#[test]
+fn continued_loose_tag_does_not_buffer_its_body() {
+    let mut filter = DsmlStreamFilter::default();
+    assert_eq!(filter.filter("before<｜｜DSML｜｜name ".into()), "before");
+    for _ in 0..32 {
+        assert!(filter.filter("data".repeat(256)).is_empty());
+        assert!(filter.pending.is_empty());
+    }
+    assert_eq!(filter.filter(">after".into()), "after");
+    assert!(filter.finish().is_empty());
 }

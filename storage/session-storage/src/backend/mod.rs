@@ -47,6 +47,13 @@ impl BackendKind {
         })
     }
 
+    pub(crate) fn wal_file_name(self) -> Option<&'static str> {
+        match self {
+            Self::Jsonl => None,
+            Self::Sqlite => Some("journal.sqlite-wal"),
+        }
+    }
+
     pub(crate) fn backend(self) -> Box<dyn JournalBackend> {
         match self {
             Self::Jsonl => Box::new(Jsonl::new()),
