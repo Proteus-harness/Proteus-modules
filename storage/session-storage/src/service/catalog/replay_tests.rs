@@ -103,13 +103,14 @@ fn jsonl_cold_replay_reauthenticates_the_original_extent_after_a_live_append() {
     let f = RefCell::new(f);
     let appended = Cell::new(false);
     crate::diagnostics::reset();
-    let (source, fold) = Jsonl::replay_snapshot(&dir, id, None, |fold: &mut Fold, record, _| {
-        if record.session_seq == 1 && !appended.replace(true) {
-            f.borrow_mut().append(vec![text("concurrent append")]);
-        }
-        fold.apply(id, record)
-    })
-    .unwrap();
+    let (source, fold) = BackendKind::Jsonl
+        .replay_with_boundary(&dir, id, None, |fold: &mut Fold, record, _| {
+            if record.session_seq == 1 && !appended.replace(true) {
+                f.borrow_mut().append(vec![text("concurrent append")]);
+            }
+            fold.apply_replayed(id, record)
+        })
+        .unwrap();
     let work = crate::diagnostics::get();
     assert_eq!(source.extent(), prefix.len() as u64);
     assert_eq!(source.fingerprint(), crate::io::sha256_hex(&prefix));
@@ -137,16 +138,17 @@ fn jsonl_cold_replay_never_publishes_a_fold_from_before_a_prefix_rewrite() {
     corrupt[sequence + old.len() - 1] = b'9';
     let id = f.descriptor.session.session_id;
     let rewritten = Cell::new(false);
-    let result = Jsonl::replay_snapshot(dir, id, None, |fold: &mut Fold, record, _| {
-        if !rewritten.replace(true) {
-            std::fs::write(journal, &corrupt).unwrap();
-            std::fs::File::open(journal)
-                .unwrap()
-                .set_modified(std::time::UNIX_EPOCH)
-                .unwrap();
-        }
-        fold.apply(id, record)
-    });
+    let result =
+        BackendKind::Jsonl.replay_with_boundary(dir, id, None, |fold: &mut Fold, record, _| {
+            if !rewritten.replace(true) {
+                std::fs::write(journal, &corrupt).unwrap();
+                std::fs::File::open(journal)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH)
+                    .unwrap();
+            }
+            fold.apply_replayed(id, record)
+        });
     assert!(result.is_err());
 }
 
@@ -166,20 +168,22 @@ fn jsonl_cold_replay_rejects_a_valid_same_size_prefix_rewrite() {
     assert_ne!(changed, prefix);
 
     let id = f.descriptor.session.session_id;
-    let result = Jsonl::replay_snapshot(dir, id, None, |fold: &mut Fold, record, _| {
-        std::fs::write(journal, &changed).unwrap();
-        std::fs::File::open(journal)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH)
-            .unwrap();
-        fold.apply(id, record)
-    });
+    let result =
+        BackendKind::Jsonl.replay_with_boundary(dir, id, None, |fold: &mut Fold, record, _| {
+            std::fs::write(journal, &changed).unwrap();
+            std::fs::File::open(journal)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            fold.apply_replayed(id, record)
+        });
     assert!(result.is_err());
 
-    let (source, fold) = Jsonl::replay_snapshot(dir, id, None, |fold: &mut Fold, record, _| {
-        fold.apply(id, record)
-    })
-    .unwrap();
+    let (source, fold) = BackendKind::Jsonl
+        .replay_with_boundary(dir, id, None, |fold: &mut Fold, record, _| {
+            fold.apply_replayed(id, record)
+        })
+        .unwrap();
     assert_eq!(
         source.fingerprint(),
         crate::io::sha256_hex(changed.as_bytes())

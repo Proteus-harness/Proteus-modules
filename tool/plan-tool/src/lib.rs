@@ -7,6 +7,8 @@
 //! аргументов, отдельного runtime-состояния и протокольных событий нет.
 
 use proteus_contracts::{
+    contracts::ProcessToolDefinition,
+    domain::{CallId, ToolResult, ToolSafety, ToolSpec},
     process_module::{
         ModuleRegistry, ProcessModuleError, ToolModule, ToolModuleHostMut, ToolModuleObject,
     },
@@ -15,14 +17,12 @@ use proteus_contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-pub struct PlanTool;
-
-impl ToolModule for PlanTool {
-    fn spec_json(&self) -> String {
-        let spec = json!({
-            "name": "update_plan",
-            "description": "Updates the task plan.\nProvide an optional explanation and a list of plan items, each with a step and status.\nAt most one step can be in_progress at a time.",
-            "input_schema": {
+pub fn definition() -> ProcessToolDefinition {
+    ProcessToolDefinition {
+        spec: ToolSpec::new(
+            "update_plan",
+            "Updates the task plan.\nProvide an optional explanation and a list of plan items, each with a step and status.\nAt most one step can be in_progress at a time.",
+            json!({
                 "type": "object",
                 "properties": {
                     "explanation": {
@@ -47,19 +47,27 @@ impl ToolModule for PlanTool {
                 },
                 "required": ["plan"],
                 "additionalProperties": false
-            },
-            "surface": { "kind": "function", "strict": false, "output_schema": null },
-            "safety": "ReadOnly",
-            "supports_parallel_tool_calls": false,
-            "timeout_ms": null,
-            "metadata": {
-                "category": "planning",
-                "hot": true,
-                "tags": ["plan", "todo", "steps", "progress"],
-                "aliases": ["todo list", "task plan", "update plan"]
-            }
-        });
-        String::from(spec.to_string())
+            }),
+            ToolSafety::ReadOnly,
+        )
+        .with_metadata(json!({
+            "category": "planning",
+            "hot": true,
+            "tags": ["plan", "todo", "steps", "progress"],
+            "aliases": ["todo list", "task plan", "update plan"]
+        })),
+        model_visible: true,
+        user_command: None,
+    }
+}
+
+pub struct PlanTool;
+
+impl ToolModule for PlanTool {
+    fn spec_json(&self) -> String {
+        serde_json::to_value(definition().spec)
+            .expect("static plan spec serializes")
+            .to_string()
     }
 
     fn invoke_json(
@@ -130,13 +138,18 @@ fn invoke_impl(call_json: String) -> Result<String, String> {
     drop(call_json);
     let args = call.get_mut("args").map(Value::take).unwrap_or(Value::Null);
     let call_id = match call.get_mut("id").map(Value::take) {
-        Some(id @ Value::String(_)) => id,
-        _ => Value::String(String::new()),
+        Some(Value::String(id)) => id,
+        _ => String::new(),
     };
     // The reply only needs args and id. Drop the unused envelope (which
     // can include the provider's original argument text) before building it.
     drop(call);
+    serde_json::to_string(&evaluate_plan(call_id, args)).map_err(|error| error.to_string())
+}
 
+/// Evaluate normalized arguments; the caller supplies the invocation's
+/// original CallId and retains authority over protocol admission.
+pub fn evaluate_plan(call_id: CallId, args: Value) -> ToolResult {
     match validate_plan(args) {
         Ok(plan_args) => {
             let mut counts = StatusCounts::default();
@@ -149,38 +162,16 @@ fn invoke_impl(call_json: String) -> Result<String, String> {
                 }
                 plan.push(step.into_result_value());
             }
-            let result = result_object([
-                ("call_id", call_id),
-                ("ok", true.into()),
-                ("output", "Plan updated".into()),
-                ("content", Value::Array(Vec::new())),
-                ("error", Value::Null),
-                (
-                    "metadata",
-                    result_object([
-                        ("plan", Value::Array(plan)),
-                        ("explanation", plan_args.explanation.into()),
-                        ("completed", counts.completed.into()),
-                        ("in_progress", counts.in_progress.into()),
-                        ("pending", counts.pending.into()),
-                    ]),
-                ),
-            ]);
-            Ok(result.to_string())
+            ToolResult::ok(call_id, "Plan updated").with_metadata(result_object([
+                ("plan", Value::Array(plan)),
+                ("explanation", plan_args.explanation.into()),
+                ("completed", counts.completed.into()),
+                ("in_progress", counts.in_progress.into()),
+                ("pending", counts.pending.into()),
+            ]))
         }
-        Err(problem) => {
-            // Ошибка валидации возвращается как failed tool result, а не как
-            // invoke-ошибка: модель видит текст и может поправить план.
-            let result = result_object([
-                ("call_id", call_id),
-                ("ok", false.into()),
-                ("output", "".into()),
-                ("content", Value::Array(Vec::new())),
-                ("error", Value::String(problem)),
-                ("metadata", Value::Object(Map::new())),
-            ]);
-            Ok(result.to_string())
-        }
+        // Domain refusal is a normal tool result, not an RPC error.
+        Err(problem) => ToolResult::error(call_id, problem).with_metadata(json!({})),
     }
 }
 

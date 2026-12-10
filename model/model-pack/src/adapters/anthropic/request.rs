@@ -6,7 +6,7 @@ use crate::{
     adapters::context_render::{
         context_text_block, file_reference_block, instruction_text, text_block,
     },
-    domain::{ToolCallSurface, ToolChoice, ToolContent, ToolSpec, ToolSurface},
+    domain::{ToolCallSurface, ToolChoice, ToolContent, ToolSurface},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, InstructionBlock, MessageRole,
         ModelOperation,
@@ -64,7 +64,13 @@ pub(super) fn to_anthropic_request_with_cache(
                     let tool_cache_control = cache_control
                         .as_ref()
                         .filter(|_| tool_cache_index == Some(index));
-                    to_anthropic_tool(tool, tool_cache_control)
+                    to_anthropic_tool(
+                        tool.name,
+                        tool.description,
+                        tool.input_schema,
+                        tool.surface,
+                        tool_cache_control,
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?,
         );
@@ -171,15 +177,21 @@ fn joined_instructions(instructions: &[InstructionBlock], systems: &[&str]) -> O
     Some(text)
 }
 
-fn to_anthropic_tool(tool: ToolSpec, cache_control: Option<&Value>) -> Result<Value> {
-    match &tool.surface {
+fn to_anthropic_tool(
+    name: String,
+    description: String,
+    input_schema: Value,
+    surface: ToolSurface,
+    cache_control: Option<&Value>,
+) -> Result<Value> {
+    match surface {
         ToolSurface::Function { .. } | ToolSurface::WorkflowFunction { .. } => {
             // These fields are already owned; move their strings and schema into the wire object.
             let mut value =
                 serde_json::Map::with_capacity(3 + usize::from(cache_control.is_some()));
-            value.insert("name".to_owned(), Value::String(tool.name));
-            value.insert("description".to_owned(), Value::String(tool.description));
-            value.insert("input_schema".to_owned(), tool.input_schema);
+            value.insert("name".to_owned(), Value::String(name));
+            value.insert("description".to_owned(), Value::String(description));
+            value.insert("input_schema".to_owned(), input_schema);
             if let Some(cache_control) = cache_control {
                 value.insert("cache_control".to_owned(), cache_control.clone());
             }
@@ -187,11 +199,11 @@ fn to_anthropic_tool(tool: ToolSpec, cache_control: Option<&Value>) -> Result<Va
         }
         ToolSurface::Freeform { .. } => Err(anyhow!(
             "tool '{}' uses freeform surface, which anthropic.messages does not support",
-            tool.name
+            name
         )),
         _ => Err(anyhow!(
             "tool '{}' uses unsupported surface for anthropic.messages",
-            tool.name
+            name
         )),
     }
 }

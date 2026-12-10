@@ -1,5 +1,6 @@
 //! A bounded, display-only look at the end of a JSONL journal.
 use super::*;
+use crate::backend::{JSONL_JOURNAL_FILE, SQLITE_JOURNAL_FILE};
 use crate::{codec, io::compact_json_len};
 use memchr::{memchr, memrchr};
 use proteus_contracts::{

@@ -15,6 +15,8 @@ use serde_json::Value;
 use session_storage::{BackendKind, StorageService};
 
 mod display_reply;
+#[cfg(feature = "private-record-store")]
+mod record_store;
 
 #[derive(Clone)]
 struct Backend(Arc<StorageService>);
@@ -110,6 +112,30 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     }))
 }
 fn main() {
+    #[cfg(feature = "private-record-store")]
+    if let Some(mode) = std::env::var_os(proteus_contracts::record_store::INTERNAL_WORKER_ENV) {
+        use proteus_contracts::record_store::RecordStoreFormat::{
+            JsonlAggregateV1, JsonlExecutionLogV1, SqliteAggregateV1, SqliteExecutionLogV1,
+        };
+        let result = if mode == SqliteAggregateV1.worker_control() {
+            proteus_module_sdk::run_record_store(record_store::load)
+        } else if mode == JsonlAggregateV1.worker_control() {
+            proteus_module_sdk::run_jsonl_record_store(record_store::load_jsonl)
+        } else if mode == SqliteExecutionLogV1.worker_control() {
+            proteus_module_sdk::run_sqlite_execution_log(record_store::load_sqlite_execution)
+        } else if mode == JsonlExecutionLogV1.worker_control() {
+            proteus_module_sdk::run_jsonl_execution_log(record_store::load_jsonl_execution)
+        } else {
+            Err(anyhow::anyhow!(
+                "invalid private RecordStore worker launch mode"
+            ))
+        };
+        if let Err(error) = result {
+            eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));
+            std::process::exit(1);
+        }
+        return;
+    }
     let arguments: Vec<_> = std::env::args_os().collect();
     if arguments.len() == 2 && arguments[1] == "--version" {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));

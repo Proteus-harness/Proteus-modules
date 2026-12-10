@@ -1,15 +1,14 @@
 //! SQLite is the canonical journal here, not a cache of JSONL.
 use super::*;
+use ::record_store::sqlite_rows::{
+    self as encoded_rows, PrefixRows, PrefixStatus, is_writer_journal, payload_bytes,
+};
 use anyhow::{Context, ensure};
 use ring::digest::{Context as HashContext, SHA256};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 mod record;
-
-// Exact schema text of the built-in writer (SQLite drops IF NOT EXISTS).
-// Anything else, including hand-built compatible tables, uses the seek reader.
-const WRITER_JOURNAL_SCHEMA: &str = "CREATE TABLE journal (
-                sequence INTEGER PRIMARY KEY CHECK(sequence>0), record_id TEXT UNIQUE NOT NULL, payload BLOB NOT NULL
-            )";
+#[cfg(test)]
+mod record_store_proof;
 
 #[derive(Default)]
 pub(crate) struct Sqlite {
@@ -25,9 +24,7 @@ fn open_read(dir: &Path) -> Result<Option<Connection>> {
     if !path.try_exists()? {
         return Ok(None);
     }
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    conn.execute_batch("BEGIN DEFERRED;")?;
-    Ok(Some(conn))
+    Ok(Some(encoded_rows::open_pinned(&path)?))
 }
 
 fn validate_identity(conn: &Connection, expected: &str) -> Result<()> {
@@ -43,14 +40,6 @@ fn validate_identity(conn: &Connection, expected: &str) -> Result<()> {
     Ok(())
 }
 
-// The payload is only needed while the row is live, for hashing or decoding.
-fn payload_bytes<'r>(row: &'r rusqlite::Row<'_>, column: usize) -> rusqlite::Result<&'r [u8]> {
-    let value = row.get_ref(column)?;
-    value.as_blob().map_err(|_| {
-        rusqlite::Error::InvalidColumnType(column, "payload".into(), value.data_type())
-    })
-}
-
 fn open_source(dir: &Path, id: SessionId) -> Result<(Option<Connection>, u64)> {
     let conn = open_read(dir)?;
     let end = if let Some(conn) = &conn {
@@ -59,11 +48,7 @@ fn open_source(dir: &Path, id: SessionId) -> Result<(Option<Connection>, u64)> {
             id.hyphenated()
                 .encode_lower(&mut uuid::Uuid::encode_buffer()),
         )?;
-        u64::try_from(conn.query_row(
-            "SELECT coalesce(max(sequence),0) FROM journal",
-            [],
-            |r| r.get::<_, i64>(0),
-        )?)?
+        encoded_rows::max_sequence(conn)?
     } else {
         0
     };
@@ -122,17 +107,20 @@ impl Sqlite {
         if let Some(tx) = &conn
             && end > 0
             && !tx.is_autocommit()
-            && writer_journal_for_display(tx)
+            && is_writer_journal(tx)
         {
             let mut folded = initialize();
             // Use the complete stock fingerprint range. Any failure discards
             // this attempt and lets the legacy path preserve error precedence.
-            let scanned = scan_display_rows(tx, id, end, cut, true, |record, boundary| {
-                apply(&mut folded, record, boundary)
-            });
-            if let Ok((hash, after)) = scanned
-                && after == end
-            {
+            let scanned = scan_display_rows(
+                tx,
+                end,
+                cut,
+                true,
+                |sequence, bytes| record::decode_for_session(id, sequence, bytes),
+                |record, boundary| apply(&mut folded, record, boundary),
+            );
+            if let Ok((hash, after)) = scanned {
                 let fingerprint = crate::io::digest_hex(hash.clone().finish());
                 return Ok((
                     Box::new(SqliteSnapshot {
@@ -224,7 +212,10 @@ fn replay_catalog_rows<T: Default>(
             };
             let bytes = payload_bytes(row, 1)?;
             hash.update(bytes);
-            apply(&mut folded, decode_record(id, sequence, bytes)?)?;
+            apply(
+                &mut folded,
+                record::decode_for_session(id, sequence, bytes)?,
+            )?;
         }
         if seen != end {
             return Ok(None);
@@ -260,14 +251,13 @@ impl JournalBackend for Sqlite {
         );
         if self.writer.is_none() {
             let conn = Connection::open(dir.join(SQLITE_JOURNAL_FILE))?;
-            conn.execute_batch(
-                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
-            )?;
-            conn.execute_batch("CREATE TABLE IF NOT EXISTS journal_identity (
+            encoded_rows::configure_writer(&conn)?;
+            conn.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS journal_identity (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL, session_id TEXT NOT NULL
-            ); CREATE TABLE IF NOT EXISTS journal (
-                sequence INTEGER PRIMARY KEY CHECK(sequence>0), record_id TEXT UNIQUE NOT NULL, payload BLOB NOT NULL
-            );")?;
+            ); {}",
+                encoded_rows::WRITER_JOURNAL_SCHEMA_IF_ABSENT,
+            ))?;
             let mut session_buf = uuid::Uuid::encode_buffer();
             let session_id: &str = id.hyphenated().encode_lower(&mut session_buf);
             conn.execute("INSERT OR IGNORE INTO journal_identity(singleton,schema_version,session_id) VALUES(1,?1,?2)",
@@ -299,21 +289,9 @@ impl JournalBackend for Sqlite {
         tx.execute("INSERT OR IGNORE INTO journal_identity(singleton,schema_version,session_id) VALUES(1,?1,?2)",
             params![JOURNAL_SCHEMA_VERSION, session_id])?;
         validate_identity(&tx, session_id)?;
-        let actual = u64::try_from(tx.query_row(
-            "SELECT coalesce(max(sequence),0) FROM journal",
-            [],
-            |r| r.get::<_, i64>(0),
-        )?)?;
-        ensure!(
-            record.session_seq == actual + 1,
-            "SQLite append sequence conflict"
-        );
         let mut record_buf = uuid::Uuid::encode_buffer();
         let record_id: &str = record.record_id.hyphenated().encode_lower(&mut record_buf);
-        tx.execute(
-            "INSERT INTO journal(sequence,record_id,payload) VALUES(?1,?2,?3)",
-            params![i64::try_from(record.session_seq)?, record_id, payload],
-        )?;
+        encoded_rows::insert_next(&tx, record.session_seq, record_id, &payload)?;
         tx.commit()?;
         Ok(Append {
             extent: record.session_seq,
@@ -380,7 +358,7 @@ impl RecordSnapshot for SqliteSnapshot {
         let bytes = payload_bytes(row, 1)?;
         self.current_hash.update(bytes);
         let sequence = u64::try_from(sequence)?;
-        let record = decode_record(self.id, sequence, bytes)?;
+        let record = record::decode_for_session(self.id, sequence, bytes)?;
         self.after = sequence;
         Ok(Some(record))
     }
@@ -392,11 +370,19 @@ impl RecordSnapshot for SqliteSnapshot {
         let Some(conn) = &self.conn else {
             return Ok(false);
         };
-        if conn.is_autocommit() || self.after != 0 || !writer_journal_for_display(conn) {
+        if conn.is_autocommit() || self.after != 0 || !is_writer_journal(conn) {
             return Ok(false);
         }
 
-        let (hash, after) = scan_display_rows(conn, self.id, self.end, cut, false, visit)?;
+        let id = self.id;
+        let (hash, after) = scan_display_rows(
+            conn,
+            self.end,
+            cut,
+            false,
+            |sequence, bytes| record::decode_for_session(id, sequence, bytes),
+            visit,
+        )?;
         self.current_hash = hash;
         self.after = after;
         self.verify_consumed_fingerprint()?;
@@ -443,65 +429,44 @@ impl RecordSnapshot for SqliteSnapshot {
 
 fn scan_display_rows(
     conn: &Connection,
-    id: SessionId,
     end: u64,
     cut: Option<u64>,
     full_range: bool,
+    decode: impl Fn(u64, &[u8]) -> Result<JournalRecord>,
     mut visit: impl FnMut(JournalRecord, Option<String>) -> Result<()>,
 ) -> Result<(HashContext, u64)> {
-    // Exact writer DDL proves one integral row per sequence; the caller folds
-    // every record and checks continuity. Hash the literal stored BLOB bytes.
-    let mut stmt = conn.prepare(if full_range {
-        "SELECT sequence,payload FROM journal WHERE sequence<=?1 ORDER BY sequence"
-    } else {
-        "SELECT sequence,payload FROM journal WHERE sequence>0 AND sequence<=?1 ORDER BY sequence"
-    })?;
-    let mut rows = stmt.query([i64::try_from(end)?])?;
+    // Hash the literal BLOB and let the Session codec bind it to the
+    // physical sequence, carrying only the requested cut fingerprint.
     let mut hash = HashContext::new(&SHA256);
+    let mut apply = |sequence, row: &rusqlite::Row<'_>| {
+        let bytes = payload_bytes(row, 1)?;
+        hash.update(bytes);
+        let record = decode(sequence, bytes)?;
+        let boundary =
+            (cut == Some(sequence)).then(|| crate::io::digest_hex(hash.clone().finish()));
+        visit(record, boundary)
+    };
+    if full_range {
+        ensure!(
+            encoded_rows::visit_strict_prefix(conn, end, PrefixRows::PayloadThroughHead, apply)?
+                == PrefixStatus::Complete,
+            "unexpected SQLite sequence"
+        );
+        return Ok((hash, end));
+    }
+
+    // Preserve the compatibility cursor's bounds and error precedence.
+    let mut stmt = conn.prepare(
+        "SELECT sequence,payload FROM journal WHERE sequence>0 AND sequence<=?1 ORDER BY sequence",
+    )?;
+    let mut rows = stmt.query([i64::try_from(end)?])?;
     let mut after = 0_u64;
     while let Some(row) = rows.next()? {
         let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
-        if full_range {
-            ensure!(
-                after.checked_add(1) == Some(sequence),
-                "unexpected SQLite sequence"
-            );
-        }
-        let bytes = payload_bytes(row, 1)?;
-        hash.update(bytes);
-        let record = decode_record(id, sequence, bytes)?;
-        after = record.session_seq;
-        let boundary = (cut == Some(after)).then(|| crate::io::digest_hex(hash.clone().finish()));
-        visit(record, boundary)?;
+        apply(sequence, row)?;
+        after = sequence;
     }
     Ok((hash, after))
-}
-
-fn writer_journal_for_display(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-                       WHERE type='table' AND name='journal' AND rootpage>0 AND sql=?1)
-             AND NOT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='journal')",
-        [WRITER_JOURNAL_SCHEMA],
-        |row| row.get(0),
-    )
-    .unwrap_or(false)
-}
-
-fn decode_record(id: SessionId, sequence: u64, bytes: &[u8]) -> Result<JournalRecord> {
-    crate::diagnostics::decoded();
-    ensure!(
-        bytes.len() <= crate::io::MAX_PAYLOAD_BYTES * 2,
-        "SQLite record exceeds maximum"
-    );
-    let record = record::decode(bytes)?;
-    ensure!(
-        record.session_seq == sequence
-            && record.session_id == id
-            && record.schema_version == JOURNAL_SCHEMA_VERSION,
-        "SQLite journal record identity mismatch"
-    );
-    Ok(record)
 }
 
 #[cfg(test)]

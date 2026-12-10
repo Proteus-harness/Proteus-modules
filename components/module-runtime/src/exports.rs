@@ -19,13 +19,11 @@ use proteus_contracts::{
         ToolModuleInvocationContext, ToolModuleObject, WorkflowModule, WorkflowModuleInput,
         WorkflowModuleObject,
     },
+    standard_process_authority::process_contract_authority,
 };
-use proteus_module_sdk::{
-    hosts::{
-        ContextHostBridge, HookHostBridge, HostBridge, ModelHostBridge, ToolHostBridge,
-        WorkflowHostBridge,
-    },
-    protocol::process_contract_authority,
+use proteus_module_sdk::hosts::{
+    ContextHostBridge, HookHostBridge, HostBridge, ModelHostBridge, ToolHostBridge,
+    WorkflowHostBridge,
 };
 use serde_json::Value;
 
@@ -343,7 +341,9 @@ impl ModuleExport {
                 let input: proteus_contracts::contracts::ProcessModelDescribeRequest =
                     decode(params)?;
                 let mut descriptor = model.describe(input.model)?;
-                if !self.binding.host_features.iter().any(|feature| feature == proteus_contracts::contracts::MODEL_SESSION_OPTIONS_FEATURE) {
+                if !self.binding.host_features.iter().any(|feature| {
+                    feature == proteus_contracts::contracts::MODEL_SESSION_OPTIONS_FEATURE
+                }) {
                     descriptor.session_options.clear();
                 }
                 encode(descriptor)

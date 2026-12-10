@@ -9,6 +9,7 @@ mod secrets;
 mod stream_fallback_tests;
 #[cfg(test)]
 mod test_http;
+mod tool_view;
 
 pub use anthropic::*;
 pub use openai::*;

@@ -5,12 +5,13 @@ use serde_json::{Value, json};
 
 use super::{OpenAiPromptCacheConfig, model_profile::OpenAiModelProfile};
 use crate::{
-    adapters::context_render::{
-        context_text_block, file_reference_block, instruction_text, text_block,
+    adapters::{
+        context_render::{context_text_block, file_reference_block, instruction_text, text_block},
+        tool_view::ModelTool,
     },
     domain::{
         FileSearchHostedToolConfig, HostedToolConfig, ResponseFormat, ToolCall, ToolCallSurface,
-        ToolChoice, ToolContent, ToolSpec, ToolSurface, WebSearchHostedToolConfig,
+        ToolChoice, ToolContent, ToolSurface, WebSearchHostedToolConfig,
     },
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, MessagePhase, MessageRole,
@@ -77,9 +78,9 @@ pub(super) fn to_openai_request_with_cache(
     if !request.tools.is_empty() {
         let mut has_hosted_tools = false;
         let mut tools = Vec::with_capacity(request.tools.len());
-        for tool in &request.tools {
+        for tool in request.tools.iter().map(ModelTool::from) {
             tools.push(to_openai_tool(tool)?);
-            if let ToolSurface::ProviderHosted { config } = &tool.surface {
+            if let ToolSurface::ProviderHosted { config } = tool.surface {
                 has_hosted_tools = true;
                 match config {
                     HostedToolConfig::FileSearch { config } => {
@@ -94,7 +95,8 @@ pub(super) fn to_openai_request_with_cache(
         }
         body["tools"] = Value::Array(tools);
         if let ToolChoice::Tool(name) = &request.tool_choice {
-            body["tool_choice"] = openai_named_tool_choice(request, name)?;
+            let tools = request.tools.iter().map(ModelTool::from);
+            body["tool_choice"] = openai_named_tool_choice(tools, name)?;
         }
         if has_hosted_tools && let Some(max_tool_calls) = profile.hosted_tools.max_tool_calls() {
             body["max_tool_calls"] = json!(max_tool_calls);
@@ -263,8 +265,8 @@ fn joined_instructions(request: &CanonicalModelRequest) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-fn to_openai_tool(tool: &ToolSpec) -> Result<Value> {
-    match &tool.surface {
+fn to_openai_tool(tool: ModelTool<'_>) -> Result<Value> {
+    match tool.surface {
         ToolSurface::Function {
             strict,
             output_schema,
@@ -299,13 +301,14 @@ fn to_openai_tool(tool: &ToolSpec) -> Result<Value> {
     }
 }
 
-fn openai_named_tool_choice(request: &CanonicalModelRequest, name: &str) -> Result<Value> {
-    let tool = request
-        .tools
-        .iter()
+fn openai_named_tool_choice<'a>(
+    mut tools: impl Iterator<Item = ModelTool<'a>>,
+    name: &str,
+) -> Result<Value> {
+    let tool = tools
         .find(|tool| tool.name == name)
         .ok_or_else(|| anyhow!("tool_choice references unknown tool '{name}'"))?;
-    match &tool.surface {
+    match tool.surface {
         ToolSurface::Function { .. } | ToolSurface::WorkflowFunction { .. } => {
             Ok(json!({ "type": "function", "name": name }))
         }

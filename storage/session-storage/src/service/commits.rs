@@ -110,8 +110,7 @@ impl State {
     ) -> Result<Option<(StorageRevision, StorageCommitAck)>> {
         let dir = self.checked_path(session)?;
         let apply = |(fold, found): &mut (Fold, Option<(StorageRevision, StorageCommitAck)>),
-                     record: JournalReadRecord,
-                     _|
+                     record: JournalReadRecord|
          -> Result<()> {
             ensure!(!cancelled(), "storage read canceled");
             // Only the requested ACK needs to retain the decoded record.
@@ -132,22 +131,11 @@ impl State {
             }
             Ok(())
         };
-        let (_, (_, found)) = match self.kind {
-            BackendKind::Sqlite => Sqlite::replay_snapshot_owned(
-                &dir,
-                session.session_id,
-                None,
-                Default::default,
-                |fold, record, boundary| apply(fold, record.into(), boundary),
-            )?,
-            BackendKind::Jsonl => Jsonl::replay_snapshot_with(
-                &dir,
-                session.session_id,
-                None,
-                |_| Default::default(),
-                |fold, record, boundary, _| apply(fold, record, boundary),
-            )?,
-        };
+        let (_, (_, found)) =
+            self.kind
+                .replay_with_boundary(&dir, session.session_id, None, |fold, record, _| {
+                    apply(fold, record)
+                })?;
         ensure!(!cancelled(), "storage read canceled");
         Ok(found)
     }

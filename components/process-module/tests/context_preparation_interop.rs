@@ -7,6 +7,9 @@ use std::{
 };
 
 use async_trait::async_trait;
+use proteus_contracts::standard_process_authority::{
+    PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
+};
 use proteus_contracts::{
     contracts::{
         ContextPreparationInput, ContextPreparationOutput, ExecutionAttribution, HookEvent,
@@ -23,7 +26,7 @@ use proteus_contracts::{
 };
 use proteus_core::core::{AppConfig, RuntimeRegistry};
 use proteus_module_protocol::{
-    ProcessComponentBinding, ProcessExportBinding, current_process_contract_authority,
+    ProcessComponentBinding, ProcessExportBinding,
     v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
 };
 use proteus_process_host::ProcessSpec;
@@ -421,8 +424,12 @@ async fn python_compactor_rejects_invalid_launch_settings_and_canonical_scope() 
         json!({"retain_user_turns": 0}),
     )
     .unwrap();
-    let invalid_binding =
-        ProcessComponentBinding::new("invalid-python-compactor", [invalid_export]).unwrap();
+    let invalid_binding = ProcessComponentBinding::new(
+        "invalid-python-compactor",
+        [invalid_export],
+        PROCESS_CONTRACT_AUTHORITIES,
+    )
+    .unwrap();
     let invalid_spec = ProcessSpec::new("python3")
         .arg(python_worker().display().to_string())
         .cwd(workspace.path())
@@ -444,7 +451,9 @@ async fn python_compactor_rejects_invalid_launch_settings_and_canonical_scope() 
     );
     let export = ProcessExportBinding::new("hook", "python_suffix", version, json!({})).unwrap();
     let target = export.export_ref();
-    let binding = ProcessComponentBinding::new("python-compactor", [export]).unwrap();
+    let binding =
+        ProcessComponentBinding::new("python-compactor", [export], PROCESS_CONTRACT_AUTHORITIES)
+            .unwrap();
     let spec = ProcessSpec::new("python3")
         .arg(python_worker().display().to_string())
         .cwd(workspace.path())

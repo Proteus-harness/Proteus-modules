@@ -1,6 +1,9 @@
 //! Self-contained SQLite rows with the explicit durable payload representation.
+use anyhow::{Result, ensure};
 use proteus_contracts::domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId};
-use proteus_contracts::storage::journal::{JournalEntry, JournalKind, JournalRecord};
+use proteus_contracts::storage::journal::{
+    JOURNAL_SCHEMA_VERSION, JournalEntry, JournalKind, JournalRecord,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -44,7 +47,7 @@ pub(super) fn encode(record: &JournalRecord) -> serde_json::Result<Vec<u8>> {
     })
 }
 
-pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<JournalRecord> {
+fn decode(bytes: &[u8]) -> serde_json::Result<JournalRecord> {
     let canonical_error = match serde_json::from_slice::<JournalRecord>(bytes) {
         Ok(record) => return Ok(record),
         Err(error) => error,
@@ -66,4 +69,24 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<JournalRecord> {
         turn_id: record.turn_id,
         entry: JournalEntry::from_stored_kind_and_payload(record.entry.kind, record.entry.payload)?,
     })
+}
+
+pub(super) fn decode_for_session(
+    id: SessionId,
+    sequence: u64,
+    bytes: &[u8],
+) -> Result<JournalRecord> {
+    crate::diagnostics::decoded();
+    ensure!(
+        bytes.len() <= crate::io::MAX_PAYLOAD_BYTES * 2,
+        "SQLite record exceeds maximum"
+    );
+    let record = decode(bytes)?;
+    ensure!(
+        record.session_seq == sequence
+            && record.session_id == id
+            && record.schema_version == JOURNAL_SCHEMA_VERSION,
+        "SQLite journal record identity mismatch"
+    );
+    Ok(record)
 }

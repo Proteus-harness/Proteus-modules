@@ -28,10 +28,6 @@ impl Fold {
         self.apply_projected::<true, true>(id, record)
     }
 
-    pub fn apply_owned(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
-        self.apply_replayed(id, record.into())
-    }
-
     pub fn apply_replayed(&mut self, id: SessionId, record: JournalReadRecord) -> Result<()> {
         self.apply_owned_projected::<true, true>(id, record)
     }

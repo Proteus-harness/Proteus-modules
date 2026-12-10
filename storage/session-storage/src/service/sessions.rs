@@ -297,7 +297,7 @@ impl State {
         let descriptor = self.describe(&session)?;
         let path = self.checked_path(&session)?;
         crate::io::create_dir_all_durable(path.parent().context("session has no parent")?)?;
-        let ownership = SessionWriteOwnership::acquire(&path, session.session_id)?;
+        let ownership = SessionWriteOwnership::acquire_slot(&path)?;
         let mut control = super::control::load(&path)?;
         let key = super::locator::parse(&session)?;
         ensure!(

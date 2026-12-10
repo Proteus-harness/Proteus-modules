@@ -5,7 +5,11 @@ use proteus_contracts::domain::SessionId;
 use proteus_contracts::storage::journal::{
     JOURNAL_SCHEMA_VERSION, JournalReadRecord, JournalRecord,
 };
-use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 mod jsonl;
 mod sqlite;
@@ -15,6 +19,92 @@ pub(crate) use sqlite::Sqlite;
 // Basenames of the canonical records in a session directory.
 pub(crate) const JSONL_JOURNAL_FILE: &str = "journal.jsonl";
 pub(crate) const SQLITE_JOURNAL_FILE: &str = "journal.sqlite";
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    #[default]
+    Jsonl,
+    Sqlite,
+}
+
+impl BackendKind {
+    pub(crate) fn from_journal_file_name(name: &OsStr) -> Option<Self> {
+        if name == JSONL_JOURNAL_FILE {
+            Some(Self::Jsonl)
+        } else if name == SQLITE_JOURNAL_FILE {
+            Some(Self::Sqlite)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn description_path(self, dir: &Path) -> PathBuf {
+        dir.join(match self {
+            Self::Jsonl => JSONL_JOURNAL_FILE,
+            Self::Sqlite => SQLITE_JOURNAL_FILE,
+        })
+    }
+
+    pub(crate) fn backend(self) -> Box<dyn JournalBackend> {
+        match self {
+            Self::Jsonl => Box::new(Jsonl::new()),
+            Self::Sqlite => Box::new(Sqlite::default()),
+        }
+    }
+
+    /// Replay all records of one pinned prefix, including any suffix after a
+    /// match. Only the caller defines and checks record semantics.
+    pub(crate) fn replay_complete<T: Default>(
+        self,
+        dir: &Path,
+        id: SessionId,
+        apply: impl Fn(&mut T, JournalReadRecord) -> Result<()>,
+    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
+        match self {
+            Self::Jsonl => {
+                let mut source = Jsonl::new().snapshot(dir, id)?;
+                let fold = replay_records_with(
+                    source.as_mut(),
+                    None,
+                    T::default(),
+                    &|fold, record, _, _| apply(fold, record),
+                )?;
+                Ok((source, fold))
+            }
+            Self::Sqlite => {
+                Sqlite::replay_snapshot_owned(dir, id, None, T::default, |fold, record, _| {
+                    apply(fold, record.into())
+                })
+            }
+        }
+    }
+
+    /// Validate a snapshot and optionally remember the physical prefix digest
+    /// at a requested sequence. The backend may restart with a fresh fold.
+    pub(crate) fn replay_with_boundary<T: Default>(
+        self,
+        dir: &Path,
+        id: SessionId,
+        cut: Option<u64>,
+        apply: impl Fn(&mut T, JournalReadRecord, Option<String>) -> Result<()>,
+    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
+        match self {
+            Self::Jsonl => Jsonl::replay_snapshot_with(
+                dir,
+                id,
+                cut,
+                |_| T::default(),
+                |fold, record, hash, _| apply(fold, record, hash),
+            ),
+            Self::Sqlite => {
+                Sqlite::replay_snapshot_owned(dir, id, cut, T::default, |fold, record, hash| {
+                    apply(fold, record.into(), hash)
+                })
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct PrefixHint {

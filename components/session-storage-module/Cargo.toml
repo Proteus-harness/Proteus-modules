@@ -16,7 +16,18 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+private-record-store = ["dep:record-store", "dep:rusqlite", "dep:uuid"]
+
+[[test]]
+name = "private_record_store"
+path = "tests/private_record_store.rs"
+required-features = ["private-record-store"]
+
 [dependencies]
+record-store = { path = "../../storage/record-store", features = ["sealed-jsonl", "sqlite-row-io"], optional = true }
+rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled", "cache"], optional = true }
+uuid = { version = "1", optional = true }
 # Keep this revision in sync with the other Core dependencies in the workspace.
 proteus-module-sdk = { workspace = true }
 proteus-contracts = { workspace = true }

@@ -82,35 +82,16 @@ impl State {
                 .prefixes
                 .get(&session)
                 .map(|cache| cache.revision.session_seq);
-            let (source, (state, boundary)) = match self.kind {
-                BackendKind::Jsonl => Jsonl::replay_snapshot(
-                    &dir,
-                    session.session_id,
-                    cut,
-                    |(state, boundary): &mut (Fold, Option<_>), record, hash| {
-                        state.apply_validated_replayed_ref(session.session_id, record)?;
-                        if let Some(hash) = hash {
-                            *boundary = Some((state.revision(), hash));
-                        }
-                        Ok(())
-                    },
-                )?,
-                // Reuse the transaction-pinned replay that hashes and validates
-                // stock rows together, without constructing any display stage.
-                BackendKind::Sqlite => Sqlite::replay_snapshot_owned(
-                    &dir,
-                    session_id,
-                    cut,
-                    Default::default,
-                    |(state, boundary): &mut (Fold, Option<_>), record, hash| {
-                        state.apply_validated_owned(session_id, record)?;
-                        if let Some(hash) = hash {
-                            *boundary = Some((state.revision(), hash));
-                        }
-                        Ok(())
-                    },
-                )?,
-            };
+            let apply =
+                |(state, boundary): &mut (Fold, Option<_>), record: JournalReadRecord, hash| {
+                    state.apply_validated_replayed(session_id, record)?;
+                    if let Some(hash) = hash {
+                        *boundary = Some((state.revision(), hash));
+                    }
+                    Ok(())
+                };
+            let (source, (state, boundary)) =
+                kind.replay_with_boundary(&dir, session_id, cut, apply)?;
             previous_boundary = boundary.or_else(|| {
                 (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
             });
