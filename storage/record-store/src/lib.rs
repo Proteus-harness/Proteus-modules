@@ -12,8 +12,14 @@ mod lease;
 pub mod object_io;
 #[cfg(feature = "sealed-jsonl")]
 pub mod sealed_jsonl;
+#[cfg(all(unix, feature = "object-io", feature = "sqlite-row-io"))]
+#[doc(hidden)]
+pub mod sqlite_conversation;
 #[cfg(feature = "sqlite-row-io")]
 pub mod sqlite_rows;
+#[cfg(all(unix, feature = "object-io", feature = "sqlite-row-io"))]
+#[doc(hidden)]
+pub mod sqlite_stage;
 #[cfg(feature = "sealed-jsonl")]
 pub use lease::{ExistingSlotLock, check_same_lock, regular_unique};
 pub use lease::{SlotWriterLease, ownership_path};

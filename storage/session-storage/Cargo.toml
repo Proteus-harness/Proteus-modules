@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+private-conversation = ["record-store/object-io", "record-store/sqlite-row-io"]
+
 [dependencies]
 record-store = { path = "../record-store", features = ["jsonl-frame-io", "object-io", "sqlite-row-io"] }
 proteus-contracts = { workspace = true }

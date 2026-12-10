@@ -15,6 +15,10 @@ use proteus_contracts::record_store::{
 };
 use serde_json::{Value, json};
 
+#[cfg(feature = "private-conversation")]
+#[path = "record_store_process/conversation.rs"]
+mod conversation;
+
 struct Client {
     process: Child,
     input: ChildStdin,
@@ -24,14 +28,18 @@ struct Client {
 
 impl Client {
     fn start(root: &Path, private: bool) -> Self {
+        Self::start_in_mode(root, private.then_some("1"))
+    }
+
+    fn start_in_mode(root: &Path, mode: Option<&str>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_proteus-session-storage-module"));
         command
             .current_dir(root)
             .env_remove(INTERNAL_WORKER_ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        if private {
-            command.env(INTERNAL_WORKER_ENV, "1");
+        if let Some(mode) = mode {
+            command.env(INTERNAL_WORKER_ENV, mode);
         }
         let mut process = command.spawn().unwrap();
         Self {
@@ -55,6 +63,7 @@ impl Client {
         }
         let frame: Value = serde_json::from_str(&line).unwrap();
         assert!(frame.get("method").is_none(), "worker initiated a callback");
+        assert_eq!(frame["id"], format!("h:1:{}", self.request));
         Some(frame)
     }
 
@@ -68,10 +77,14 @@ impl Client {
     }
 
     fn send(&mut self, method: &str, params: Value) {
+        self.send_export(SLOT, MODULE_ID, method, params);
+    }
+
+    fn send_export(&mut self, slot: &str, module: &str, method: &str, params: Value) {
         self.request += 1;
         let id = format!("h:1:{}", self.request);
         self.write(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":{
-            "export":{"slot":SLOT,"module_id":MODULE_ID},
+            "export":{"slot":slot,"module_id":module},
             "lineage":{"root_invocation_id":id,"parent_invocation_id":null,"depth":0},
             "params":params
         }}));

@@ -30,6 +30,8 @@ use uuid::Uuid;
 mod cache;
 mod catalog;
 mod commits;
+#[cfg(all(unix, feature = "private-conversation"))]
+pub mod conversation_migration;
 mod control;
 mod display;
 mod display_checkpoint;

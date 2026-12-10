@@ -11,6 +11,10 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
+#[cfg(all(unix, feature = "private-conversation"))]
+#[path = "process/migration.rs"]
+mod migration;
+
 struct Client {
     child: Child,
     input: ChildStdin,

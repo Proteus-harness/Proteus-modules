@@ -15,6 +15,8 @@ use serde_json::Value;
 use session_storage::{BackendKind, StorageService};
 
 mod display_reply;
+#[cfg(all(unix, feature = "private-conversation"))]
+mod private_conversation;
 #[cfg(feature = "private-record-store")]
 mod record_store;
 
@@ -116,6 +118,18 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     }))
 }
 fn main() {
+    #[cfg(all(unix, feature = "private-conversation"))]
+    if std::env::var_os(proteus_contracts::record_store::INTERNAL_WORKER_ENV).as_deref()
+        == Some(std::ffi::OsStr::new(
+            proteus_contracts::record_store::conversation::WORKER_CONTROL,
+        ))
+    {
+        if let Err(error) = proteus_module_sdk::run_conversation_store(private_conversation::load) {
+            eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(feature = "private-record-store")]
     if let Some(mode) = std::env::var_os(proteus_contracts::record_store::INTERNAL_WORKER_ENV) {
         use proteus_contracts::record_store::RecordStoreFormat::{
@@ -143,6 +157,44 @@ fn main() {
     let arguments: Vec<_> = std::env::args_os().collect();
     if arguments.len() == 2 && arguments[1] == "--version" {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    #[cfg(all(unix, feature = "private-conversation"))]
+    if let Some(command @ ("--prepare-conversation" | "--verify-conversation")) =
+        arguments.get(1).and_then(|argument| argument.to_str())
+    {
+        let result = (|| -> Result<()> {
+            use session_storage::conversation_migration::{prepare, verify_prepared};
+            use std::path::Path;
+
+            let report = if command == "--prepare-conversation" {
+                anyhow::ensure!(
+                    arguments.len() == 5,
+                    "usage: --prepare-conversation SESSION_DIRECTORY SESSION_UUID DESTINATION"
+                );
+                let session_id = arguments[3]
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("session UUID is not UTF-8"))?
+                    .parse::<proteus_contracts::domain::SessionId>()?;
+                prepare(
+                    Path::new(&arguments[2]),
+                    session_id,
+                    Path::new(&arguments[4]),
+                )?
+            } else {
+                anyhow::ensure!(
+                    arguments.len() == 3,
+                    "usage: --verify-conversation DESTINATION"
+                );
+                verify_prepared(Path::new(&arguments[2]))?
+            };
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));
+            std::process::exit(1);
+        }
         return;
     }
     if arguments

@@ -1,0 +1,544 @@
+use std::os::unix::fs::PermissionsExt;
+
+use super::*;
+
+fn private_root() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+fn binding() -> ConversationBinding {
+    ConversationBinding {
+        scope: Uuid::new_v4(),
+        log_id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        generation: Uuid::new_v4(),
+        base_history_revision: 4,
+        base_seal_sha256: "a".repeat(64),
+    }
+}
+
+fn owner() -> AttemptOwner {
+    AttemptOwner {
+        opened_id: Uuid::new_v4(),
+        execution_id: Uuid::new_v4(),
+        terminal_operation_id: Uuid::new_v4(),
+    }
+}
+
+fn boundary(sequence: u64, history_revision: u64) -> Boundary {
+    Boundary {
+        sequence,
+        history_revision,
+    }
+}
+
+fn request(
+    owner: AttemptOwner,
+    expected: Boundary,
+    history_revision: u64,
+    body: &[u8],
+) -> TurnAppend<'_> {
+    TurnAppend {
+        operation_id: owner.terminal_operation_id,
+        expected,
+        history_revision,
+        body,
+    }
+}
+
+fn admit(writer: &mut SqliteConversationWriter, who: AttemptOwner, at: Boundary) -> AttemptReceipt {
+    let OpenOutcome::Opened(receipt) = writer.open_attempt(who, at, b"start").unwrap() else {
+        panic!("expected a new durable attempt");
+    };
+    receipt
+}
+
+#[test]
+fn exact_terminal_retry_and_cold_body_after_later_turn() {
+    let root = private_root();
+    let binding = binding();
+    let first = owner();
+    let second = owner();
+    let body = [1; 8192];
+    let mut writer = SqliteConversationWriter::create(root.path(), &binding).unwrap();
+    let prev = boundary(0, 4);
+    admit(&mut writer, first, prev);
+    let id = Uuid::new_v4();
+    let fact = writer
+        .append_attempt_fact(first, id, 0, b"provider recorded reply")
+        .unwrap();
+    assert_eq!(
+        writer
+            .append_attempt_fact(first, id, 0, b"provider recorded reply")
+            .unwrap(),
+        fact
+    );
+    let receipt = writer
+        .finish_attempt(first, 1, request(first, prev, 5, &body))
+        .unwrap();
+    assert_eq!(receipt.current, boundary(1, 5));
+    admit(&mut writer, second, receipt.current);
+    // The next pending attempt must not hide or alter a prior terminal ACK.
+    assert_eq!(
+        writer
+            .finish_attempt(first, 1, request(first, prev, 5, &body))
+            .unwrap(),
+        receipt
+    );
+    let next = writer
+        .finish_attempt(
+            second,
+            0,
+            request(second, receipt.current, 5, b"no history change"),
+        )
+        .unwrap();
+    assert_eq!(next.current, boundary(2, 5));
+    drop(writer);
+    let recovered = read_conversation_attempt(root.path(), &binding, first.opened_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.opened_body, b"start");
+    assert_eq!(
+        recovered.facts,
+        [RecoveredFact {
+            receipt: fact,
+            body: b"provider recorded reply".to_vec()
+        }]
+    );
+    assert_eq!(
+        recovered.status,
+        AttemptStatus::Terminal {
+            open: AttemptReceipt {
+                owner: first,
+                previous: prev,
+                fact_count: 1
+            },
+            receipt: receipt.clone(),
+        }
+    );
+    assert_eq!(
+        read_conversation_turn(root.path(), &binding, first.terminal_operation_id).unwrap(),
+        Some((receipt, body.to_vec()))
+    );
+}
+
+#[test]
+fn pending_open_is_not_absence_success_or_permission_to_admit_again() {
+    let root = private_root();
+    let binding = binding();
+    let first = owner();
+    let prev = boundary(0, 4);
+    let mut writer = SqliteConversationWriter::create(root.path(), &binding).unwrap();
+    admit(&mut writer, first, prev);
+    let fact_id = Uuid::new_v4();
+    writer
+        .append_attempt_fact(first, fact_id, 0, b"recorded, not terminal")
+        .unwrap();
+    drop(writer);
+    assert_eq!(
+        read_conversation_status(root.path(), &binding, first.terminal_operation_id).unwrap(),
+        None
+    );
+    let pending = AttemptStatus::Unconfirmed(AttemptReceipt {
+        owner: first,
+        previous: prev,
+        fact_count: 1,
+    });
+    let recovery = read_conversation_attempt(root.path(), &binding, first.opened_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovery.status, pending);
+    assert_eq!(recovery.facts[0].body, b"recorded, not terminal");
+    let mut writer = SqliteConversationWriter::open(root.path(), &binding).unwrap();
+    assert_eq!(
+        writer.open_attempt(first, prev, b"start").unwrap(),
+        OpenOutcome::Existing(pending)
+    );
+    assert!(writer.open_attempt(first, prev, b"altered").is_err());
+    assert!(
+        writer
+            .open_attempt(owner(), prev, b"different attempt")
+            .is_err()
+    );
+    assert!(
+        writer
+            .append_attempt_fact(
+                AttemptOwner {
+                    execution_id: Uuid::new_v4(),
+                    ..first
+                },
+                Uuid::new_v4(),
+                1,
+                b"foreign"
+            )
+            .is_err()
+    );
+    assert!(
+        writer
+            .append_attempt_fact(first, fact_id, 0, b"conflicting")
+            .is_err()
+    );
+    assert!(
+        writer
+            .append_attempt_fact(first, Uuid::new_v4(), 0, b"stale predecessor")
+            .is_err()
+    );
+    assert!(
+        writer
+            .finish_attempt(first, 0, request(first, prev, 5, b"missing facts"))
+            .is_err()
+    );
+    assert!(
+        writer
+            .finish_attempt(first, 1, request(owner(), prev, 5, b"wrong reserved id"))
+            .is_err()
+    );
+
+    let committed = writer
+        .finish_attempt(first, 1, request(first, prev, 5, b"typed terminal payload"))
+        .unwrap();
+    assert_eq!(committed.current, boundary(1, 5));
+    assert!(
+        writer
+            .append_attempt_fact(first, Uuid::new_v4(), 1, b"late fact")
+            .is_err()
+    );
+    assert!(
+        writer
+            .finish_attempt(first, 1, request(first, prev, 5, b"changed terminal"))
+            .is_err()
+    );
+}
+
+#[test]
+fn stable_slot_lease_excludes_competing_and_foreign_generations() {
+    let root = private_root();
+    let active = binding();
+    let mut foreign = active.clone();
+    foreign.generation = Uuid::new_v4();
+    let writer = SqliteConversationWriter::create(root.path(), &active).unwrap();
+    for binding in [&active, &foreign] {
+        let error = SqliteConversationWriter::open(root.path(), binding)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("active writer in another process"),
+            "{error:#}"
+        );
+    }
+    assert!(read_conversation_status(root.path(), &foreign, Uuid::new_v4()).is_err());
+    drop(writer);
+    let error = SqliteConversationWriter::open(root.path(), &foreign)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("foreign Conversation binding or generation")
+    );
+    assert!(SqliteConversationWriter::open(root.path(), &active).is_ok());
+}
+
+#[test]
+fn invalid_terminal_revisions_do_not_move_the_head() {
+    let root = private_root();
+    let binding = binding();
+    let first = owner();
+    let prev = boundary(0, 4);
+    let mut writer = SqliteConversationWriter::create(root.path(), &binding).unwrap();
+    admit(&mut writer, first, prev);
+    assert!(
+        writer
+            .finish_attempt(first, 0, request(first, prev, 6, b"jump"))
+            .is_err()
+    );
+    assert!(
+        writer
+            .finish_attempt(first, 0, request(first, prev, 3, b"rollback"))
+            .is_err()
+    );
+    assert!(
+        writer
+            .finish_attempt(
+                first,
+                0,
+                request(first, boundary(0, 3), 4, b"wrong predecessor")
+            )
+            .is_err()
+    );
+    assert_eq!(
+        writer
+            .finish_attempt(first, 0, request(first, prev, 5, b"valid"))
+            .unwrap()
+            .current,
+        boundary(1, 5)
+    );
+}
+
+#[test]
+fn malformed_owned_suffix_never_yields_an_earlier_terminal_receipt() {
+    let root = private_root();
+    let binding = binding();
+    let first = owner();
+    let second = owner();
+    let prev = boundary(0, 4);
+    assert!(read_conversation_attempt(root.path(), &binding, first.opened_id).is_err());
+    let mut writer = SqliteConversationWriter::create(root.path(), &binding).unwrap();
+    admit(&mut writer, first, prev);
+    let receipt = writer
+        .finish_attempt(first, 0, request(first, prev, 5, b"first"))
+        .unwrap();
+    admit(&mut writer, second, receipt.current);
+    writer
+        .append_attempt_fact(second, Uuid::new_v4(), 0, b"pending")
+        .unwrap();
+    drop(writer);
+    let (_, slot) = paths(root.path(), &binding).unwrap();
+    Connection::open(slot.join(FILE_NAME))
+        .unwrap()
+        .execute(
+            "UPDATE conversation_fact SET payload=x'00' WHERE open_seq=1",
+            [],
+        )
+        .unwrap();
+    assert!(read_conversation_status(root.path(), &binding, first.terminal_operation_id).is_err());
+    assert!(read_owned_terminal_status(root.path(), &binding, first).is_err());
+    assert!(
+        SqliteConversationWriter::open_quiescent(root.path(), &binding, tip(first, &receipt))
+            .is_err()
+    );
+
+    assert!(read_conversation_attempt(root.path(), &binding, Uuid::new_v4()).is_err());
+    assert!(SqliteConversationWriter::open(root.path(), &binding).is_err());
+}
+
+#[test]
+fn extra_schema_object_blocks_reads_and_an_already_open_writer() {
+    for statement in [
+        "CREATE TABLE unexpected (n INTEGER)",
+        "CREATE TRIGGER unexpected AFTER INSERT ON journal BEGIN SELECT 1; END;",
+    ] {
+        let root = private_root();
+        let first = owner();
+        let binding = binding();
+        let mut writer = SqliteConversationWriter::create(root.path(), &binding).unwrap();
+        let prev = boundary(0, 4);
+        admit(&mut writer, first, prev);
+        let (_, slot) = paths(root.path(), &binding).unwrap();
+        let connection = Connection::open(slot.join(FILE_NAME)).unwrap();
+        connection.execute_batch(statement).unwrap();
+        for error in [
+            writer
+                .finish_attempt(first, 0, request(first, prev, 5, b"terminal"))
+                .unwrap_err(),
+            read_conversation_status(root.path(), &binding, first.terminal_operation_id)
+                .unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported Conversation schema"),
+                "{error:#}"
+            );
+        }
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM journal", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(connection);
+        drop(writer);
+        let error = SqliteConversationWriter::open(root.path(), &binding)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported Conversation schema"),
+            "{error:#}"
+        );
+    }
+}
+
+fn tip<'a>(owner: AttemptOwner, receipt: &'a TurnReceipt) -> ExpectedTip<'a> {
+    ExpectedTip {
+        boundary: receipt.current,
+        terminal: Some(TerminalPin {
+            owner,
+            record_sha256: &receipt.record_sha256,
+        }),
+    }
+}
+
+#[test]
+fn quiescent_reopen_requires_exact_tip_and_no_pending_owner() {
+    let root = private_root();
+    let bind = binding();
+    let previous = boundary(0, bind.base_history_revision);
+    let genesis = ExpectedTip {
+        boundary: previous,
+        terminal: None,
+    };
+    let first = owner();
+    let second = owner();
+    let mut initial = SqliteConversationWriter::create(root.path(), &bind).unwrap();
+    assert!(verify_quiescent(root.path(), &bind, genesis).is_ok());
+    assert!(SqliteConversationWriter::open_quiescent(root.path(), &bind, genesis).is_err());
+    admit(&mut initial, first, previous);
+    let first_done = initial
+        .finish_attempt(first, 0, request(first, previous, 5, b"first"))
+        .unwrap();
+    admit(&mut initial, second, first_done.current);
+    let pending = verify_quiescent(root.path(), &bind, tip(first, &first_done)).unwrap_err();
+    assert_eq!(
+        pending.downcast_ref(),
+        Some(&ConversationVerificationError::PendingAttempt)
+    );
+    drop(initial);
+    let denied =
+        SqliteConversationWriter::open_quiescent(root.path(), &bind, tip(first, &first_done))
+            .err()
+            .unwrap();
+    assert_eq!(
+        denied.downcast_ref(),
+        Some(&ConversationVerificationError::PendingAttempt)
+    );
+
+    // This existing fixture-only open completes the deliberately suspended
+    // test attempt. The strict constructor above doesn't authorize it.
+    let mut fixture = SqliteConversationWriter::open(root.path(), &bind).unwrap();
+    let second_done = fixture
+        .finish_attempt(second, 0, request(second, first_done.current, 6, b"second"))
+        .unwrap();
+    drop(fixture);
+    let stale =
+        SqliteConversationWriter::open_quiescent(root.path(), &bind, tip(first, &first_done))
+            .err()
+            .unwrap();
+    assert_eq!(
+        stale.downcast_ref(),
+        Some(&ConversationVerificationError::StaleHead {
+            expected: first_done.current,
+            actual: second_done.current,
+        })
+    );
+    let wrong_hash = ExpectedTip {
+        boundary: second_done.current,
+        terminal: Some(TerminalPin {
+            owner: second,
+            record_sha256: &first_done.record_sha256,
+        }),
+    };
+    assert_eq!(
+        SqliteConversationWriter::open_quiescent(root.path(), &bind, wrong_hash)
+            .err()
+            .unwrap()
+            .downcast_ref(),
+        Some(&ConversationVerificationError::TerminalPinMismatch)
+    );
+    let wrong_owner = AttemptOwner {
+        execution_id: Uuid::new_v4(),
+        ..second
+    };
+    assert_eq!(
+        SqliteConversationWriter::open_quiescent(
+            root.path(),
+            &bind,
+            tip(wrong_owner, &second_done)
+        )
+        .err()
+        .unwrap()
+        .downcast_ref(),
+        Some(&ConversationVerificationError::ForeignOwner)
+    );
+    assert!(
+        SqliteConversationWriter::open_quiescent(root.path(), &bind, tip(second, &second_done))
+            .is_ok()
+    );
+}
+
+#[test]
+fn strict_genesis_reopen_never_prepares_a_missing_slot_or_fence() {
+    let root = private_root();
+    let bind = binding();
+    let genesis = ExpectedTip {
+        boundary: boundary(0, bind.base_history_revision),
+        terminal: None,
+    };
+    let (scope, slot) = paths(root.path(), &bind).unwrap();
+    fs::create_dir(&scope).unwrap();
+    let lock = ownership_path(&slot).unwrap();
+    assert!(verify_quiescent(root.path(), &bind, genesis).is_err());
+    assert!(SqliteConversationWriter::open_quiescent(root.path(), &bind, genesis).is_err());
+    assert!(!slot.exists() && !lock.exists());
+    drop(SqliteConversationWriter::create(root.path(), &bind).unwrap());
+    fs::write(&lock, b"previous lease diagnostic").unwrap();
+    verify_quiescent(root.path(), &bind, genesis).unwrap();
+    assert_eq!(fs::read(&lock).unwrap(), b"previous lease diagnostic");
+    assert!(SqliteConversationWriter::open_quiescent(root.path(), &bind, genesis).is_ok());
+}
+
+#[test]
+fn owned_status_does_not_confuse_missing_pending_foreign_or_earlier_commits() {
+    let root = private_root();
+    let bind = binding();
+    let previous = boundary(0, bind.base_history_revision);
+    let first = owner();
+    let second = owner();
+    let mut writer = SqliteConversationWriter::create(root.path(), &bind).unwrap();
+    assert_eq!(
+        writer.owned_terminal_status(first).unwrap(),
+        OwnedTerminalStatus::Absent
+    );
+    let open = admit(&mut writer, first, previous);
+    assert_eq!(
+        writer.owned_terminal_status(first).unwrap(),
+        OwnedTerminalStatus::Unconfirmed(open.clone())
+    );
+    let changed_exec = AttemptOwner {
+        execution_id: Uuid::new_v4(),
+        ..first
+    };
+    let changed_open = AttemptOwner {
+        opened_id: Uuid::new_v4(),
+        ..first
+    };
+    for wrong in [changed_exec, changed_open] {
+        assert_eq!(
+            writer
+                .owned_terminal_status(wrong)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&ConversationVerificationError::ForeignOwner)
+        );
+    }
+    let body = b"original canonical opaque terminal";
+    let receipt = writer
+        .finish_attempt(first, 0, request(first, previous, 5, body))
+        .unwrap();
+    let original = OwnedTerminalStatus::Committed {
+        open,
+        receipt: receipt.clone(),
+        body: body.to_vec(),
+    };
+    admit(&mut writer, second, receipt.current);
+    assert_eq!(writer.owned_terminal_status(first).unwrap(), original);
+    writer
+        .finish_attempt(second, 0, request(second, receipt.current, 5, b"second"))
+        .unwrap();
+    drop(writer);
+    assert_eq!(
+        read_owned_terminal_status(root.path(), &bind, first).unwrap(),
+        original
+    );
+    assert_eq!(
+        read_owned_terminal_status(root.path(), &bind, changed_open)
+            .unwrap_err()
+            .downcast_ref(),
+        Some(&ConversationVerificationError::ForeignOwner)
+    );
+}

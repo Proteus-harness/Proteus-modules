@@ -17,8 +17,9 @@ test = false
 bench = false
 
 [features]
-default = ["private-record-store"]
+default = ["private-record-store", "private-conversation"]
 private-record-store = ["dep:record-store", "dep:rusqlite", "dep:uuid"]
+private-conversation = ["private-record-store", "record-store/object-io", "session-storage/private-conversation"]
 
 [[test]]
 name = "private_record_store"

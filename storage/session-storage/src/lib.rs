@@ -19,6 +19,8 @@ mod workspace_dir;
 
 pub use backend::BackendKind;
 pub use service::StorageService;
+#[cfg(all(unix, feature = "private-conversation"))]
+pub use service::conversation_migration;
 
 #[cfg(test)]
 mod tests;
