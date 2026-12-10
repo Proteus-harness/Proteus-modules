@@ -26,6 +26,10 @@ pub(crate) const MODULE_ID: &str = "codex_compact";
 pub struct CodexPreparationHook(config::CompactorConfig);
 
 impl HookModule for CodexPreparationHook {
+    fn needs_conversation(&self) -> bool {
+        false
+    }
+
     fn invoke_json(
         &self,
         input_json: String,
