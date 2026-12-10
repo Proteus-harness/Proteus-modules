@@ -361,7 +361,7 @@ pub(crate) fn verify_expected(
         // The verified chunk is the entire payload. Bind its authenticated
         // digest to the manifest rather than hashing the same bytes twice.
         ensure!(chunk.sha256 == manifest.sha256, "shared blob hash mismatch");
-        return Ok(());
+        return Ok(BlobFormat::Chunked);
     }
     let mut last = HashMap::new();
     for (i, chunk) in manifest.chunks.iter().enumerate() {

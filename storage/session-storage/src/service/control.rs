@@ -3,6 +3,10 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+const CONTROL_MAX_BYTES: usize = 1024 * 1024;
+// Ordinary ledgers are small; size and EOF are still checked on the open file.
+const CONTROL_READ_HINT: usize = 16 * 1024;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Control<Deletes = BTreeMap<Uuid, DeleteReceipt>> {
@@ -41,7 +45,7 @@ fn path(dir: &Path) -> Result<PathBuf> {
 }
 fn read<Deletes: serde::de::DeserializeOwned>(dir: &Path) -> Result<Option<Control<Deletes>>> {
     let path = path(dir)?;
-    match crate::io::bounded_read(&path, 1024 * 1024) {
+    match crate::io::bounded_read_with_size_hint(&path, CONTROL_MAX_BYTES, CONTROL_READ_HINT) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(error)
             if error
@@ -79,7 +83,7 @@ pub(super) fn load_locator_state(dir: &Path) -> Result<LocatorState> {
 pub(super) fn save(dir: &Path, control: &Control) -> Result<()> {
     let bytes = serde_json::to_vec(control)?;
     ensure!(
-        bytes.len() <= 1024 * 1024,
+        bytes.len() <= CONTROL_MAX_BYTES,
         "session generation/deletion ledger exceeds maximum"
     );
     crate::io::atomic_write(&path(dir)?, &bytes)

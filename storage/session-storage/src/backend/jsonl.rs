@@ -143,7 +143,7 @@ impl Jsonl {
             "journal shortened below suspended prefix"
         );
         ensure!(
-            source.frames.hash_prefix(extent)? == crate::io::digest_hex(hash.clone().finish()),
+            source.frames.hash_prefix(extent)?.as_ref() == hash.clone().finish().as_ref(),
             "suspended journal prefix changed"
         );
         source.frames.position(extent, hash)?;
@@ -300,7 +300,10 @@ impl RecordSnapshot for JsonlSnapshot {
     }
     fn verify_fixed_prefix(&self) -> Result<()> {
         ensure!(
-            self.frames.hash_fixed_prefix()? == self.fingerprint(),
+            crate::io::digest_matches(
+                self.frames.hash_prefix(self.frames.length())?,
+                self.fingerprint(),
+            ),
             "journal complete prefix changed during snapshot read"
         );
         Ok(())

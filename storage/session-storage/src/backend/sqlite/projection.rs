@@ -55,8 +55,13 @@ fn has_invalidation_triggers(conn: &Connection) -> Result<bool> {
     let mut query =
         conn.prepare_cached("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?1")?;
     for (name, expected) in INVALIDATORS {
-        let actual: Option<String> = query.query_row([name], |row| row.get(0)).optional()?;
-        if actual.as_deref() != Some(expected) {
+        let matches = query
+            .query_row([name], |row| match row.get_ref(0)?.as_str() {
+                Ok(sql) => Ok(sql == expected),
+                Err(_) => Ok(row.get::<_, String>(0)? == expected),
+            })
+            .optional()?;
+        if matches != Some(true) {
             return Ok(false);
         }
     }

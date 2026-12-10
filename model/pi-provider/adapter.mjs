@@ -220,11 +220,10 @@ export function modelExport(binding) {
                             if (text !== undefined) event = { ReasoningDelta: { message_id: id, text } };
                         }
                     } else if (e.type === "thinking_end") visibleThinking?.end(e.contentIndex);
-                    if (event)
-                        await hostCall("host.model.emit", {
-                            sequence: sequence++,
-                            event,
-                        });
+                    if (event) {
+                        await hostCall("host.model.emit", { sequence, event });
+                        sequence++;
+                    }
                 }
                 const message = await stream.result();
                 nativeMessage = message;

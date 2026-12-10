@@ -21,7 +21,7 @@ const request = {
     cache: { routing_key: "fixture", cache_context: true },
 };
 
-async function invoke(produce, stream = true, selectedModel = model, selectedRequest = request) {
+async function invoke(produce, stream = true, selectedModel = model, selectedRequest = request, accept) {
     const create = ModelRuntime.create;
     ModelRuntime.create = async () => ({ getModel: () => selectedModel, streamSimple: produce });
     try {
@@ -30,6 +30,7 @@ async function invoke(produce, stream = true, selectedModel = model, selectedReq
             signal: new AbortController().signal,
             hostCall: async (method, frame) => {
                 assert.equal(method, "host.model.emit");
+                await accept?.(frame);
                 frames.push(frame);
             },
         });
@@ -209,4 +210,21 @@ test("ordered Pi text blocks stream the same display text as a reopened answer",
     assert.deepEqual(result.terminal.response.messages[0].parts.filter(p => p.payload.Text)
         .map(p => p.payload.Text.text), [" A ", "\t\u0085", "\nB!"]);
     assert.deepEqual(frames.map(f => f.sequence), frames.map((_, i) => i));
+});
+
+test("Pi counts only acknowledged model events on host rejection", async () => {
+    const { frames, result } = await invoke(() => ({
+        async *[Symbol.asyncIterator]() {
+            yield { type: "start" };
+            yield { type: "text_delta", delta: "first" };
+            yield { type: "text_delta", delta: "second" };
+        },
+        async result() { assert.fail("rejected stream must not finish"); },
+    }), true, model, request, ({ sequence }) => {
+        if (sequence === 1) throw new Error("fixture callback declined");
+    });
+    assert.equal(result.terminal.kind, "stream_error");
+    assert.equal(result.terminal.failure.message, "fixture callback declined");
+    assert.deepEqual(frames.map(frame => frame.sequence), [0]);
+    assert.equal(result.event_count, frames.length);
 });

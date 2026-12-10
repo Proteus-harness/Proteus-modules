@@ -4,7 +4,7 @@ use crate::io::{MAX_PAYLOAD_BYTES, digest_hex};
 use ::record_store::jsonl_frames::PinnedLfFrames;
 pub(super) use ::record_store::jsonl_frames::ReadFrame;
 use anyhow::{Result, ensure};
-use ring::digest::{Context as HashContext, SHA256};
+use ring::digest::{Context as HashContext, Digest, SHA256};
 use std::path::Path;
 
 pub(super) struct PinnedFrames {
@@ -28,16 +28,16 @@ impl PinnedFrames {
     }
 
     pub(super) fn hash_fixed_prefix(&self) -> Result<String> {
-        self.hash_prefix(self.length())
+        self.hash_prefix(self.length()).map(digest_hex)
     }
 
-    pub(super) fn hash_prefix(&self, length: u64) -> Result<String> {
+    pub(super) fn hash_prefix(&self, length: u64) -> Result<Digest> {
         let mut hash = HashContext::new(&SHA256);
         self.source.visit_prefix(length, |bytes| {
             crate::diagnostics::fingerprint(bytes.len());
             hash.update(bytes);
         })?;
-        Ok(digest_hex(hash.finish()))
+        Ok(hash.finish())
     }
 
     pub(super) fn position(&mut self, offset: u64, hash: HashContext) -> Result<()> {

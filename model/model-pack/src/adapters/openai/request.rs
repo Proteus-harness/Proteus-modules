@@ -74,13 +74,20 @@ pub(super) fn to_openai_request_with_cache(
         body["instructions"] = Value::String(instructions);
     }
 
+    let mut selected_tool = None;
     let mut include_file_results = false;
     let mut include_web_sources = false;
     if !request.tools.is_empty() {
         let mut has_hosted_tools = false;
         let mut tools = Vec::with_capacity(request.tools.len());
         for tool in request.tools.iter().map(ModelTool::from) {
-            tools.push(to_openai_tool(tool)?);
+            let declaration = to_openai_tool(tool)?;
+            if selected_tool.is_none()
+                && matches!(&request.tool_choice, ToolChoice::Tool(name) if name == tool.name)
+            {
+                selected_tool = Some(openai_named_tool_choice(&declaration));
+            }
+            tools.push(declaration);
             if let ToolSurface::ProviderHosted { config } = tool.surface {
                 has_hosted_tools = true;
                 match config {
@@ -101,8 +108,8 @@ pub(super) fn to_openai_request_with_cache(
     }
 
     if let ToolChoice::Tool(name) = &request.tool_choice {
-        let tools = request.tools.iter().map(ModelTool::from);
-        body["tool_choice"] = openai_named_tool_choice(tools, name)?;
+        body["tool_choice"] =
+            selected_tool.ok_or_else(|| anyhow!("tool_choice references unknown tool '{name}'"))?;
     }
 
     if let Some(temperature) = request.sampling.temperature {
@@ -303,24 +310,14 @@ fn to_openai_tool(tool: ModelTool<'_>) -> Result<Value> {
     }
 }
 
-fn openai_named_tool_choice<'a>(
-    mut tools: impl Iterator<Item = ModelTool<'a>>,
-    name: &str,
-) -> Result<Value> {
-    let tool = tools
-        .find(|tool| tool.name == name)
-        .ok_or_else(|| anyhow!("tool_choice references unknown tool '{name}'"))?;
-    match tool.surface {
-        ToolSurface::Function { .. } | ToolSurface::WorkflowFunction { .. } => {
-            Ok(json!({ "type": "function", "name": name }))
-        }
-        ToolSurface::Freeform { .. } => Ok(json!({ "type": "custom", "name": name })),
-        ToolSurface::ProviderHosted { config } => Ok(json!({ "type": config.kind().as_str() })),
-        _ => Err(anyhow!(
-            "tool '{}' uses unsupported surface for openai.responses",
-            tool.name
-        )),
+// A hosted declaration carries only a wire type. Function and custom tools
+// also expose the name as part of their selector.
+fn openai_named_tool_choice(declaration: &Value) -> Value {
+    let mut choice = json!({ "type": declaration["type"] });
+    if let Some(name) = declaration.get("name") {
+        choice["name"] = name.clone();
     }
+    choice
 }
 
 fn to_openai_hosted_tool(config: &HostedToolConfig) -> Result<Value> {

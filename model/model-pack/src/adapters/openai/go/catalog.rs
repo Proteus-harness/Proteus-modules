@@ -12,9 +12,14 @@ pub(super) struct Models {
     entries: Vec<Entry>,
 }
 
+// Tags are inspected during parsing and are not retained in the snapshot.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+struct WireText<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
 // Keep wire type names, including serde diagnostics, separate from cached state.
 mod wire {
-    use super::{Capabilities, Deserialize, Limits, Modalities, ModelCatalogEntry};
+    use super::{Capabilities, Deserialize, Limits, Modalities, ModelCatalogEntry, WireText};
 
     #[derive(Debug, Deserialize)]
     pub(super) struct Models {
@@ -40,7 +45,7 @@ mod wire {
             ) -> Result<Self::Value, A::Error> {
                 let (mut models, mut entries) = (Vec::new(), Vec::new());
                 // Decode every row, even when its kind is filtered out.
-                while let Some(row) = rows.next_element::<Entry>()? {
+                while let Some(row) = rows.next_element::<Entry<'de>>()? {
                     if row.kind == "chat" {
                         let (model, entry) = row.project();
                         models.push(model);
@@ -57,13 +62,14 @@ mod wire {
     }
 
     #[derive(Debug, Deserialize)]
-    pub(super) struct Entry {
+    pub(super) struct Entry<'a> {
         pub(super) id: String,
         pub(super) name: Option<String>,
         pub(super) description: Option<String>,
-        #[serde(rename = "type")]
-        pub(super) kind: String,
-        pub(super) status: Option<String>,
+        #[serde(rename = "type", borrow)]
+        pub(super) kind: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        pub(super) status: Option<WireText<'a>>,
         #[serde(default)]
         pub(super) capabilities: Capabilities,
         #[serde(default)]
@@ -91,10 +97,6 @@ struct Modalities {
 fn image_input_supported<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<bool, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(transparent)]
-    struct InputKind<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
-
     struct ImageInput;
     impl<'de> serde::de::Visitor<'de> for ImageInput {
         type Value = bool;
@@ -106,7 +108,7 @@ fn image_input_supported<'de, D: serde::Deserializer<'de>>(
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut input: A) -> Result<bool, A::Error> {
             let mut supports_image = false;
             // Decode the whole array even after a match, to reject invalid entries.
-            while let Some(InputKind(item)) = input.next_element()? {
+            while let Some(WireText(item)) = input.next_element()? {
                 supports_image = supports_image || item == "image" || item.starts_with("image/");
             }
             Ok(supports_image)
@@ -173,7 +175,7 @@ impl Models {
     }
 }
 
-impl wire::Entry {
+impl wire::Entry<'_> {
     fn project(self) -> (ModelCatalogEntry, Entry) {
         let display_name = self
             .name
@@ -183,7 +185,7 @@ impl wire::Entry {
             id: self.id,
             display_name,
             description: self.description,
-            hidden: self.status.as_deref() == Some("deprecated"),
+            hidden: self.status.is_some_and(|status| status.0 == "deprecated"),
             reasoning_efforts: self.capabilities.reasoning.effort,
             default_reasoning_effort: None,
         };

@@ -44,6 +44,10 @@ pub(super) fn to_anthropic_request_with_cache(
             anthropic_system_value(system, cache.take_if(|_| request.cache.cache_instructions));
     }
 
+    let mut unoffered = match &request.tool_choice {
+        ToolChoice::Tool(name) => Some(name.as_str()),
+        _ => None,
+    };
     if !request.tools.is_empty() {
         let last_tool = request.tools.len() - 1;
         body["tools"] = Value::Array(
@@ -52,6 +56,9 @@ pub(super) fn to_anthropic_request_with_cache(
                 .into_iter()
                 .enumerate()
                 .map(|(index, tool)| {
+                    if unoffered == Some(tool.name.as_str()) {
+                        unoffered = None;
+                    }
                     to_anthropic_tool(
                         tool.name,
                         tool.description,
@@ -69,6 +76,9 @@ pub(super) fn to_anthropic_request_with_cache(
             ToolChoice::Tool(name) => json!({ "type": "tool", "name": name }),
             _ => json!({ "type": "auto" }),
         };
+    }
+    if let Some(name) = unoffered {
+        return Err(anyhow!("tool_choice references unknown tool '{name}'"));
     }
     if request.cache.cache_context
         && let Some(cache) = cache
@@ -392,4 +402,28 @@ fn push_new_message(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     let mut message = json!({ "role": role, "content": [] });
     message["content"] = Value::Array(blocks);
     out.push(message);
+}
+
+#[test]
+fn explicit_tool_choice_requires_a_matching_anthropic_tool() {
+    use crate::domain::{ModelRef, ToolSafety, ToolSpec};
+
+    let offered = ToolSpec::new("fixture", "Fixture", json!({}), ToolSafety::ReadOnly);
+    let request = CanonicalModelRequest::new(ModelRef::new("anthropic", "fixture"), vec![])
+        .with_tool_choice(ToolChoice::Tool("fixture".into()));
+    for tools in [
+        vec![],
+        vec![ToolSpec::new("other", "", json!({}), ToolSafety::ReadOnly)],
+    ] {
+        assert_eq!(
+            to_anthropic_request(&request.clone().with_tools(tools))
+                .unwrap_err()
+                .to_string(),
+            "tool_choice references unknown tool 'fixture'"
+        );
+    }
+    assert_eq!(
+        to_anthropic_request(&request.with_tools(vec![offered])).unwrap()["tool_choice"],
+        json!({"type": "tool", "name": "fixture"})
+    );
 }
