@@ -92,6 +92,7 @@ impl ToolModule for ListDirTool {
         };
 
         let mut rows = Vec::new();
+        let mut row_bytes = 0usize;
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -116,17 +117,14 @@ impl ToolModule for ListDirTool {
                 Ok(_) => "file",
                 Err(_) => "unknown",
             };
+            row_bytes += kind.len() + 1 + name.len();
             rows.push((kind, name));
         }
         // Kinds are distinct fixed tokens, so (kind, name) has the same
         // ordering as the formatted rows. Equal rows have identical text.
         rows.sort_unstable();
         let count = rows.len();
-        let bytes = rows
-            .iter()
-            .map(|(kind, name)| kind.len() + 1 + name.len())
-            .sum::<usize>()
-            + count.saturating_sub(1);
+        let bytes = row_bytes + count.saturating_sub(1);
         let mut output = String::with_capacity(bytes);
         for (index, (kind, name)) in rows.into_iter().enumerate() {
             if index > 0 {

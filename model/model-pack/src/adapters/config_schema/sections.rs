@@ -24,7 +24,8 @@ pub(super) fn group(mut fields: Vec<Field>) -> ModuleConfigSchema {
                     "Подсказки серверу для повторного использования входного контекста.",
                 )
             }
-            "max_input_tokens" | "verbosity" | "default_verbosity" | "service_tier" => (
+            "max_input_tokens" | "verbosity" | "default_verbosity" | "service_tier"
+            | "stream_delay_ms" => (
                 "response",
                 "Ответ модели",
                 "Локальный бюджет контекста и параметры ответа, принимаемые провайдером.",
@@ -42,8 +43,7 @@ pub(super) fn group(mut fields: Vec<Field>) -> ModuleConfigSchema {
             | "stream_error_fallback"
             | "client_metadata"
             | "user_agent"
-            | "session_header"
-            | "stream_delay_ms" => (
+            | "session_header" => (
                 "network",
                 "Сеть и диагностика",
                 "Транспорт, каталог моделей и технические параметры подключения.",

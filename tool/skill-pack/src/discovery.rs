@@ -99,7 +99,10 @@ pub(crate) fn discover_skills(
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
-                warnings.push(format!("{}: {error}", root.display()));
+                warnings.push(plugin_warning(
+                    &package.id,
+                    format_args!("{}: {error}", root.display()),
+                ));
                 continue;
             }
         };
@@ -130,7 +133,7 @@ pub(crate) fn discover_skills(
             match result {
                 Ok(Some(skill)) => skills.push(skill),
                 Ok(None) => {}
-                Err(error) => warnings.push(error),
+                Err(error) => warnings.push(plugin_warning(&package.id, format_args!("{error}"))),
             }
         }
     }
@@ -142,6 +145,10 @@ pub(crate) fn discover_skills(
     }
     skills.sort_by(|a, b| a.id.cmp(&b.id));
     Ok((skills, warnings))
+}
+
+fn plugin_warning(package_id: &str, detail: std::fmt::Arguments<'_>) -> String {
+    format!("plugin {package_id:?}: {detail}")
 }
 
 fn user_skills_root() -> Option<PathBuf> {

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use proteus_contracts::domain::{ConfigField, ConfigValueSchema, ModuleConfigSchema};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub(crate) const MAX_CODE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
@@ -76,7 +76,8 @@ impl Limits {
 }
 
 pub fn config_schema() -> ModuleConfigSchema {
-    let integer = |id, label, description, default, min, max| {
+    let defaults = Limits::default();
+    let integer = |id, label, description, default: u64, min, max| {
         ConfigField::new(
             id,
             label,
@@ -86,7 +87,7 @@ pub fn config_schema() -> ModuleConfigSchema {
                 maximum: Some(max),
             },
         )
-        .with_default(json!(default))
+        .with_default(default)
     };
     ModuleConfigSchema {
         fields: vec![
@@ -94,7 +95,7 @@ pub fn config_schema() -> ModuleConfigSchema {
                 "timeout_ms",
                 "Бюджет скрипта, мс",
                 "До 60 секунд. Уже запущенные host callbacks завершаются по родительской отмене/deadline; JS не получает дополнительные OS-права.",
-                30_000,
+                defaults.timeout_ms,
                 1,
                 60_000,
             ),
@@ -102,7 +103,7 @@ pub fn config_schema() -> ModuleConfigSchema {
                 "memory_limit_bytes",
                 "JS heap, байт",
                 "Бюджет QuickJS; память native bridge и процессов инструментов учитывается отдельно.",
-                32 * 1024 * 1024,
+                defaults.memory_limit_bytes as u64,
                 1024 * 1024,
                 128 * 1024 * 1024,
             ),
@@ -110,7 +111,7 @@ pub fn config_schema() -> ModuleConfigSchema {
                 "max_calls",
                 "Вложенных вызовов",
                 "Максимальное число запрошенных tools.call за скрипт.",
-                256,
+                defaults.max_calls as u64,
                 1,
                 1024,
             ),
@@ -118,7 +119,7 @@ pub fn config_schema() -> ModuleConfigSchema {
                 "max_concurrency",
                 "Одновременных callbacks",
                 "Верхняя граница host callbacks; Core сохраняет собственные execution gates каждого инструмента.",
-                4,
+                defaults.max_concurrency as u64,
                 1,
                 16,
             ),
@@ -126,7 +127,7 @@ pub fn config_schema() -> ModuleConfigSchema {
                 "max_output_bytes",
                 "Печатного вывода, байт",
                 "Общий UTF-8 бюджет text и console.log; переполнение завершает скрипт ошибкой с сохранением префикса.",
-                32 * 1024,
+                defaults.max_output_bytes as u64,
                 1,
                 1024 * 1024,
             ),

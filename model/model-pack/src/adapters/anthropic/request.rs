@@ -3,20 +3,23 @@ use serde_json::{Value, json};
 
 use super::AnthropicPromptCacheConfig;
 use crate::{
-    adapters::context_render::{context_text_block, file_reference_block, instruction_text, text_block},
+    adapters::context_render::{
+        context_text_block, file_reference_block, instruction_text, text_block,
+    },
     domain::{ToolCallSurface, ToolChoice, ToolContent, ToolSpec, ToolSurface},
     model_standard::{
-        CanonicalMessage, CanonicalModelRequest, ContentPart, MessageRole, ModelOperation,
+        CanonicalMessage, CanonicalModelRequest, ContentPart, InstructionBlock, MessageRole,
+        ModelOperation,
     },
 };
 
 #[cfg(test)]
 pub(super) fn to_anthropic_request(request: &CanonicalModelRequest) -> Result<Value> {
-    to_anthropic_request_with_cache(request, &AnthropicPromptCacheConfig::default())
+    to_anthropic_request_with_cache(request.clone(), &AnthropicPromptCacheConfig::default())
 }
 
 pub(super) fn to_anthropic_request_with_cache(
-    request: &CanonicalModelRequest,
+    request: CanonicalModelRequest,
     prompt_cache: &AnthropicPromptCacheConfig,
 ) -> Result<Value> {
     if request.operation != ModelOperation::Complete {
@@ -31,10 +34,11 @@ pub(super) fn to_anthropic_request_with_cache(
     });
     // Replace the existing slot to preserve key order without reserializing
     // the already-built JSON array through json!.
-    body["messages"] = Value::Array(to_anthropic_messages(&request.messages)?);
+    let (messages, system_parts) = to_anthropic_messages(&request.messages)?;
+    body["messages"] = Value::Array(messages);
 
-    let cache_control = anthropic_cache_control(request, prompt_cache);
-    let system = joined_instructions(request);
+    let cache_control = anthropic_cache_control(&request, prompt_cache);
+    let system = joined_instructions(&request.instructions, &system_parts);
     let system_cache_control = cache_control
         .as_ref()
         .filter(|_| request.cache.cache_instructions && system.is_some());
@@ -54,7 +58,7 @@ pub(super) fn to_anthropic_request_with_cache(
         body["tools"] = Value::Array(
             request
                 .tools
-                .iter()
+                .into_iter()
                 .enumerate()
                 .map(|(index, tool)| {
                     let tool_cache_control = cache_control
@@ -144,18 +148,8 @@ fn anthropic_system_value(system: String, cache_control: Option<&Value>) -> Valu
     }
 }
 
-fn joined_instructions(request: &CanonicalModelRequest) -> Option<String> {
-    let mut text = instruction_text(&request.instructions);
-    let systems = request
-        .messages
-        .iter()
-        .filter(|message| message.role == MessageRole::System)
-        .flat_map(|message| message.parts.iter())
-        .filter_map(|part| match &part.payload {
-            ContentPart::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+fn joined_instructions(instructions: &[InstructionBlock], systems: &[&str]) -> Option<String> {
+    let mut text = instruction_text(instructions);
     // A single group is already the final system prefix.
     if text.is_empty() {
         let systems = systems.join("\n\n");
@@ -177,18 +171,19 @@ fn joined_instructions(request: &CanonicalModelRequest) -> Option<String> {
     Some(text)
 }
 
-fn to_anthropic_tool(tool: &ToolSpec, cache_control: Option<&Value>) -> Result<Value> {
+fn to_anthropic_tool(tool: ToolSpec, cache_control: Option<&Value>) -> Result<Value> {
     match &tool.surface {
         ToolSurface::Function { .. } | ToolSurface::WorkflowFunction { .. } => {
-            let mut value = json!({
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
-            });
+            // These fields are already owned; move their strings and schema into the wire object.
+            let mut value =
+                serde_json::Map::with_capacity(3 + usize::from(cache_control.is_some()));
+            value.insert("name".to_owned(), Value::String(tool.name));
+            value.insert("description".to_owned(), Value::String(tool.description));
+            value.insert("input_schema".to_owned(), tool.input_schema);
             if let Some(cache_control) = cache_control {
-                value["cache_control"] = cache_control.clone();
+                value.insert("cache_control".to_owned(), cache_control.clone());
             }
-            Ok(value)
+            Ok(Value::Object(value))
         }
         ToolSurface::Freeform { .. } => Err(anyhow!(
             "tool '{}' uses freeform surface, which anthropic.messages does not support",
@@ -201,12 +196,17 @@ fn to_anthropic_tool(tool: &ToolSpec, cache_control: Option<&Value>) -> Result<V
     }
 }
 
-fn to_anthropic_messages(messages: &[CanonicalMessage]) -> Result<Vec<Value>> {
+fn to_anthropic_messages(messages: &[CanonicalMessage]) -> Result<(Vec<Value>, Vec<&str>)> {
     let mut out = Vec::new();
+    let mut system_parts = Vec::new();
     let mut pending_tool_results = Vec::new();
 
     for message in messages {
         if message.role == MessageRole::System {
+            system_parts.extend(message.parts.iter().filter_map(|part| match &part.payload {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            }));
             continue;
         }
         if message.role == MessageRole::Tool {
@@ -233,7 +233,7 @@ fn to_anthropic_messages(messages: &[CanonicalMessage]) -> Result<Vec<Value>> {
         push_message(&mut out, "user", pending_tool_results);
     }
 
-    Ok(out)
+    Ok((out, system_parts))
 }
 
 fn anthropic_role(message: &CanonicalMessage) -> &'static str {

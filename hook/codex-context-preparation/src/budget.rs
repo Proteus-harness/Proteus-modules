@@ -2,6 +2,7 @@ use crate::message_text::message_text_len;
 use proteus_contracts::{contracts::ContextPreparationInput, model_standard::CanonicalMessage};
 
 const DEFAULT_USER_MESSAGE_BUDGET_TOKENS: usize = 20_000;
+pub(super) const AUTO_COMPACT_WINDOW_PERCENT: u64 = 90;
 
 pub(crate) fn estimate_messages_tokens(messages: &[CanonicalMessage]) -> u32 {
     estimate_message_text_lengths(messages.iter().filter_map(message_text_len))
@@ -57,7 +58,7 @@ pub(crate) fn resolve_trigger_tokens(
     let configured = config.trigger_tokens;
     let context_limit = input
         .window_tokens
-        .map(|window| (u64::from(window) * 9 / 10) as u32);
+        .map(|window| (u64::from(window) * AUTO_COMPACT_WINDOW_PERCENT / 100) as u32);
     match (configured, context_limit) {
         (Some(configured), Some(context_limit)) => Some(configured.min(context_limit)),
         (Some(configured), None) => Some(configured),

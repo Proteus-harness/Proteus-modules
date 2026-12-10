@@ -114,7 +114,13 @@ fn stored_metadata_keeps_existing_recall_depth_boundary() {
         if accepted {
             assert_eq!(result.unwrap().len(), 1);
         } else {
-            assert!(result.unwrap_err().to_string().contains("recursion limit"));
+            let error = result.unwrap_err();
+            assert!(
+                error.message.starts_with(
+                    "failed to decode assembled SQLite memory recall result: recursion limit"
+                ),
+                "{error}"
+            );
         }
         store
             .conn

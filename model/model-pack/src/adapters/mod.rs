@@ -21,3 +21,8 @@ fn token_counter(value: Option<&serde_json::Value>) -> Option<u32> {
         .as_u64()
         .map(|count| u32::try_from(count).unwrap_or(u32::MAX))
 }
+
+// Catalog labels are presentation only; a provider can omit a useful name.
+fn usable_catalog_label(label: &str) -> bool {
+    !label.trim().is_empty()
+}

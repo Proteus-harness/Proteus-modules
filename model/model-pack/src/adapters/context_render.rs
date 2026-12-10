@@ -12,14 +12,13 @@ pub(super) fn context_text_block(kind: &str, chunk: &ContextChunk) -> Value {
 }
 
 pub(super) fn file_reference_block(kind: &str, path: &Path, content: Option<&str>) -> Value {
-    text_block(
-        kind,
-        format!(
-            "File reference: {}\n{}",
-            path.display(),
-            content.unwrap_or_default()
-        ),
-    )
+    const PREFIX: &str = "File reference: ";
+    let content = content.unwrap_or_default();
+    let text = match path.to_str() {
+        Some(path) => [PREFIX, path, "\n", content].concat(),
+        None => format!("{PREFIX}{}\n{content}", path.display()),
+    };
+    text_block(kind, text)
 }
 
 /// Move rendered text into its final block rather than copying it through json!.
@@ -64,7 +63,6 @@ pub(super) fn context_text(chunk: &ContextChunk) -> String {
 /// Canonical instruction prefix only; legacy system messages and wire shaping
 /// remain provider-specific. Preserve equal-priority order and nonblank bytes.
 pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
-    const SEPARATOR: &str = "\n\n";
     let mut nonblank = instructions
         .iter()
         .filter(|instruction| !instruction.text.trim().is_empty());
@@ -74,8 +72,24 @@ pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
     let Some(second) = nonblank.next() else {
         return first.text.clone();
     };
-    let mut instructions = Vec::with_capacity(instructions.len());
-    instructions.extend([first, second].into_iter().chain(nonblank));
+    let mut small = [first, second, first, first];
+    for index in 2..small.len() {
+        let Some(next) = nonblank.next() else {
+            return ordered_instruction_text(&mut small[..index]);
+        };
+        small[index] = next;
+    }
+    let Some(extra) = nonblank.next() else {
+        return ordered_instruction_text(&mut small);
+    };
+
+    let mut many = Vec::with_capacity(instructions.len());
+    many.extend(small.into_iter().chain([extra]).chain(nonblank));
+    ordered_instruction_text(&mut many)
+}
+
+fn ordered_instruction_text(instructions: &mut [&InstructionBlock]) -> String {
+    const SEPARATOR: &str = "\n\n";
     instructions.sort_by_key(|instruction| std::cmp::Reverse(instruction.priority));
 
     let bytes = instructions
@@ -91,7 +105,7 @@ pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
         })
         .expect("instruction text capacity overflow");
     let mut text = String::with_capacity(bytes);
-    for (index, instruction) in instructions.into_iter().enumerate() {
+    for (index, instruction) in instructions.iter().enumerate() {
         if index != 0 {
             text.push_str(SEPARATOR);
         }
@@ -121,4 +135,33 @@ fn instruction_text_only_orders_nonblank_multiple_blocks() {
         ]),
         "higher\n\n first \n\nsecond\n\nlow"
     );
+}
+
+#[test]
+fn file_reference_keeps_native_path_display_and_body_bytes() {
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    let valid = PathBuf::from("src/файл 🦀.rs");
+    #[cfg(unix)]
+    let native = {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        PathBuf::from(OsStr::from_bytes(b"src/\xff.rs"))
+    };
+    #[cfg(windows)]
+    let native = {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        PathBuf::from(OsString::from_wide(&[0xD800]))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let native = PathBuf::from("other.rs");
+    for path in [valid, native] {
+        for body in [None, Some(""), Some(" line one\r\nстрока два\n")] {
+            let expected = format!("File reference: {}\n{}", path.display(), body.unwrap_or(""));
+            assert_eq!(
+                file_reference_block("input_text", &path, body).to_string(),
+                json!({"type":"input_text","text":expected}).to_string()
+            );
+        }
+    }
 }

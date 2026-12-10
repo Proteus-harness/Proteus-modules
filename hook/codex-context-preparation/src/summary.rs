@@ -24,14 +24,16 @@ pub(crate) fn try_model_summary(
     let request = model_summary_request(input, summary_history)?;
     let request_json =
         serde_json::to_string(&request).map_err(|error| compaction_error(error.to_string()))?;
-    let response_json = host.complete_model_json(request_json)?;
-    ensure_not_cancelled(host)?;
-    let response: CanonicalModelResponse =
+    // Release the wire body before validating and rendering the owned response.
+    let response: CanonicalModelResponse = {
+        let response_json = host.complete_model_json(request_json)?;
+        ensure_not_cancelled(host)?;
         serde_json::from_str(response_json.as_str()).map_err(|error| {
             compaction_error(format!(
                 "codex compaction model returned invalid response JSON: {error}"
             ))
-        })?;
+        })?
+    };
     let message = validate_summary_response(&response).map_err(compaction_error)?;
     Ok(summary_text(message))
 }

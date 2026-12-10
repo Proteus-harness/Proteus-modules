@@ -15,12 +15,17 @@ use crate::{
 mod tests;
 
 #[derive(Default)]
+struct TextPosition {
+    phase: Option<MessagePhase>,
+    last_visible_part: Option<u64>,
+}
+
+#[derive(Default)]
 pub(super) struct OpenAiStreamState {
     compact: bool,
     call_ids: HashMap<String, String>,
     ids: HashMap<String, MessageId>,
-    phases: HashMap<String, Option<MessagePhase>>,
-    text_parts: HashMap<String, u64>,
+    text_positions: HashMap<String, TextPosition>,
     completed_items: Vec<Value>,
     streamed_items: BTreeMap<usize, (String, BTreeMap<u64, (String, bool)>)>,
 }
@@ -81,7 +86,8 @@ impl OpenAiStreamState {
                 let message_id = *self.ids.entry(key.clone()).or_insert_with(new_message_id);
                 match parse_message_phase(item) {
                     Ok(phase) => {
-                        self.phases.insert(key, phase);
+                        // A phase can arrive after the first visible delta.
+                        self.text_positions.entry(key).or_default().phase = phase;
                     }
                     Err(error) => {
                         return vec![ModelStreamEvent::Error {
@@ -123,7 +129,6 @@ impl OpenAiStreamState {
                     self.ids.insert(key.clone(), id);
                     id
                 });
-                let phase = self.phases.get(&key).copied().flatten();
                 let part = parsed
                     .get("content_index")
                     .and_then(Value::as_u64)
@@ -149,7 +154,9 @@ impl OpenAiStreamState {
                     return Vec::new();
                 }
                 let text = emitted;
-                let previous = self.text_parts.insert(key, part);
+                let position = self.text_positions.entry(key).or_default();
+                let phase = position.phase;
+                let previous = position.last_visible_part.replace(part);
                 let text = if previous.is_some_and(|previous| previous != part) {
                     format!("\n{text}")
                 } else {
@@ -212,7 +219,7 @@ impl OpenAiStreamState {
                         .map(|(key, parts)| {
                             let mut item = json!({
                                 "id": key, "type": "message", "role": "assistant",
-                                "phase": self.phases.get(key).copied().flatten(),
+                                "phase": self.text_positions.get(key).and_then(|position| position.phase),
                                 "content": [],
                             });
                             item["content"] = Value::Array(

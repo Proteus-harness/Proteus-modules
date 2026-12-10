@@ -213,19 +213,15 @@ fn render_range(
     let mut separator = "";
     let mut prefix = String::new();
     let mut line = Vec::new();
-    let mut eof = false;
-    let mut reason = None;
-    loop {
+    let truncation_reason = loop {
         if returned >= limit {
             // Do not read a new buffer merely to discover a total after the
             // requested range. Without observing EOF the remainder is unknown.
-            reason = Some("line_limit");
-            break;
+            break Some("line_limit");
         }
         let remaining_scan = MAX_RANGE_SCAN_BYTES - scanned_bytes;
         if remaining_scan == 0 {
-            reason = Some("scan_budget");
-            break;
+            break Some("scan_budget");
         }
         line.clear();
         let allowance = remaining_scan.min(MAX_READ_FILE_BYTES + 1);
@@ -236,8 +232,7 @@ fn render_range(
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         scanned_bytes += read as u64;
         if read == 0 {
-            eof = true;
-            break;
+            break None;
         }
         scanned_lines += 1;
         let complete = line.ends_with(b"\n") || read < allowance as usize;
@@ -254,8 +249,7 @@ fn render_range(
         };
         if scanned_lines < start_line {
             if !complete {
-                reason = Some("line_budget");
-                break;
+                break Some("line_budget");
             }
             continue;
         }
@@ -266,8 +260,7 @@ fn render_range(
         let available = (MAX_READ_FILE_BYTES as usize)
             .saturating_sub(output.len() + prefix.len() + separator.len());
         if available == 0 {
-            reason = Some("output_budget");
-            break;
+            break Some("output_budget");
         }
         let end = line.len().min(available);
         let text = decode_read_bytes(&line[..end], end < line.len() || !complete)
@@ -285,14 +278,12 @@ fn render_range(
             line_ending
         };
         if end < line.len() || !complete {
-            reason = Some("output_budget");
-            break;
+            break Some("output_budget");
         }
         if output.len() == MAX_READ_FILE_BYTES as usize {
-            reason = Some("output_budget");
-            break;
+            break Some("output_budget");
         }
-    }
+    };
 
     let end_line = if returned == 0 {
         None
@@ -307,10 +298,10 @@ fn render_range(
             "end_line": end_line,
             "limit": options.limit,
             "line_numbers": options.line_numbers,
-            "total_lines": eof.then_some(scanned_lines),
+            "total_lines": truncation_reason.is_none().then_some(scanned_lines),
             "returned_lines": returned,
-            "truncated": !eof,
-            "truncation_reason": reason,
+            "truncated": truncation_reason.is_some(),
+            "truncation_reason": truncation_reason,
             "scanned_bytes": scanned_bytes,
         }),
     ))

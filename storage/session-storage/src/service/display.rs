@@ -206,7 +206,7 @@ impl StorageService {
         };
         let head = blobs.map(|blobs| {
             let prefix = views::PrefixCache {
-                stamps,
+                stamps: Box::new(stamps),
                 revision: identity.revision,
                 hint: crate::backend::PrefixHint {
                     extent: source.extent(),
@@ -218,14 +218,8 @@ impl StorageService {
                 .with_descriptor(descriptor);
             (prefix, summary, blobs)
         });
-        let suspended = if prepare_writer && let Some((prefix, _, blobs)) = &head {
-            let verified = catalog::WriterHead {
-                stamps: prefix.stamps.clone(),
-                blobs: blobs.clone(),
-                extent: source.extent(),
-                hash: source.read_hash(),
-            };
-            suspended::SuspendedWriter::save(session.clone(), &dir, verified, &state)
+        let suspended = if prepare_writer && head.is_some() {
+            suspended::StagedFold::capture(&dir, &state).map(|fold| (fold, source.read_hash()))
         } else {
             None
         };
@@ -261,9 +255,15 @@ impl StorageService {
             && catalog::source_matches(&dir, self.kind, &prefix.stamps)?
             && catalog::durable::matches_blob_stamps(&dir, &blobs) == Some(true)
         {
-            state.save_catalog_head(&dir, summary, &prefix, blobs);
-            if let Some(saved) = suspended {
-                state.offer_suspended_writer(saved);
+            state.save_catalog_head(&dir, summary, &prefix, &blobs);
+            if let Some((fold, hash)) = suspended {
+                let verified = catalog::WriterHead {
+                    stamps: prefix.stamps,
+                    blobs,
+                    extent: prefix.hint.extent,
+                    hash,
+                };
+                state.offer_suspended_writer(fold.bind(session.clone(), verified));
             }
         }
         check_cancelled(cancelled)?;

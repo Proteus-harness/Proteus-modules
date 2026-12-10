@@ -49,11 +49,14 @@ pub(super) fn parse(session: &SessionLocator) -> Result<Key> {
         std::fs::canonicalize(&key.workspace)? == key.workspace,
         "noncanonical storage workspace path"
     );
-    let expected = identity::short_session_directory_name(session.session_id);
     ensure!(
         key.path
             .file_name()
-            .is_some_and(|name| name == expected.as_str()),
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| identity::matches_short_session_directory_name(
+                name,
+                session.session_id
+            )),
         "storage locator id/path mismatch"
     );
     ensure!(

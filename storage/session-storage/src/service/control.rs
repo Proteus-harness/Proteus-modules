@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Control {
+pub(super) struct Control<Deletes = BTreeMap<Uuid, DeleteReceipt>> {
     pub generation: Uuid,
     #[serde(default)]
     pub incarnation: Option<Uuid>,
     pub deleted: bool,
-    pub deletes: BTreeMap<Uuid, DeleteReceipt>,
+    pub deletes: Deletes,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,13 +19,13 @@ pub(super) struct DeleteReceipt {
     pub session_id: SessionId,
     pub complete: bool,
 }
-impl Default for Control {
+impl<Deletes: Default> Default for Control<Deletes> {
     fn default() -> Self {
         Self {
             generation: Uuid::new_v4(),
             incarnation: None,
             deleted: false,
-            deletes: BTreeMap::new(),
+            deletes: Deletes::default(),
         }
     }
 }
@@ -39,7 +39,7 @@ fn path(dir: &Path) -> Result<PathBuf> {
         .context("session has no parent")?
         .join(format!(".{name}.storage-control.json")))
 }
-pub(super) fn load(dir: &Path) -> Result<Control> {
+fn read<Deletes: serde::de::DeserializeOwned + Default>(dir: &Path) -> Result<Control<Deletes>> {
     let path = path(dir)?;
     match crate::io::bounded_read(&path, 1024 * 1024) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
@@ -53,6 +53,24 @@ pub(super) fn load(dir: &Path) -> Result<Control> {
         Err(error) => Err(error),
     }
 }
+pub(super) fn load(dir: &Path) -> Result<Control> {
+    read(dir)
+}
+
+pub(super) struct LocatorState {
+    pub deleted: bool,
+    pub incarnation: Option<Uuid>,
+}
+
+/// A read-only descriptor needs the retirement fence, not the receipts.
+pub(super) fn load_locator_state(dir: &Path) -> Result<LocatorState> {
+    let control: Control<crate::io::CheckedMap<Uuid, DeleteReceipt>> = read(dir)?;
+    Ok(LocatorState {
+        deleted: control.deleted,
+        incarnation: locator_incarnation(&control),
+    })
+}
+
 pub(super) fn save(dir: &Path, control: &Control) -> Result<()> {
     let bytes = serde_json::to_vec(control)?;
     ensure!(
@@ -64,7 +82,7 @@ pub(super) fn save(dir: &Path, control: &Control) -> Result<()> {
 
 /// A fresh Create after retirement names the next incarnation; stale locators
 /// continue to name the old one and cannot materialize another directory.
-pub(super) fn locator_incarnation(control: &Control) -> Option<Uuid> {
+pub(super) fn locator_incarnation<Deletes>(control: &Control<Deletes>) -> Option<Uuid> {
     if control.deleted {
         Some(control.generation)
     } else {

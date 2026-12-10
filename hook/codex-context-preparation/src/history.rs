@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{
     budget::truncate_to_tokens,
     message_text::{SUMMARY_PREFIX, message_text},
@@ -47,26 +49,38 @@ pub(crate) fn split_history(messages: Vec<CanonicalMessage>) -> HistoryParts {
     }
 }
 
+enum RealUserMessage<'a> {
+    WithImages,
+    Text(Cow<'a, str>),
+}
+
 pub(crate) fn is_real_user_message(message: &CanonicalMessage) -> bool {
+    classify_user_message(message).is_some()
+}
+
+fn classify_user_message(message: &CanonicalMessage) -> Option<RealUserMessage<'_>> {
     if message.role != MessageRole::User || is_structured_ephemeral_context_message(message) {
-        return false;
+        return None;
     }
     if message
         .parts
         .iter()
         .any(|part| matches!(part.payload, ContentPart::Image { .. }))
     {
-        return true;
+        return Some(RealUserMessage::WithImages);
     }
-    let Some(text) = message_text(message) else {
+    match message_text(message) {
+        Some(text) => {
+            (!is_generated_user_message(text.trim_start())).then_some(RealUserMessage::Text(text))
+        }
         // Upstream reconstructs image-only users as empty InputText. They
         // remain real user anchors in later compactions, with no image payload.
-        return message.parts.iter().any(|part| {
-            matches!(&part.payload,
-            ContentPart::Text { text } if text.is_empty())
-        });
-    };
-    !is_generated_user_message(text.trim_start())
+        None => message
+            .parts
+            .iter()
+            .any(|part| matches!(&part.payload, ContentPart::Text { text } if text.is_empty()))
+            .then_some(RealUserMessage::Text(Cow::Borrowed(""))),
+    }
 }
 
 fn is_generated_user_message(text: &str) -> bool {
@@ -74,7 +88,8 @@ fn is_generated_user_message(text: &str) -> bool {
 }
 
 fn is_summary_message(text: &str) -> bool {
-    text.starts_with(&format!("{SUMMARY_PREFIX}\n"))
+    text.strip_prefix(SUMMARY_PREFIX)
+        .is_some_and(|suffix| suffix.starts_with('\n'))
 }
 
 fn is_structured_ephemeral_context_message(message: &CanonicalMessage) -> bool {
@@ -106,22 +121,12 @@ pub(crate) fn select_recent_user_messages(
         if remaining == 0 {
             break;
         }
-        if !is_real_user_message(message) {
-            continue;
-        }
-        let text = message_text(message).unwrap_or_default();
+        let (text, has_images) = match classify_user_message(message) {
+            Some(RealUserMessage::Text(text)) => (text, false),
+            Some(RealUserMessage::WithImages) => (message_text(message).unwrap_or_default(), true),
+            None => continue,
+        };
         let tokens = crate::budget::estimate_text_tokens(&text);
-        let has_images = message
-            .parts
-            .iter()
-            .any(|part| matches!(part.payload, ContentPart::Image { .. }));
-        let empty_text = message.parts.iter().any(|part| {
-            matches!(&part.payload,
-            ContentPart::Text { text } if text.is_empty())
-        });
-        if !has_images && text.is_empty() && !empty_text {
-            continue;
-        }
         if has_images || tokens > remaining {
             // Pinned Codex compact.rs::build_compacted_history_with_limit
             // rebuilds retained users as InputText only. Original image refs

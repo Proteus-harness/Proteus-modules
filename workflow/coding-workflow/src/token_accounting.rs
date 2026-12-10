@@ -52,7 +52,9 @@ fn estimate_request_categories(request: &CanonicalModelRequest) -> Vec<TokenUsag
         bytes.instructions += request.instructions.len() * 8;
     }
 
-    let estimates = ModelInputEstimate::from_metadata(&request.metadata);
+    // This metadata supplies only opaque-part hints. A request without
+    // opaque input never needs the decode or duplicate-ID check.
+    let mut estimates = None;
     let mut opaque_tokens = 0u32;
     for message in &request.messages {
         let mut estimated_opaque_parts = 0;
@@ -92,6 +94,7 @@ fn estimate_request_categories(request: &CanonicalModelRequest) -> Vec<TokenUsag
                 }
                 ContentPart::Opaque { data, .. } => {
                     let hint = estimates
+                        .get_or_insert_with(|| ModelInputEstimate::from_metadata(&request.metadata))
                         .as_ref()
                         .and_then(|estimates| estimates.tokens_for(part));
                     // Zero still identifies a provider-estimated checkpoint.
@@ -542,5 +545,42 @@ mod tool_result_text_tests {
                 result.text_or_status().len()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod opaque_estimate_metadata_tests {
+    use super::*;
+    use proteus_contracts::model_standard::input_estimates::ModelPartTokenEstimate;
+
+    #[test]
+    fn invalid_opaque_hint_metadata_falls_back_without_losing_valid_zero() {
+        let message = CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::Opaque {
+                format: "fixture".to_owned(),
+                data: serde_json::json!({"blob": "content"}),
+            }],
+        );
+        let part_id = message.parts[0].part_id;
+        let mut request = CanonicalModelRequest::new(
+            proteus_contracts::domain::ModelRef::new("fixture", "model"),
+            vec![message],
+        );
+        let fallback = estimate_request_categories(&request);
+        let estimate = ModelInputEstimate {
+            parts: vec![ModelPartTokenEstimate { part_id, tokens: 0 }],
+        };
+        assert!(estimate.write_metadata(&mut request.metadata));
+        assert!(estimate_request_categories(&request).is_empty());
+        let key =
+            proteus_contracts::model_standard::input_estimates::INPUT_TOKEN_ESTIMATES_METADATA_KEY;
+        let duplicate = serde_json::json!({"parts": [{
+            "part_id":part_id,"tokens":0
+        },{
+            "part_id":part_id,"tokens":0
+        }]});
+        request.metadata[key] = duplicate;
+        assert_eq!(estimate_request_categories(&request), fallback);
     }
 }

@@ -29,7 +29,8 @@ impl OpenAiModelProfile {
             bail!("openai capabilities must be an object");
         }
 
-        let support_verbosity = bool_setting(config, capabilities, "support_verbosity", false)?;
+        let support_verbosity =
+            configured_bool(config, capabilities, "support_verbosity")?.unwrap_or(false);
         let verbosity = verbosity_setting(config, "verbosity")?;
         let default_verbosity = verbosity_setting(config, "default_verbosity")?;
         if (verbosity.is_some() || default_verbosity.is_some()) && !support_verbosity {
@@ -47,42 +48,30 @@ impl OpenAiModelProfile {
         let hosted_tools = OpenAiHostedToolsProfile::from_provider_config(config, capabilities)?;
 
         Ok(Self {
-            supports_image_input: bool_setting(
-                config,
-                capabilities,
-                "supports_image_input",
-                false,
-            )?,
-            supports_parallel_tool_calls: bool_setting(
+            supports_image_input: configured_bool(config, capabilities, "supports_image_input")?
+                .unwrap_or(false),
+            supports_parallel_tool_calls: configured_bool(
                 config,
                 capabilities,
                 "supports_parallel_tool_calls",
-                false,
-            )?,
-            supports_freeform_tools: bool_setting(
+            )?
+            .unwrap_or(false),
+            supports_freeform_tools: configured_bool(
                 config,
                 capabilities,
                 "supports_freeform_tools",
-                false,
-            )?,
-            supports_json_schema: bool_setting(
-                config,
-                capabilities,
-                "supports_json_schema",
-                false,
-            )?,
-            supports_reasoning_config: bool_setting(
+            )?
+            .unwrap_or(false),
+            supports_json_schema: configured_bool(config, capabilities, "supports_json_schema")?
+                .unwrap_or(false),
+            supports_reasoning_config: configured_bool(
                 config,
                 capabilities,
                 "supports_reasoning_config",
-                false,
-            )?,
-            supports_compaction: bool_setting(
-                config,
-                capabilities,
-                "supports_compaction",
-                super::default_compaction_support(config),
-            )?,
+            )?
+            .unwrap_or(false),
+            supports_compaction: configured_bool(config, capabilities, "supports_compaction")?
+                .unwrap_or_else(|| super::default_compaction_support(config)),
             verbosity: verbosity.or(default_verbosity),
             service_tier: optional_non_empty_string(config, "service_tier")?.map(str::to_owned),
             store: false,
@@ -113,13 +102,14 @@ impl OpenAiModelProfile {
     }
 }
 
-fn bool_setting(config: &Value, capabilities: &Value, key: &str, default: bool) -> Result<bool> {
+fn configured_bool(config: &Value, capabilities: &Value, key: &str) -> Result<Option<bool>> {
     if let Some(value) = capabilities.get(key) {
         return value
             .as_bool()
+            .map(Some)
             .ok_or_else(|| anyhow::anyhow!("openai capabilities.{key} must be a boolean"));
     }
-    Ok(optional_bool(config, key)?.unwrap_or(default))
+    optional_bool(config, key)
 }
 
 fn optional_bool(config: &Value, key: &str) -> Result<Option<bool>> {

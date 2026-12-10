@@ -2,7 +2,7 @@ use crate::SINGLE_LOOP_MODULE_ID;
 use crate::{
     host::execute_tools,
     metadata::{output_metadata, output_metadata_with_extra},
-    output_text::output_text,
+    output_text::{output_text_from_rendered, rendered_message_text},
     sampling::{SamplingStep, sample_step},
     scaffold::TurnScaffold,
     token_accounting::LastModelUsage,
@@ -124,13 +124,13 @@ fn checkpoint_output_text(
     phase: &str,
     response: CanonicalModelResponse,
 ) -> Result<String, ProcessModuleError> {
-    // Only the selected provider item is needed after the checkpoint. Keep
-    // rendering and selection errors after it, with fallback from its ACK.
-    let provider_message = response_output_message(phase, &response).cloned();
+    // Keep only the provider's rendered answer. Report selection errors
+    // after the checkpoint, and use its acknowledged history for fallback.
+    let rendered = response_output_message(phase, &response).map(rendered_message_text);
     turn.persistent_messages.extend(response.messages);
     turn.checkpoint(host, &[])?;
-    Ok(output_text(
-        &provider_message?,
+    Ok(output_text_from_rendered(
+        rendered?,
         &turn.model_messages[turn.current_turn_messages_start..],
     ))
 }

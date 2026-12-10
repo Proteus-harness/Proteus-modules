@@ -18,19 +18,31 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
     let mut fields = vec![Field::new(
         "max_search_results",
         "Результаты поиска",
-        "Максимум фрагментов из поиска. 0 отключает поиск.",
+        if id == SIMPLE_MODULE_ID {
+            "Число результатов, запрашиваемых у поискового провайдера. 0 отключает этот поиск."
+        } else {
+            "Максимум фрагментов встроенного источника search. 0 отключает этот источник, но не другие провайдеры."
+        },
         Kind::integer(0),
     )];
-    for (key, title) in [
-        ("search_provider", "Провайдер поиска"),
-        ("memory_provider", "Провайдер памяти"),
+    for (key, title, ordered_help) in [
+        (
+            "search_provider",
+            "Провайдер поиска",
+            "ID экспорта context_provider для встроенного источника search. Настройка действует только если search есть в списке «Источники контекста».",
+        ),
+        (
+            "memory_provider",
+            "Провайдер памяти",
+            "ID экспорта context_provider для встроенного источника memory. Настройка действует только если memory есть в списке «Источники контекста».",
+        ),
     ] {
-        fields.push(Field::new(
-            key,
-            title,
-            "Id context_provider export. Если не задан, автоматическое чтение отключено.",
-            Kind::text(),
-        ));
+        let description = if id == SIMPLE_MODULE_ID {
+            "Id context_provider export. Если не задан, автоматическое чтение отключено."
+        } else {
+            ordered_help
+        };
+        fields.push(Field::new(key, title, description, Kind::text()));
     }
     if id != SIMPLE_MODULE_ID {
         fields.insert(
@@ -48,7 +60,7 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
             Field::new(
                 "max_context_bytes",
                 "Объём контекста",
-                "Общий бюджет сведений о проекте.",
+                "Общий бюджет текста контекста. Если загруженные инструкции проекта не помещаются, сборка контекста завершится ошибкой.",
                 Kind::integer(0),
             )
             .unit("байт"),
@@ -117,7 +129,7 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
             (
                 "manifest_files",
                 "Файлы проекта",
-                "Файлы, содержимое которых добавляется в контекст.",
+                "Относительные пути от текущей папки проекта. Файлы читаются только если manifest есть в списке «Источники контекста». Для каждого действует лимит «Объём одного файла».",
             ),
         ] {
             fields.push(Field::new(key, title, description, Kind::strings()).advanced());
@@ -136,6 +148,36 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
 mod tests {
     use super::*;
     use proteus_contracts::domain::ConfigSuggestions;
+
+    #[test]
+    fn search_help_explains_each_profiles_actual_limit() {
+        for (module, expected) in [
+            (
+                SIMPLE_MODULE_ID,
+                "Число результатов, запрашиваемых у поискового провайдера. 0 отключает этот поиск.",
+            ),
+            (
+                REPO_AWARE_MODULE_ID,
+                "Максимум фрагментов встроенного источника search. 0 отключает этот источник, но не другие провайдеры.",
+            ),
+            (
+                CODEX_CONTEXT_MODULE_ID,
+                "Максимум фрагментов встроенного источника search. 0 отключает этот источник, но не другие провайдеры.",
+            ),
+        ] {
+            let schema = config_schema(module);
+            schema.validate().unwrap();
+            assert_eq!(
+                schema
+                    .fields
+                    .iter()
+                    .find(|field| field.key == "max_search_results")
+                    .unwrap()
+                    .description,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn ordered_context_sources_discover_exports_without_restricting_the_default_names() {
@@ -157,11 +199,67 @@ mod tests {
             assert!(sources.default.as_ref().and_then(Value::as_array).is_some());
         }
     }
+
+    #[test]
+    fn provider_help_distinguishes_source_activation_from_provider_id() {
+        for id in [
+            SIMPLE_MODULE_ID,
+            REPO_AWARE_MODULE_ID,
+            CODEX_CONTEXT_MODULE_ID,
+        ] {
+            let schema = config_schema(id);
+            for (key, source) in [("search_provider", "search"), ("memory_provider", "memory")] {
+                let field = schema.fields.iter().find(|f| f.key == key).unwrap();
+                assert!(field.default.is_none());
+                if id == SIMPLE_MODULE_ID {
+                    assert!(!field.description.contains("Источники контекста"));
+                } else {
+                    assert!(field.description.contains(&format!(
+                        "только если {source} есть в списке «Источники контекста»"
+                    )));
+                }
+            }
+            if id != SIMPLE_MODULE_ID {
+                let sources = schema
+                    .fields
+                    .iter()
+                    .find(|f| f.key == "providers")
+                    .unwrap()
+                    .default
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .unwrap();
+                assert!(sources.iter().any(|source| source == "search"));
+                assert_eq!(
+                    sources.iter().any(|source| source == "memory"),
+                    id == REPO_AWARE_MODULE_ID
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod budget_help_tests {
     use super::*;
+
+    #[test]
+    fn aggregate_budget_help_warns_when_instructions_do_not_fit() {
+        for id in [REPO_AWARE_MODULE_ID, CODEX_CONTEXT_MODULE_ID] {
+            let schema = config_schema(id);
+            let field = schema
+                .fields
+                .iter()
+                .find(|field| field.key == "max_context_bytes")
+                .unwrap();
+            assert!(field.description.contains("бюджет текста контекста"));
+            assert!(
+                field
+                    .description
+                    .contains("сборка контекста завершится ошибкой")
+            );
+        }
+    }
 
     #[test]
     fn per_file_help_distinguishes_codex_instruction_budget() {
@@ -193,6 +291,26 @@ mod budget_help_tests {
                     .any(|f| f.key == "project_doc_max_bytes"),
                 separate_instruction_budget,
             );
+        }
+    }
+
+    #[test]
+    fn manifest_help_only_claims_files_when_the_source_is_enabled() {
+        for id in [REPO_AWARE_MODULE_ID, CODEX_CONTEXT_MODULE_ID] {
+            let schema = config_schema(id);
+            schema.validate().unwrap();
+            let field = schema
+                .fields
+                .iter()
+                .find(|field| field.key == "manifest_files")
+                .unwrap();
+            assert!(
+                field
+                    .description
+                    .contains("только если manifest есть в списке «Источники контекста»")
+            );
+            assert!(field.description.contains("от текущей папки проекта"));
+            assert!(field.description.contains("«Объём одного файла»"));
         }
     }
 }

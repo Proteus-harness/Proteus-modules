@@ -15,7 +15,8 @@ function malformed(message, code = 'OPENCODE_MALFORMED_OUTPUT') {
     return error;
 }
 
-function tokenCount(value) {
+function optionalTokenCount(value) {
+    if (value === undefined) return null;
     if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff)
         throw malformed('Invalid native model token count');
     return value;
@@ -23,15 +24,18 @@ function tokenCount(value) {
 
 function canonicalUsage(usage) {
     if (!usage) return null;
-    for (const key of ['inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheWriteInputTokens', 'reasoningTokens'])
-        if (usage[key] !== undefined) tokenCount(usage[key]);
-    if (usage.inputTokens === undefined || usage.outputTokens === undefined) return null;
-    const optional = key => usage[key] === undefined ? null : tokenCount(usage[key]);
+    // Validate optional counters even when the required pair is incomplete.
+    const input = optionalTokenCount(usage.inputTokens);
+    const output = optionalTokenCount(usage.outputTokens);
+    const cacheRead = optionalTokenCount(usage.cacheReadInputTokens);
+    const cacheWrite = optionalTokenCount(usage.cacheWriteInputTokens);
+    const reasoning = optionalTokenCount(usage.reasoningTokens);
+    if (input === null || output === null) return null;
     return {
-        input_tokens: tokenCount(usage.inputTokens), output_tokens: tokenCount(usage.outputTokens),
-        cached_input_tokens: optional('cacheReadInputTokens'),
-        cache_creation_input_tokens: optional('cacheWriteInputTokens'),
-        reasoning_output_tokens: optional('reasoningTokens'),
+        input_tokens: input, output_tokens: output,
+        cached_input_tokens: cacheRead,
+        cache_creation_input_tokens: cacheWrite,
+        reasoning_output_tokens: reasoning,
     };
 }
 

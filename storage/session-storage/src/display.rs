@@ -586,7 +586,10 @@ impl DisplayRecords {
             after <= final_seq,
             "display cursor is past the snapshot prefix"
         );
-        if self.after != Some(after) {
+        // The stage is immutable and ordered. A later cursor can skip from
+        // here, including any pending lookahead; only a backward seek or
+        // an unpositioned reader needs to start over.
+        if self.after.is_none_or(|previous| after < previous) {
             self.reader.rewind()?;
             self.pending = None;
             if let Some(lines) = &mut self.large_lines {

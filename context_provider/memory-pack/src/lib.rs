@@ -3,9 +3,10 @@
 //! Provides `jsonl_memory` tools and an automatic recall context provider.
 
 use std::{
+    borrow::Cow,
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Write},
-    path::PathBuf,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
@@ -129,11 +130,21 @@ fn recall_impl(path: &PathBuf, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
+    recall_lines(BufReader::new(file), path, query)
+}
+
+fn recall_lines(
+    mut reader: BufReader<impl Read>,
+    path: &Path,
+    query: &MemoryQuery,
+) -> Result<Vec<MemoryItem>> {
     let mut items = Vec::new();
-    let mut reader = BufReader::new(file);
     let mut line = String::new();
     for line_number in 1usize.. {
-        if reader.read_line(&mut line)? == 0 {
+        let bytes_read = reader
+            .read_line(&mut line)
+            .with_context(|| format!("failed to read JSONL memory line {line_number}"))?;
+        if bytes_read == 0 {
             break;
         }
         // Match BufRead::lines: an unpaired CR at EOF is not a delimiter.
@@ -141,13 +152,13 @@ fn recall_impl(path: &PathBuf, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
             Some(text) => text.strip_suffix('\r').unwrap_or(text),
             None => &line,
         };
-        let item: MemoryItem = serde_json::from_str(text).with_context(|| {
+        let item = recall_line(text, &query.text).with_context(|| {
             format!(
                 "invalid MemoryItem JSON in {} line {line_number}",
                 path.display()
             )
         })?;
-        if query.text.is_empty() || item.content.contains(&query.text) {
+        if let Some(item) = item {
             items.push(item);
         }
         if items.len() >= query.limit {
@@ -163,12 +174,37 @@ fn recall_impl(path: &PathBuf, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
     Ok(items)
 }
 
+#[derive(Deserialize)]
+#[serde(rename = "MemoryItem")]
+struct BorrowedMemoryItem<'a> {
+    #[serde(borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    content: Cow<'a, str>,
+    metadata: serde_json::Value,
+}
+
+fn recall_line(text: &str, query: &str) -> serde_json::Result<Option<MemoryItem>> {
+    let matches = |content: &str| query.is_empty() || content.contains(query);
+    match serde_json::from_str::<BorrowedMemoryItem<'_>>(text) {
+        Ok(item) => Ok(matches(&item.content)
+            .then(|| MemoryItem::new(item.kind, item.content, item.metadata))),
+        // Preserve the canonical parser's errors and accepted alternate forms.
+        Err(_) => serde_json::from_str::<MemoryItem>(text)
+            .map(|item| matches(&item.content).then_some(item)),
+    }
+}
+
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
     let config: JsonlMemoryConfig = JsonlMemoryConfig::deserialize(registry.module_config())
         .map_err(|error| {
             ProcessModuleError::new(format!("invalid jsonl memory config: {error}"))
         })?;
-    memory_adapter::register(registry, "jsonl_memory", JsonlMemoryStoreModule::new(config.path))
+    memory_adapter::register(
+        registry,
+        "jsonl_memory",
+        JsonlMemoryStoreModule::new(config.path),
+    )
 }
 
 #[cfg(test)]
@@ -212,6 +248,27 @@ mod tests {
             format!("invalid MemoryItem JSON: {legacy_error}")
         );
         assert_eq!(fs::read(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn jsonl_read_diagnostic_names_the_line_and_respects_the_result_limit() {
+        let row = MemoryItem::new("fact", "fixture", Value::Null);
+        let line = serde_json::to_string(&row).unwrap();
+        let input = [line.as_bytes(), b"\r\n\xff\n"].concat();
+        let path = Path::new("fixture");
+        let read = |limit| {
+            recall_lines(
+                BufReader::new(&input[..]),
+                path,
+                &MemoryQuery::new("fixture", limit),
+            )
+        };
+
+        assert_eq!(read(1).unwrap(), [row]);
+        let error = read(2).unwrap_err();
+        assert_eq!(error.to_string(), "failed to read JSONL memory line 2");
+        let source = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

@@ -7,6 +7,43 @@ use std::{
     path::Path,
 };
 
+/// Validate all keys and values when a reader does not retain a map.
+pub(crate) struct CheckedMap<K, V>(std::marker::PhantomData<fn() -> (K, V)>);
+
+impl<K, V> Default for CheckedMap<K, V> {
+    fn default() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl<'de, K: serde::Deserialize<'de>, V: serde::Deserialize<'de>> serde::Deserialize<'de>
+    for CheckedMap<K, V>
+{
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_map(Self::default())
+    }
+}
+
+impl<'de, K: serde::Deserialize<'de>, V: serde::Deserialize<'de>> serde::de::Visitor<'de>
+    for CheckedMap<K, V>
+{
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a map")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(
+        self,
+        mut map: M,
+    ) -> std::result::Result<Self::Value, M::Error> {
+        while map.next_entry::<K, V>()?.is_some() {}
+        Ok(self)
+    }
+}
+
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {

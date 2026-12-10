@@ -5,7 +5,7 @@ use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_MAX_METADATA_BYTES, StorageMetadataDocument,
 };
 use ring::digest::{Context, SHA256};
-use serde::{Deserialize, Serialize, de};
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::{Borrow, Cow},
     collections::BTreeMap,
@@ -38,35 +38,7 @@ struct Receipt<Text = String> {
     document: Option<StoredDocument<Text>>,
 }
 // Reads still validate every receipt, but do not need an operation index.
-#[derive(Default)]
-struct CheckedReceipts;
-
-impl<'de> Deserialize<'de> for CheckedReceipts {
-    fn deserialize<D: de::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct CheckMap;
-        impl<'de> de::Visitor<'de> for CheckMap {
-            type Value = CheckedReceipts;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a map")
-            }
-
-            fn visit_map<M: de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> std::result::Result<Self::Value, M::Error> {
-                while map
-                    .next_entry::<Uuid, Receipt<BorrowedText<'de>>>()?
-                    .is_some()
-                {}
-                Ok(CheckedReceipts)
-            }
-        }
-        deserializer.deserialize_map(CheckMap)
-    }
-}
+type CheckedReceipts<'a> = crate::io::CheckedMap<Uuid, Receipt<BorrowedText<'a>>>;
 
 // Read-only envelope fields usually borrow the JSON input. Escaped keys and
 // values still use Serde's owning fallback. The writer still uses String.
@@ -104,7 +76,8 @@ fn lookup_document(dir: &Path, key: &str) -> Result<Option<Option<StoredDocument
     let Some(bytes) = envelope_bytes(dir)? else {
         return Ok(None);
     };
-    let mut envelope: Envelope<CheckedReceipts, BorrowedText<'_>> = serde_json::from_slice(&bytes)?;
+    let mut envelope: Envelope<CheckedReceipts<'_>, BorrowedText<'_>> =
+        serde_json::from_slice(&bytes)?;
     // Retain only the selected entry (including its tombstone) before dropping
     // the index and JSON input. Hydration need not hold either allocation.
     Ok(envelope.documents.remove(key).map(|document| {
@@ -127,7 +100,10 @@ fn metadata_object_path(dir: &Path, hash: &str) -> PathBuf {
     path.as_mut_os_string().push(EXTENSION);
     path
 }
-fn hydrate(dir: &Path, stored: Option<&StoredDocument>) -> Result<Option<StorageMetadataDocument>> {
+fn hydrate(
+    dir: &Path,
+    stored: Option<Cow<'_, StoredDocument>>,
+) -> Result<Option<StorageMetadataDocument>> {
     stored
         .map(|stored| {
             ensure!(
@@ -143,10 +119,12 @@ fn hydrate(dir: &Path, stored: Option<&StoredDocument>) -> Result<Option<Storage
                 crate::io::sha256_matches(&bytes, &stored.object_sha256),
                 "metadata object hash mismatch"
             );
-            Ok(StorageMetadataDocument {
-                etag: stored.etag.clone(),
-                value: serde_json::from_slice(&bytes)?,
-            })
+            let value = serde_json::from_slice(&bytes)?;
+            let etag = match stored {
+                Cow::Owned(stored) => stored.etag,
+                Cow::Borrowed(stored) => stored.etag.clone(),
+            };
+            Ok(StorageMetadataDocument { etag, value })
         })
         .transpose()
 }
@@ -202,7 +180,7 @@ fn legacy(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
 }
 pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
     if let Some(document) = lookup_document(dir, key)? {
-        hydrate(dir, document.as_ref())
+        hydrate(dir, document.map(Cow::Owned))
     } else {
         legacy(dir, key)
     }
@@ -240,10 +218,10 @@ pub(crate) fn compare_exchange(
             receipt.request_sha256 == request_hash,
             "metadata operation id conflicts with earlier content"
         );
-        return hydrate(dir, receipt.document.as_ref());
+        return hydrate(dir, receipt.document.as_ref().map(Cow::Borrowed));
     }
     let actual = if let Some(document) = envelope.documents.get(&key) {
-        hydrate(dir, document.as_ref())?
+        hydrate(dir, document.as_ref().map(Cow::Borrowed))?
     } else {
         legacy(dir, &key)?
     };

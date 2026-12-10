@@ -76,14 +76,18 @@ struct Rule<'a> {
     rule_id: Cow<'a, str>,
     limit_dollars: f64,
     spent_dollars: f64,
-    scope: String,
-    per: String,
-    coverage: String,
+    #[serde(borrow)]
+    scope: Cow<'a, str>,
+    #[serde(borrow)]
+    per: Cow<'a, str>,
+    #[serde(borrow)]
+    coverage: Cow<'a, str>,
     #[serde(borrow)]
     models: Vec<BudgetModel<'a>>,
     #[serde(borrow)]
     vendors: Vec<Vendor<'a>>,
-    resets_at: String,
+    #[serde(borrow)]
+    resets_at: Cow<'a, str>,
     input_price_at_least: Option<f64>,
     shared: bool,
     picked: bool,
@@ -107,22 +111,56 @@ struct Vendor<'a> {
     name: Cow<'a, str>,
 }
 pub(super) fn budgets(bytes: &[u8]) -> Result<Vec<ModelQuotaBucket>> {
-    let rules: Vec<Rule<'_>> = serde_json::from_slice(bytes).context("invalid OpenCode budgets")?;
-    let mut buckets = vec![];
-    let mut ids = std::collections::HashSet::new();
-    for rule in rules {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let projected = serde::Deserializer::deserialize_seq(&mut deserializer, BudgetRows)
+        .context("invalid OpenCode budgets")?;
+    deserializer.end().context("invalid OpenCode budgets")?;
+    projected
+}
+
+struct BudgetRows;
+
+impl<'de> serde::de::Visitor<'de> for BudgetRows {
+    type Value = Result<Vec<ModelQuotaBucket>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut rows: A) -> Result<Self::Value, A::Error> {
+        let mut projection = Ok(BudgetProjection::default());
+        // Decode every row even after a semantic error, so malformed JSON
+        // or an invalid row type still outranks an invalid budget projection.
+        while let Some(rule) = rows.next_element()? {
+            projection = projection.and_then(|mut projected| {
+                projected.add(rule)?;
+                Ok(projected)
+            });
+        }
+        Ok(projection.map(|projected| projected.buckets))
+    }
+}
+
+#[derive(Default)]
+struct BudgetProjection<'a> {
+    buckets: Vec<ModelQuotaBucket>,
+    ids: std::collections::HashSet<Cow<'a, str>>,
+}
+
+impl<'a> BudgetProjection<'a> {
+    fn add(&mut self, rule: Rule<'a>) -> Result<()> {
         let _flags = (rule.shared, rule.picked);
         ensure!(
             !rule.rule_id.trim().is_empty()
-                && ids.insert(rule.rule_id.clone())
+                && self.ids.insert(rule.rule_id.clone())
                 && rule.limit_dollars >= 0.
                 && rule.spent_dollars >= 0.
                 && rule.input_price_at_least.is_none_or(|x| x >= 0.)
-                && matches!(rule.per.as_str(), "model" | "set")
-                && matches!(rule.coverage.as_str(), "all" | "models"),
+                && matches!(rule.per.as_ref(), "model" | "set")
+                && matches!(rule.coverage.as_ref(), "all" | "models"),
             "invalid OpenCode budget rule"
         );
-        let scope = match rule.scope.as_str() {
+        let scope = match rule.scope.as_ref() {
             "combined" => "Общий бюджет",
             "each" => "Личный бюджет",
             _ => anyhow::bail!("invalid budget scope"),
@@ -149,7 +187,7 @@ pub(super) fn budgets(bytes: &[u8]) -> Result<Vec<ModelQuotaBucket>> {
                 used / limit * 100.
             };
             ensure!(pct.is_finite(), "invalid budget percentage");
-            buckets.push(ModelQuotaBucket {
+            self.buckets.push(ModelQuotaBucket {
                 id,
                 name: Some(name),
                 allowed: None,
@@ -207,6 +245,6 @@ pub(super) fn budgets(bytes: &[u8]) -> Result<Vec<ModelQuotaBucket>> {
                 rule.spent_dollars,
             )?;
         }
+        Ok(())
     }
-    Ok(buckets)
 }

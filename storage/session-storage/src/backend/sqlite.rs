@@ -111,18 +111,6 @@ fn snapshot_source(
 }
 
 impl Sqlite {
-    pub(crate) fn replay_snapshot<T>(
-        dir: &Path,
-        id: SessionId,
-        cut: Option<u64>,
-        initialize: impl Fn() -> T,
-        apply: impl Fn(&mut T, &JournalRecord, Option<String>) -> Result<()>,
-    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
-        Self::replay_snapshot_owned(dir, id, cut, initialize, |state, record, boundary| {
-            apply(state, &record, boundary)
-        })
-    }
-
     pub(crate) fn replay_snapshot_owned<T>(
         dir: &Path,
         id: SessionId,
@@ -343,6 +331,18 @@ struct SqliteSnapshot {
     fingerprint: String,
     current_hash: HashContext,
 }
+impl SqliteSnapshot {
+    // The public fingerprint stays lowercase hexadecimal. Compare the final
+    // digest directly when the caller does not need another string.
+    fn verify_consumed_fingerprint(&self) -> Result<()> {
+        ensure!(
+            crate::io::digest_matches(self.current_hash.clone().finish(), &self.fingerprint),
+            "SQLite snapshot prefix changed"
+        );
+        Ok(())
+    }
+}
+
 impl RecordSnapshot for SqliteSnapshot {
     fn page_cursor(&self) -> super::PageCursor {
         super::PageCursor {
@@ -373,8 +373,7 @@ impl RecordSnapshot for SqliteSnapshot {
             i64::try_from(self.end)?
         ])?;
         let Some(row) = rows.next()? else {
-            let actual: String = crate::io::digest_hex(self.current_hash.clone().finish());
-            ensure!(actual == self.fingerprint, "SQLite snapshot prefix changed");
+            self.verify_consumed_fingerprint()?;
             return Ok(None);
         };
         let sequence: i64 = row.get(0)?;
@@ -400,8 +399,7 @@ impl RecordSnapshot for SqliteSnapshot {
         let (hash, after) = scan_display_rows(conn, self.id, self.end, cut, false, visit)?;
         self.current_hash = hash;
         self.after = after;
-        let actual = crate::io::digest_hex(self.current_hash.clone().finish());
-        ensure!(actual == self.fingerprint, "SQLite snapshot prefix changed");
+        self.verify_consumed_fingerprint()?;
         Ok(true)
     }
     fn consumed_fingerprint(&self) -> String {

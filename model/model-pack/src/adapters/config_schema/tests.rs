@@ -106,6 +106,34 @@ fn invalid_config_values_do_not_break_the_schema_or_use_a_flat_fallback() {
 }
 
 #[test]
+fn duplicate_hosted_tool_options_are_invalid_not_missing() {
+    for implementation in ["openai", "openai_compatible", "openai_codex"] {
+        let missing = schema_fields(&json!({"implementation": implementation}));
+        assert_eq!(
+            field(capability_fields(&missing), "hosted_tools").default,
+            Some(json!([]))
+        );
+
+        for name in ["web_search", "file_search"] {
+            let config = json!({
+                "implementation": implementation,
+                "capabilities": {"hosted_tools": [name, name], "supports_image_input": true}
+            });
+            let schema = config_schema(&config);
+            schema.validate().unwrap();
+            let nested = capability_fields(&schema.fields);
+            let hosted = field(nested, "hosted_tools");
+            assert_eq!(hosted.default, None);
+            assert!(hosted.description.contains("некорректно"));
+            assert_eq!(
+                field(nested, "supports_image_input").default,
+                Some(json!(true))
+            );
+        }
+    }
+}
+
+#[test]
 fn provider_rejects_invalid_capabilities_separately_from_the_form() {
     use crate::adapters::openai::OpenAiResponsesClient;
 
@@ -173,6 +201,20 @@ fn prompt_cache_fallback_respects_only_the_providers_own_legacy_setting() {
 }
 
 #[test]
+fn cache_key_help_distinguishes_omission_from_explicit_blank() {
+    for implementation in ["openai", "openai_compatible", "openai_codex"] {
+        let fields = schema_fields(&json!({"implementation": implementation}));
+        let key = field(&fields, "prompt_cache_key");
+        assert!(key.default.is_none());
+        assert!(key.description.contains("ключ из запроса, когда он есть"));
+        assert_eq!(
+            key.description.contains("строка недопустима"),
+            implementation == "openai_codex"
+        );
+    }
+}
+
+#[test]
 fn technical_transport_authentication_and_cache_metadata_stay_advanced() {
     for implementation in ["openai", "openai_compatible", "openai_codex", "anthropic"] {
         let fields = schema_fields(&json!({"implementation":implementation}));
@@ -226,6 +268,16 @@ fn provider_sections_keep_paths_defaults_and_normal_authentication_visible() {
                 .id,
             "connection"
         );
+        if implementation == "fake" {
+            assert_eq!(
+                field(&schema.fields, "stream_delay_ms")
+                    .section
+                    .as_ref()
+                    .unwrap()
+                    .id,
+                "response"
+            );
+        }
         if implementation == "opencode_go" {
             let db = field(&schema.fields, "database_path");
             assert!(db.advanced);

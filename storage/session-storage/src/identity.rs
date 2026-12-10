@@ -40,8 +40,16 @@ struct BorrowedWorkspacePath<'a> {
     _path: Cow<'a, str>,
 }
 
+fn short_session_number(session_id: SessionId) -> u128 {
+    session_id.as_u128() % SHORT_SESSION_ID_MODULUS
+}
+
 pub(crate) fn short_session_directory_name(session_id: SessionId) -> String {
-    format!("{:010}", session_id.as_u128() % SHORT_SESSION_ID_MODULUS)
+    format!("{:010}", short_session_number(session_id))
+}
+
+pub(crate) fn matches_short_session_directory_name(name: &str, session_id: SessionId) -> bool {
+    parse_short_session_number(name) == Some(short_session_number(session_id))
 }
 
 pub(crate) fn validate_new_session_target(
@@ -88,15 +96,15 @@ pub(crate) fn resolve_session_identity(session_dir: &Path) -> Result<ResolvedSes
             )
         })?;
 
-    if !is_short_numeric_name(name) {
+    let Some(number) = parse_short_session_number(name) else {
         bail!(
             "session directory basename must be a 10-digit id for session schema v4: {}",
             session_dir.display()
         );
-    }
+    };
     let metadata = read_required_metadata(session_dir)?;
-    let expected_id = metadata.session_id.as_u128() % SHORT_SESSION_ID_MODULUS;
-    if name.parse::<u128>() != Ok(expected_id) {
+    let expected_id = short_session_number(metadata.session_id);
+    if number != expected_id {
         bail!(
             "session directory basename {name} does not match session {} short id {expected_id:010}: {}",
             metadata.session_id,
@@ -146,8 +154,16 @@ pub(crate) fn ensure_writable_identity(
     }
 }
 
-fn is_short_numeric_name(name: &str) -> bool {
-    name.len() == SHORT_SESSION_ID_LEN && name.bytes().all(|byte| byte.is_ascii_digit())
+fn parse_short_session_number(name: &str) -> Option<u128> {
+    if name.len() != SHORT_SESSION_ID_LEN {
+        return None;
+    }
+    // Exactly ten ASCII digits: this is the same fixed-width spelling
+    // produced by the formatter, including any leading zeroes.
+    name.bytes().try_fold(0, |number, byte| {
+        byte.is_ascii_digit()
+            .then(|| number * 10 + u128::from(byte - b'0'))
+    })
 }
 
 fn metadata_path(session_dir: &Path) -> PathBuf {

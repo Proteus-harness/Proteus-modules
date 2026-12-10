@@ -1,5 +1,9 @@
 use serde_json::Value;
 
+pub(super) const DEFAULT_STREAM_MAX_RETRIES: u64 = 5;
+pub(super) const CONFIGURED_STREAM_RETRY_LIMIT: u64 = 100;
+pub(super) const REMOTE_STREAM_RETRY_LIMIT: u64 = 2;
+
 pub(crate) struct CompactorConfig {
     pub(crate) trigger_tokens: Option<u32>,
     pub(crate) stream_max_retries: u64,
@@ -32,12 +36,12 @@ impl CompactorConfig {
         let stream_max_retries = object
             .get("stream_max_retries")
             .map(|value| {
-                value.as_u64().map(|value| value.min(100)).ok_or_else(|| {
+                value.as_u64().map(|value| value.min(CONFIGURED_STREAM_RETRY_LIMIT)).ok_or_else(|| {
                     "codex compactor stream_max_retries must be a non-negative integer".to_owned()
                 })
             })
             .transpose()?
-            .unwrap_or(5);
+            .unwrap_or(DEFAULT_STREAM_MAX_RETRIES);
         Ok(Self {
             trigger_tokens,
             stream_max_retries,

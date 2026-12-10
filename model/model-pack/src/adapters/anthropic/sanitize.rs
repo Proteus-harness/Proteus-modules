@@ -4,31 +4,37 @@ use std::borrow::Cow;
 const DSML_MARKER: &str = "｜｜DSML｜｜";
 
 pub(super) fn sanitize_provider_text(text: &str) -> String {
-    if text.contains(DSML_MARKER) {
-        sanitized_dsml_text(text)
-    } else {
-        text.trim().to_owned()
+    if !text.contains(DSML_MARKER) {
+        return text.trim().to_owned();
+    }
+    match strip_dsml(text) {
+        Cow::Borrowed(text) => text.trim().to_owned(),
+        Cow::Owned(text) => trim_owned_text(text),
     }
 }
 
 pub(super) fn sanitize_owned_provider_text(mut text: String) -> String {
-    if text.contains(DSML_MARKER) {
-        return sanitized_dsml_text(&text);
+    if text.contains(DSML_MARKER)
+        && let Cow::Owned(cleaned) = strip_dsml(&text)
+    {
+        text = cleaned;
     }
+    trim_owned_text(text)
+}
+
+fn trim_owned_text(mut text: String) -> String {
     let end = text.trim_end().len();
     let leading = end - text[..end].trim_start().len();
     text.truncate(end);
     if leading != 0 {
         drop(text.drain(..leading));
     }
-    // Do not keep spare streaming capacity in the completed message.
+    // Do not keep spare capacity in the completed message.
     text.into_boxed_str().into_string()
 }
 
-fn sanitized_dsml_text(text: &str) -> String {
-    strip_dsml_tags(&strip_dsml_tool_blocks(text))
-        .trim()
-        .to_owned()
+fn strip_dsml(text: &str) -> Cow<'_, str> {
+    strip_dsml_tags(strip_dsml_tool_blocks(text))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,20 +123,20 @@ impl DsmlStreamFilter {
 }
 
 fn longest_marker_suffix_len(text: &str, markers: &[&str]) -> usize {
-    let mut longest = 0;
-    for marker in markers {
-        for end in marker
-            .char_indices()
-            .map(|(idx, _)| idx)
-            .chain(std::iter::once(marker.len()))
-            .skip(1)
-        {
-            if end < marker.len() && text.ends_with(&marker[..end]) {
-                longest = longest.max(end);
-            }
-        }
+    // Every marker starts with its only '<', so at most one suffix can match.
+    let max = markers.iter().map(|marker| marker.len()).max().unwrap_or(0);
+    let Some(offset) = text.bytes().rev().take(max).position(|byte| byte == b'<') else {
+        return 0;
+    };
+    let suffix = &text[text.len() - offset - 1..];
+    if markers
+        .iter()
+        .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
+    {
+        suffix.len()
+    } else {
+        0
     }
-    longest
 }
 
 fn strip_dsml_tool_blocks(text: &str) -> Cow<'_, str> {
@@ -170,18 +176,22 @@ fn next_dsml_tag(text: &str) -> Option<(usize, usize)> {
     })
 }
 
-fn strip_dsml_tags(text: &str) -> String {
+fn strip_dsml_tags(text: Cow<'_, str>) -> Cow<'_, str> {
     let mut out = String::new();
-    let mut rest = text;
+    let mut rest = text.as_ref();
     loop {
         let Some((start, end_marker)) = next_dsml_tag(rest) else {
+            // With no loose tag, keep the block pass's output as it is.
+            if rest.len() == text.len() {
+                return text;
+            }
             out.push_str(rest);
-            return out;
+            return Cow::Owned(out);
         };
         out.push_str(&rest[..start]);
         let after_marker = &rest[end_marker..];
         let Some(end) = after_marker.find('>') else {
-            return out;
+            return Cow::Owned(out);
         };
         rest = &after_marker[end + 1..];
     }

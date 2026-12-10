@@ -448,9 +448,9 @@ impl State {
         // session lease still excludes another writer.
         let head = self.catalog_before_sqlite_close(session);
         drop(backend);
-        if let Some((dir, mut prefix, summary)) = head
+        if let Some((dir, prefix, summary)) = head
             && let Ok(stamps) = catalog::source_stamp(&dir, self.kind)
-            && stamps != prefix.stamps
+            && stamps != *prefix.stamps
             && stamps[2] == prefix.stamps[2]
             && stamps[0]
                 .as_ref()
@@ -459,8 +459,13 @@ impl State {
             && let Some(blobs) = catalog::durable::blob_stamps(&dir)
             && Some(catalog::durable::blob_stamp_digest(&blobs)) == prefix.blob_digest
         {
-            prefix.stamps = stamps;
-            self.save_catalog_head(&dir, summary, &prefix, blobs);
+            let prefix = views::PrefixCache {
+                stamps: Box::new(stamps),
+                revision: prefix.revision,
+                hint: prefix.hint.clone(),
+                blob_digest: prefix.blob_digest,
+            };
+            self.save_catalog_head(&dir, summary.clone(), &prefix, &blobs);
         }
     }
 
@@ -542,7 +547,7 @@ impl Writer {
                         && catalog::durable::matches_blob_stamps(dir, blobs) == Some(true)
                 })
                 .map(|blobs| catalog::WriterHead {
-                    stamps,
+                    stamps: Box::new(stamps),
                     blobs,
                     extent: source.extent(),
                     hash: source.read_hash(),

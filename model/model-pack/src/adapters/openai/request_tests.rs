@@ -216,3 +216,58 @@ fn rendered_tool_calls_keep_argument_bytes_and_wire_key_order() {
         "freeform tool call 'fixture_note' requires string arg 'input'"
     );
 }
+
+#[test]
+fn tool_result_type_uses_the_latest_preceding_call_or_function_default() {
+    use crate::domain::ToolResult;
+    let call = |id: &str, surface| {
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: ToolCall::new(id, "fixture", json!({"input":"data"})).with_surface(surface),
+            }],
+        )
+    };
+    let result = |id: &str| {
+        CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok(id.to_owned(), "done"),
+            }],
+        )
+    };
+    let request = CanonicalModelRequest::new(
+        ModelRef::new("openai", "fixture"),
+        vec![
+            result("reused"),
+            call("reused", ToolCallSurface::Freeform),
+            call("stays-freeform", ToolCallSurface::Freeform),
+            result("orphan"),
+            result("reused"),
+            call("reused", ToolCallSurface::Function),
+            result("reused"),
+            result("stays-freeform"),
+            call("reused", ToolCallSurface::Freeform),
+            result("reused"),
+        ],
+    );
+    let body = to_openai_request(&request).unwrap();
+    let projected = body["input"].as_array().unwrap();
+    assert_eq!(projected.len(), request.messages.len());
+    for (index, kind, id) in [
+        (0, "function_call_output", "reused"),
+        (3, "function_call_output", "orphan"),
+        (4, "custom_tool_call_output", "reused"),
+        (6, "function_call_output", "reused"),
+        (7, "custom_tool_call_output", "stays-freeform"),
+        (9, "custom_tool_call_output", "reused"),
+    ] {
+        assert_eq!(
+            projected[index].to_string(),
+            json!({
+                "type": kind, "call_id": id, "output": "done"
+            })
+            .to_string()
+        );
+    }
+}

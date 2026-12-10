@@ -173,7 +173,7 @@ fn warm_writer_reuses_stamp_storage_without_accepting_changed_metadata() {
         let observe = |fixture: &Fixture| {
             let state = fixture.service.lock_state().unwrap();
             let head = state.writers[&fixture.lease.session].head.as_ref().unwrap();
-            assert!(head.stamps == source_stamp(&dir, kind).unwrap());
+            assert!(*head.stamps == source_stamp(&dir, kind).unwrap());
             (head.stamps.as_ptr(), head.extent)
         };
         let (allocation, first_extent) = observe(&f);
@@ -388,7 +388,7 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
         let mut prefix = prefix.clone();
         prefix.revision.session_seq = seq as u64;
         state.prefixes.remember(key(i), prefix);
-        state.remember_summary(Vec::new(), summary);
+        state.remember_summary(Box::new([None, None, None]), summary);
     };
     for i in 0..MAX_CATALOG_ENTRIES {
         remember(&mut state, i, 0);
@@ -414,8 +414,9 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
         .chain([0, MAX_CATALOG_ENTRIES])
         .map(key)
         .collect();
-    assert_eq!(state.catalog.order, expected);
-    assert_eq!(state.prefixes.order, expected);
+    for order in [&state.catalog.order, &state.prefixes.order] {
+        assert!(order.iter().map(Arc::as_ref).eq(&expected));
+    }
     assert!(!state.catalog.entries.contains_key(&key(1)));
     assert!(!state.prefixes.entries.contains_key(&key(1)));
     assert_eq!(

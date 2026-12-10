@@ -42,6 +42,66 @@ fn malformed_envelopes_and_multipart_deltas_preserve_terminal_text_and_identity(
 }
 
 #[test]
+fn phase_updates_preserve_last_visible_part_and_empty_deltas_do_not_move_it() {
+    let mut state = OpenAiStreamState::default();
+    let mut id = None;
+    let phase = |phase| {
+        json!({
+            "type":"response.output_item.added",
+            "output_index":0,
+            "item":{"id":"answer", "type":"message", "phase":phase},
+        })
+    };
+    let delta = |part, text| {
+        json!({
+            "type":"response.output_text.delta", "item_id":"answer",
+            "output_index":0, "content_index":part, "delta":text,
+        })
+    };
+
+    for (input, expected) in [
+        (delta(0, "A"), Some((None, "A"))),
+        (phase(json!("commentary")), None),
+        (delta(1, "B"), Some((Some(MessagePhase::Commentary), "\nB"))),
+        (delta(0, ""), None),
+        (delta(1, "C"), Some((Some(MessagePhase::Commentary), "C"))),
+        (phase(Value::Null), None),
+        (delta(0, "D"), Some((None, "\nD"))),
+        (phase(json!("final_answer")), None),
+        (delta(0, "E"), Some((Some(MessagePhase::FinalAnswer), "E"))),
+    ] {
+        let events = state.translate(&input.to_string());
+        let Some((expected_phase, expected_text)) = expected else {
+            assert!(events.is_empty(), "{events:?}");
+            continue;
+        };
+        let [
+            ModelStreamEvent::TextDelta {
+                message_id,
+                text,
+                phase,
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected one text delta: {events:?}");
+        };
+        assert_eq!(*id.get_or_insert(*message_id), *message_id);
+        assert_eq!(*phase, expected_phase);
+        assert_eq!(text, expected_text);
+    }
+
+    let terminal = state
+        .translate(&json!({"type":"response.completed", "response":{"output":[]}}).to_string());
+    let [ModelStreamEvent::Response { response }] = terminal.as_slice() else {
+        panic!("terminal expected");
+    };
+    assert_eq!(response.messages.len(), 1);
+    assert_eq!(Some(response.messages[0].id), id);
+    assert_eq!(response.messages[0].phase, Some(MessagePhase::FinalAnswer));
+    assert_eq!(response.messages[0].display_text(), "ADE\nBC");
+}
+
+#[test]
 fn completed_tool_items_preserve_call_surface_and_terminal_message_identity() {
     for item in [
         json!({"type": "function_call", "id": "function-item", "call_id": "function-call",

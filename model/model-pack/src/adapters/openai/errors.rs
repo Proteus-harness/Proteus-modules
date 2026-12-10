@@ -21,14 +21,20 @@ pub(super) async fn ensure_success(mut response: reqwest::Response) -> Result<re
         let remaining = MAX_ERROR_BODY_BYTES - body.len();
         body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
     }
-    let parsed = serde_json::from_slice::<Value>(&body).ok();
-    let mut failure = failure_from_error_value(
-        parsed.as_ref().and_then(|value| value.get("error")),
-        format!(
-            "OpenAI API error {status}: {}",
-            String::from_utf8_lossy(&body)
-        ),
-    );
+    Err(anyhow::Error::new(failure_from_http_error_body(
+        status, &body,
+    )))
+}
+
+fn failure_from_http_error_body(status: reqwest::StatusCode, body: &[u8]) -> ModelFailure {
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let mut failure =
+        failure_from_error_value(parsed.as_ref().and_then(|value| value.get("error")), || {
+            format!(
+                "OpenAI API error {status}: {}",
+                String::from_utf8_lossy(body)
+            )
+        });
     // The provider's bounded HTTP retry has finished. Codex's sampling loop
     // still treats InternalServerError as retryable, with its own budget.
     if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR {
@@ -36,19 +42,17 @@ pub(super) async fn ensure_success(mut response: reqwest::Response) -> Result<re
             retry_delay_ms: None,
         };
     }
-    Err(anyhow::Error::new(failure))
+    failure
 }
 
-pub(super) fn failure_from_error_value(
+fn failure_from_error_value(
     error: Option<&Value>,
-    fallback_message: impl Into<String>,
+    fallback_message: impl FnOnce() -> String,
 ) -> ModelFailure {
-    let fallback_message = fallback_message.into();
     let message = error
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
-        .unwrap_or(&fallback_message)
-        .to_owned();
+        .map_or_else(fallback_message, str::to_owned);
     let kind = error
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
@@ -62,7 +66,9 @@ pub(super) fn failure_from_sse_error(
     payload: &Value,
     fallback_message: impl Into<String>,
 ) -> ModelFailure {
-    failure_from_error_value(payload.get("error").or(Some(payload)), fallback_message)
+    failure_from_error_value(payload.get("error").or(Some(payload)), || {
+        fallback_message.into()
+    })
 }
 
 pub(super) fn failure_from_sse_failed(
@@ -165,13 +171,13 @@ mod tests {
     fn only_the_documented_openai_error_code_is_actionable() {
         let context = failure_from_error_value(
             Some(&serde_json::json!({"code": "context_length_exceeded", "message": "too long"})),
-            "fallback",
+            || "fallback".to_owned(),
         );
         assert_eq!(context.kind, ModelFailureKind::ContextWindowExceeded);
 
         let arbitrary = failure_from_error_value(
             Some(&serde_json::json!({"code": "rate_limit_exceeded", "message": "slow down"})),
-            "fallback",
+            || "fallback".to_owned(),
         );
         assert_eq!(arbitrary.kind, ModelFailureKind::Other);
     }

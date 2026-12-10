@@ -16,6 +16,9 @@ fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
     Ok(dir.join("images").join(sha256))
 }
 
+// Match the size-hint window used for small journal objects.
+const BLOB_READ_HINT_MAX_BYTES: usize = 256 * 1024;
+
 const BASE64_REUSE_MIN: usize = 256 * 1024;
 const BASE64_INPUT_BLOCK: usize = 3 * 4096;
 
@@ -126,9 +129,10 @@ impl State {
         blob: StorageBlobRef,
     ) -> Result<SessionStorageResponse> {
         let dir = self.checked_path(&session)?;
-        let bytes = crate::io::bounded_read(
+        let bytes = crate::io::bounded_read_with_size_hint(
             &object_path(&dir, &blob.sha256, blob.bytes)?,
             SESSION_STORAGE_MAX_BLOB_BYTES as usize,
+            BLOB_READ_HINT_MAX_BYTES,
         )?;
         ensure!(
             bytes.len() as u64 == blob.bytes && crate::io::sha256_matches(&bytes, &blob.sha256),
@@ -151,7 +155,11 @@ impl State {
         );
         let dir = self.checked_path(&session)?;
         let path = object_path(&dir, &sha256, 0)?;
-        let bytes = crate::io::bounded_read(&path, max_bytes as usize)?;
+        let bytes = crate::io::bounded_read_with_size_hint(
+            &path,
+            max_bytes as usize,
+            BLOB_READ_HINT_MAX_BYTES,
+        )?;
         ensure!(
             crate::io::sha256_matches(&bytes, &sha256),
             "blob hash mismatch"

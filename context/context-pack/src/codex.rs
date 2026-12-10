@@ -53,13 +53,11 @@ pub(super) fn build_codex_context(
     }
 
     let chunks = apply_byte_budget(chunks, config.max_context_bytes)?;
-    let token_estimate = token_estimate(&chunks);
-    Ok(ContextBundle::new(chunks)
-        .with_summary(format!(
-            "codex_context with {} providers",
-            config.providers.len()
-        ))
-        .with_token_estimate(token_estimate))
+    Ok(project_context_bundle(
+        CODEX_CONTEXT_MODULE_ID,
+        config.providers.len(),
+        chunks,
+    ))
 }
 
 fn git_diff_chunks(

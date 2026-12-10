@@ -168,13 +168,11 @@ fn build_repo_aware_context(
 
     chunks[0].content = input.task.text;
     let chunks = apply_byte_budget(chunks, config.max_context_bytes)?;
-    let token_estimate = token_estimate(&chunks);
-    Ok(ContextBundle::new(chunks)
-        .with_summary(format!(
-            "repo_aware context with {} providers",
-            config.providers.len()
-        ))
-        .with_token_estimate(token_estimate))
+    Ok(project_context_bundle(
+        REPO_AWARE_MODULE_ID,
+        config.providers.len(),
+        chunks,
+    ))
 }
 
 fn project_instruction_chunks(
@@ -398,6 +396,21 @@ fn retag_context_chunks(
     chunks
 }
 
+fn project_context_bundle(
+    profile: &str,
+    configured_sources: usize,
+    chunks: Vec<ContextChunk>,
+) -> ContextBundle {
+    let summary = format!(
+        "{profile} context: {configured_sources} configured source entries, {} retained chunks",
+        chunks.len()
+    );
+    let token_estimate = token_estimate(&chunks);
+    ContextBundle::new(chunks)
+        .with_summary(summary)
+        .with_token_estimate(token_estimate)
+}
+
 fn token_estimate(chunks: &[ContextChunk]) -> u32 {
     chunks
         .iter()
@@ -452,3 +465,24 @@ pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), Process
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod context_summary_tests {
+    use super::*;
+
+    #[test]
+    fn summary_distinguishes_configured_entries_from_retained_chunks() {
+        for profile in [REPO_AWARE_MODULE_ID, CODEX_CONTEXT_MODULE_ID] {
+            for (configured, retained) in [(0, 0), (4, 0), (4, 1), (1, 3)] {
+                let chunks = vec![ContextChunk::new("sample", "Ёж 🦀"); retained];
+                let bundle = project_context_bundle(profile, configured, chunks.clone());
+                let expected = format!(
+                    "{profile} context: {configured} configured source entries, {retained} retained chunks"
+                );
+                assert_eq!(bundle.summary.as_deref(), Some(expected.as_str()));
+                assert_eq!(bundle.chunks, chunks);
+                assert_eq!(bundle.token_estimate, Some(token_estimate(&chunks)));
+            }
+        }
+    }
+}
