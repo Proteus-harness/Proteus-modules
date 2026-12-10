@@ -408,6 +408,47 @@ impl StorageService {
             .local_path
             .as_deref()
             .context("session has no local path")?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if let Some(owner) = conversation::owner(dir)? {
+            let journal = descriptor
+                .record_location
+                .as_deref()
+                .context("Conversation has no journal location")?;
+            let current_stamps = || -> Result<SourceStamp> {
+                Ok([
+                    stamp(&owner.root.join("legacy-history.sqlite"))?,
+                    stamp(journal)?,
+                    stamp(&journal.with_file_name("conversation.sqlite-wal"))?
+                        .filter(|stamp| stamp.len != 0),
+                ])
+            };
+            let stamps = current_stamps()?;
+            if !audit
+                && let Some(cached) = state.catalog.get(&descriptor.session)
+                && *cached.stamps == stamps
+            {
+                return Ok(
+                    SessionListFacts::from_cached(&cached.summary).with_descriptor(descriptor)
+                );
+            }
+            drop(state);
+            let id = descriptor.session.session_id;
+            let (_, fold) = conversation::replay(&owner, id, cancelled, |fold, record| {
+                fold.apply_validated_owned(id, record)
+            })?;
+            let mut state = display::lock_for_read(&self.state, cancelled)?;
+            let observed = state.open(dir)?;
+            ensure!(
+                observed.session == descriptor.session,
+                "catalog session incarnation changed"
+            );
+            let summary =
+                SessionListFacts::from_history(fold.validation.history()).with_descriptor(observed);
+            if stamps == current_stamps()? {
+                state.remember_summary(Box::new(stamps), summary.clone());
+            }
+            return Ok(summary);
+        }
         // Ordinary resident hits only compare these three stamps.
         let stamps = source_stamp(dir, self.kind)?;
         if !audit {

@@ -160,6 +160,31 @@ fn main() {
         return;
     }
     #[cfg(all(unix, feature = "private-conversation"))]
+    if arguments
+        .get(1)
+        .is_some_and(|arg| arg == "--activate-conversation")
+    {
+        let result = (|| -> Result<()> {
+            anyhow::ensure!(
+                arguments.len() == 4,
+                "usage: --activate-conversation SESSION_DIRECTORY SESSION_UUID"
+            );
+            let id = arguments[3]
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("session UUID is not UTF-8"))?
+                .parse::<proteus_contracts::domain::SessionId>()?;
+            let revision =
+                session_storage::activate_conversation(std::path::Path::new(&arguments[2]), id)?;
+            println!("{}", serde_json::to_string(&revision)?);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(all(unix, feature = "private-conversation"))]
     if let Some(command @ ("--prepare-conversation" | "--verify-conversation")) =
         arguments.get(1).and_then(|argument| argument.to_str())
     {

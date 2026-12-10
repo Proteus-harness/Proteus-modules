@@ -32,6 +32,30 @@ impl PrefixCache {
 impl State {
     pub(super) fn prepare_snapshot(&mut self, session: SessionLocator) -> Result<SnapshotState> {
         let dir = self.checked_path(&session)?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if let Some(owner) = conversation::owner(&dir)? {
+            let id = session.session_id;
+            let (source, revision): (Box<dyn crate::backend::RecordSnapshot>, _) =
+                if let Some(writer) = self.writers.get_mut(&session)
+                    && let Some(fold) = &writer.fold
+                {
+                    (writer.backend.snapshot(&dir, id)?, fold.revision())
+                } else {
+                    let (source, fold) =
+                        conversation::replay(&owner, id, &|| false, |fold, record| {
+                            fold.apply_validated_owned(id, record)
+                        })?;
+                    (Box::new(source), fold.revision())
+                };
+            let identity = StorageSnapshot {
+                session,
+                snapshot_id: Uuid::new_v4().to_string(),
+                revision,
+                content_sha256: source.fingerprint().to_owned(),
+            };
+            self.checked_path(&identity.session)?;
+            return SnapshotState::new(identity, source, true, None);
+        }
         let stamps = catalog::source_stamp(&dir, self.kind)?;
         let cached = self
             .prefixes

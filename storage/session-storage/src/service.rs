@@ -30,9 +30,11 @@ use uuid::Uuid;
 mod cache;
 mod catalog;
 mod commits;
+mod control;
+#[cfg(all(unix, feature = "private-conversation"))]
+mod conversation;
 #[cfg(all(unix, feature = "private-conversation"))]
 pub mod conversation_migration;
-mod control;
 mod display;
 mod display_checkpoint;
 mod display_tail;
@@ -551,6 +553,29 @@ fn checked_path(session: &SessionLocator) -> Result<PathBuf> {
         "session locator identity changed"
     );
     Ok(key.path)
+}
+
+pub(crate) fn check_legacy_archive(path: &Path) -> Result<()> {
+    let control = control::load_locator_state(path)?;
+    ensure!(!control.deleted, "session is retired");
+    #[cfg(all(unix, feature = "private-conversation"))]
+    ensure!(
+        control.conversation.is_none(),
+        "legacy archive belongs to a transferred Conversation"
+    );
+    Ok(())
+}
+
+/// Explicit offline cutover of a session identified by its complete UUID.
+#[cfg(all(unix, feature = "private-conversation"))]
+pub fn activate_conversation(source: &Path, id: SessionId) -> Result<StorageRevision> {
+    let source = source.canonicalize()?;
+    let destination = conversation_migration::managed_root(&source);
+    if !destination.try_exists()? {
+        conversation_migration::prepare(&source, id, &destination)?;
+    }
+    conversation_migration::publish_owner(&source, id, &destination)
+        .map(|owner| owner.source_revision)
 }
 
 #[cfg(test)]

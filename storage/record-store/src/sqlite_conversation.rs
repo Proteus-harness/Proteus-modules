@@ -25,9 +25,14 @@ use crate::{
 const FORMAT: &str = "sqlite-conversation-attempt/v1";
 
 mod attempt;
+mod canonical;
 pub use attempt::{
     AttemptOwner, AttemptReceipt, AttemptStatus, FactReceipt, OpenOutcome, OwnedTerminalStatus,
     RecoveredAttempt, RecoveredFact, read_conversation_attempt, read_owned_terminal_status,
+};
+pub use canonical::{
+    CanonicalAppend, CanonicalReceipt, CanonicalRecord, CanonicalRevision, CanonicalSnapshot,
+    CanonicalWriter, canonical_path, reserve_canonical_genesis,
 };
 const FILE_NAME: &str = "conversation.sqlite";
 const MAX_BODY: usize = 65 << 20;
@@ -481,12 +486,16 @@ fn verify_terminal_prefix<T>(
 }
 
 fn verify_schema(db: &Connection) -> Result<()> {
+    verify_schema_for(db, None)
+}
+
+fn verify_schema_for(db: &Connection, canonical_schema: Option<&str>) -> Result<()> {
     // The exact journal DDL generates one implicit index for UNIQUE(record_id).
     // Do not permit extra schema objects to participate in a writer transaction.
     ensure!(
         sqlite_rows::is_writer_journal(db)
             && db.query_row(
-                "SELECT count(*)=10
+                "SELECT count(*)=?4
                      AND count(CASE WHEN type='table' AND name='conversation_head'
                          AND tbl_name='conversation_head' AND rootpage>0 AND sql=?1 THEN 1 END)=1
                      AND count(CASE WHEN type='index' AND name='sqlite_autoindex_journal_1'
@@ -504,8 +513,16 @@ fn verify_schema(db: &Connection) -> Result<()> {
                          AND name IN ('sqlite_autoindex_conversation_fact_1',
                                       'sqlite_autoindex_conversation_fact_2')
                          AND rootpage>0 AND sql IS NULL THEN 1 END)=2
+                     AND (?5 IS NULL OR count(CASE WHEN type='table' AND name='conversation_canonical'
+                         AND rootpage>0 AND sql=?5 THEN 1 END)=1)
                  FROM main.sqlite_schema",
-                [HEAD_SCHEMA, attempt::OPEN_SCHEMA, attempt::FACT_SCHEMA],
+                params![
+                    HEAD_SCHEMA,
+                    attempt::OPEN_SCHEMA,
+                    attempt::FACT_SCHEMA,
+                    10 + i64::from(canonical_schema.is_some()),
+                    canonical_schema,
+                ],
                 |row| row.get::<_, bool>(0),
             )?,
         "unsupported Conversation schema"
@@ -616,8 +633,17 @@ fn row_digest(
     next: u64,
     body: &[u8],
 ) -> digest::Digest {
+    let mut hash = binding_digest(FORMAT, identity, key);
+    for value in [seq, prev, next] {
+        hash.update(&value.to_be_bytes());
+    }
+    hash.update(body);
+    hash.finish()
+}
+
+fn binding_digest(format: &str, identity: &ConversationBinding, key: Uuid) -> digest::Context {
     let mut hash = digest::Context::new(&SHA256);
-    hash.update(FORMAT.as_bytes());
+    hash.update(format.as_bytes());
     for value in [
         identity.scope,
         identity.log_id,
@@ -629,11 +655,7 @@ fn row_digest(
     }
     hash.update(&identity.base_history_revision.to_be_bytes());
     hash.update(identity.base_seal_sha256.as_bytes());
-    for value in [seq, prev, next] {
-        hash.update(&value.to_be_bytes());
-    }
-    hash.update(body);
-    hash.finish()
+    hash
 }
 
 fn valid_sha256(value: &str) -> bool {

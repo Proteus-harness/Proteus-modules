@@ -85,6 +85,7 @@ fn read_envelope(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option
 pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
     let session = std::fs::canonicalize(session)?;
     let _ownership = SessionWriteOwnership::acquire_slot(&session)?;
+    crate::service::check_legacy_archive(&session)?;
     crate::identity::resolve_session_identity(&session)?;
     ensure!(
         !session.join(SQLITE_JOURNAL_FILE).try_exists()?,

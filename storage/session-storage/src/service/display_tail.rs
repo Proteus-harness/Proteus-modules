@@ -53,6 +53,16 @@ impl StorageService {
         check_cancelled(cancelled)?;
         // Neither this read nor its final identity check needs the writer lock.
         let dir = checked_path(&session)?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if conversation::owner(&dir)?.is_some() {
+            // The ordinary display capture validates both halves in one view.
+            // A tail taken from the archived donor cannot describe that view.
+            checked_path(&session)?;
+            return Ok(SessionStorageResponse::DisplayTail {
+                records: Vec::new(),
+                source_matches: false,
+            });
+        }
         if matches!(self.kind, BackendKind::Sqlite) {
             let (records, source_matches) =
                 Sqlite::indexed_tail(&dir, &session, source.as_ref(), cancelled)?;

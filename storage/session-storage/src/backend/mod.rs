@@ -137,8 +137,8 @@ type SequentialRowVisitor<'a> = dyn FnMut(JournalRecord, Option<String>) -> Resu
 
 /// Physical position and incremental digest within one pinned snapshot.
 pub(crate) struct PageCursor {
-    position: u64,
-    hash: ring::digest::Context,
+    pub(crate) position: u64,
+    pub(crate) hash: ring::digest::Context,
 }
 
 pub(crate) trait RecordSnapshot: Send {

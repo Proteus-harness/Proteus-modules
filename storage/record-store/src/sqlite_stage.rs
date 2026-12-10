@@ -131,8 +131,59 @@ pub fn verify_stage(
     path: &Path,
     id: &StageIdentity<'_>,
     expected_seal_sha256: &str,
-    mut visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
+    visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
 ) -> Result<StageReceipt> {
+    let stage = PinnedStage::open(path, id, expected_seal_sha256, visit)?;
+    Ok(StageReceipt {
+        rows: stage.rows(),
+        seal_sha256: expected_seal_sha256.to_owned(),
+    })
+}
+
+/// Verified staged rows stay tied to the same read transaction used for the
+/// seal. Paging can then seek by sequence without reopening a mutable path.
+pub struct PinnedStage {
+    db: Connection,
+    end: u64,
+}
+
+impl PinnedStage {
+    pub fn open(
+        path: &Path,
+        id: &StageIdentity<'_>,
+        expected_seal_sha256: &str,
+        visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
+    ) -> Result<Self> {
+        open_stage(path, id, expected_seal_sha256, visit)
+    }
+
+    pub fn rows(&self) -> u64 {
+        self.end
+    }
+
+    pub fn read<T>(&self, sequence: u64, read: impl FnOnce(&str, &[u8]) -> Result<T>) -> Result<T> {
+        ensure!(
+            (1..=self.end).contains(&sequence),
+            "sequence outside pinned SQLite stage"
+        );
+        let mut query = self
+            .db
+            .prepare_cached("SELECT record_id, payload FROM journal WHERE sequence=?1")?;
+        let mut rows = query.query([i64::try_from(sequence)?])?;
+        let row = rows.next()?.context("missing pinned SQLite stage row")?;
+        read(
+            row.get_ref(0)?.as_str()?,
+            sqlite_rows::payload_bytes(row, 1)?,
+        )
+    }
+}
+
+fn open_stage(
+    path: &Path,
+    id: &StageIdentity<'_>,
+    expected_seal_sha256: &str,
+    mut visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
+) -> Result<PinnedStage> {
     let mut scan = Seal::new(id)?;
     private_parent(path)?;
     require_regular_file(path)?;
@@ -191,7 +242,7 @@ pub fn verify_stage(
         "SQLite stage content seal mismatch"
     );
     refuse_sidecars(path)?;
-    Ok(observed)
+    Ok(PinnedStage { db, end: head })
 }
 
 fn canonical_uuid(text: &str) -> bool {

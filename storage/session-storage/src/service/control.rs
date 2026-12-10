@@ -15,6 +15,47 @@ pub(super) struct Control<Deletes = BTreeMap<Uuid, DeleteReceipt>> {
     pub incarnation: Option<Uuid>,
     pub deleted: bool,
     pub deletes: Deletes,
+    // Preserve the legacy serialized shape until a receiver actually owns
+    // the slot. An older reader rejects this field once ownership transfers.
+    #[cfg(all(unix, feature = "private-conversation"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<ConversationOwner>,
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConversationOwner {
+    pub root: PathBuf,
+    pub launch: proteus_contracts::record_store::conversation::Launch,
+    pub source_revision: StorageRevision,
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+impl ConversationOwner {
+    pub(super) fn validate_for(
+        &self,
+        dir: &Path,
+        generation: Uuid,
+        incarnation: Option<Uuid>,
+    ) -> Result<()> {
+        self.launch.validate()?;
+        let binding = self.launch.binding;
+        ensure!(
+            self.root == super::conversation_migration::managed_root(dir)
+                && generation == binding.incarnation
+                && incarnation == Some(binding.incarnation)
+                && matches!(
+                    self.launch.expected_head,
+                    proteus_contracts::record_store::conversation::ExpectedHead::SealedBase {}
+                )
+                && self.launch.mode
+                    == proteus_contracts::record_store::conversation::LaunchMode::ContinueExisting
+                && self.launch.base_history_revision == self.source_revision.history_revision,
+            "invalid published Conversation owner"
+        );
+        Ok(())
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +71,8 @@ impl<Deletes: Default> Default for Control<Deletes> {
             incarnation: None,
             deleted: false,
             deletes: Deletes::default(),
+            #[cfg(all(unix, feature = "private-conversation"))]
+            conversation: None,
         }
     }
 }
@@ -46,7 +89,16 @@ fn path(dir: &Path) -> Result<PathBuf> {
 fn read<Deletes: serde::de::DeserializeOwned>(dir: &Path) -> Result<Option<Control<Deletes>>> {
     let path = path(dir)?;
     match crate::io::bounded_read_with_size_hint(&path, CONTROL_MAX_BYTES, CONTROL_READ_HINT) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Ok(bytes) => {
+            let control: Control<Deletes> = serde_json::from_slice(&bytes)?;
+            #[cfg(all(unix, feature = "private-conversation"))]
+            if let Some(owner) = &control.conversation {
+                // Deletion retains the same owner through receipt settlement;
+                // a later recreation must clear it along with retirement.
+                owner.validate_for(dir, control.generation, control.incarnation)?;
+            }
+            Ok(Some(control))
+        }
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
@@ -61,10 +113,17 @@ pub(super) fn load(dir: &Path) -> Result<Control> {
     Ok(read(dir)?.unwrap_or_default())
 }
 
+#[cfg(all(unix, feature = "private-conversation"))]
+pub(super) fn load_persisted(dir: &Path) -> Result<Option<Control>> {
+    read(dir)
+}
+
 #[derive(Default)]
 pub(super) struct LocatorState {
     pub deleted: bool,
     pub incarnation: Option<Uuid>,
+    #[cfg(all(unix, feature = "private-conversation"))]
+    pub conversation: Option<ConversationOwner>,
 }
 
 /// A read-only descriptor needs the retirement fence, not the receipts.
@@ -77,10 +136,16 @@ pub(super) fn load_locator_state(dir: &Path) -> Result<LocatorState> {
     Ok(LocatorState {
         deleted: control.deleted,
         incarnation: locator_incarnation(&control),
+        #[cfg(all(unix, feature = "private-conversation"))]
+        conversation: control.conversation,
     })
 }
 
 pub(super) fn save(dir: &Path, control: &Control) -> Result<()> {
+    #[cfg(all(unix, feature = "private-conversation"))]
+    if let Some(owner) = &control.conversation {
+        owner.validate_for(dir, control.generation, control.incarnation)?;
+    }
     let bytes = serde_json::to_vec(control)?;
     ensure!(
         bytes.len() <= CONTROL_MAX_BYTES,

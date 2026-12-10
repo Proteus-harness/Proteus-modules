@@ -542,3 +542,162 @@ fn owned_status_does_not_confuse_missing_pending_foreign_or_earlier_commits() {
         Some(&ConversationVerificationError::ForeignOwner)
     );
 }
+
+fn canonical_revision(session_seq: u64, history_revision: u64) -> CanonicalRevision {
+    CanonicalRevision {
+        session_seq,
+        history_revision,
+    }
+}
+
+#[test]
+fn canonical_reservation_fences_attempt_mode_and_requires_matching_empty_genesis() {
+    let root = private_root();
+    let binding = binding();
+    let base = 18;
+    assert!(reserve_canonical_genesis(root.path(), &binding, base).is_err());
+    let writer = SqliteConversationWriter::create(root.path(), &binding).unwrap();
+    assert!(reserve_canonical_genesis(root.path(), &binding, base).is_err());
+    drop(writer);
+
+    let writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
+    assert_eq!(writer.head().unwrap(), canonical_revision(base, 4));
+    assert!(CanonicalWriter::open(root.path(), &binding, base).is_err());
+    assert!(reserve_canonical_genesis(root.path(), &binding, base).is_err());
+    drop(writer);
+    assert!(SqliteConversationWriter::open(root.path(), &binding).is_err());
+    assert!(read_conversation_attempt(root.path(), &binding, Uuid::new_v4()).is_err());
+    assert!(reserve_canonical_genesis(root.path(), &binding, base + 1).is_err());
+    assert!(reserve_canonical_genesis(root.path(), &binding, base).is_ok());
+
+    let occupied_root = private_root();
+    let mut attempt = SqliteConversationWriter::create(occupied_root.path(), &binding).unwrap();
+    let owner = owner();
+    admit(&mut attempt, owner, boundary(0, 4));
+    drop(attempt);
+    assert!(reserve_canonical_genesis(occupied_root.path(), &binding, base).is_err());
+    assert!(
+        read_conversation_attempt(occupied_root.path(), &binding, owner.opened_id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix() {
+    let root = private_root();
+    let binding = binding();
+    let base = 61_000;
+    drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
+    let mut writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
+
+    let first_id = Uuid::new_v4();
+    // Larger than the private attempt wire limit. Content is persisted as a
+    // single literal row with the original canonical sequence and UUID.
+    let first_body = vec![b'x'; (1 << 20) + 17];
+    let first = |body| CanonicalAppend {
+        record_id: first_id,
+        previous: canonical_revision(base, 4),
+        current: canonical_revision(base + 1, 5),
+        body,
+    };
+    let first_receipt = writer.append(first(&first_body)).unwrap();
+    let pinned = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    assert_eq!(pinned.head(), first_receipt.current);
+    let second_id = Uuid::new_v4();
+    let second = || CanonicalAppend {
+        record_id: second_id,
+        previous: first_receipt.current,
+        current: canonical_revision(base + 2, 5),
+        body: b"fact with canonical sequence only",
+    };
+    let second_receipt = writer.append(second()).unwrap();
+    assert_eq!(writer.append(first(&first_body)).unwrap(), first_receipt);
+    assert!(writer.append(first(b"same ID with other bytes")).is_err());
+    assert!(
+        writer
+            .append(CanonicalAppend {
+                record_id: Uuid::new_v4(),
+                ..second()
+            })
+            .is_err()
+    );
+    assert_eq!(writer.head().unwrap(), second_receipt.current);
+    let mut observed = Vec::new();
+    pinned
+        .visit_after(base, |record| {
+            assert_eq!(record.body, first_body);
+            observed.push(record.receipt);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(observed, [first_receipt.clone()]);
+    assert!(pinned.read(base + 2, |_| Ok(())).is_err());
+    assert!(pinned.find(second_id, |_| Ok(())).unwrap().is_none());
+    drop(pinned);
+    drop(writer);
+
+    let cold = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    assert_eq!(cold.head(), second_receipt.current);
+    assert_eq!(
+        cold.find(first_id, |record| {
+            assert_eq!(record.body, first_body);
+            Ok(record.receipt)
+        })
+        .unwrap(),
+        Some(first_receipt.clone())
+    );
+    assert_eq!(
+        cold.read(base + 2, |record| Ok(record.receipt)).unwrap(),
+        second_receipt
+    );
+    let mut visited = 0;
+    cold.visit_after(base + 1, |record| {
+        assert_eq!(record.receipt, second_receipt);
+        visited += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(visited, 1);
+    assert!(reserve_canonical_genesis(root.path(), &binding, base).is_err());
+    let mut reopened = CanonicalWriter::open(root.path(), &binding, base).unwrap();
+    assert_eq!(reopened.append(second()).unwrap(), second_receipt);
+}
+
+#[test]
+fn canonical_body_corruption_blocks_read_prefix_and_cold_writer_admission() {
+    let root = private_root();
+    let binding = binding();
+    let base = 8;
+    drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
+    let mut writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
+    for session_seq in (base + 1)..=(base + 2) {
+        writer
+            .append(CanonicalAppend {
+                record_id: Uuid::new_v4(),
+                previous: canonical_revision(session_seq - 1, 4),
+                current: canonical_revision(session_seq, 4),
+                body: b"exact audited bytes",
+            })
+            .unwrap();
+    }
+    drop(writer);
+
+    let path = canonical_path(root.path(), &binding).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let mut bytes = db
+        .query_row("SELECT payload FROM journal WHERE sequence=2", [], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    db.execute("UPDATE journal SET payload=?1 WHERE sequence=2", [&bytes])
+        .unwrap();
+    drop(db);
+
+    let cold = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    assert!(cold.read(base + 2, |_| Ok(())).is_err());
+    assert!(cold.find(Uuid::new_v4(), |_| Ok(())).is_err());
+    assert!(cold.visit_after(base, |_| Ok(())).is_err());
+    assert!(CanonicalWriter::open(root.path(), &binding, base).is_err());
+}

@@ -1,0 +1,433 @@
+//! The stock session service owns canonical facts after a prepared cutover.
+//! A single projection consumes the sealed base followed by the pinned tail.
+
+use super::{control::ConversationOwner, conversation_migration, *};
+use crate::backend::{Append, PageCursor, PrefixHint, RecordSnapshot};
+use record_store::{
+    sqlite_conversation::{CanonicalAppend, CanonicalRevision, CanonicalSnapshot, CanonicalWriter},
+    sqlite_stage::PinnedStage,
+};
+use ring::digest::{Context as HashContext, SHA256};
+use std::sync::Mutex as StageMutex;
+
+pub(super) fn owner(path: &Path) -> Result<Option<ConversationOwner>> {
+    let state = control::load_locator_state(path)?;
+    Ok(state.conversation.filter(|_| !state.deleted))
+}
+
+fn revision(value: CanonicalRevision) -> StorageRevision {
+    StorageRevision {
+        session_seq: value.session_seq,
+        history_revision: value.history_revision,
+    }
+}
+
+fn position(value: StorageRevision) -> CanonicalRevision {
+    CanonicalRevision {
+        session_seq: value.session_seq,
+        history_revision: value.history_revision,
+    }
+}
+
+fn decode(id: SessionId, sequence: u64, key: Uuid, body: &[u8]) -> Result<JournalRecord> {
+    crate::diagnostics::decoded();
+    let record: JournalRecord = serde_json::from_slice(body)?;
+    ensure!(
+        record.schema_version == JOURNAL_SCHEMA_VERSION
+            && record.session_id == id
+            && record.session_seq == sequence
+            && record.record_id == key,
+        "Conversation journal row identity mismatch"
+    );
+    Ok(record)
+}
+
+pub(super) fn replay(
+    owner: &ConversationOwner,
+    id: SessionId,
+    cancelled: &dyn Fn() -> bool,
+    mut apply: impl FnMut(&mut Fold, JournalRecord) -> Result<()>,
+) -> Result<(ConversationSnapshot, Fold)> {
+    ensure!(
+        owner.launch.binding.session_id == id,
+        "Conversation owner session mismatch"
+    );
+    let artifact = conversation_migration::load_prepared(&owner.root)?;
+    ensure!(
+        artifact.prepared.launch == owner.launch
+            && artifact.prepared.source_revision == owner.source_revision,
+        "Conversation prepared identity differs from the published owner"
+    );
+    let binding = conversation_migration::carrier(&owner.launch);
+    let base = owner.source_revision;
+    let tail = CanonicalSnapshot::open(&owner.root, &binding, base.session_seq)?;
+    let mut hash = HashContext::new(&SHA256);
+    let mut fold = Fold::default();
+    let stage = artifact.with_stage_identity(|identity| {
+        PinnedStage::open(
+            &artifact.stage_path(),
+            &identity,
+            owner.launch.base_seal_sha256.as_str(),
+            |sequence, key, body| {
+                ensure!(!cancelled(), "Conversation read canceled");
+                apply(
+                    &mut fold,
+                    decode(id, sequence, Uuid::parse_str(key)?, body)?,
+                )?;
+                hash.update(body);
+                Ok(())
+            },
+        )
+    })?;
+    ensure!(
+        stage.rows() == base.session_seq && fold.revision() == base,
+        "Conversation base revision differs from the sealed history"
+    );
+    tail.visit_after(base.session_seq, |row| {
+        ensure!(!cancelled(), "Conversation read canceled");
+        let receipt = row.receipt;
+        ensure!(
+            revision(receipt.previous) == fold.revision(),
+            "Conversation row preceding revision differs from the journal"
+        );
+        apply(
+            &mut fold,
+            decode(id, receipt.current.session_seq, receipt.record_id, row.body)?,
+        )?;
+        ensure!(
+            revision(receipt.current) == fold.revision(),
+            "Conversation row resulting revision differs from the journal"
+        );
+        hash.update(row.body);
+        Ok(())
+    })?;
+    ensure!(
+        revision(tail.head()) == fold.revision() && !cancelled(),
+        "Conversation head changed or read was canceled"
+    );
+    let source = ConversationSnapshot::new(
+        VerifiedPrefix {
+            stage: Arc::new(StageMutex::new(stage)),
+            rows: base.session_seq,
+            hash,
+        },
+        tail,
+        id,
+    );
+    Ok((source, fold))
+}
+
+#[derive(Clone)]
+struct VerifiedPrefix {
+    stage: Arc<StageMutex<PinnedStage>>,
+    rows: u64,
+    hash: HashContext,
+}
+
+pub(super) struct ConversationSnapshot {
+    prefix: VerifiedPrefix,
+    tail: CanonicalSnapshot,
+    id: SessionId,
+    fingerprint: String,
+    position: u64,
+    hash: HashContext,
+}
+
+impl ConversationSnapshot {
+    fn new(prefix: VerifiedPrefix, tail: CanonicalSnapshot, id: SessionId) -> Self {
+        let fingerprint = crate::io::digest_hex(prefix.hash.clone().finish());
+        Self {
+            prefix,
+            tail,
+            id,
+            fingerprint,
+            position: 0,
+            hash: HashContext::new(&SHA256),
+        }
+    }
+
+    fn visit_row<T>(
+        &self,
+        sequence: u64,
+        read: impl FnOnce(Uuid, &[u8]) -> Result<T>,
+    ) -> Result<T> {
+        if sequence <= self.prefix.rows {
+            self.prefix
+                .stage
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Conversation stage lock poisoned"))?
+                .read(sequence, |key, body| read(Uuid::parse_str(key)?, body))
+        } else {
+            self.tail
+                .read(sequence, |row| read(row.receipt.record_id, row.body))
+        }
+    }
+}
+
+impl RecordSnapshot for ConversationSnapshot {
+    fn page_cursor(&self) -> PageCursor {
+        PageCursor {
+            position: self.position,
+            hash: self.hash.clone(),
+        }
+    }
+
+    fn at_pinned_end(&self) -> bool {
+        self.position == self.extent()
+    }
+
+    fn restore_page_cursor(&mut self, cursor: PageCursor) -> Result<()> {
+        ensure!(
+            cursor.position <= self.extent(),
+            "invalid Conversation cursor"
+        );
+        self.position = cursor.position;
+        self.hash = cursor.hash;
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.reset_for_page(0)
+    }
+
+    fn reset_for_page(&mut self, after: u64) -> Result<()> {
+        ensure!(after <= self.extent(), "invalid Conversation cursor");
+        self.position = after;
+        self.hash = HashContext::new(&SHA256);
+        Ok(())
+    }
+
+    fn confirm_verified_data(&self) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn next(&mut self) -> Result<Option<JournalRecord>> {
+        if self.at_pinned_end() {
+            return Ok(None);
+        }
+        let sequence = self.position + 1;
+        let mut hash = self.hash.clone();
+        let record = self.visit_row(sequence, |key, body| {
+            hash.update(body);
+            decode(self.id, sequence, key, body)
+        })?;
+        self.hash = hash;
+        self.position = sequence;
+        Ok(Some(record))
+    }
+
+    fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    fn read_hash(&self) -> HashContext {
+        self.hash.clone()
+    }
+
+    fn extent(&self) -> u64 {
+        self.tail.head().session_seq
+    }
+
+    fn prefix_fingerprint(&mut self, sequence: u64) -> Result<Option<String>> {
+        if sequence > self.extent() {
+            return Ok(None);
+        }
+        if sequence == self.extent() {
+            return Ok(Some(self.fingerprint.clone()));
+        }
+        let mut hash = HashContext::new(&SHA256);
+        for position in 1..=sequence {
+            self.visit_row(position, |_, body| {
+                hash.update(body);
+                Ok(())
+            })?;
+        }
+        Ok(Some(crate::io::digest_hex(hash.finish())))
+    }
+}
+
+pub(super) struct WriterBackend {
+    owner: ConversationOwner,
+    writer: CanonicalWriter,
+    verified: Option<(VerifiedPrefix, StorageRevision)>,
+}
+
+impl WriterBackend {
+    pub(super) fn open(owner: ConversationOwner) -> Result<Box<dyn JournalBackend>> {
+        let binding = conversation_migration::carrier(&owner.launch);
+        let writer =
+            CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq)?;
+        Ok(Box::new(Self {
+            owner,
+            writer,
+            verified: None,
+        }))
+    }
+}
+
+impl JournalBackend for WriterBackend {
+    fn snapshot(&mut self, _: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
+        if let Some((prefix, previous)) = &self.verified {
+            let tail = CanonicalSnapshot::open(
+                &self.owner.root,
+                &conversation_migration::carrier(&self.owner.launch),
+                self.owner.source_revision.session_seq,
+            )?;
+            ensure!(
+                revision(tail.head()) == *previous,
+                "Conversation head differs from the current writer"
+            );
+            return Ok(Box::new(ConversationSnapshot::new(
+                prefix.clone(),
+                tail,
+                id,
+            )));
+        }
+        replay(&self.owner, id, &|| false, |fold, record| {
+            fold.apply_validated_owned(id, record)
+        })
+        .map(|(source, _)| Box::new(source) as Box<dyn RecordSnapshot>)
+    }
+
+    fn snapshot_warm(
+        &mut self,
+        dir: &Path,
+        id: SessionId,
+        hint: &PrefixHint,
+    ) -> Result<Box<dyn RecordSnapshot>> {
+        let source = self.snapshot(dir, id)?;
+        ensure!(
+            source.extent() == hint.extent && source.fingerprint() == hint.fingerprint,
+            "Conversation prefix differs from the pinned hint"
+        );
+        Ok(source)
+    }
+
+    fn recover(&mut self, _: &Path, _: SessionId) -> Result<()> {
+        // SQLite reopens the atomic head and rows. Fold recovery runs below.
+        Ok(())
+    }
+
+    fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
+        let (snapshot, fold) = replay(&self.owner, id, &|| false, |fold, record| {
+            fold.apply_replayed(id, record.into())
+        })?;
+        self.verified = Some((snapshot.prefix, fold.revision()));
+        Ok(Some(fold))
+    }
+
+    fn append(&mut self, _: &Path, _: &JournalRecord) -> Result<Append> {
+        bail!("Conversation append requires canonical validation")
+    }
+
+    fn append_validated(
+        &mut self,
+        _: &Path,
+        record: &JournalRecord,
+        fold: &Fold,
+    ) -> Result<Append> {
+        let bytes = serde_json::to_vec(record)?;
+        let current = position(fold.revision());
+        ensure!(
+            current.session_seq == record.session_seq,
+            "Conversation append revision mismatch"
+        );
+        let (mut prefix, checked) = self
+            .verified
+            .take()
+            .context("Conversation writer was not validated")?;
+        self.writer.append(CanonicalAppend {
+            record_id: record.record_id,
+            previous: position(checked),
+            current,
+            body: &bytes,
+        })?;
+        prefix.hash.update(&bytes);
+        self.verified = Some((prefix, fold.revision()));
+        Ok(Append {
+            extent: current.session_seq,
+            bytes,
+            blobs: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_writer_pins_each_revision_without_decoding_the_base_again() {
+    use crate::{diagnostics, tests::Fixture};
+    use SessionStorageRequest::*;
+
+    let mut fixture = Fixture::new(BackendKind::Jsonl);
+    for index in 0..64 {
+        fixture.append(vec![crate::tests::text(&format!("Donor message {index}"))]);
+    }
+    let path = fixture.descriptor.local_path.clone().unwrap();
+    fixture
+        .service
+        .execute(ReleaseWriter {
+            lease: fixture.lease.clone(),
+        })
+        .unwrap();
+    activate_conversation(&path, fixture.descriptor.session.session_id).unwrap();
+    let SessionStorageResponse::Session { descriptor } =
+        fixture.service.execute(Open { path }).unwrap()
+    else {
+        panic!("missing migrated locator");
+    };
+    let session = descriptor.session;
+    let SessionStorageResponse::Writer { lease, .. } = fixture
+        .service
+        .execute(AcquireWriter {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("missing migrated writer");
+    };
+    fixture.lease = lease;
+    let read_snapshot = |service: &StorageService| {
+        let SessionStorageResponse::Snapshot { snapshot } = service
+            .execute(OpenSnapshot {
+                session: session.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("missing pinned snapshot");
+        };
+        snapshot
+    };
+    diagnostics::reset();
+    let base = read_snapshot(&fixture.service);
+    for index in 0..8 {
+        fixture.append(vec![crate::tests::text(&format!(
+            "Receiver message {index}"
+        ))]);
+        let new = read_snapshot(&fixture.service);
+        assert_eq!(
+            new.revision.session_seq,
+            base.revision.session_seq + index + 1
+        );
+        assert_ne!(new.content_sha256, base.content_sha256);
+        fixture
+            .service
+            .execute(ReleaseSnapshot { snapshot: new })
+            .unwrap();
+    }
+    assert_eq!(diagnostics::get().decoded, 0);
+    let after_seq = base.revision.session_seq - 1;
+    let SessionStorageResponse::Records { page } = fixture
+        .service
+        .execute(ReadRecords {
+            snapshot: base,
+            after_seq,
+            limit: 2,
+        })
+        .unwrap()
+    else {
+        panic!("missing pinned donor page");
+    };
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].session_seq, after_seq + 1);
+    assert_eq!(page.next_after_seq, None);
+}

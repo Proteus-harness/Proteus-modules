@@ -19,6 +19,27 @@ fn check_selected_format(kind: BackendKind, path: &Path) -> Result<()> {
     );
     Ok(())
 }
+
+fn journal_files(
+    kind: BackendKind,
+    path: &Path,
+    control: &control::LocatorState,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    #[cfg(all(unix, feature = "private-conversation"))]
+    if let Some(owner) = control.conversation.as_ref() {
+        let binding = conversation_migration::carrier(&owner.launch);
+        let journal = record_store::sqlite_conversation::canonical_path(&owner.root, &binding)?;
+        let wal = journal.with_file_name("conversation.sqlite-wal");
+        return Ok((journal, Some(wal)));
+    }
+    let _ = control;
+    check_selected_format(kind, path)?;
+    Ok((
+        kind.description_path(path),
+        kind.wal_file_name().map(|name| path.join(name)),
+    ))
+}
+
 pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescriptor> {
     let path = if path
         .file_name()
@@ -35,18 +56,17 @@ pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescr
     if control.deleted || !path.try_exists()? {
         return Err(SessionStorageFailure::MissingSession.into());
     }
-    check_selected_format(kind, &path)?;
     let identity = identity::resolve_session_identity(&path)?;
     let workspace_path = workspace_dir::workspace_path_from_session_dir(&path)?;
     let meta = std::fs::metadata(&path)?;
-    let journal = kind.description_path(&path);
+    let (journal, wal) = journal_files(kind, &path, &control)?;
     let mut modified = std::fs::metadata(&journal)
         .and_then(|m| m.modified())
         .or_else(|_| meta.modified())?;
     // Read-only SQLite snapshots can create an empty WAL without any change
     // to the session. Like source stamps, recency ignores that empty WAL.
-    if let Some(name) = kind.wal_file_name()
-        && let Ok(wal) = std::fs::metadata(path.join(name))
+    if let Some(wal) = wal
+        && let Ok(wal) = std::fs::metadata(wal)
         && wal.len() != 0
         && let Ok(wal_modified) = wal.modified()
     {
@@ -245,11 +265,11 @@ impl State {
                 .join(encoded)
                 .join(identity::short_session_directory_name(id)),
         )?;
-        check_selected_format(self.kind, &path)?;
         let may_create = identity::validate_new_session_target(&path, id)?;
         let control = super::control::load_locator_state(&path)?;
         let session = super::locator::make(&path, &workspace, id, parent, control.incarnation)?;
         let descriptor = if may_create || control.deleted {
+            check_selected_format(self.kind, &path)?;
             StorageSessionDescriptor {
                 session,
                 parent_session_id: parent,
@@ -338,6 +358,10 @@ impl State {
             control.generation = Uuid::new_v4();
             control.incarnation = key.incarnation;
             control.deleted = false;
+            #[cfg(all(unix, feature = "private-conversation"))]
+            {
+                control.conversation = None;
+            }
         }
         ensure!(!control.deleted, "session generation is retired");
         super::control::save(&path, &control)?;
@@ -346,13 +370,20 @@ impl State {
             token: Uuid::new_v4(),
             generation: control.generation,
         };
+        #[cfg(all(unix, feature = "private-conversation"))]
+        let backend = match control.conversation {
+            Some(owner) => conversation::WriterBackend::open(owner)?,
+            None => self.kind.backend(),
+        };
+        #[cfg(not(all(unix, feature = "private-conversation")))]
+        let backend = self.kind.backend();
         self.writers.insert(
             session.clone(),
             Writer {
                 lease: lease.clone(),
                 tokens: HashSet::from([lease.token]),
                 _ownership: ownership,
-                backend: self.kind.backend(),
+                backend,
                 fold: None,
                 head: None,
             },

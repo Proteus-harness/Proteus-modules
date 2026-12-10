@@ -106,7 +106,8 @@ impl State {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<(StorageRevision, StorageCommitAck)>> {
         let dir = self.checked_path(session)?;
-        let apply = |(fold, found): &mut (Fold, Option<(StorageRevision, StorageCommitAck)>),
+        let apply = |fold: &mut Fold,
+                     found: &mut Option<(StorageRevision, StorageCommitAck)>,
                      record: JournalReadRecord|
          -> Result<()> {
             ensure!(!cancelled(), "storage read canceled");
@@ -128,11 +129,21 @@ impl State {
             }
             Ok(())
         };
-        let (_, (_, found)) =
-            self.kind
-                .replay_with_boundary(&dir, session.session_id, None, |fold, record, _| {
-                    apply(fold, record)
-                })?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if let Some(owner) = conversation::owner(&dir)? {
+            let mut found = None;
+            conversation::replay(&owner, session.session_id, cancelled, |fold, record| {
+                apply(fold, &mut found, record.into())
+            })?;
+            self.checked_path(session)?;
+            return Ok(found);
+        }
+        let (_, (_, found)) = self.kind.replay_with_boundary(
+            &dir,
+            session.session_id,
+            None,
+            |(fold, found), record, _| apply(fold, found, record),
+        )?;
         ensure!(!cancelled(), "storage read canceled");
         Ok(found)
     }
