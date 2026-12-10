@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
@@ -319,7 +320,10 @@ def archive(package, binary, output, root=ROOT, *, expected_sha256=None):
         os.close(descriptor)
         try:
             with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped:
+                # ZIP stores local calendar time, not UTC. Normalize only disposable copies.
+                stamp = time.mktime((2000, 1, 2, 12, 0, 0, 0, 0, -1))
                 for target, path in sorted(staged.items()):
+                    os.utime(path, (stamp, stamp))
                     zipped.write(path, target.relative_to(stage))
             os.replace(temporary, destination)
         finally:

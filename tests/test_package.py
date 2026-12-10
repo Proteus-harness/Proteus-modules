@@ -2,10 +2,12 @@
 import importlib.util
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -228,6 +230,22 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(zipped.getinfo("bin/proteus-one-module").external_attr >> 16 & 0o111, 0o111)
             self.assertIn("share/modules/one/licenses/LICENSE", zipped.namelist())
             self.assertFalse(any("two" in name for name in zipped.namelist()))
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires POSIX timezone switching")
+    def test_zip_bytes_ignore_input_mtime_and_local_timezone(self):
+        item, binary = self.packages["one"], self.outputs["one"]
+        digest = package.file_sha256(binary)
+        sums = []
+        self.addCleanup(time.tzset)  # restore after patch.dict restores TZ
+        for zone, timestamp in (("UTC0", 1_000_000_000), ("EST5", 1_200_000_000)):
+            with patch.dict(os.environ, TZ=zone):
+                time.tzset()
+                os.utime(binary, (timestamp, timestamp))
+                archive = package.archive(item, binary, self.root / "dist", self.root,
+                                          expected_sha256=digest)
+                self.assertEqual(binary.stat().st_mtime, timestamp)
+                sums.append(package.file_sha256(archive))
+        self.assertEqual(sums[0], sums[1])
 
     def test_zip_uses_same_staged_payload_without_installing_it(self):
         item = self.packages["one"]
