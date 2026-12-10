@@ -4,14 +4,14 @@ use proteus_core::core::ToolCallRecordPhase;
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_long_poll_stops_process_and_preserves_completed_launch_in_cold_history() {
+async fn cancel_long_poll_preserves_live_session_for_next_turn() {
     for tty in [false, true] {
-        cancel_long_poll_and_check_cold_history(tty).await;
+        cancel_long_poll_and_resume_session(tty).await;
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn cancel_long_poll_and_check_cold_history(tty: bool) {
+async fn cancel_long_poll_and_resume_session(tty: bool) {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = terminal_config(&format!("http://{}", listener.local_addr().unwrap()));
@@ -85,18 +85,11 @@ async fn cancel_long_poll_and_check_cold_history(tty: bool) {
             .is_err()
     );
     let pid = std::fs::read_to_string(root.path().join("child.pid")).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
-        if !stat.is_ok_and(|stat| !stat.split_once(") ").unwrap().1.starts_with(['Z', 'X'])) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "canceled process descendant survived"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let pid = pid.trim();
+    assert!(
+        process_is_live(pid),
+        "cancelling a poll must leave the launched command running"
+    );
     let projection = crate::session_storage::open(session.clone())
         .unwrap()
         .load_projection()
@@ -113,6 +106,68 @@ async fn cancel_long_poll_and_check_cold_history(tty: bool) {
             .iter()
             .any(|record| matches!(&record.entry,
         JournalEntry::TurnSettled(settled) if settled.status == TurnSettlementStatus::Canceled))
+    );
+
+    let next_cancel = CancellationToken::new();
+    let next_run = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .run_with_cancellation("Continue the terminal.".into(), next_cancel)
+                .await
+        }
+    });
+    let (mut socket, _) = accept(&listener).await;
+    respond(
+        &mut socket,
+        json!([call(
+            "call_interrupt",
+            "write_stdin",
+            json!({"session_id": id, "chars": "\u{3}", "yield_time_ms": 5000})
+        )]),
+    )
+    .await;
+    let (mut socket, request) = accept(&listener).await;
+    let text = tool_text(&request, "call_interrupt");
+    assert!(text.contains("Process exited with code 130"), "{text}");
+    respond(
+        &mut socket,
+        json!([message("final_answer", &["Terminal stopped."])]),
+    )
+    .await;
+    let next_output = tokio::time::timeout(Duration::from_secs(5), next_run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(next_output.text, "Terminal stopped.");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if !process_is_live(pid) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "explicit interrupt left the process descendant alive"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let projection = crate::session_storage::open(session.clone())
+        .unwrap()
+        .load_projection()
+        .unwrap();
+    assert_eq!(projection.history, runtime.history().await.unwrap());
+    let results = history_results(&projection.history);
+    assert!(
+        results
+            .iter()
+            .any(|result| result.call_id == "call_exec" && result.ok)
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result.call_id == "call_interrupt" && result.ok)
     );
     drop(runtime);
     let cold = proteus_core::app_server::AgentAppServer::launch_resumed(
@@ -136,6 +191,19 @@ async fn cancel_long_poll_and_check_cold_history(tty: bool) {
             .filter_map(|item| item.tool.as_ref())
             .any(|tool| tool.call_id == "call_poll" && tool.status == "done")
     );
+    assert!(
+        transcript
+            .iter()
+            .filter_map(|item| item.tool.as_ref())
+            .any(|tool| tool.call_id == "call_interrupt" && tool.status == "done")
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_live(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .is_some_and(|stat| !stat.split_once(") ").unwrap().1.starts_with(['Z', 'X']))
 }
 
 #[cfg(target_os = "linux")]

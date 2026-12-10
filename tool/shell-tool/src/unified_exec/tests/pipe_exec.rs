@@ -305,14 +305,14 @@ fn poll_and_input_have_different_timeout_bounds() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cancel_poll_kills_process_group_and_removes_session() {
+fn cancel_poll_preserves_process_group_and_session_until_explicit_interrupt() {
     for tty in [false, true] {
-        cancel_poll_kills_process_group(tty);
+        cancel_poll_preserves_session(tty);
     }
 }
 
 #[cfg(target_os = "linux")]
-fn cancel_poll_kills_process_group(tty: bool) {
+fn cancel_poll_preserves_session(tty: bool) {
     let root = tempfile::tempdir().unwrap();
     let context = invocation_context(root.path());
     let first = exec_command_with_context(
@@ -366,6 +366,19 @@ fn cancel_poll_kills_process_group(tty: bool) {
     .unwrap_err();
     canceller.join().unwrap();
     assert!(error.to_string().contains("canceled"));
+    assert!(lock(sessions()).contains_key(&id));
+    for pid in pids {
+        assert!(
+            test_process_state(pid).is_some_and(|(_, running)| running),
+            "cancelling a poll must not kill session process {pid}"
+        );
+    }
+
+    let finished = write_stdin(
+        &context,
+        json!({"session_id": id, "chars": "\u{3}", "yield_time_ms": 5000}),
+    );
+    assert_eq!(finished["metadata"]["exited"], true, "{finished}");
     assert!(!lock(sessions()).contains_key(&id));
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {

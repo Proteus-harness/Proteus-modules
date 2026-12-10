@@ -243,7 +243,12 @@ fn write_stdin_impl(
     let collected = match wait_and_collect(&session, Duration::from_millis(yield_time_ms), host) {
         Ok(collected) => collected,
         Err(error) => {
-            terminate_session(session_id, &session);
+            // Cancelling a poll ends only this wait. The launched command and
+            // its handle remain owned until exit, explicit interrupt or idle
+            // cleanup, so a later turn can continue polling the same session.
+            if !invocation_is_cancelled(host).unwrap_or(false) {
+                terminate_session(session_id, &session);
+            }
             return Err(error);
         }
     };

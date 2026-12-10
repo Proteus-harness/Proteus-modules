@@ -54,7 +54,8 @@ impl BoundedOutput {
             let missing_head = Self::HEAD.saturating_sub(len);
             self.bytes.truncate(Self::HEAD);
             self.bytes.extend_from_slice(&chunk[..missing_head]);
-            self.bytes.extend_from_slice(&chunk[chunk.len() - Self::TAIL..]);
+            self.bytes
+                .extend_from_slice(&chunk[chunk.len() - Self::TAIL..]);
             self.next_tail = 0;
             return;
         }
@@ -107,7 +108,6 @@ pub(super) fn wait_and_collect(
         output = lock(&session.output);
         if cancelled {
             drop(output);
-            session.kill();
             anyhow::bail!("tool invocation canceled");
         }
         if output.exited {

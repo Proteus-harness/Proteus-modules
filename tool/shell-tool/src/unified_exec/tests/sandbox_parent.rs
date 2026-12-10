@@ -94,7 +94,7 @@ fn pty_signal_exit_preserves_the_signal_instead_of_reporting_one() {
 }
 
 #[test]
-fn cancellation_still_stops_sandbox_sessions_after_invocation_thread_exit() {
+fn poll_cancellation_preserves_sandbox_sessions_until_explicit_termination() {
     for tty in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let context = invocation_context(root.path());
@@ -125,7 +125,12 @@ fn cancellation_still_stops_sandbox_sessions_after_invocation_thread_exit() {
         });
         canceller.join().unwrap();
         assert!(result.unwrap_err().to_string().contains("canceled"));
-        assert!(!lock(sessions()).contains_key(&id));
+        assert!(lock(sessions()).contains_key(&id));
+        assert!(
+            !lock(&session.output).exited,
+            "cancel must not kill the command"
+        );
+        terminate_session(id, &session);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let output = lock(&session.output);
