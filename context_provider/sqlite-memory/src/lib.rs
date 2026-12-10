@@ -22,6 +22,8 @@ use rusqlite::{
 use serde::Deserialize;
 use serde_json::Value;
 
+mod schema;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SqliteMemoryConfig {
@@ -48,26 +50,6 @@ pub fn config_schema() -> proteus_contracts::domain::ModuleConfigSchema {
     }
 }
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS memory_items (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind       TEXT    NOT NULL,
-    content    TEXT    NOT NULL,
-    metadata   TEXT    NOT NULL DEFAULT '{}',
-    created_at INTEGER NOT NULL
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
-    USING fts5(content, kind, content='memory_items', content_rowid='id');
-CREATE TRIGGER IF NOT EXISTS memory_items_ai AFTER INSERT ON memory_items BEGIN
-    INSERT INTO memory_fts(rowid, content, kind)
-    VALUES (new.id, new.content, new.kind);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_items_ad AFTER DELETE ON memory_items BEGIN
-    INSERT INTO memory_fts(memory_fts, rowid, content, kind)
-    VALUES ('delete', old.id, old.content, old.kind);
-END;
-";
-
 struct SqliteMemoryStore {
     conn: Mutex<Connection>,
 }
@@ -78,7 +60,7 @@ impl SqliteMemoryStore {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
@@ -86,8 +68,8 @@ impl SqliteMemoryStore {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("failed to open {}", path.display()))?;
-        conn.execute_batch(SCHEMA)
-            .with_context(|| "failed to apply schema")?;
+        schema::prepare(&mut conn)
+            .with_context(|| format!("failed to prepare {}", path.display()))?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -280,8 +262,8 @@ mod tests {
     mod recall;
 
     fn fresh_conn() -> Mutex<Connection> {
-        let conn = Connection::open_in_memory().expect("in-memory sqlite");
-        conn.execute_batch(SCHEMA).expect("schema");
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite");
+        schema::prepare(&mut conn).expect("schema");
         Mutex::new(conn)
     }
 
