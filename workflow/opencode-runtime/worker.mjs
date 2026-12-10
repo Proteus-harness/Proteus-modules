@@ -12,7 +12,8 @@ await runComponent(async binding => {
     }
     if (binding.slot === "hook" && binding.module_id === "opencode_compact") {
         const { createCompactionExport } = await import("./compaction.mjs");
-        return createCompactionExport(binding);
+        const { sharedContextHook } = await import("../../components/module-runtime-js/shared-context.mjs");
+        return sharedContextHook(binding, createCompactionExport(binding));
     }
     if (binding.slot === "tool") {
         const { createFilesExport } = await import("./files.mjs");
