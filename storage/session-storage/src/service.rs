@@ -87,7 +87,7 @@ impl StorageService {
         }
     }
     pub fn supports_display_tail(&self) -> bool {
-        matches!(self.kind, BackendKind::Jsonl)
+        true
     }
     /// Durable operations finish under the service lock even if a caller stops
     /// waiting. Session identity and disposable cache reads only consult disk
@@ -493,6 +493,10 @@ impl Writer {
         let id = self.lease.session.session_id;
         if self.fold.is_none() {
             self.backend.recover(dir, id)?;
+            if let Some(fold) = self.backend.restore_fold(id)? {
+                self.head = None;
+                return Ok(self.fold.insert(fold));
+            }
             let stamps = catalog::source_stamp(dir, kind)?;
             let blobs = catalog::durable::blob_stamps(dir);
             let (source, fold) = kind.replay_complete(dir, id, |fold: &mut Fold, record| {
@@ -509,6 +513,14 @@ impl Writer {
                     extent: source.extent(),
                     hash: source.read_hash(),
                 });
+            self.backend.seed_fold(id, &fold, source.fingerprint())?;
+            if matches!(kind, BackendKind::Sqlite)
+                && let Some(head) = &mut self.head
+            {
+                // The catalog tracks file stamps. The SQLite seed just wrote
+                // derived tables after confirming the same canonical digest.
+                *head.stamps = catalog::source_stamp(dir, kind)?;
+            }
             self.fold = Some(fold);
         }
         Ok(self.fold.as_mut().expect("writer fold initialized"))

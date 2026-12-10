@@ -159,7 +159,7 @@ fn sqlite_prefix_replay_keeps_late_decode_and_early_gap_errors() {
 }
 
 #[test]
-fn cold_sqlite_snapshot_fuses_only_stock_rows_and_pins_the_same_pages() {
+fn cold_sqlite_snapshot_uses_the_committed_head_and_pins_the_same_pages() {
     use crate::backend::{JournalBackend, Sqlite};
 
     for stock in [true, false] {
@@ -203,7 +203,10 @@ fn cold_sqlite_snapshot_fuses_only_stock_rows_and_pins_the_same_pages() {
         };
         assert_eq!(snapshot.revision, f.revision);
         assert_eq!(snapshot.content_sha256, expected_hash);
-        assert_eq!(crate::diagnostics::get().decoded, 96);
+        assert_eq!(
+            crate::diagnostics::get().decoded,
+            if stock { 0 } else { 96 }
+        );
         assert_eq!(
             crate::diagnostics::get().fingerprint_bytes,
             if stock { 0 } else { bytes }

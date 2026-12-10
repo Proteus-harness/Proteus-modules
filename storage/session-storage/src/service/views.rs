@@ -76,6 +76,11 @@ impl State {
             warm(&prefix)?
         } else if let Some(cached) = self.load_catalog_head(&dir, &descriptor, &stamps) {
             warm(&cached)?
+        } else if matches!(kind, BackendKind::Sqlite)
+            && let Some(indexed) = Sqlite::indexed_snapshot(&dir, session_id)?
+        {
+            verified = true;
+            indexed
         } else {
             let blobs = catalog::durable::blob_stamps(&dir);
             let cut = self
@@ -178,6 +183,10 @@ impl State {
         snapshot: StorageSnapshot,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionStorageResponse> {
+        if let Some(usage) = self.get_snapshot(&snapshot)?.source.projected_usage()? {
+            ensure!(!cancelled(), "storage read canceled");
+            return Ok(SessionStorageResponse::Usage { usage });
+        }
         let source_unchanged = self.get_snapshot(&snapshot)?.source_is_unchanged()?;
         let id = snapshot.session.session_id;
         if source_unchanged

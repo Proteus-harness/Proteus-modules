@@ -86,14 +86,15 @@ impl Drop for Client {
 }
 
 #[test]
-fn provisional_display_tail_requires_a_negotiated_jsonl_export() {
+fn provisional_display_tail_requires_negotiation() {
     let config = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let offered = [SESSION_STORAGE_DISPLAY_TAIL_FEATURE];
     for (module, features, supported) in [
         ("jsonl", offered.as_slice(), true),
         ("jsonl", &[], false),
-        ("sqlite", offered.as_slice(), false),
+        ("sqlite", offered.as_slice(), true),
+        ("sqlite", &[], false),
     ] {
         let (mut client, manifest) = Client::with_features(module, features);
         let expected = if supported { json!(offered) } else { json!([]) };

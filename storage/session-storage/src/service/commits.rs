@@ -73,12 +73,9 @@ impl State {
         // the durable prefix before the next operation, instead of cloning the
         // entire conversation for every non-history journal fact.
         let result = (|| {
-            writer
-                .fold
-                .as_mut()
-                .expect("writer initialized")
-                .apply(record.session_id, &record)?;
-            writer.backend.append(&dir, &record)
+            let fold = writer.fold.as_mut().expect("writer initialized");
+            fold.apply(record.session_id, &record)?;
+            writer.backend.append_validated(&dir, &record, fold)
         })();
         match result {
             Ok(append) => {

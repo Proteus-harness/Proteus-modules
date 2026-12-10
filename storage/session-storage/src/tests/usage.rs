@@ -116,6 +116,107 @@ fn read(f: &Fixture, snapshot: &StorageSnapshot) -> SessionStorageResponse {
 }
 
 #[test]
+fn sqlite_restarts_from_transactional_projection_and_rejects_an_edited_journal() {
+    use SessionStorageRequest::*;
+    let mut f = Fixture::new(BackendKind::Sqlite);
+    f.append(vec![text("one visible entry")]);
+    for _ in 0..4 {
+        add_turn(&mut f, false);
+    }
+    let session = f.descriptor.session.clone();
+    f.service
+        .execute(ReleaseWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    f.service = StorageService::new(BackendKind::Sqlite);
+
+    crate::diagnostics::reset();
+    let head = f.snapshot();
+    let SessionStorageResponse::Usage { usage } = read(&f, &head) else {
+        panic!("expected usage");
+    };
+    assert_eq!(usage.requests.len(), 4);
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    assert_eq!(crate::diagnostics::get().fingerprint_bytes, 0);
+
+    let tail = |source| {
+        f.service
+            .execute(ReadDisplayTail {
+                session: session.clone(),
+                source,
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        tail(Some(head)),
+        SessionStorageResponse::DisplayTail {
+            records: vec![],
+            source_matches: true
+        }
+    );
+    let SessionStorageResponse::DisplayTail {
+        records,
+        source_matches: false,
+    } = tail(None)
+    else {
+        panic!("expected indexed tail");
+    };
+    assert_eq!(records.len(), 13);
+    assert!(
+        records
+            .iter()
+            .all(|record| record.entry.kind().is_display_record())
+    );
+
+    crate::diagnostics::reset();
+    let SessionStorageResponse::Writer { lease, revision } = f
+        .service
+        .execute(AcquireWriter {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected restored writer");
+    };
+    assert_eq!(revision, f.revision);
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    f.lease = lease;
+    f.append(vec![text("one suffix")]);
+    f.service
+        .execute(ReleaseWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+
+    let db = f.descriptor.record_location.as_ref().unwrap();
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute(
+        "UPDATE storage_checkpoint SET fold=zeroblob(length(fold))",
+        [],
+    )
+    .unwrap();
+    f.service = StorageService::new(BackendKind::Sqlite);
+    crate::diagnostics::reset();
+    let SessionStorageResponse::Writer { lease, revision } = f
+        .service
+        .execute(AcquireWriter {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected repaired writer");
+    };
+    assert_eq!(revision, f.revision);
+    assert_eq!(crate::diagnostics::get().decoded, revision.session_seq);
+    f.service.execute(ReleaseWriter { lease }).unwrap();
+    conn.execute("UPDATE journal SET payload=x'01' WHERE sequence=1", [])
+        .unwrap();
+    let restarted = StorageService::new(BackendKind::Sqlite);
+    assert!(restarted.execute(AcquireWriter { session }).is_err());
+}
+
+#[test]
 fn canceled_historical_usage_read_releases_its_journal_scan() {
     let mut f = Fixture::new(BackendKind::Jsonl);
     add_turn(&mut f, false);
@@ -284,7 +385,9 @@ fn cold_catalog_matches_strict_model_turn_history_and_audit() {
             .as_ref()
             .unwrap()
             .join(".storage-catalog-v1.json");
-        std::fs::remove_file(&index_path).unwrap();
+        if index_path.exists() {
+            std::fs::remove_file(&index_path).unwrap();
+        }
         let catalog = StorageService::new(kind);
         let list = |audit| SessionStorageRequest::List {
             config_root: f.root.path().to_owned(),

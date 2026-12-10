@@ -1,5 +1,6 @@
 //! Independent durable representations. Semantic validation is shared, not a file format.
 use crate::codec::ReplayReadCache;
+use crate::snapshot::Fold;
 use anyhow::Result;
 use proteus_contracts::domain::SessionId;
 use proteus_contracts::storage::journal::{
@@ -205,6 +206,9 @@ pub(crate) trait RecordSnapshot: Send {
     fn read_hash(&self) -> ring::digest::Context;
     fn extent(&self) -> u64;
     fn prefix_fingerprint(&mut self, sequence: u64) -> Result<Option<String>>;
+    fn projected_usage(&self) -> Result<Option<proteus_contracts::domain::SessionUsageSnapshot>> {
+        Ok(None)
+    }
 }
 
 pub(crate) trait JournalBackend: Send {
@@ -218,6 +222,20 @@ pub(crate) trait JournalBackend: Send {
     /// Caller holds the persistent writer lease. Only recovery may repair a torn tail.
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()>;
     fn append(&mut self, dir: &Path, record: &JournalRecord) -> Result<Append>;
+    fn restore_fold(&mut self, _id: SessionId) -> Result<Option<Fold>> {
+        Ok(None)
+    }
+    fn seed_fold(&mut self, _id: SessionId, _fold: &Fold, _fingerprint: &str) -> Result<()> {
+        Ok(())
+    }
+    fn append_validated(
+        &mut self,
+        dir: &Path,
+        record: &JournalRecord,
+        _fold: &Fold,
+    ) -> Result<Append> {
+        self.append(dir, record)
+    }
 }
 
 pub(crate) fn replay_records_with<T>(

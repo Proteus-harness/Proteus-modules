@@ -118,6 +118,31 @@ impl StorageService {
             .local_path
             .clone()
             .context("missing local session path")?;
+        if matches!(self.kind, BackendKind::Sqlite)
+            && let Some((source, fold, display)) =
+                Sqlite::indexed_display(&dir, session.session_id, budget, cancelled)?
+        {
+            let state = fold.into_resume(session.session_id);
+            if state_fits(&state) {
+                let identity = StorageSnapshot {
+                    session: session.clone(),
+                    snapshot_id: Uuid::new_v4().to_string(),
+                    revision: state.conversation.revision,
+                    content_sha256: source.fingerprint().to_owned(),
+                };
+                let mut snapshot = SnapshotState::new(identity.clone(), source, true, None)?;
+                snapshot.display = Some(display);
+                let mut service = lock_for_read(&self.state, cancelled)?;
+                service.checked_path(&session)?;
+                service.remember_snapshot(snapshot);
+                return Ok(SessionStorageResponse::DisplaySnapshot {
+                    projection: Some(StorageDisplaySnapshot {
+                        snapshot: identity,
+                        state,
+                    }),
+                });
+            }
+        }
         let stamps = catalog::source_stamp(&dir, self.kind)?;
         if matches!(self.kind, BackendKind::Jsonl)
             && let Some((snapshot, projection, prefix)) =

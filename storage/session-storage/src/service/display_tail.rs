@@ -53,13 +53,19 @@ impl StorageService {
         source: Option<StorageSnapshot>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionStorageResponse> {
-        ensure!(
-            self.supports_display_tail(),
-            "display tail requires JSONL storage"
-        );
         check_cancelled(cancelled)?;
         // Neither this read nor its final identity check needs the writer lock.
         let dir = checked_path(&session)?;
+        if matches!(self.kind, BackendKind::Sqlite) {
+            let (records, source_matches) =
+                Sqlite::indexed_tail(&dir, &session, source.as_ref(), cancelled)?;
+            check_cancelled(cancelled)?;
+            checked_path(&session)?;
+            return Ok(SessionStorageResponse::DisplayTail {
+                records,
+                source_matches,
+            });
+        }
         ensure!(
             !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
             "session contains a SQLite journal"

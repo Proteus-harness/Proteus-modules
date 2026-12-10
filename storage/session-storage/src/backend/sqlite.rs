@@ -4,8 +4,10 @@ use ::record_store::sqlite_rows::{
     self as encoded_rows, PrefixRows, PrefixStatus, is_writer_journal, payload_bytes,
 };
 use anyhow::{Context, ensure};
+use proteus_contracts::contracts::StorageRevision;
 use ring::digest::{Context as HashContext, SHA256};
 use rusqlite::{Connection, params};
+mod projection;
 mod record;
 #[cfg(test)]
 mod record_store_proof;
@@ -91,11 +93,95 @@ fn snapshot_source(
         after: 0,
         id,
         fingerprint,
+        projection: None,
         current_hash: HashContext::new(&SHA256),
     })
 }
 
 impl Sqlite {
+    fn projected_source(dir: &Path, id: SessionId) -> Result<Option<SqliteSnapshot>> {
+        let (conn, end) = open_source(dir, id)?;
+        let Some(conn) = conn else {
+            return Ok(None);
+        };
+        let Some(head) = projection::read_head(&conn, end)? else {
+            return Ok(None);
+        };
+        let mut source = snapshot_source(
+            Some(conn),
+            id,
+            end,
+            Some(&PrefixHint {
+                extent: end,
+                fingerprint: head.fingerprint.clone(),
+            }),
+        )?;
+        source.projection = Some(head);
+        Ok(Some(source))
+    }
+
+    pub(crate) fn indexed_snapshot(
+        dir: &Path,
+        id: SessionId,
+    ) -> Result<Option<(Box<dyn RecordSnapshot>, StorageRevision)>> {
+        Ok(Self::projected_source(dir, id)?.map(|source| {
+            let revision = source.projection.as_ref().expect("indexed source").revision;
+            (Box::new(source) as Box<dyn RecordSnapshot>, revision)
+        }))
+    }
+
+    pub(crate) fn indexed_display(
+        dir: &Path,
+        id: SessionId,
+        budget: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<
+        Option<(
+            Box<dyn RecordSnapshot>,
+            Fold,
+            crate::display::DisplayRecords,
+        )>,
+    > {
+        let Some(source) = Self::projected_source(dir, id)? else {
+            return Ok(None);
+        };
+        let conn = source.conn.as_ref().expect("indexed connection");
+        let head = source.projection.as_ref().expect("indexed source");
+        if head.checkpoint_seq == 0 || budget == 0 {
+            return Ok(None);
+        }
+        let Some(fold) = projection::restore(conn, id, head)? else {
+            return Ok(None);
+        };
+        let Some(display) = projection::stage_display(conn, id, head.revision, budget, cancelled)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((Box::new(source), fold, display)))
+    }
+
+    pub(crate) fn indexed_tail(
+        dir: &Path,
+        session: &proteus_contracts::contracts::SessionLocator,
+        cached: Option<&proteus_contracts::contracts::StorageSnapshot>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<JournalRecord>, bool)> {
+        let Some(source) = Self::projected_source(dir, session.session_id)? else {
+            return Ok((Vec::new(), false));
+        };
+        let head = source.projection.as_ref().expect("indexed source");
+        if cached.is_some_and(|cached| {
+            &cached.session == session
+                && cached.revision == head.revision
+                && cached.content_sha256 == head.fingerprint
+        }) {
+            return Ok((Vec::new(), true));
+        }
+        let conn = source.conn.as_ref().expect("indexed connection");
+        let records = projection::display_tail(conn, session.session_id, source.end, cancelled)?;
+        Ok((records, false))
+    }
+
     pub(crate) fn replay_snapshot_owned<T>(
         dir: &Path,
         id: SessionId,
@@ -129,6 +215,7 @@ impl Sqlite {
                         id,
                         after,
                         fingerprint,
+                        projection: None,
                         current_hash: hash,
                     }),
                     folded,
@@ -242,7 +329,16 @@ impl JournalBackend for Sqlite {
         hint: &PrefixHint,
     ) -> Result<Box<dyn RecordSnapshot>> {
         let (conn, end) = open_source(dir, id)?;
-        Ok(Box::new(snapshot_source(conn, id, end, Some(hint))?))
+        let head = if let Some(conn) = &conn
+            && end == hint.extent
+        {
+            projection::read_head(conn, end)?.filter(|head| head.fingerprint == hint.fingerprint)
+        } else {
+            None
+        };
+        let mut source = snapshot_source(conn, id, end, Some(hint))?;
+        source.projection = head;
+        Ok(Box::new(source))
     }
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()> {
         ensure!(
@@ -265,15 +361,48 @@ impl JournalBackend for Sqlite {
             validate_identity(&conn, session_id)?;
             self.writer = Some(conn);
         }
+        Ok(())
+    }
+    fn append(&mut self, _dir: &Path, record: &JournalRecord) -> Result<Append> {
+        self.append_record(record, None)
+    }
+    fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
         let conn = self.writer.as_ref().expect("writer opened");
-        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        let tx = conn.unchecked_transaction()?;
+        let seq = encoded_rows::max_sequence(&tx)?;
+        if let Some(head) = projection::read_head(&tx, seq)?
+            && let Some(fold) = projection::restore(&tx, id, &head)?
+        {
+            tx.commit()?;
+            return Ok(Some(fold));
+        }
+        let check: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         ensure!(
             check == "ok",
             "SQLite journal integrity check failed: {check}"
         );
-        Ok(())
+        Ok(None)
     }
-    fn append(&mut self, _dir: &Path, record: &JournalRecord) -> Result<Append> {
+    fn seed_fold(&mut self, id: SessionId, fold: &Fold, fingerprint: &str) -> Result<()> {
+        projection::seed(
+            self.writer.as_mut().expect("writer opened"),
+            id,
+            fold,
+            fingerprint,
+        )
+    }
+    fn append_validated(
+        &mut self,
+        _dir: &Path,
+        record: &JournalRecord,
+        fold: &Fold,
+    ) -> Result<Append> {
+        self.append_record(record, Some(fold))
+    }
+}
+
+impl Sqlite {
+    fn append_record(&mut self, record: &JournalRecord, fold: Option<&Fold>) -> Result<Append> {
         let conn = self
             .writer
             .as_mut()
@@ -289,9 +418,20 @@ impl JournalBackend for Sqlite {
         tx.execute("INSERT OR IGNORE INTO journal_identity(singleton,schema_version,session_id) VALUES(1,?1,?2)",
             params![JOURNAL_SCHEMA_VERSION, session_id])?;
         validate_identity(&tx, session_id)?;
+        let head = if fold.is_some() && is_writer_journal(&tx) {
+            Some(
+                projection::read_head(&tx, record.session_seq - 1)?
+                    .context("SQLite projection head changed before append; recover the writer")?,
+            )
+        } else {
+            None
+        };
         let mut record_buf = uuid::Uuid::encode_buffer();
         let record_id: &str = record.record_id.hyphenated().encode_lower(&mut record_buf);
         encoded_rows::insert_next(&tx, record.session_seq, record_id, &payload)?;
+        if let Some((head, fold)) = head.zip(fold) {
+            projection::advance(&tx, head, record, &payload, fold)?;
+        }
         tx.commit()?;
         Ok(Append {
             extent: record.session_seq,
@@ -308,6 +448,7 @@ struct SqliteSnapshot {
     id: SessionId,
     fingerprint: String,
     current_hash: HashContext,
+    projection: Option<projection::Head>,
 }
 impl SqliteSnapshot {
     // The public fingerprint stays lowercase hexadecimal. Compare the final
@@ -424,6 +565,12 @@ impl RecordSnapshot for SqliteSnapshot {
             );
         }
         Ok(Some(crate::io::digest_hex(hash.finish())))
+    }
+    fn projected_usage(&self) -> Result<Option<proteus_contracts::domain::SessionUsageSnapshot>> {
+        if let Some((conn, head)) = self.conn.as_ref().zip(self.projection.as_ref()) {
+            return projection::usage(conn, self.id, head);
+        }
+        Ok(None)
     }
 }
 

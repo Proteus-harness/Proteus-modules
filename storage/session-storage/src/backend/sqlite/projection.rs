@@ -1,0 +1,450 @@
+//! Revision-bound SQLite projections. The journal and these tables commit together.
+use super::*;
+use crate::snapshot::Fold;
+use proteus_contracts::{
+    contracts::StorageRevision,
+    domain::SessionUsageSnapshot,
+    storage::journal::{HistoryMutationKind, JournalEntry, JournalKind},
+};
+use rusqlite::OptionalExtension;
+use sha2::{Digest, Sha256, digest::common::hazmat::SerializableState};
+use std::io::{self, Write};
+
+const FOLD_LIMIT: usize = 16 * 1024 * 1024;
+const CHECKPOINT_INTERVAL: u64 = 128;
+const CHECKPOINT_SUFFIX_BYTES: usize = 8 * 1024 * 1024;
+const FORMAT: u32 = 1;
+const TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS storage_head (
+        id INTEGER PRIMARY KEY CHECK (id=1),
+        format INTEGER NOT NULL, seq INTEGER NOT NULL, revision INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL, hash_state BLOB NOT NULL, suffix_bytes INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS storage_checkpoint (
+        id INTEGER PRIMARY KEY CHECK (id=1),
+        seq INTEGER NOT NULL, fold BLOB NOT NULL, usage BLOB NOT NULL,
+        fold_checksum TEXT NOT NULL, usage_checksum TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS storage_display (
+        seq INTEGER PRIMARY KEY, history INTEGER NOT NULL
+    );";
+const INVALIDATORS: [(&str, &str); 3] = [
+    (
+        "storage_head_insert",
+        "CREATE TRIGGER storage_head_insert AFTER INSERT ON journal BEGIN DELETE FROM storage_head; END",
+    ),
+    (
+        "storage_head_update",
+        "CREATE TRIGGER storage_head_update AFTER UPDATE ON journal BEGIN DELETE FROM storage_head; END",
+    ),
+    (
+        "storage_head_delete",
+        "CREATE TRIGGER storage_head_delete AFTER DELETE ON journal BEGIN DELETE FROM storage_head; END",
+    ),
+];
+
+pub(super) struct Head {
+    pub revision: StorageRevision,
+    pub fingerprint: String,
+    hash: Sha256,
+    pub(super) checkpoint_seq: u64,
+    suffix_bytes: usize,
+}
+
+fn supports_projections(conn: &Connection) -> Result<bool> {
+    if !is_writer_journal(conn) {
+        return Ok(false);
+    }
+    let mut query =
+        conn.prepare_cached("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?1")?;
+    for (name, expected) in INVALIDATORS {
+        let actual: Option<String> = query.query_row([name], |row| row.get(0)).optional()?;
+        if actual.as_deref() != Some(expected) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn read_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
+    if !supports_projections(conn)? {
+        return Ok(None);
+    }
+    let Some((history_revision, fingerprint, hash, suffix_bytes, checkpoint_seq)) = conn
+        .query_row(
+            "SELECT revision, fingerprint, hash_state, suffix_bytes, (
+                 SELECT seq FROM storage_checkpoint WHERE id=1
+             ) FROM storage_head WHERE id=1 AND seq=?1 AND format=?2",
+            params![i64::try_from(end)?, FORMAT],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(hash) = hash
+        .as_slice()
+        .try_into()
+        .ok()
+        .and_then(|raw| Sha256::deserialize(&raw).ok())
+    else {
+        return Ok(None);
+    };
+    let Ok(history_revision) = u64::try_from(history_revision) else {
+        return Ok(None);
+    };
+    let Ok(checkpoint_seq) = u64::try_from(checkpoint_seq.unwrap_or(0)) else {
+        return Ok(None);
+    };
+    let Ok(suffix_bytes) = usize::try_from(suffix_bytes) else {
+        return Ok(None);
+    };
+    if history_revision > end || checkpoint_seq > end || fingerprint_hex(&hash) != fingerprint {
+        return Ok(None);
+    }
+    Ok(Some(Head {
+        revision: StorageRevision {
+            session_seq: end,
+            history_revision,
+        },
+        fingerprint,
+        hash,
+        checkpoint_seq,
+        suffix_bytes,
+    }))
+}
+
+fn fingerprint_hex(hash: &Sha256) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in hash.clone().finalize() {
+        write!(&mut hex, "{byte:02x}").expect("writing to String");
+    }
+    hex
+}
+
+fn save_head(
+    conn: &Connection,
+    revision: StorageRevision,
+    hash: &Sha256,
+    suffix_bytes: usize,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO storage_head (id,format,seq,revision,fingerprint,hash_state,suffix_bytes)
+         VALUES (1,?1,?2,?3,?4,?5,?6)",
+        params![
+            FORMAT,
+            i64::try_from(revision.session_seq)?,
+            i64::try_from(revision.history_revision)?,
+            fingerprint_hex(hash),
+            &hash.serialize()[..],
+            i64::try_from(suffix_bytes)?
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_checkpoint(conn: &Connection, id: SessionId, fold: &Fold) -> Result<()> {
+    // Leave a usage report and current attempt boundary even when the writer
+    // is too large to checkpoint. Other commits can still use the indexes.
+    let bytes = bounded_json(fold)?.unwrap_or_default();
+    let usage = serde_json::to_vec(&fold.usage.snapshot(id))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO storage_checkpoint VALUES (1,?1,?2,?3,?4,?5)",
+        params![
+            i64::try_from(fold.session_seq)?,
+            bytes,
+            usage,
+            checkpoint_checksum(id, fold.session_seq, &bytes),
+            checkpoint_checksum(id, fold.session_seq, &usage)
+        ],
+    )?;
+    Ok(())
+}
+
+fn checkpoint_checksum(id: SessionId, seq: u64, bytes: &[u8]) -> String {
+    let mut hash = HashContext::new(&SHA256);
+    hash.update(id.as_bytes());
+    hash.update(&seq.to_le_bytes());
+    hash.update(bytes);
+    crate::io::digest_hex(hash.finish())
+}
+
+fn bounded_json(fold: &Fold) -> Result<Option<Vec<u8>>> {
+    struct Limit(Vec<u8>);
+    impl Write for Limit {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > FOLD_LIMIT - self.0.len() {
+                return Err(io::Error::other(
+                    "SQLite writer checkpoint exceeds its byte budget",
+                ));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Limit(Vec::new());
+    match serde_json::to_writer(&mut bytes, fold) {
+        Ok(()) => Ok(Some(bytes.0)),
+        Err(error) if error.is_io() => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn restore(conn: &Connection, id: SessionId, head: &Head) -> Result<Option<Fold>> {
+    let Some(mut fold) = conn
+        .query_row(
+            "SELECT seq, fold, fold_checksum FROM storage_checkpoint
+             WHERE id=1 AND length(fold) BETWEEN 1 AND ?1",
+            [FOLD_LIMIT as i64],
+            |row| {
+                let seq = row.get::<_, i64>(0)? as u64;
+                let bytes = payload_bytes(row, 1)?;
+                let checksum = row.get_ref(2)?;
+                if seq != head.checkpoint_seq
+                    || checksum.as_str()? != checkpoint_checksum(id, seq, bytes)
+                {
+                    return Ok(None);
+                }
+                Ok(serde_json::from_slice::<Fold>(bytes)
+                    .ok()
+                    .filter(|fold| fold.session_seq == seq))
+            },
+        )
+        .optional()?
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let mut query = conn.prepare(
+        "SELECT sequence,payload FROM journal WHERE sequence>?1 AND sequence<=?2 ORDER BY sequence",
+    )?;
+    let mut rows = query.query(params![
+        i64::try_from(head.checkpoint_seq)?,
+        i64::try_from(head.revision.session_seq)?
+    ])?;
+    while let Some(row) = rows.next()? {
+        fold.apply_replayed(
+            id,
+            record::decode_for_session(
+                id,
+                u64::try_from(row.get::<_, i64>(0)?)?,
+                payload_bytes(row, 1)?,
+            )?
+            .into(),
+        )?;
+    }
+    Ok((fold.revision() == head.revision).then_some(fold))
+}
+
+pub(super) fn usage(
+    conn: &Connection,
+    id: SessionId,
+    head: &Head,
+) -> Result<Option<SessionUsageSnapshot>> {
+    if head.revision.session_seq != head.checkpoint_seq {
+        return Ok(restore(conn, id, head)?.map(|fold| fold.usage.into_snapshot(id)));
+    }
+    conn.query_row(
+        "SELECT seq, usage, usage_checksum FROM storage_checkpoint
+         WHERE id=1 AND length(usage)<=?1",
+        [FOLD_LIMIT as i64],
+        |row| {
+            let bytes = payload_bytes(row, 1)?;
+            let checksum = row.get_ref(2)?;
+            let seq = row.get::<_, i64>(0)? as u64;
+            if seq != head.checkpoint_seq
+                || checksum.as_str()? != checkpoint_checksum(id, seq, bytes)
+            {
+                return Ok(None);
+            }
+            Ok(serde_json::from_slice::<SessionUsageSnapshot>(bytes)
+                .ok()
+                .filter(|usage| usage.session_id == id))
+        },
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(Into::into)
+}
+
+pub(super) fn stage_display(
+    conn: &Connection,
+    id: SessionId,
+    revision: StorageRevision,
+    budget: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<crate::display::DisplayRecords>> {
+    let Some(mut stage) = crate::display::DisplayWriter::new(budget) else {
+        return Ok(None);
+    };
+    let mut statement = conn.prepare_cached(
+        "SELECT display.seq, journal.payload
+         FROM storage_display AS display JOIN journal ON journal.sequence=display.seq
+         WHERE display.seq<=?1 ORDER BY display.seq",
+    )?;
+    let mut rows = statement.query([i64::try_from(revision.session_seq)?])?;
+    while let Some(row) = rows.next()? {
+        ensure!(!cancelled(), "display snapshot capture canceled");
+        let bytes = payload_bytes(row, 1)?;
+        let record = record::decode_for_session(id, u64::try_from(row.get::<_, i64>(0)?)?, bytes)?;
+        ensure!(
+            record.entry.kind().is_display_record(),
+            "SQLite display index does not match its record"
+        );
+        if stage.push(&record).is_err() {
+            return Ok(None);
+        }
+    }
+    Ok(stage.finish_projection(revision))
+}
+
+pub(super) fn display_tail(
+    conn: &Connection,
+    id: SessionId,
+    end: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<JournalRecord>> {
+    // Cap provisional decoding independently of the wider wire frame.
+    const BUDGET: usize = 512 * 1024;
+    const LIMIT: usize =
+        proteus_contracts::contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS;
+    let mut stmt = conn.prepare_cached(
+        "SELECT display.seq, display.history,
+                CASE WHEN length(journal.payload)<=?2 THEN journal.payload END
+         FROM storage_display AS display JOIN journal ON journal.sequence=display.seq
+         WHERE display.seq<=?1 ORDER BY display.seq DESC LIMIT ?3",
+    )?;
+    let mut rows = stmt.query(params![i64::try_from(end)?, BUDGET as i64, LIMIT as i64])?;
+    let mut remaining = BUDGET;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next()? {
+        ensure!(!cancelled(), "display tail read canceled");
+        let history: bool = row.get(1)?;
+        let value = row.get_ref(2)?;
+        let bytes = value
+            .as_blob_or_null()?
+            .filter(|bytes| bytes.len() <= remaining);
+        let Some(bytes) = bytes else {
+            // A missing mutation could have replaced the conversation.
+            if history {
+                break;
+            }
+            continue;
+        };
+        let record = record::decode_for_session(id, u64::try_from(row.get::<_, i64>(0)?)?, bytes)?;
+        let baseline = matches!(&record.entry,
+            JournalEntry::HistoryMutated(change) if change.mutation != HistoryMutationKind::Append);
+        remaining -= bytes.len();
+        records.push(record);
+        if baseline {
+            break;
+        }
+    }
+    records.reverse();
+    Ok(records)
+}
+
+pub(super) fn seed(
+    conn: &mut Connection,
+    id: SessionId,
+    fold: &Fold,
+    expected: &str,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !is_writer_journal(&tx) {
+        return Ok(());
+    }
+    tx.execute_batch(TABLES)?;
+    for (name, body) in INVALIDATORS {
+        tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}; {body};"))?;
+    }
+    tx.execute("DELETE FROM storage_display", [])?;
+    let mut hash = Sha256::new();
+    let mut index = tx.prepare("INSERT INTO storage_display VALUES (?1,?2)")?;
+    let seq = fold.session_seq;
+    ensure!(
+        encoded_rows::max_sequence(&tx)? == seq,
+        "SQLite journal advanced after validation"
+    );
+    let mut query = tx.prepare(
+        "SELECT sequence, payload, json_extract(CAST(payload AS TEXT),'$.entry.kind')
+         FROM journal ORDER BY sequence",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        hash.update(payload_bytes(row, 1)?);
+        let kind = row.get_ref(2)?.as_str()?;
+        if is_display_name(kind) {
+            index.execute(params![row.get::<_, i64>(0)?, kind == "history_mutated"])?;
+        }
+    }
+    drop(rows);
+    drop(query);
+    drop(index);
+    ensure!(
+        fingerprint_hex(&hash) == expected,
+        "SQLite journal changed after validation"
+    );
+    save_checkpoint(&tx, id, fold)?;
+    save_head(&tx, fold.revision(), &hash, 0)?;
+    tx.commit()?;
+    Ok(())
+}
+
+// Stable journal discriminants. Fresh appends use JournalKind directly.
+fn is_display_name(kind: &str) -> bool {
+    matches!(
+        kind,
+        "history_mutated"
+            | "model_message_recorded"
+            | "model_response_recorded"
+            | "tool_call_recorded"
+            | "tool_result_recorded"
+            | "tool_effect_recorded"
+            | "subagent_session_bound_recorded"
+            | "turn_opened"
+            | "turn_settled"
+    )
+}
+
+pub(super) fn advance(
+    conn: &Connection,
+    head: Head,
+    record: &JournalRecord,
+    bytes: &[u8],
+    fold: &Fold,
+) -> Result<()> {
+    let kind = record.entry.kind();
+    if kind.is_display_record() {
+        conn.execute(
+            "INSERT INTO storage_display VALUES (?1,?2)",
+            params![
+                i64::try_from(record.session_seq)?,
+                kind == JournalKind::HistoryMutated
+            ],
+        )?;
+    }
+    let mut suffix_bytes = head.suffix_bytes.saturating_add(bytes.len());
+    if record.session_seq.saturating_sub(head.checkpoint_seq) >= CHECKPOINT_INTERVAL
+        || suffix_bytes >= CHECKPOINT_SUFFIX_BYTES
+        || matches!(record.entry, JournalEntry::TurnSettled(_))
+    {
+        save_checkpoint(conn, record.session_id, fold)?;
+        suffix_bytes = 0;
+    }
+    let mut hash = head.hash;
+    hash.update(bytes);
+    save_head(conn, fold.revision(), &hash, suffix_bytes)
+}
