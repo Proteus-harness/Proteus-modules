@@ -317,11 +317,7 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
             continue;
         }
         match response.result {
-            HookResponse::ModelContext {
-                instructions,
-                messages,
-            } => {
-                assert!(messages.is_empty());
+            HookResponse::ModelInstructions { instructions } => {
                 assert_eq!(instructions.last().unwrap().text, "Verify assumptions");
             }
             HookResponse::ToolSelection { output } => assert!(output.tools.is_empty()),

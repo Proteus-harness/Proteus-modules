@@ -239,7 +239,7 @@ fn history() -> Vec<CanonicalMessage> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_base_instructions_cross_the_real_hook_boundary() {
     use proteus_contracts::{
-        contracts::ModelCallOrigin,
+        contracts::{ModelCallOrigin, apply_hook_response},
         model_standard::{InstructionBlock, InstructionKind},
     };
     let workspace = tempfile::tempdir().unwrap();
@@ -273,11 +273,12 @@ async fn pinned_base_instructions_cross_the_real_hook_boundary() {
         );
         let request = CanonicalModelRequest::new(ModelRef::new("fake", model), messages.clone())
             .with_instructions(vec![custom.clone()]);
+        let event = HookEvent::BeforeModel {
+            origin: ModelCallOrigin::Direct,
+            request,
+        };
         let input = HookInput {
-            event: HookEvent::BeforeModel {
-                origin: ModelCallOrigin::Direct,
-                request,
-            },
+            event: event.clone(),
             attribution: ExecutionAttribution::detached(new_execution_id()),
             cwd: cwd.clone(),
             conversation: None,
@@ -287,17 +288,19 @@ async fn pinned_base_instructions_cross_the_real_hook_boundary() {
             .invoke(input, Arc::new(NoModelHost))
             .await
             .unwrap();
-        let HookResponse::ModelContext {
-            messages: actual,
-            instructions,
-        } = response
-        else {
-            panic!("expected instruction preparation")
+        let HookResponse::ModelInstructions { instructions } = &response else {
+            panic!("expected instruction preparation, got {response:?}")
         };
-        assert_eq!(actual, messages);
+        let HookEvent::BeforeModel { request, .. } =
+            apply_hook_response(&event, &response).unwrap()
+        else {
+            panic!("expected model event after applying instructions")
+        };
+        assert_eq!(request.messages, messages);
         assert_eq!(instructions.len(), 2);
         assert_eq!(instructions[0].text, expected);
         assert_eq!(instructions[1], custom);
+        assert_eq!(&request.instructions, instructions);
     }
 }
 
