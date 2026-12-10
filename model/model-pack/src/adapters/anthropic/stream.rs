@@ -336,16 +336,13 @@ impl AnthropicStreamState {
             }
         }
 
+        // ToolCall parts and tool_calls are populated together, only for tool_use.
         let finish_reason = match self.stop_reason.as_deref() {
             Some("end_turn") | Some("stop_sequence") => FinishReason::Stop,
             Some("max_tokens") | Some("model_context_window_exceeded") => FinishReason::Length,
             Some("tool_use") if !tool_calls.is_empty() => FinishReason::ToolCalls,
             _ => FinishReason::Unknown,
         };
-        if finish_reason != FinishReason::ToolCalls {
-            tool_calls.clear();
-            parts.retain(|part| !matches!(part, ContentPart::ToolCall { .. }));
-        }
         let mut message = CanonicalMessage::new(MessageRole::Assistant, parts);
         message.id = self.message_id;
         let mut resp = CanonicalModelResponse::new(message, tool_calls, finish_reason);

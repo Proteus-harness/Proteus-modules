@@ -23,6 +23,21 @@ pub fn main(
     register: impl Fn(&mut dyn ModuleRegistry, &ProcessComponentExportInitialize) -> Result<()>,
     schema: impl Fn(&ProcessComponentExportInitialize) -> Option<ModuleConfigSchema>,
 ) {
+    main_with_export(name, version, exports, |binding| {
+        Ok(Box::new(ModuleExport::register(
+            binding, &register, &schema,
+        )?))
+    });
+}
+
+/// Run a typed SDK export with the same package CLI and export allowlist as
+/// registry-backed implementations.
+pub fn main_with_export(
+    name: &str,
+    version: &str,
+    exports: &str,
+    load: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn proteus_module_sdk::Export>>,
+) {
     initialize_process();
     let result = (|| {
         let args: Vec<_> = std::env::args_os().collect();
@@ -46,9 +61,7 @@ pub fn main(
                     binding.module_id
                 );
             }
-            Ok(Box::new(ModuleExport::register(
-                binding, &register, &schema,
-            )?))
+            load(binding)
         })
     })();
     if let Err(error) = result {

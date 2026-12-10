@@ -73,7 +73,7 @@ impl DiagnosticReport {
         for diagnostic in &self.diagnostics {
             line.clear();
             line.push_str(diagnostic.severity);
-            if let Some(code) = &diagnostic.code {
+            if let Some(code) = display_label(diagnostic.code.as_deref()) {
                 write!(line, "[{code}]").expect("writing to a String");
             }
             write!(
@@ -86,7 +86,7 @@ impl DiagnosticReport {
                 diagnostic.range.end.character + 1,
             )
             .expect("writing to a String");
-            if let Some(source) = &diagnostic.source {
+            if let Some(source) = display_label(diagnostic.source.as_deref()) {
                 write!(line, " ({source})").expect("writing to a String");
             }
             writeln!(line, ": {}", diagnostic.message).expect("writing to a String");
@@ -259,6 +259,10 @@ fn severity_name(value: Option<&Value>) -> &'static str {
     }
 }
 
+fn display_label(label: Option<&str>) -> Option<&str> {
+    label.filter(|label| !label.trim().is_empty())
+}
+
 fn render_code(value: &Value) -> Option<String> {
     match value {
         Value::String(code) => Some(code.clone()),
@@ -319,6 +323,40 @@ mod tests {
                 .render(Path::new("src/lib.rs"))
                 .contains("error[E0308] src/lib.rs:2:3-2:6 (rustc): mismatched types")
         );
+    }
+
+    #[test]
+    fn blank_diagnostic_labels_are_hidden_only_in_text() {
+        for text in ["", " \t", "\u{00a0}\u{2003}"] {
+            let notification = json!({
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": "file:///fixture/core.rs",
+                    "diagnostics": [{
+                        "range": {
+                            "start": { "line": 0, "character": 0 },
+                            "end": { "line": 0, "character": 1 }
+                        },
+                        "severity": 1,
+                        "code": text,
+                        "source": text,
+                        "message": "detail"
+                    }]
+                }
+            });
+            let uri = "file:///fixture/core.rs";
+            let path = Path::new("core.rs");
+            let report = parse_publish_diagnostics(&notification, uri, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                report.render(path),
+                "Rust diagnostics for core.rs (1):\nerror core.rs:1:1-1:2: detail"
+            );
+            let metadata = report.metadata(path, uri);
+            assert_eq!(metadata["diagnostics"][0]["code"], text);
+            assert_eq!(metadata["diagnostics"][0]["source"], text);
+        }
     }
 
     #[test]

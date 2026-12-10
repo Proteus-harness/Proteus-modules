@@ -81,7 +81,12 @@ fn shell_worker(binary: &Path, workspace: &Path, id: &str, config: Value) -> Com
         ProcessSpec::new(binary.to_string_lossy().into_owned())
             .cwd(workspace)
             .env("HOME", workspace.to_string_lossy().into_owned()),
-        ProcessComponentBinding::new("source-capture-check", [export]).unwrap(),
+        ProcessComponentBinding::new(
+            "source-capture-check",
+            [export],
+            PROCESS_CONTRACT_AUTHORITIES,
+        )
+        .unwrap(),
         ComponentBrokerOptions::default(),
     )
     .unwrap()

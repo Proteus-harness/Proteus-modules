@@ -1,7 +1,7 @@
 //! Metadata-invalidated bounded catalog cache; never used to authorize execution.
 use super::*;
 use proteus_contracts::model_standard::CanonicalMessage;
-use std::{collections::hash_map::Entry, fs::Metadata, time::UNIX_EPOCH};
+use std::{fs::Metadata, sync::Arc, time::UNIX_EPOCH};
 pub(super) mod durable;
 #[cfg(test)]
 mod replay_tests;
@@ -54,20 +54,14 @@ fn file_stamp(meta: &Metadata) -> Result<FileStamp> {
         changed,
     })
 }
-pub(super) type SourceStamp = Vec<Option<FileStamp>>;
+// Every source observation covers the journal, its sidecar and session.json.
+pub(super) type SourceStamp = [Option<FileStamp>; 3];
+
+pub(super) fn source_matches(dir: &Path, kind: BackendKind, stamps: &SourceStamp) -> Result<bool> {
+    Ok(&source_stamp(dir, kind)? == stamps)
+}
+
 pub(super) fn source_stamp(dir: &Path, kind: BackendKind) -> Result<SourceStamp> {
-    Ok(source_stamp_items(dir, kind)?.into())
-}
-
-pub(super) fn source_matches(
-    dir: &Path,
-    kind: BackendKind,
-    stamps: &[Option<FileStamp>],
-) -> Result<bool> {
-    Ok(source_stamp_items(dir, kind)?.as_slice() == stamps)
-}
-
-fn source_stamp_items(dir: &Path, kind: BackendKind) -> Result<[Option<FileStamp>; 3]> {
     let mut journal = kind.description_path(dir);
     let journal_stamp = stamp(&journal)?;
     let wal = if journal.capacity() - journal.as_os_str().len() >= "-wal".len()
@@ -122,14 +116,14 @@ impl SessionListFacts {
 }
 
 pub(super) struct CachedSummary {
-    stamps: Vec<Option<FileStamp>>,
+    stamps: Box<SourceStamp>,
     summary: StorageSessionSummary,
 }
 
 /// Authority for a resident fold starts at a verified replay and advances
 /// only across this writer's own successful appends.
 pub(super) struct WriterHead {
-    pub stamps: SourceStamp,
+    pub stamps: Box<SourceStamp>,
     pub blobs: durable::BlobStamps,
     pub extent: u64,
     pub hash: ring::digest::Context,
@@ -137,7 +131,7 @@ pub(super) struct WriterHead {
 
 impl WriterHead {
     pub(super) fn matches_source(&self, dir: &Path, kind: BackendKind) -> bool {
-        source_stamp_items(dir, kind).is_ok_and(|items| items.as_slice() == self.stamps.as_slice())
+        source_matches(dir, kind, &self.stamps).unwrap_or(false)
     }
 
     pub fn advance(
@@ -146,14 +140,15 @@ impl WriterHead {
         kind: BackendKind,
         append: crate::backend::Append,
     ) -> Option<()> {
-        let items = source_stamp_items(dir, kind).ok()?;
-        // Keep the allocation owned by the current verified writer head.
-        self.stamps.clear();
-        self.stamps.extend(items);
+        *self.stamps = source_stamp(dir, kind).ok()?;
         durable::update_blobs(dir, &mut self.blobs, append.blobs)?;
         self.extent = append.extent;
         self.hash.update(&append.bytes);
         Some(())
+    }
+
+    pub(super) fn matches_fingerprint(&self, expected: &str) -> bool {
+        crate::io::digest_matches(self.hash.clone().finish(), expected)
     }
 }
 
@@ -161,7 +156,7 @@ impl State {
     pub(super) fn catalog_before_sqlite_close(
         &self,
         session: &SessionLocator,
-    ) -> Option<(PathBuf, super::views::PrefixCache, StorageSessionSummary)> {
+    ) -> Option<(PathBuf, &super::views::PrefixCache, &StorageSessionSummary)> {
         if !matches!(self.kind, BackendKind::Sqlite) {
             return None;
         }
@@ -169,10 +164,10 @@ impl State {
         let prefix = self.prefixes.get(session)?;
         let dir = self.checked_path(session).ok()?;
         let stamps = source_stamp(&dir, self.kind).ok()?;
-        if cached.stamps != stamps || !prefix.valid_at(&dir, &stamps) {
+        if *cached.stamps != stamps || !prefix.valid_at(&dir, &stamps) {
             return None;
         }
-        Some((dir, prefix.clone(), cached.summary.clone()))
+        Some((dir, prefix, &cached.summary))
     }
 
     pub(super) fn load_catalog_head(
@@ -184,7 +179,7 @@ impl State {
         let (summary, prefix) = durable::load(self.kind, dir, descriptor, stamps)?;
         self.prefixes
             .remember(descriptor.session.clone(), prefix.clone());
-        self.remember_summary(stamps.clone(), summary);
+        self.remember_summary(Box::new(stamps.clone()), summary);
         Some(prefix)
     }
 
@@ -193,9 +188,9 @@ impl State {
         dir: &Path,
         summary: StorageSessionSummary,
         prefix: &super::views::PrefixCache,
-        blobs: durable::BlobStamps,
+        blobs: &durable::BlobStamps,
     ) {
-        durable::save(self.kind, dir, &summary, prefix, &blobs);
+        durable::save(self.kind, dir, &summary, prefix, blobs);
         self.remember_catalog_head(summary, prefix);
     }
 
@@ -221,11 +216,11 @@ impl State {
         &self,
         dir: &Path,
         session: &SessionLocator,
-        stamps: &[Option<FileStamp>],
+        stamps: &SourceStamp,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<SessionListFacts> {
         let cached = self.catalog.get(session)?;
-        if cached.stamps != stamps
+        if cached.stamps.as_ref() != stamps
             || !self
                 .prefixes
                 .get(session)?
@@ -236,32 +231,18 @@ impl State {
         Some(SessionListFacts::from_cached(&cached.summary))
     }
 
-    fn durable_summary(
-        &mut self,
-        dir: &Path,
-        descriptor: &StorageSessionDescriptor,
-        stamps: &[Option<FileStamp>],
-        cancelled: &dyn Fn() -> bool,
-    ) -> Option<StorageSessionSummary> {
-        let (summary, prefix) =
-            durable::load_with_cancellation(self.kind, dir, descriptor, stamps, cancelled)?;
-        self.prefixes.remember(descriptor.session.clone(), prefix);
-        self.remember_summary(stamps.to_vec(), summary.clone());
-        Some(summary)
-    }
-
-    fn remember_summary(&mut self, stamps: SourceStamp, summary: StorageSessionSummary) {
+    fn remember_summary(&mut self, stamps: Box<SourceStamp>, summary: StorageSessionSummary) {
         let session = summary.descriptor.session.clone();
         self.catalog
             .remember(session, CachedSummary { stamps, summary });
     }
 }
 
-/// Each resident has one queue entry. Lookup does not change eviction order;
-/// only a refresh renews a resident, and only admission can evict another.
+/// The map and eviction order share one locator for each resident. Lookup
+/// does not change eviction order; only a refresh renews a resident.
 pub(super) struct CatalogCache<V> {
-    entries: HashMap<SessionLocator, V>,
-    order: VecDeque<SessionLocator>,
+    entries: HashMap<Arc<SessionLocator>, V>,
+    order: VecDeque<Arc<SessionLocator>>,
 }
 
 impl<V> Default for CatalogCache<V> {
@@ -279,46 +260,51 @@ impl<V> CatalogCache<V> {
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&SessionLocator, &V)> {
-        self.entries.iter()
+        self.entries
+            .iter()
+            .map(|(key, value)| (key.as_ref(), value))
+    }
+
+    fn remove_from_order(&mut self, session: &SessionLocator) -> Option<Arc<SessionLocator>> {
+        if self.order.back().map(Arc::as_ref) == Some(session) {
+            self.order.pop_back()
+        } else {
+            self.order
+                .iter()
+                .position(|old| old.as_ref() == session)
+                .and_then(|index| self.order.remove(index))
+        }
     }
 
     pub(super) fn remove(&mut self, session: &SessionLocator) -> Option<V> {
         let entry = self.entries.remove(session)?;
-        // One queue entry per resident. Removing it preserves the order of all others.
-        if self.order.back() == Some(session) {
-            self.order.pop_back();
-        } else if let Some(index) = self.order.iter().position(|old| old == session) {
-            self.order.remove(index);
-        }
+        self.remove_from_order(session);
         Some(entry)
     }
 
     pub(super) fn remember(&mut self, session: SessionLocator, value: V) {
-        let session = match self.entries.entry(session) {
-            Entry::Occupied(mut entry) => {
-                entry.insert(value);
-                let key = entry.key();
-                if self.order.back() == Some(key) {
-                    return;
-                }
-                // Reuse the existing queue key; moving it maintains the
-                // ordering of all other residents.
-                let current = self.order.iter().position(|old| old == key);
-                current
-                    .and_then(|index| self.order.remove(index))
-                    .unwrap_or_else(|| key.clone())
+        let key = if let Some(entry) = self.entries.get_mut(&session) {
+            *entry = value;
+            if self.order.back().map(Arc::as_ref) == Some(&session) {
+                return;
             }
-            Entry::Vacant(entry) => {
-                let key = entry.key().clone();
-                entry.insert(value);
-                if self.order.len() == MAX_CATALOG_ENTRIES {
-                    let oldest = self.order.pop_front().expect("full catalog queue");
-                    self.entries.remove(&oldest);
-                }
-                key
+            self.remove_from_order(&session).unwrap_or_else(|| {
+                let (key, _) = self
+                    .entries
+                    .get_key_value(&session)
+                    .expect("updated resident");
+                Arc::clone(key)
+            })
+        } else {
+            let key = Arc::new(session);
+            self.entries.insert(Arc::clone(&key), value);
+            if self.order.len() == MAX_CATALOG_ENTRIES {
+                let oldest = self.order.pop_front().expect("full catalog queue");
+                self.entries.remove(oldest.as_ref());
             }
+            key
         };
-        self.order.push_back(session);
+        self.order.push_back(key);
     }
 }
 
@@ -390,7 +376,7 @@ impl CatalogRead {
         let summary = result.facts.with_descriptor(self.descriptor);
         let session = summary.descriptor.session.clone();
         let prefix = super::views::PrefixCache {
-            stamps: self.stamps,
+            stamps: Box::new(self.stamps),
             revision: result.revision,
             hint: result.hint,
             blob_digest: result.blob_digest,
@@ -422,14 +408,23 @@ impl StorageService {
             .as_deref()
             .context("session has no local path")?;
         // Ordinary resident hits only compare these three stamps.
-        let stamps = source_stamp_items(dir, self.kind)?;
+        let stamps = source_stamp(dir, self.kind)?;
         if !audit {
             if let Some(facts) = state.resident_facts(dir, &descriptor.session, &stamps, cancelled)
             {
                 return Ok(facts.with_descriptor(descriptor));
             }
             check_cancelled(cancelled)?;
-            if let Some(summary) = state.durable_summary(dir, &descriptor, &stamps, cancelled) {
+            if let Some((facts, prefix)) = durable::load_facts_with_cancellation(
+                self.kind,
+                dir,
+                &descriptor.session,
+                &stamps,
+                cancelled,
+            ) {
+                state.prefixes.remember(descriptor.session.clone(), prefix);
+                let summary = facts.with_descriptor(descriptor);
+                state.remember_summary(Box::new(stamps.clone()), summary.clone());
                 return Ok(summary);
             }
         }
@@ -437,7 +432,7 @@ impl StorageService {
         let dir = dir.to_path_buf();
         let read = CatalogRead {
             descriptor,
-            stamps: stamps.into(),
+            stamps,
             blobs: durable::blob_stamps_with_cancellation(&dir, cancelled),
         };
         check_cancelled(cancelled)?;

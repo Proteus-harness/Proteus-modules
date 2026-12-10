@@ -108,7 +108,7 @@ fn records_into_value(
         } else if let JournalEntry::ToolResultRecorded(recorded)
         | JournalEntry::ToolEffectRecorded(recorded) = &mut record.entry
         {
-            let strings = ToolResultStrings::take(&mut recorded.result);
+            let strings = ToolResultPayload::take(&mut recorded.result);
             let mut value = serde_json::to_value(record)?;
             strings.restore(&mut value, &["entry", "payload", "result"])?;
             output.push(value);
@@ -178,26 +178,16 @@ fn restore_string(
     Ok(())
 }
 
-struct ToolResultStrings([Option<String>; 2], Vec<(usize, String)>);
+struct ToolResultPayload([Option<String>; 2], Vec<ToolContent>);
 
-impl ToolResultStrings {
+impl ToolResultPayload {
     fn take(result: &mut ToolResult) -> Self {
         Self(
             [
                 take_compact_string(&mut result.output),
                 result.error.as_mut().and_then(take_compact_string),
             ],
-            result
-                .content
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(index, item)| match item {
-                    ToolContent::Image { data, .. } | ToolContent::Binary { data, .. } => {
-                        take_compact_string(data).map(|data| (index, data))
-                    }
-                    _ => None,
-                })
-                .collect(),
+            mem::take(&mut result.content),
         )
     }
 
@@ -226,13 +216,29 @@ impl ToolResultStrings {
                 .get_mut("content")
                 .and_then(Value::as_array_mut)
                 .context("serialized display tool result omitted its content array")?;
-            for (index, data) in self.1 {
-                restore_string(
-                    content.get_mut(index).and_then(|item| item.get_mut("data")),
-                    data,
-                    "serialized display tool content omitted its data slot",
-                    "serialized display tool content data slot changed",
-                )?;
+            content.reserve_exact(self.1.len());
+            for mut item in self.1 {
+                // Lift only already-compact strings, using the same field
+                // ordering emitted by the canonical DTO for each content item.
+                let moved = match &mut item {
+                    ToolContent::Text { text } => {
+                        take_compact_string(text).map(|text| ("text", text))
+                    }
+                    ToolContent::Image { data, .. } | ToolContent::Binary { data, .. } => {
+                        take_compact_string(data).map(|data| ("data", data))
+                    }
+                    _ => None,
+                };
+                let mut value = serde_json::to_value(item)?;
+                if let Some((field, text)) = moved {
+                    restore_string(
+                        value.get_mut(field),
+                        text,
+                        "serialized display tool content omitted its payload slot",
+                        "serialized display tool content payload slot changed",
+                    )?;
+                }
+                content.push(value);
             }
         }
         Ok(())
@@ -257,7 +263,7 @@ fn move_messages(
         serialized_parts.reserve_exact(parts.len());
         for mut part in parts {
             let tool_result = match &mut part.payload {
-                ContentPart::ToolResult { result } => Some(ToolResultStrings::take(result)),
+                ContentPart::ToolResult { result } => Some(ToolResultPayload::take(result)),
                 _ => None,
             };
             let owned_text: Option<(_, &[&str])> = match &mut part.payload {

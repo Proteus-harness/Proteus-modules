@@ -8,14 +8,17 @@ mod diagnostics;
 mod display;
 mod identity;
 mod io;
-mod lease;
+mod lease {
+    pub(crate) use record_store::SlotWriterLease as SessionWriteOwnership;
+}
 mod metadata;
 mod path_identity;
 mod service;
 mod snapshot;
 mod workspace_dir;
 
-pub use service::{BackendKind, StorageService};
+pub use backend::BackendKind;
+pub use service::StorageService;
 
 #[cfg(test)]
 mod tests;

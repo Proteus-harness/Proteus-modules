@@ -28,7 +28,12 @@ pub(super) fn is_checkpoint(item: &Value) -> bool {
 /// ciphertext are checked again before replay so another opaque item cannot
 /// be smuggled through this encoder.
 pub(super) fn validate_item(item: &Value) -> Result<&str> {
-    if item.get("type").and_then(Value::as_str) != Some("compaction") {
+    validate_checkpoint(item, false)
+}
+
+fn validate_checkpoint(item: &Value, accept_alias: bool) -> Result<&str> {
+    let kind = item.get("type").and_then(Value::as_str);
+    if kind != Some("compaction") && !(accept_alias && kind == Some("compaction_summary")) {
         bail!("OpenAI compaction checkpoint has an invalid type");
     }
     let Some(ciphertext) = item
@@ -48,17 +53,20 @@ pub(super) fn validate_item(item: &Value) -> Result<&str> {
 }
 
 pub(super) fn canonical_item(item: &Value) -> Result<Value> {
-    into_canonical_item(item.clone())
+    // Reject malformed provider items before copying their opaque payload.
+    validate_checkpoint(item, true)?;
+    Ok(normalize_checkpoint(item.clone()))
 }
 
-fn into_canonical_item(mut item: Value) -> Result<Value> {
+fn normalize_checkpoint(mut item: Value) -> Value {
     // Native Codex accepts this upstream alias while deserializing, then
     // serializes its single canonical Compaction variant back as compaction.
-    if item.get("type").and_then(Value::as_str) == Some("compaction_summary") {
-        item["type"] = Value::String("compaction".to_owned());
+    if let Some(Value::String(kind)) = item.get_mut("type")
+        && kind == "compaction_summary"
+    {
+        *kind = "compaction".to_owned();
     }
-    validate_item(&item)?;
-    Ok(item)
+    item
 }
 
 /// Match Codex's V2 collector: count completed output items, not an optional
@@ -76,5 +84,7 @@ pub(super) fn completed_checkpoint(items: &mut [Value]) -> Result<Value> {
     if checkpoints.next().is_some() {
         bail!("OpenAI compaction expected exactly one completed checkpoint, got multiple");
     }
-    into_canonical_item(items[index].take())
+    let item = items[index].take();
+    validate_checkpoint(&item, true)?;
+    Ok(normalize_checkpoint(item))
 }

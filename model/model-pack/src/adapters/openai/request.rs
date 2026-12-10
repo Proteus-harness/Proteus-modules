@@ -1,14 +1,17 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashSet;
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use super::{OpenAiPromptCacheConfig, model_profile::OpenAiModelProfile};
 use crate::{
-    adapters::context_render::{context_text_block, file_reference_block, instruction_text},
+    adapters::{
+        context_render::{context_text_block, file_reference_block, instruction_text, text_block},
+        tool_view::ModelTool,
+    },
     domain::{
         FileSearchHostedToolConfig, HostedToolConfig, ResponseFormat, ToolCall, ToolCallSurface,
-        ToolChoice, ToolContent, ToolSpec, ToolSurface, WebSearchHostedToolConfig,
+        ToolChoice, ToolContent, ToolSurface, WebSearchHostedToolConfig,
     },
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, MessagePhase, MessageRole,
@@ -70,23 +73,32 @@ pub(super) fn to_openai_request_with_cache(
         body["instructions"] = Value::String(instructions);
     }
 
+    let mut include_file_results = false;
+    let mut include_web_sources = false;
     if !request.tools.is_empty() {
-        body["tools"] = Value::Array(
-            request
-                .tools
-                .iter()
-                .map(to_openai_tool)
-                .collect::<Result<Vec<_>>>()?,
-        );
-        if let ToolChoice::Tool(name) = &request.tool_choice {
-            body["tool_choice"] = openai_named_tool_choice(request, name)?;
+        let mut has_hosted_tools = false;
+        let mut tools = Vec::with_capacity(request.tools.len());
+        for tool in request.tools.iter().map(ModelTool::from) {
+            tools.push(to_openai_tool(tool)?);
+            if let ToolSurface::ProviderHosted { config } = tool.surface {
+                has_hosted_tools = true;
+                match config {
+                    HostedToolConfig::FileSearch { config } => {
+                        include_file_results |= config.include_results;
+                    }
+                    HostedToolConfig::WebSearch { config } => {
+                        include_web_sources |= config.include_sources;
+                    }
+                    _ => {}
+                }
+            }
         }
-        if request
-            .tools
-            .iter()
-            .any(|tool| matches!(tool.surface, ToolSurface::ProviderHosted { .. }))
-            && let Some(max_tool_calls) = profile.hosted_tools.max_tool_calls()
-        {
+        body["tools"] = Value::Array(tools);
+        if let ToolChoice::Tool(name) = &request.tool_choice {
+            let tools = request.tools.iter().map(ModelTool::from);
+            body["tool_choice"] = openai_named_tool_choice(tools, name)?;
+        }
+        if has_hosted_tools && let Some(max_tool_calls) = profile.hosted_tools.max_tool_calls() {
             body["max_tool_calls"] = json!(max_tool_calls);
         }
     }
@@ -101,12 +113,16 @@ pub(super) fn to_openai_request_with_cache(
         body["max_output_tokens"] = json!(max_output_tokens);
     }
 
-    if let Some(text) = openai_text_controls(&request.response_format, profile) {
+    if let Some(text) = openai_text_controls(
+        request.operation,
+        &request.response_format,
+        profile.effective_verbosity(),
+    ) {
         body["text"] = text;
     }
 
-    let mut include = BTreeSet::new();
-    if request.reasoning.effort.is_some() || request.reasoning.summary {
+    let include_reasoning = request.reasoning.effort.is_some() || request.reasoning.summary;
+    if include_reasoning {
         let mut reasoning = serde_json::Map::new();
         if let Some(effort) = &request.reasoning.effort {
             reasoning.insert("effort".to_owned(), Value::String(effort.clone()));
@@ -115,21 +131,27 @@ pub(super) fn to_openai_request_with_cache(
             reasoning.insert("summary".to_owned(), Value::String("auto".to_owned()));
         }
         body["reasoning"] = Value::Object(reasoning);
-        include.insert("reasoning.encrypted_content");
     }
-    collect_hosted_tool_includes(&request.tools, &mut include);
-    body["include"] = Value::Array(
-        include
+    // These are the only include fields; preserve their sorted wire order.
+    let fields = [
+        include_file_results.then_some("file_search_call.results"),
+        include_reasoning.then_some("reasoning.encrypted_content"),
+        include_web_sources.then_some("web_search_call.action.sources"),
+    ];
+    let mut include = Vec::with_capacity(fields.iter().flatten().count());
+    include.extend(
+        fields
             .into_iter()
-            .map(|value| Value::String(value.to_owned()))
-            .collect(),
+            .flatten()
+            .map(|field| Value::String(field.to_owned())),
     );
+    body["include"] = Value::Array(include);
 
     apply_openai_prompt_cache(request, prompt_cache, &mut body);
     if let Some(service_tier) = profile.service_tier.as_deref() {
         body["service_tier"] = Value::String(service_tier.to_owned());
     }
-    if let Some(client_metadata) = openai_client_metadata(request, profile)? {
+    if let Some(client_metadata) = openai_client_metadata(request, profile) {
         body["client_metadata"] = client_metadata;
     }
 
@@ -150,34 +172,37 @@ pub(super) fn to_openai_request_with_cache(
 }
 
 fn openai_text_controls(
+    operation: ModelOperation,
     response_format: &ResponseFormat,
-    profile: &OpenAiModelProfile,
+    verbosity: Option<&str>,
 ) -> Option<Value> {
     let mut controls = serde_json::Map::new();
-    if let Some(verbosity) = profile.effective_verbosity() {
+    if let Some(verbosity) = verbosity {
         controls.insert("verbosity".to_owned(), Value::String(verbosity.to_owned()));
     }
-    match response_format {
-        ResponseFormat::Text => {}
-        ResponseFormat::Json => {
-            controls.insert("format".to_owned(), json!({ "type": "json_object" }));
+    let format = match response_format {
+        // The compact encoder removes this slot after assembling the body. Keep
+        // its position for preserve_order builds, without copying a discarded schema.
+        ResponseFormat::Json | ResponseFormat::JsonSchema { .. }
+            if operation == ModelOperation::Compact =>
+        {
+            Some(Value::Null)
         }
+        ResponseFormat::Json => Some(json!({ "type": "json_object" })),
         ResponseFormat::JsonSchema {
             name,
             schema,
             strict,
-        } => {
-            controls.insert(
-                "format".to_owned(),
-                json!({
-                    "type": "json_schema",
-                    "name": name,
-                    "schema": schema,
-                    "strict": strict,
-                }),
-            );
-        }
-        _ => {}
+        } => Some(json!({
+            "type": "json_schema",
+            "name": name,
+            "schema": schema,
+            "strict": strict,
+        })),
+        _ => None,
+    };
+    if let Some(format) = format {
+        controls.insert("format".to_owned(), format);
     }
     (!controls.is_empty()).then_some(Value::Object(controls))
 }
@@ -185,21 +210,29 @@ fn openai_text_controls(
 fn openai_client_metadata(
     request: &CanonicalModelRequest,
     profile: &OpenAiModelProfile,
-) -> Result<Option<Value>> {
+) -> Option<Value> {
     let configured = &profile.client_metadata;
-    let request = &request.client_metadata;
-    let value = match (configured.is_empty(), request.is_empty()) {
-        (true, true) => return Ok(None),
-        (true, false) => serde_json::to_value(request)?,
-        (false, true) => serde_json::to_value(configured)?,
-        (false, false) => {
-            let mut merged = std::collections::BTreeMap::<&String, &String>::new();
-            merged.extend(configured);
-            merged.extend(request);
-            serde_json::to_value(merged)?
-        }
+    let overrides = &request.client_metadata;
+    if configured.is_empty() && overrides.is_empty() {
+        return None;
+    }
+    let surviving_defaults = configured
+        .iter()
+        .filter(|(key, _)| !overrides.contains_key(*key));
+    let default_count = if overrides.is_empty() {
+        configured.len()
+    } else {
+        surviving_defaults.clone().count()
     };
-    Ok(Some(value))
+    let mut metadata = serde_json::Map::with_capacity(default_count + overrides.len());
+    metadata.extend(
+        surviving_defaults
+            .chain(overrides)
+            .map(|(key, value)| (key.clone(), Value::String(value.clone()))),
+    );
+    // Preserve the BTreeMap key order even with serde_json/preserve_order.
+    metadata.sort_keys();
+    Some(Value::Object(metadata))
 }
 
 fn apply_openai_prompt_cache(
@@ -232,8 +265,8 @@ fn joined_instructions(request: &CanonicalModelRequest) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-fn to_openai_tool(tool: &ToolSpec) -> Result<Value> {
-    match &tool.surface {
+fn to_openai_tool(tool: ModelTool<'_>) -> Result<Value> {
+    match tool.surface {
         ToolSurface::Function {
             strict,
             output_schema,
@@ -268,13 +301,14 @@ fn to_openai_tool(tool: &ToolSpec) -> Result<Value> {
     }
 }
 
-fn openai_named_tool_choice(request: &CanonicalModelRequest, name: &str) -> Result<Value> {
-    let tool = request
-        .tools
-        .iter()
+fn openai_named_tool_choice<'a>(
+    mut tools: impl Iterator<Item = ModelTool<'a>>,
+    name: &str,
+) -> Result<Value> {
+    let tool = tools
         .find(|tool| tool.name == name)
         .ok_or_else(|| anyhow!("tool_choice references unknown tool '{name}'"))?;
-    match &tool.surface {
+    match tool.surface {
         ToolSurface::Function { .. } | ToolSurface::WorkflowFunction { .. } => {
             Ok(json!({ "type": "function", "name": name }))
         }
@@ -329,45 +363,15 @@ fn to_openai_file_search_tool(config: &FileSearchHostedToolConfig) -> Value {
     value
 }
 
-fn collect_hosted_tool_includes<'a>(tools: &'a [ToolSpec], include: &mut BTreeSet<&'a str>) {
-    for tool in tools {
-        match &tool.surface {
-            ToolSurface::ProviderHosted {
-                config:
-                    HostedToolConfig::WebSearch {
-                        config:
-                            WebSearchHostedToolConfig {
-                                include_sources: true,
-                                ..
-                            },
-                    },
-            } => {
-                include.insert("web_search_call.action.sources");
-            }
-            ToolSurface::ProviderHosted {
-                config:
-                    HostedToolConfig::FileSearch {
-                        config:
-                            FileSearchHostedToolConfig {
-                                include_results: true,
-                                ..
-                            },
-                    },
-            } => {
-                include.insert("file_search_call.results");
-            }
-            _ => {}
-        }
-    }
-}
-
 fn to_openai_input(
     messages: &[CanonicalMessage],
     supports_image_input: bool,
     supports_compaction: bool,
 ) -> Result<Vec<Value>> {
     let mut input: Vec<Value> = Vec::new();
-    let mut tool_call_surfaces = HashMap::new();
+    // Function results are the default, even when the call is absent from the
+    // retained history. Only preceding freeform calls need an index entry.
+    let mut freeform_call_ids = HashSet::new();
     for message in messages {
         let mut text_message_index: Option<usize> = None;
         for part in &message.parts {
@@ -398,9 +402,10 @@ fn to_openai_input(
                     input.push(user_input_message(context_text_block("input_text", chunk)));
                 }
                 ContentPart::ToolCall { call } => {
-                    tool_call_surfaces.insert(call.id.as_str(), call.surface);
                     match call.surface {
                         ToolCallSurface::Function => {
+                            // If the ID was reused, the latest call sets the surface.
+                            freeform_call_ids.remove(call.id.as_str());
                             let mut item = json!({
                                 "type": "function_call",
                                 "call_id": call.id,
@@ -414,12 +419,15 @@ fn to_openai_input(
                             item["arguments"] = Value::String(arguments);
                             input.push(item);
                         }
-                        ToolCallSurface::Freeform => input.push(json!({
-                            "type": "custom_tool_call",
-                            "call_id": call.id,
-                            "name": call.name,
-                            "input": freeform_tool_input(call)?,
-                        })),
+                        ToolCallSurface::Freeform => {
+                            freeform_call_ids.insert(call.id.as_str());
+                            input.push(json!({
+                                "type": "custom_tool_call",
+                                "call_id": call.id,
+                                "name": call.name,
+                                "input": freeform_tool_input(call)?,
+                            }));
+                        }
                         _ => {
                             return Err(anyhow!(
                                 "tool call '{}' uses unsupported surface for openai.responses",
@@ -429,19 +437,10 @@ fn to_openai_input(
                     }
                 }
                 ContentPart::ToolResult { result } => {
-                    let surface = tool_call_surfaces
-                        .get(result.call_id.as_str())
-                        .copied()
-                        .unwrap_or_default();
-                    let output_type = match surface {
-                        ToolCallSurface::Function => "function_call_output",
-                        ToolCallSurface::Freeform => "custom_tool_call_output",
-                        _ => {
-                            return Err(anyhow!(
-                                "tool result '{}' uses unsupported surface for openai.responses",
-                                result.call_id
-                            ));
-                        }
+                    let output_type = if freeform_call_ids.contains(result.call_id.as_str()) {
+                        "custom_tool_call_output"
+                    } else {
+                        "function_call_output"
                     };
                     let mut item = json!({
                         "type": output_type,
@@ -472,10 +471,7 @@ fn to_openai_input(
                     input.push(data.clone());
                 }
                 ContentPart::Image { image } => {
-                    let mut block =
-                        json!({ "type": "input_image", "image_url": null, "detail": "auto" });
-                    *block.get_mut("image_url").expect("image URL slot") =
-                        Value::String(super::super::images::data_url(image)?);
+                    let block = openai_image_block(super::super::images::data_url(image)?);
                     if let Some(index) = text_message_index {
                         input[index]["content"]
                             .as_array_mut()
@@ -538,15 +534,21 @@ fn openai_tool_output(
         ));
     }
     // Retain the existing text/error projection, then preserve inline images.
-    let mut text = json!({ "type": "input_text", "text": null });
-    text["text"] = Value::String(result.text_or_status());
-    let mut blocks = vec![text];
+    let mut blocks = vec![text_block("input_text", result.text_or_status())];
     for (mime_type, data) in images {
-        let mut image = json!({ "type": "input_image", "image_url": null, "detail": "auto" });
-        image["image_url"] = Value::String(format!("data:{mime_type};base64,{data}"));
-        blocks.push(image);
+        // Joining borrowed pieces builds the complete URL in one buffer.
+        let url = ["data:", mime_type, ";base64,", data].concat();
+        blocks.push(openai_image_block(url));
     }
     Ok(Value::Array(blocks))
+}
+
+fn openai_image_block(url: String) -> Value {
+    let mut block = serde_json::Map::with_capacity(3);
+    block.insert("type".into(), Value::String("input_image".into()));
+    block.insert("image_url".into(), Value::String(url));
+    block.insert("detail".into(), Value::String("auto".into()));
+    Value::Object(block)
 }
 
 fn openai_text_message(message: &CanonicalMessage, text: &str) -> Result<Value> {

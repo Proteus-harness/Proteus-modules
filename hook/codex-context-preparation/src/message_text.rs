@@ -1,5 +1,5 @@
 //! Shared text representation for compaction, independent of selection and model calls.
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt, path::Path};
 
 use proteus_contracts::model_standard::{CanonicalMessage, ContentPart};
 
@@ -30,7 +30,43 @@ fn joined_message_len(mut lengths: impl Iterator<Item = usize>) -> Option<usize>
 }
 
 pub(crate) fn message_text_len(message: &CanonicalMessage) -> Option<usize> {
-    joined_message_len(message_text_pieces(message).map(|text| text.len()))
+    joined_message_len(
+        message
+            .parts
+            .iter()
+            .filter_map(|part| part_text_len(&part.payload))
+            .filter(|length| *length != 0),
+    )
+}
+
+fn part_text_len(part: &ContentPart) -> Option<usize> {
+    let ContentPart::FileRef { path, content } = part else {
+        return part_text(part).map(|text| text.len());
+    };
+    let mut count = TextByteCount(0);
+    // Use the same Path::display formatter as the actual text, without
+    // allocating another string the size of the referenced content.
+    with_file_ref_text(path, content.as_ref()?, |text| fmt::write(&mut count, text))
+        .expect("counting FileRef text cannot fail");
+    assert!(count.0 <= isize::MAX as usize, "capacity overflow");
+    Some(count.0)
+}
+
+struct TextByteCount(usize);
+
+impl fmt::Write for TextByteCount {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 = self.0.checked_add(text.len()).expect("capacity overflow");
+        Ok(())
+    }
+}
+
+fn with_file_ref_text<T>(
+    path: &Path,
+    content: &str,
+    consume: impl FnOnce(fmt::Arguments<'_>) -> T,
+) -> T {
+    consume(format_args!("{}:\n{content}", path.display()))
 }
 
 pub(crate) fn message_text(message: &CanonicalMessage) -> Option<Cow<'_, str>> {
@@ -63,7 +99,7 @@ pub(crate) fn part_text(part: &ContentPart) -> Option<Cow<'_, str>> {
         ContentPart::Context { chunk } => Some(Cow::Borrowed(chunk.content.as_str())),
         ContentPart::FileRef { path, content } => content
             .as_ref()
-            .map(|content| Cow::Owned(format!("{}:\n{content}", path.display()))),
+            .map(|content| Cow::Owned(with_file_ref_text(path, content, fmt::format))),
         ContentPart::ToolCall { call } => {
             Some(Cow::Owned(format!("tool call {} {}", call.name, call.args)))
         }
@@ -80,5 +116,48 @@ pub(crate) fn part_text(part: &ContentPart) -> Option<Cow<'_, str>> {
         // part; annotations do not add model-visible prose to summarize.
         ContentPart::Citation { .. } => None,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn file_reference_matches_display(path: PathBuf, body: Option<String>) {
+        let old = body
+            .as_ref()
+            .map(|content| format!("{}:\n{content}", path.display()));
+        let part = ContentPart::FileRef {
+            path,
+            content: body,
+        };
+        assert_eq!(part_text_len(&part), old.as_ref().map(String::len));
+        assert_eq!(part_text(&part).as_deref(), old.as_deref());
+    }
+
+    #[test]
+    fn file_reference_count_preserves_empty_absent_and_utf8_bodies() {
+        file_reference_matches_display(PathBuf::new(), None);
+        file_reference_matches_display(PathBuf::new(), Some(String::new()));
+        file_reference_matches_display(PathBuf::from("α/файл"), Some("漢字\n🙂".repeat(64 * 1024)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_reference_count_uses_unix_path_display() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let raw_path = PathBuf::from(OsString::from_vec(vec![b'a', 0xff, b'b']));
+        file_reference_matches_display(raw_path, Some("ε".into()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_reference_count_uses_windows_path_display() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+        let raw_path = PathBuf::from(OsString::from_wide(&[b'a' as u16, 0xd800, b'b' as u16]));
+        file_reference_matches_display(raw_path, Some("ε".into()));
     }
 }

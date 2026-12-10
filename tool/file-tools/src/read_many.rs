@@ -44,7 +44,9 @@ impl ToolModule for ReadManyFilesTool {
                     "max_bytes_per_file": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Per-file byte budget. Defaults to 40960 and is capped at 102400."
+                        "description": format!(
+                            "Per-file source-text byte budget before adding line numbers. Defaults to {DEFAULT_MAX_BYTES_PER_FILE} and is capped at {MAX_MAX_BYTES_PER_FILE}. Line-number prefixes count toward the total output budget."
+                        )
                     },
                     "line_numbers": {
                         "type": "boolean",
@@ -311,3 +313,19 @@ fn append_line_numbers(output: &mut String, text: &str, budget: usize) -> bool {
 
 #[cfg(test)]
 mod utf8_tests;
+
+#[test]
+fn per_file_help_distinguishes_source_bytes_from_numbered_output() {
+    let text = "ёж";
+    let mut output = String::new();
+    assert!(!append_line_numbers(&mut output, text, 64));
+    assert!(output.len() > text.len());
+
+    let spec: serde_json::Value = serde_json::from_str(&ReadManyFilesTool.spec_json()).unwrap();
+    assert_eq!(
+        spec["input_schema"]["properties"]["max_bytes_per_file"]["description"],
+        format!(
+            "Per-file source-text byte budget before adding line numbers. Defaults to {DEFAULT_MAX_BYTES_PER_FILE} and is capped at {MAX_MAX_BYTES_PER_FILE}. Line-number prefixes count toward the total output budget."
+        )
+    );
+}

@@ -8,32 +8,46 @@ use proteus_contracts::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+const DEFAULT_RECALL_LIMIT: u64 = 20;
+
 pub(super) struct MemoryTool<S> {
     pub store: Arc<S>,
     pub remember: bool,
 }
 
+fn memory_tool_spec(remember: bool) -> ToolSpec {
+    if remember {
+        ToolSpec::new(
+            "remember_fact",
+            "Store a durable fact in long-term memory. Use for stable user/team preferences and codebase invariants that should survive across turns and sessions. Do not use for transient progress notes.",
+            json!({
+                "type": "object", "properties": {
+                    "kind": {"type": "string", "enum": ["preference", "fact"], "description": "preference = user/team conventions; fact = codebase invariants, API contracts, architectural decisions"},
+                    "content": {"type": "string", "description": "The fact itself, short and self-contained. Avoid chat-style context."},
+                    "metadata": {"type": "object", "description": "Optional structured context (source, scope, tags)."}
+                }, "required": ["kind", "content"]
+            }),
+            ToolSafety::WritesFiles,
+        )
+    } else {
+        ToolSpec::new("recall_memory", "Recall durable preferences and facts from long-term memory.", json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of memory entries to request; 0 requests none.",
+                    "default": DEFAULT_RECALL_LIMIT
+                }
+            },
+            "required": ["query"]
+        }), ToolSafety::ReadOnly).with_parallel_tool_calls(true)
+    }
+}
+
 impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
     fn spec_json(&self) -> String {
-        let spec = if self.remember {
-            ToolSpec::new(
-                "remember_fact",
-                "Store a durable fact in long-term memory. Use for stable user/team preferences and codebase invariants that should survive across turns and sessions. Do not use for transient progress notes.",
-                json!({
-                    "type": "object", "properties": {
-                        "kind": {"type": "string", "enum": ["preference", "fact"], "description": "preference = user/team conventions; fact = codebase invariants, API contracts, architectural decisions"},
-                        "content": {"type": "string", "description": "The fact itself, short and self-contained. Avoid chat-style context."},
-                        "metadata": {"type": "object", "description": "Optional structured context (source, scope, tags)."}
-                    }, "required": ["kind", "content"]
-                }),
-                ToolSafety::WritesFiles,
-            )
-        } else {
-            ToolSpec::new("recall_memory", "Recall durable preferences and facts from long-term memory.", json!({
-                "type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]
-            }), ToolSafety::ReadOnly).with_parallel_tool_calls(true)
-        };
-        serde_json::to_string(&spec).expect("memory tool spec")
+        serde_json::to_string(&memory_tool_spec(self.remember)).expect("memory tool spec")
     }
 
     fn invoke_json(
@@ -81,7 +95,11 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
                 .ok_or_else(|| {
                     ProcessModuleError::new("recall_memory requires string arg 'query'")
                 })?;
-            let limit = call.args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let limit = call
+                .args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_RECALL_LIMIT) as usize;
             let items = self.store.recall(&MemoryQuery::new(query, limit))?;
             let output = format_recalled_items(&items);
             ToolResult::new(
@@ -115,7 +133,7 @@ fn recalled_items_metadata(items: Vec<MemoryItem>) -> Value {
 
 fn format_recalled_items(items: &[MemoryItem]) -> String {
     if items.is_empty() {
-        return "(no memories)".into();
+        return "(no memory entries returned)".into();
     }
 
     // Reserve the final output from byte lengths, then write each item once.
@@ -149,6 +167,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_definitions_do_not_need_a_memory_store() {
+        use proteus_contracts::contracts::ProcessToolDefinition;
+
+        struct UnusedStore;
+        impl crate::MemoryStore for UnusedStore {
+            fn remember(&self, _: &MemoryItem) -> ProcessModuleResult<()> {
+                panic!("describing a tool must not write memory")
+            }
+
+            fn recall(&self, _: &MemoryQuery) -> ProcessModuleResult<Vec<MemoryItem>> {
+                panic!("describing a tool must not read memory")
+            }
+        }
+
+        let pure = [true, false].map(|remember| ProcessToolDefinition {
+            spec: memory_tool_spec(remember),
+            model_visible: true,
+            user_command: None,
+        });
+        assert_eq!(pure[0].spec.name, "remember_fact");
+        assert_eq!(pure[1].spec.name, "recall_memory");
+
+        let store = Arc::new(UnusedStore);
+        let process = [true, false].map(|remember| {
+            let tool = MemoryTool {
+                store: Arc::clone(&store),
+                remember,
+            };
+            ProcessToolDefinition {
+                spec: serde_json::from_str(&tool.spec_json()).unwrap(),
+                model_visible: tool.model_visible(),
+                user_command: tool.user_command(),
+            }
+        });
+        assert_eq!(
+            serde_json::to_vec(&pure).unwrap(),
+            serde_json::to_vec(&process).unwrap()
+        );
+    }
+
+    #[test]
     fn metadata_preserves_the_serialized_memory_item_shape() {
         let items = vec![
             MemoryItem::new("факт", "line\n🙂", json!({"z": [2, null], "a": {}})),
@@ -170,6 +229,6 @@ mod tests {
             format_recalled_items(&items),
             "факт:   first\nline  \n: \nsecond: 中文🙂"
         );
-        assert_eq!(format_recalled_items(&[]), "(no memories)");
+        assert_eq!(format_recalled_items(&[]), "(no memory entries returned)");
     }
 }

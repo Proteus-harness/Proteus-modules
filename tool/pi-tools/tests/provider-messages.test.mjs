@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { canonicalAnswer } from "../../../model/pi-provider/adapter.mjs";
+import { canonicalAnswer } from "../../../model/pi-provider/response.mjs";
 import { piMessages } from "../../../components/pi-runtime-js/messages.mjs";
 
 test("canonical content owns the text and arguments while Pi provider signatures round-trip", () => {
@@ -31,6 +31,9 @@ test("canonical content owns the text and arguments while Pi provider signatures
     const metadata = JSON.stringify(message.metadata);
     assert.ok(!metadata.includes("new implementation"));
     assert.ok(!metadata.includes("a thought"));
+    assert.deepEqual(message.metadata.pi_native.parts[0], {});
+    assert.deepEqual(message.parts[0].payload.Opaque.data, original.content[0]);
+    assert.notEqual(message.parts[0].payload.Opaque.data, original.content[0]);
     assert.equal(response.end_turn, false);
     assert.deepEqual(piMessages([message], {})[0], original);
     // Accept records from the first release without treating their visible

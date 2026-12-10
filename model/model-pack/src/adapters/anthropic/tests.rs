@@ -132,7 +132,7 @@ fn request_serializes_prompt_cache_control_when_cache_hints_are_enabled() {
         "prompt_cache_ttl": "1h"
     }));
 
-    let body = to_anthropic_request_with_cache(&request, &cache).unwrap();
+    let body = to_anthropic_request_with_cache(request, &cache).unwrap();
 
     assert!(body.get("cache_control").is_none());
     assert_eq!(body["system"][0]["type"], "text");
@@ -168,7 +168,7 @@ fn request_puts_prompt_cache_control_on_last_tool_without_system_prefix() {
         "prompt_cache_ttl": "1h"
     }));
 
-    let body = to_anthropic_request_with_cache(&request, &cache).unwrap();
+    let body = to_anthropic_request_with_cache(request, &cache).unwrap();
 
     assert!(body.get("cache_control").is_none());
     assert!(body["tools"][0].get("cache_control").is_none());
@@ -195,7 +195,7 @@ fn request_keeps_top_level_cache_control_when_only_context_cache_is_requested() 
         "prompt_cache_ttl": "1h"
     }));
 
-    let body = to_anthropic_request_with_cache(&request, &cache).unwrap();
+    let body = to_anthropic_request_with_cache(request, &cache).unwrap();
 
     assert_eq!(
         body["cache_control"],
@@ -219,7 +219,7 @@ fn request_uses_plain_system_shape_without_cache_hints() {
         "prompt_cache_ttl": "1h"
     }));
 
-    let body = to_anthropic_request_with_cache(&request, &cache).unwrap();
+    let body = to_anthropic_request_with_cache(request, &cache).unwrap();
 
     assert_eq!(body["system"], "stable system prompt");
     assert!(body.get("cache_control").is_none());
@@ -867,4 +867,67 @@ fn truncated_stream_discards_partial_tool_arguments_without_hiding_length() {
     assert!(
         matches!(&events[0], ModelStreamEvent::Response { response } if response.finish_reason == FinishReason::Length && response.tool_calls.is_empty())
     );
+}
+
+#[test]
+fn request_keeps_legacy_system_order_and_empty_separators_in_the_cache_prefix() {
+    for (canonical, parts, expected) in [
+        ("", vec![""], None),
+        ("", vec!["", ""], Some("\n\n")),
+        ("canonical", vec![""], Some("canonical")),
+        (
+            "canonical",
+            vec!["\u{0410}", "", " Б "],
+            Some("canonical\n\nА\n\n\n\n Б "),
+        ),
+    ] {
+        let mut messages = vec![CanonicalMessage::text(MessageRole::Assistant, "first")];
+        for text in parts {
+            messages.push(CanonicalMessage::new(
+                MessageRole::System,
+                vec![
+                    ContentPart::Opaque {
+                        format: "ignored-in-system".to_owned(),
+                        data: Value::Null,
+                    },
+                    ContentPart::Text {
+                        text: text.to_owned(),
+                    },
+                ],
+            ));
+        }
+        messages.push(CanonicalMessage::text(MessageRole::User, "last"));
+        let request = CanonicalModelRequest::new(ModelRef::new("anthropic", "fixture"), messages)
+            .with_instructions(vec![InstructionBlock::new(
+                crate::model_standard::InstructionKind::System,
+                canonical,
+                100,
+            )])
+            .with_cache(CacheHints::new(true, true));
+        let cache =
+            AnthropicPromptCacheConfig::from_provider_config(&json!({"prompt_cache_ttl":"1h"}));
+        let body = to_anthropic_request_with_cache(request, &cache).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role":"assistant","content":[{"type":"text","text":"first"}]},
+                {"role":"user","content":[{"type":"text","text":"last"}]}
+            ])
+        );
+        if let Some(text) = expected {
+            assert_eq!(
+                body["system"],
+                json!([
+                    {"type":"text", "text":text, "cache_control":{"type":"ephemeral", "ttl":"1h"}}
+                ])
+            );
+            assert!(body.get("cache_control").is_none());
+        } else {
+            assert!(body.get("system").is_none());
+            assert_eq!(
+                body["cache_control"],
+                json!({"type":"ephemeral","ttl":"1h"})
+            );
+        }
+    }
 }

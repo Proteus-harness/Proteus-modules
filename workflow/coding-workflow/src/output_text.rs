@@ -40,6 +40,7 @@ pub(crate) fn rendered_message_text(message: &CanonicalMessage) -> Option<String
     (!text.is_empty()).then_some(text)
 }
 
+#[cfg(test)]
 pub(crate) fn output_text(message: &CanonicalMessage, messages: &[CanonicalMessage]) -> String {
     output_text_from_rendered(rendered_message_text(message), messages)
 }

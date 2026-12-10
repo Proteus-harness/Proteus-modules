@@ -87,10 +87,10 @@ pub(crate) fn encode_cached(
         expanded_bytes <= MAX_PAYLOAD_BYTES,
         "journal payload exceeds maximum"
     );
-    let payload = if bytes.len() < blob_threshold {
-        // The measured JSON buffer is no longer needed while writing the line.
-        drop(bytes);
-        StoredPayload::Inline { value }
+    let (payload, inline_buffer) = if bytes.len() < blob_threshold {
+        // Keep the allocation from measuring the payload; the serializer
+        // still owns the complete line format.
+        (StoredPayload::Inline { value }, Some(bytes))
     } else {
         // The serialized bytes now own the payload; never retain a second tree
         // while hashing and writing the external blob.
@@ -115,7 +115,7 @@ pub(crate) fn encode_cached(
             relative_path,
         };
         drop(bytes);
-        payload
+        (payload, None)
     };
     let stored = StoredRecord {
         schema_version: record.schema_version,
@@ -130,7 +130,13 @@ pub(crate) fn encode_cached(
         message_sequence_bytes: (expansion != 0).then_some(expanded_bytes),
         payload,
     };
-    let mut line = serde_json::to_vec(&stored)?;
+    let mut line = if let Some(mut buffer) = inline_buffer {
+        buffer.clear();
+        serde_json::to_writer(&mut buffer, &stored)?;
+        buffer
+    } else {
+        serde_json::to_vec(&stored)?
+    };
     line.push(b'\n');
     Ok((line, blobs))
 }
@@ -193,8 +199,9 @@ fn decode_record(
     let stored: StoredRecord = serde_json::from_slice(line).context("invalid journal record")?;
     ensure!(
         stored.schema_version == JOURNAL_SCHEMA_VERSION,
-        "unsupported journal schema_version {}",
-        stored.schema_version
+        "unsupported journal schema_version {}; expected {}",
+        stored.schema_version,
+        JOURNAL_SCHEMA_VERSION
     );
     ensure!(
         stored.session_id == session_id,

@@ -10,12 +10,15 @@ import {
 } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/index.js";
 import { DEFAULT_AGENT_IDENTITY } from "../../tool/pi-tools/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js";
 import { piMessage } from "../../components/pi-runtime-js/messages.mjs";
+import { canonicalAnswer } from "./response.mjs";
 
 // Node's module entry point does not run the native CLI's proxy bootstrap.
 import undici from "../../tool/pi-tools/node_modules/undici/index.js";
 if (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy) {
     undici.setGlobalDispatcher(new undici.EnvHttpProxyAgent());
 }
+
+export { canonicalAnswer };
 
 function descriptor(model) {
     return {
@@ -80,71 +83,6 @@ async function context(request, model) {
     // The projected history is private; reuse it for Pi's optional leading message.
     if (initial) history.unshift(initial);
     return normalizeContext({ messages: history });
-}
-
-export function canonicalAnswer(message, id) {
-    const calls = [],
-        parts = [];
-    const nativeParts = [];
-    for (const block of message.content) {
-        let payload;
-        if (block.type === "text") payload = { Text: { text: block.text } };
-        else if (block.type === "thinking")
-            payload = block.redacted
-                ? { Opaque: { format: "pi/thinking", data: structuredClone(block) } }
-                : { Reasoning: { text: block.thinking, signature: block.thinkingSignature ?? null } };
-        else if (block.type === "toolCall") {
-            const call = {
-                id: block.id,
-                name: block.name,
-                args: block.arguments,
-                surface: "function",
-                raw_arguments: null,
-            };
-            payload = { ToolCall: { call } };
-            calls.push(call);
-        } else throw new Error("Unsupported native model content " + block.type);
-        // Only retain native fields missing from the canonical block. Long
-        // code edits and reasoning text otherwise occur twice in every journal entry.
-        const {
-            type,
-            text,
-            thinking,
-            thinkingSignature,
-            id: callID,
-            name,
-            arguments: args,
-            ...providerFields
-        } = block;
-        nativeParts.push(payload.Opaque ? {} : providerFields);
-        parts.push({ part_id: randomUUID(), provenance: "model", scope: "conversation", payload });
-    }
-    const { content, ...header } = message;
-    const u = message.usage;
-    // Preserve native item signatures and source IDs when this conversation resumes.
-    const result = {
-        id,
-        role: "Assistant",
-        phase: null,
-        parts,
-        name: null,
-        tool_call_id: null,
-        metadata: { pi_native: { header, parts: nativeParts } },
-    };
-    return {
-        messages: [result],
-        tool_calls: calls,
-        finish_reason: { stop: "Stop", length: "Length", toolUse: "ToolCalls" }[message.stopReason],
-        usage: {
-            input_tokens: u.input + u.cacheRead + u.cacheWrite,
-            output_tokens: u.output,
-            cached_input_tokens: u.cacheRead,
-            cache_creation_input_tokens: u.cacheWrite,
-            reasoning_output_tokens: u.reasoning ?? null,
-        },
-        end_turn: message.endTurn ?? null,
-        provider_metadata: { model: message.model, response_id: message.responseId ?? null },
-    };
 }
 
 const transportCodes = new Set([

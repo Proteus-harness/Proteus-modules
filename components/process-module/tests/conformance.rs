@@ -1,5 +1,8 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
+use proteus_contracts::standard_process_authority::{
+    PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
+};
 use proteus_contracts::{
     contracts::{
         CONTEXT_HOST_PROVIDER_METHOD, ExecutionAttribution, PROCESS_CONTEXT_BUILD_METHOD,
@@ -27,7 +30,6 @@ use proteus_contracts::{
 };
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessExportBinding, ProcessModuleRpcError,
-    current_process_contract_authority,
     v3::{
         AsyncHostRequestDispatcher, CancelCause, ComponentBroker, ComponentBrokerOptions,
         ComponentHostRequest, HostRequestFuture, InvocationTerminal as ProcessModuleTerminal,
@@ -135,11 +137,12 @@ fn connect(workspace: &Path, slot: &str, module_id: &str, config: Value) -> Test
         .unwrap_or_else(|| panic!("missing process authority for slot {slot}"))
         .contract_version;
     let export = ProcessExportBinding::new(slot, module_id, contract_version, config)
-        .expect("admitted export binding");
+        .expect("configured export shape");
     let target = export.export_ref();
     let binding = ProcessComponentBinding::new(
         format!("reference-{slot}-{}", module_id.replace('.', "-")),
         [export],
+        PROCESS_CONTRACT_AUTHORITIES,
     )
     .expect("component binding");
     let inner = ComponentBroker::connect(
@@ -235,8 +238,12 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
         .iter()
         .map(ProcessExportBinding::export_ref)
         .collect::<Vec<_>>();
-    let binding =
-        ProcessComponentBinding::new("reference-all-exports", exports).expect("component binding");
+    let binding = ProcessComponentBinding::new(
+        "reference-all-exports",
+        exports,
+        PROCESS_CONTRACT_AUTHORITIES,
+    )
+    .expect("component binding");
     let session = ComponentBroker::connect(
         worker_spec(workspace.path()),
         binding,
@@ -310,11 +317,7 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
             continue;
         }
         match response.result {
-            HookResponse::ModelContext {
-                instructions,
-                messages,
-            } => {
-                assert!(messages.is_empty());
+            HookResponse::ModelInstructions { instructions } => {
                 assert_eq!(instructions.last().unwrap().text, "Verify assumptions");
             }
             HookResponse::ToolSelection { output } => assert!(output.tools.is_empty()),
@@ -1089,8 +1092,12 @@ async fn same_component_callback_can_reenter_another_export() {
     let memory_target = memory.export_ref();
     let broker = ComponentBroker::connect(
         worker_spec(workspace.path()),
-        ProcessComponentBinding::new("reference-reentrant", [context, memory])
-            .expect("component binding"),
+        ProcessComponentBinding::new(
+            "reference-reentrant",
+            [context, memory],
+            PROCESS_CONTRACT_AUTHORITIES,
+        )
+        .expect("component binding"),
         ComponentBrokerOptions::default(),
     )
     .expect("reentrant component");
@@ -1200,8 +1207,12 @@ async fn targeted_cancel_keeps_concurrent_sibling_and_generation_alive() {
     let policy_target = policy.export_ref();
     let broker = ComponentBroker::connect(
         worker_spec(workspace.path()),
-        ProcessComponentBinding::new("reference-targeted-cancel", [workflow, policy])
-            .expect("component binding"),
+        ProcessComponentBinding::new(
+            "reference-targeted-cancel",
+            [workflow, policy],
+            PROCESS_CONTRACT_AUTHORITIES,
+        )
+        .expect("component binding"),
         ComponentBrokerOptions::default(),
     )
     .expect("multiplexed component");

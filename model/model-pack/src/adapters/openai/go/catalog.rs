@@ -3,27 +3,50 @@ use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
 use proteus_contracts::model_standard::ModelCapabilities;
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+use crate::adapters::usable_catalog_label;
+
+#[derive(Debug)]
 pub(super) struct Models {
-    data: Vec<Entry>,
+    catalog: ModelCatalog,
+    // Build both collections together, and never edit either in place.
+    entries: Vec<Entry>,
 }
 
-#[derive(Debug, Deserialize)]
+// Keep wire type names, including serde diagnostics, separate from cached state.
+mod wire {
+    use super::{Capabilities, Deserialize, Limits, Modalities};
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Models {
+        pub(super) data: Vec<Entry>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Entry {
+        pub(super) id: String,
+        pub(super) name: Option<String>,
+        pub(super) description: Option<String>,
+        #[serde(rename = "type")]
+        pub(super) kind: String,
+        pub(super) status: Option<String>,
+        #[serde(default)]
+        pub(super) capabilities: Capabilities,
+        #[serde(default)]
+        pub(super) modalities: Modalities,
+        #[serde(default)]
+        pub(super) limit: Limits,
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Entry {
-    id: String,
-    name: Option<String>,
-    description: Option<String>,
-    #[serde(rename = "type")]
-    kind: String,
-    status: Option<String>,
-    #[serde(default)]
-    capabilities: Capabilities,
-    #[serde(default)]
+    supports_tools: bool,
+    supports_reasoning: bool,
+    temperature: bool,
+    top_p: bool,
     modalities: Modalities,
-    #[serde(default)]
     limit: Limits,
 }
-
 #[derive(Default, Debug, Deserialize)]
 struct Modalities {
     #[serde(default, rename = "input", deserialize_with = "image_input_supported")]
@@ -37,10 +60,25 @@ fn image_input_supported<'de, D: serde::Deserializer<'de>>(
     #[serde(transparent)]
     struct InputKind<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
-    let input = Vec::<InputKind<'_>>::deserialize(deserializer)?;
-    Ok(input
-        .iter()
-        .any(|InputKind(item)| item == "image" || item.starts_with("image/")))
+    struct ImageInput;
+    impl<'de> serde::de::Visitor<'de> for ImageInput {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut input: A) -> Result<bool, A::Error> {
+            let mut supports_image = false;
+            // Decode the whole array even after a match, to reject invalid entries.
+            while let Some(InputKind(item)) = input.next_element()? {
+                supports_image = supports_image || item == "image" || item.starts_with("image/");
+            }
+            Ok(supports_image)
+        }
+    }
+
+    deserializer.deserialize_seq(ImageInput)
 }
 #[derive(Default, Debug, Deserialize)]
 struct Limits {
@@ -69,50 +107,67 @@ struct Feature {
 
 impl Models {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
-        Ok(Self::parse_with_catalog(bytes)?.0)
+        let wire::Models { mut data } =
+            serde_json::from_slice(bytes).context("invalid OpenCode Go model list")?;
+        data.retain(|entry| entry.kind == "chat");
+        ensure!(
+            !data.is_empty(),
+            "OpenCode Go model list has no chat models"
+        );
+        let (models, entries) = data.into_iter().map(wire::Entry::project).unzip();
+        let catalog = ModelCatalog { models };
+        catalog.validate().map_err(anyhow::Error::msg)?;
+        Ok(Self { catalog, entries })
     }
 
     pub(super) fn parse_with_catalog(bytes: &[u8]) -> Result<(Self, ModelCatalog)> {
-        let mut models: Self =
-            serde_json::from_slice(bytes).context("invalid OpenCode Go model list")?;
-        models.data.retain(|entry| entry.kind == "chat");
-        ensure!(
-            !models.data.is_empty(),
-            "OpenCode Go model list has no chat models"
-        );
+        let models = Self::parse(bytes)?;
         let catalog = models.catalog();
-        catalog.validate().map_err(anyhow::Error::msg)?;
         Ok((models, catalog))
     }
+
     pub(super) fn get(&self, id: &str) -> Option<&Entry> {
-        self.data.iter().find(|entry| entry.id == id)
+        self.catalog
+            .models
+            .iter()
+            .zip(&self.entries)
+            .find_map(|(row, entry)| (row.id == id).then_some(entry))
     }
+
     pub(super) fn catalog(&self) -> ModelCatalog {
-        ModelCatalog {
-            models: self
-                .data
-                .iter()
-                .map(|entry| ModelCatalogEntry {
-                    id: entry.id.clone(),
-                    display_name: entry
-                        .name
-                        .as_deref()
-                        .filter(|name| !name.trim().is_empty())
-                        .unwrap_or(&entry.id)
-                        .to_owned(),
-                    description: entry.description.clone(),
-                    hidden: entry.status.as_deref() == Some("deprecated"),
-                    reasoning_efforts: entry.capabilities.reasoning.effort.clone(),
-                    default_reasoning_effort: None,
-                })
-                .collect(),
-        }
+        self.catalog.clone()
+    }
+}
+
+impl wire::Entry {
+    fn project(self) -> (ModelCatalogEntry, Entry) {
+        let display_name = self
+            .name
+            .filter(|name| usable_catalog_label(name))
+            .unwrap_or_else(|| self.id.clone());
+        let model = ModelCatalogEntry {
+            id: self.id,
+            display_name,
+            description: self.description,
+            hidden: self.status.as_deref() == Some("deprecated"),
+            reasoning_efforts: self.capabilities.reasoning.effort,
+            default_reasoning_effort: None,
+        };
+        let entry = Entry {
+            supports_tools: self.capabilities.tools.supported,
+            supports_reasoning: self.capabilities.reasoning.supported,
+            temperature: self.capabilities.temperature,
+            top_p: self.capabilities.top_p,
+            modalities: self.modalities,
+            limit: self.limit,
+        };
+        (model, entry)
     }
 }
 
 impl Entry {
     pub(super) fn descriptor(&self) -> ModelCapabilities {
-        let tools = self.capabilities.tools.supported;
+        let tools = self.supports_tools;
         let mut caps = ModelCapabilities::empty()
             .with_tools(tools)
             .with_parallel_tool_calls(tools)
@@ -121,13 +176,13 @@ impl Entry {
             .with_system_role(true)
             .with_developer_role(true)
             .with_cache_hints(true)
-            .with_reasoning_config(self.capabilities.reasoning.supported)
+            .with_reasoning_config(self.supports_reasoning)
             .with_max_input_tokens(self.limit.input.or(self.limit.context));
         caps.max_output_tokens = self.limit.output;
         caps
     }
     pub(super) fn sampling(&self) -> (bool, bool) {
-        (self.capabilities.temperature, self.capabilities.top_p)
+        (self.temperature, self.top_p)
     }
 }
 

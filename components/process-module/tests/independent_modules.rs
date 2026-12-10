@@ -2,6 +2,9 @@
 //! match the aggregate fixture's public surface.
 use std::{path::Path, time::Duration};
 
+use proteus_contracts::standard_process_authority::{
+    PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
+};
 use proteus_contracts::{
     contracts::{
         ExecutionAttribution, ProcessComponentExportRef, ProcessModuleComposition,
@@ -14,7 +17,7 @@ use proteus_contracts::{
     storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry},
 };
 use proteus_module_protocol::{
-    ProcessComponentBinding, ProcessExportBinding, current_process_contract_authority,
+    ProcessComponentBinding, ProcessExportBinding,
     v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
 };
 use proteus_process_host::ProcessSpec;
@@ -50,7 +53,12 @@ fn connect(
     });
     ComponentBroker::connect(
         ProcessSpec::new(binary.to_string_lossy().into_owned()).cwd(workspace),
-        ProcessComponentBinding::new("independent-module-check", exports).unwrap(),
+        ProcessComponentBinding::new(
+            "independent-module-check",
+            exports,
+            PROCESS_CONTRACT_AUTHORITIES,
+        )
+        .unwrap(),
         ComponentBrokerOptions::default(),
     )
 }

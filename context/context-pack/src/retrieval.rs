@@ -2,7 +2,10 @@ use super::*;
 use crate::search_queries::extract_search_queries;
 
 use std::{
-    collections::{HashMap, hash_map::RandomState},
+    collections::{
+        HashMap,
+        hash_map::{Entry, RandomState},
+    },
     ffi::OsStr,
     hash::BuildHasher,
 };
@@ -19,24 +22,39 @@ fn search_path(chunk: &ContextChunk) -> &OsStr {
 // result body must not move the boundary between two fields.
 type SearchKey<'a> = (&'a OsStr, &'a str, &'a str);
 
-fn remember_search_key(
-    bucket: &mut Vec<usize>,
-    chunks: &[ContextChunk],
-    key: SearchKey<'_>,
-) -> bool {
-    if bucket.iter().any(|&index| {
-        let prior = &chunks[index];
-        let path = search_path(prior);
-        let source = prior
-            .source
-            .strip_prefix(SEARCH_SOURCE_PREFIX)
-            .expect("accepted search chunk carries its prefix");
-        (path, prior.content.as_str(), source) == key
-    }) {
-        return false;
+enum SearchBucket {
+    One(usize),
+    Collisions(Vec<usize>),
+}
+
+impl SearchBucket {
+    fn indices(&self) -> &[usize] {
+        match self {
+            Self::One(index) => std::slice::from_ref(index),
+            Self::Collisions(indices) => indices,
+        }
     }
-    bucket.push(chunks.len());
-    true
+
+    fn remember(&mut self, chunks: &[ContextChunk], key: SearchKey<'_>) -> bool {
+        if self.indices().iter().any(|&index| {
+            let prior = &chunks[index];
+            let path = search_path(prior);
+            let source = prior
+                .source
+                .strip_prefix(SEARCH_SOURCE_PREFIX)
+                .expect("accepted search chunk carries its prefix");
+            (path, prior.content.as_str(), source) == key
+        }) {
+            return false;
+        }
+        // Distinct tuples with the same hash need extra indices. A sole
+        // result or repeated exact key needs no per-bucket allocation.
+        match self {
+            Self::One(index) => *self = Self::Collisions(vec![*index, chunks.len()]),
+            Self::Collisions(indices) => indices.push(chunks.len()),
+        }
+        true
+    }
 }
 
 pub(super) fn memory_chunks(
@@ -69,7 +87,7 @@ pub(super) fn search_chunks(
     }
     let per_query_limit = max_results.div_ceil(queries.len()).max(1);
     let mut chunks = Vec::new();
-    let mut seen = HashMap::<u64, Vec<usize>>::new();
+    let mut seen = HashMap::<u64, SearchBucket>::new();
     let seed = RandomState::new();
     for query in queries {
         let results = search_best_effort(
@@ -87,9 +105,15 @@ pub(super) fn search_chunks(
                 chunk.source.as_str(),
             );
             // Hash only picks a bucket: the exact tuple still decides equality.
-            let bucket = seen.entry(seed.hash_one(key)).or_default();
-            if !remember_search_key(bucket, &chunks, key) {
-                continue;
+            match seen.entry(seed.hash_one(key)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(SearchBucket::One(chunks.len()));
+                }
+                Entry::Occupied(mut slot) => {
+                    if !slot.get_mut().remember(&chunks, key) {
+                        continue;
+                    }
+                }
             }
             chunk.source = format!("{SEARCH_SOURCE_PREFIX}{}", chunk.source);
             chunk.score = chunk.score.or(Some(0.55));
@@ -171,16 +195,21 @@ pub(super) fn recall_memory(
 fn search_dedup_respects_field_boundaries_after_a_fingerprint_collision() {
     let source = format!("{SEARCH_SOURCE_PREFIX}raw\nsource");
     let mut chunks = vec![ContextChunk::new(source.clone(), "body").with_path("src\npart".into())];
-    let mut bucket = vec![0];
+    let mut bucket = SearchBucket::One(0);
     // These two distinct hits used to share a key after LF-joining the fields.
     let alias = (OsStr::new("src"), "part\nbody", "raw\nsource");
-    assert!(remember_search_key(&mut bucket, &chunks, alias));
+    assert!(!bucket.remember(&chunks, (OsStr::new("src\npart"), "body", "raw\nsource")));
+    assert!(matches!(bucket, SearchBucket::One(0)));
+    assert!(bucket.remember(&chunks, alias));
     chunks.push(ContextChunk::new(source, "part\nbody").with_path("src".into()));
-    assert!(!remember_search_key(&mut bucket, &chunks, alias));
-    assert!(!remember_search_key(
-        &mut bucket,
-        &chunks,
-        (OsStr::new("src\npart"), "body", "raw\nsource")
-    ));
-    assert_eq!(bucket, [0, 1]);
+    assert!(!bucket.remember(&chunks, alias));
+    assert!(!bucket.remember(&chunks, (OsStr::new("src\npart"), "body", "raw\nsource")));
+    let another = (OsStr::new("third"), "body", "raw\nsource");
+    assert!(bucket.remember(&chunks, another));
+    chunks.push(
+        ContextChunk::new(format!("{SEARCH_SOURCE_PREFIX}raw\nsource"), "body")
+            .with_path("third".into()),
+    );
+    assert!(!bucket.remember(&chunks, another));
+    assert_eq!(bucket.indices(), [0, 1, 2]);
 }

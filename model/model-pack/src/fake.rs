@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::{
     contracts::{Model, ModelEventStream},
-    domain::{ModelRef, ToolCall, new_call_id},
+    domain::{ModelRef, ToolCall, ToolResult, new_call_id},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart, FinishReason,
         MessageRole, ModelCapabilities, ModelStreamEvent,
@@ -52,7 +52,10 @@ impl Model for FakeModelClient {
     }
 
     fn capabilities(&self, _model: &ModelRef) -> anyhow::Result<ModelCapabilities> {
-        Ok(ModelCapabilities::basic_text_and_tools())
+        Ok(
+            ModelCapabilities::basic_text_and_tools()
+                .with_streaming(self.stream_chunking.is_some()),
+        )
     }
 
     async fn stream(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
@@ -75,24 +78,20 @@ impl FakeModelClient {
         };
         let delay = chunking.delay;
 
-        // Stream-режим: бьём текст на слова, эмитим TextDelta каждое,
-        // в конце отдаём финальный Response.
-        let words = response
-            .messages
-            .iter()
-            .flat_map(|message| {
-                collect_text(message)
-                    .into_iter()
-                    .map(|text| (message.id, message.phase, text))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        // Split only as the consumer asks for each delta.
         let stream = async_stream::stream! {
-            for (message_id, phase, word) in words {
-                if let Some(delay) = delay {
-                    tokio::time::sleep(delay).await;
+            for message in &response.messages {
+                let text = message.display_text();
+                for word in text.split_inclusive(char::is_whitespace) {
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                    yield Ok(ModelStreamEvent::TextDelta {
+                        message_id: message.id,
+                        phase: message.phase,
+                        text: word.to_owned(),
+                    });
                 }
-                yield Ok(ModelStreamEvent::TextDelta { message_id, phase, text: word });
             }
             yield Ok(ModelStreamEvent::Response { response });
         };
@@ -100,29 +99,23 @@ impl FakeModelClient {
     }
 }
 
-fn collect_text(message: &CanonicalMessage) -> Vec<String> {
-    message
-        .display_text()
-        .split_inclusive(char::is_whitespace)
-        .map(str::to_owned)
-        .collect()
-}
-
 impl FakeModelClient {
     fn complete_response(&self, request: CanonicalModelRequest) -> Result<CanonicalModelResponse> {
-        let user_text = latest_user_text(&request).unwrap_or_default();
-        if latest_turn_input(&request) == LatestTurnInput::ToolResult
-            && let Some(result_text) = latest_tool_result_text(&request)
-        {
-            let message = CanonicalMessage::text(
-                MessageRole::Assistant,
-                format!("Fake final answer after tool result:\n{result_text}"),
-            );
-            return Ok(
-                CanonicalModelResponse::new(message, Vec::new(), FinishReason::Stop)
-                    .with_provider_metadata(json!({"provider": "fake"})),
-            );
-        }
+        let user_text = match latest_turn_input(&request) {
+            LatestTurnInput::User(text) => text,
+            LatestTurnInput::ToolResult(result) => {
+                let result_text = result.text_or_status();
+                let message = CanonicalMessage::text(
+                    MessageRole::Assistant,
+                    format!("Fake final answer after tool result:\n{result_text}"),
+                );
+                return Ok(
+                    CanonicalModelResponse::new(message, Vec::new(), FinishReason::Stop)
+                        .with_provider_metadata(json!({"provider": "fake"})),
+                );
+            }
+            LatestTurnInput::Other => "",
+        };
 
         // Trigger pattern `remember_fact <content>` emits a real tool call into
         // the remember_fact builtin. This lets integration tests exercise the
@@ -132,7 +125,7 @@ impl FakeModelClient {
         // only when the request explicitly exposes that process tool, which
         // makes it useful for installed/component integration evidence without
         // inventing a hidden builtin fallback.
-        if let Some(path) = parse_read_file_request(&user_text)
+        if let Some(path) = parse_read_file_request(user_text)
             && request.tools.iter().any(|tool| tool.name == "read_file")
         {
             let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": path }));
@@ -145,7 +138,7 @@ impl FakeModelClient {
                     .with_provider_metadata(json!({"provider": "fake"})),
             );
         }
-        if let Some(patch) = parse_apply_patch_request(&user_text) {
+        if let Some(patch) = parse_apply_patch_request(user_text) {
             let call = ToolCall::new(new_call_id(), "apply_patch", json!({ "patch": patch }));
             let message = CanonicalMessage::new(
                 MessageRole::Assistant,
@@ -156,7 +149,7 @@ impl FakeModelClient {
                     .with_provider_metadata(json!({"provider": "fake"})),
             );
         }
-        if let Some(question) = parse_request_user_input_request(&user_text) {
+        if let Some(question) = parse_request_user_input_request(user_text) {
             let call = ToolCall::new(
                 new_call_id(),
                 "request_user_input",
@@ -179,7 +172,7 @@ impl FakeModelClient {
                     .with_provider_metadata(json!({"provider": "fake"})),
             );
         }
-        if let Some(fact) = parse_remember_fact_request(&user_text) {
+        if let Some(fact) = parse_remember_fact_request(user_text) {
             let call = ToolCall::new(
                 new_call_id(),
                 "remember_fact",
@@ -215,61 +208,36 @@ impl FakeModelClient {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LatestTurnInput {
-    User,
-    ToolResult,
+enum LatestTurnInput<'a> {
+    User(&'a str),
+    ToolResult(&'a ToolResult),
     Other,
 }
 
-fn latest_turn_input(request: &CanonicalModelRequest) -> LatestTurnInput {
-    request
-        .messages
-        .iter()
-        .rev()
-        .find_map(|message| {
-            if message.role == MessageRole::User
-                && message
-                    .parts
-                    .iter()
-                    .any(|part| matches!(&part.payload, ContentPart::Text { .. }))
-            {
-                return Some(LatestTurnInput::User);
-            }
-            if message
-                .parts
-                .iter()
-                .any(|part| matches!(&part.payload, ContentPart::ToolResult { .. }))
-            {
-                return Some(LatestTurnInput::ToolResult);
-            }
-            None
-        })
-        .unwrap_or(LatestTurnInput::Other)
-}
-
-fn latest_tool_result_text(request: &CanonicalModelRequest) -> Option<String> {
-    request
-        .messages
-        .iter()
-        .rev()
-        .flat_map(|message| message.parts.iter().rev())
-        .find_map(|part| match &part.payload {
-            ContentPart::ToolResult { result } => Some(result.text_or_status()),
-            _ => None,
-        })
-}
-
-fn latest_user_text(request: &CanonicalModelRequest) -> Option<String> {
-    request.messages.iter().rev().find_map(|message| {
-        if message.role != MessageRole::User {
-            return None;
+fn latest_turn_input(request: &CanonicalModelRequest) -> LatestTurnInput<'_> {
+    for message in request.messages.iter().rev() {
+        // The first user text in a row wins even if a later part is a tool result.
+        if message.role == MessageRole::User
+            && let Some(text) = message.parts.iter().find_map(|part| match &part.payload {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+        {
+            return LatestTurnInput::User(text);
         }
-        message.parts.iter().find_map(|part| match &part.payload {
-            ContentPart::Text { text } => Some(text.clone()),
-            _ => None,
-        })
-    })
+        if let Some(result) = message
+            .parts
+            .iter()
+            .rev()
+            .find_map(|part| match &part.payload {
+                ContentPart::ToolResult { result } => Some(result),
+                _ => None,
+            })
+        {
+            return LatestTurnInput::ToolResult(result);
+        }
+    }
+    LatestTurnInput::Other
 }
 
 fn parse_remember_fact_request(text: &str) -> Option<String> {
@@ -326,6 +294,22 @@ mod tests {
             ModelRef::new("fake", "x"),
             vec![CanonicalMessage::text(MessageRole::User, "explain tcp")],
         )
+    }
+
+    #[test]
+    fn advertised_streaming_matches_the_fake_instance_mode() {
+        let model = ModelRef::new("fake", "fixture");
+        for (client, expected_streaming) in [
+            (FakeModelClient::default(), false),
+            (FakeModelClient::with_streaming(None), true),
+            (FakeModelClient::with_streaming(Some(0)), true),
+            (FakeModelClient::with_streaming(Some(17)), true),
+        ] {
+            assert_eq!(
+                client.capabilities(&model).unwrap(),
+                ModelCapabilities::basic_text_and_tools().with_streaming(expected_streaming)
+            );
+        }
     }
 
     #[tokio::test]
@@ -445,6 +429,45 @@ mod tests {
         assert_eq!(
             response.tool_calls[0].args["question"].as_str(),
             Some("Which smoke path should continue?")
+        );
+    }
+
+    #[test]
+    fn latest_input_keeps_mixed_message_and_part_precedence() {
+        let result = |text| ContentPart::ToolResult {
+            result: ToolResult::ok(new_call_id(), text),
+        };
+        let text = |text: &str| ContentPart::Text {
+            text: text.to_owned(),
+        };
+        let request = |rows| CanonicalModelRequest::new(ModelRef::new("fake", "x"), rows);
+
+        let client = FakeModelClient::default();
+        let user_wins = client
+            .complete_response(request(vec![CanonicalMessage::new(
+                MessageRole::User,
+                vec![text(""), result("ignored"), text("also ignored")],
+            )]))
+            .unwrap();
+        assert_eq!(
+            user_wins.messages[0].display_text(),
+            r#"Fake final answer. task=""; context_chunks=0; tools=0"#
+        );
+
+        let tool_wins = client
+            .complete_response(request(vec![
+                CanonicalMessage::text(MessageRole::User, "old prompt"),
+                CanonicalMessage::new(
+                    MessageRole::Assistant,
+                    vec![result("first"), result("last")],
+                ),
+                CanonicalMessage::new(MessageRole::User, Vec::new()),
+                CanonicalMessage::text(MessageRole::Assistant, "irrelevant"),
+            ]))
+            .unwrap();
+        assert_eq!(
+            tool_wins.messages[0].display_text(),
+            "Fake final answer after tool result:\nlast"
         );
     }
 

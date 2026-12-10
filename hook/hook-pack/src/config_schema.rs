@@ -8,7 +8,7 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
                 Field::new(
                     "text",
                     "Инструкции",
-                    "Текст, добавляемый к инструкциям модели.",
+                    "Текст, добавляемый к инструкциям модели. Пустое значение и текст только из пробельных символов не принимаются.",
                     Kind::String {
                         multiline: true,
                         secret: false,
@@ -27,7 +27,7 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
                 Field::new(
                     "max_bytes",
                     "Лимит результата",
-                    "Максимальный объём результата инструмента.",
+                    "Максимальный объём текстового вывода (output). Вложения, структурированное содержимое, ошибки и метаданные не обрезаются.",
                     Kind::integer(1),
                 )
                 .unit("байт")
@@ -43,5 +43,20 @@ pub fn config_schema(id: &str) -> ModuleConfigSchema {
             ],
             _ => vec![],
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instruction_help_explains_that_required_text_cannot_be_blank() {
+        let schema = config_schema("hook.instructions");
+        schema.validate().unwrap();
+        let text = schema.fields.iter().find(|field| field.key == "text").unwrap();
+        assert!(text.required);
+        assert!(text.default.is_none());
+        assert!(text.description.contains("только из пробельных символов"));
     }
 }

@@ -10,6 +10,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use proteus_contracts::standard_process_authority::current_process_contract_authority;
 use proteus_contracts::{
     contracts::{
         CONTEXT_HOST_PROVIDER_METHOD, CancellationToken, ModelCallOrigin,
@@ -26,7 +27,6 @@ use proteus_core::{
     },
     process_adapters::ProcessComponentConfig,
 };
-use proteus_module_protocol::current_process_contract_authority;
 use serde_json::json;
 use tokio::sync::Notify;
 

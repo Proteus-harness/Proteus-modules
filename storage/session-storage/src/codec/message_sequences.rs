@@ -211,31 +211,33 @@ fn read_sequence(
         sequence.count >= GROUP_SIZE && sequence.count <= sequence.json_bytes / 2,
         "shared journal message count is invalid"
     );
-    let mut next = Some(sequence.head);
+    let mut next = sequence.head;
     let mut remaining = sequence.count;
     let mut total_bytes: usize = 2;
     let mut groups = Vec::new();
-    while let Some(hash) = next {
+    loop {
         ensure!(
             remaining > 0,
             "shared journal message prefix has too many nodes"
         );
-        let node = cache.read(session, &hash)?;
+        let (messages, has_previous) = cache.read(session, &mut next)?;
         let count = (remaining - 1) % GROUP_SIZE + 1;
         ensure!(
-            node.messages.messages().len() == count,
+            messages.messages().len() == count,
             "shared journal node has an invalid message count"
         );
         total_bytes = total_bytes
-            .checked_add(node.messages.json_bytes() - 2 + usize::from(!groups.is_empty()))
+            .checked_add(messages.json_bytes() - 2 + usize::from(!groups.is_empty()))
             .context("shared journal message size overflow")?;
         ensure!(
             total_bytes <= sequence.json_bytes,
             "shared journal messages expanded beyond their size"
         );
-        groups.push(node.messages);
+        groups.push(messages);
         remaining -= count;
-        next = node.previous;
+        if !has_previous {
+            break;
+        }
     }
     ensure!(
         remaining == 0 && total_bytes == sequence.json_bytes,
@@ -245,17 +247,28 @@ fn read_sequence(
     Ok(SharedJournalSequence::new(groups))
 }
 
+// Advance the current-hash buffer without owning another copy of a cached link.
+fn follow_previous(cursor: &mut String, previous: Option<&str>) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    cursor.clear();
+    cursor.push_str(previous);
+    true
+}
+
 impl NodeCache {
-    fn read(&mut self, session: &Path, hash: &str) -> Result<Node<SharedJournalBlock>> {
+    fn read(&mut self, session: &Path, cursor: &mut String) -> Result<(SharedJournalBlock, bool)> {
+        let hash = cursor.as_str();
         let path = session.join("blobs").join(node_path(hash)?);
         let before = NodeStamp::of(&std::fs::metadata(&path)?);
         if let Some(cached) = self.nodes.get(hash)
             && before.as_ref() == Some(&cached.stamp)
         {
-            return Ok(Node {
-                previous: cached.node.previous.clone(),
-                messages: cached.node.messages.clone(),
-            });
+            return Ok((
+                cached.node.messages.clone(),
+                follow_previous(cursor, cached.node.previous.as_deref()),
+            ));
         }
         let bytes = bounded_read(&path, MAX_PAYLOAD_BYTES)?;
         ensure!(
@@ -272,19 +285,20 @@ impl NodeCache {
             && let Some(stamp) = before
             && NodeStamp::of(&std::fs::metadata(&path)?).as_ref() == Some(&stamp)
         {
-            self.nodes.insert(
-                hash.to_owned(),
-                CachedNode {
-                    stamp,
-                    node: Node {
-                        previous: node.previous.clone(),
-                        messages: node.messages.clone(),
-                    },
-                },
-            );
+            let key = hash.to_owned();
+            let messages = node.messages.clone();
+            let has_previous = follow_previous(cursor, node.previous.as_deref());
+            self.nodes.insert(key, CachedNode { stamp, node });
             self.bytes += bytes.len();
+            return Ok((messages, has_previous));
         }
-        Ok(node)
+        let has_previous = if let Some(previous) = node.previous {
+            *cursor = previous;
+            true
+        } else {
+            false
+        };
+        Ok((node.messages, has_previous))
     }
 }
 

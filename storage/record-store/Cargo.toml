@@ -1,0 +1,24 @@
+[package]
+name = "record-store"
+version = "0.1.0-alpha.3"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+jsonl-frame-io = ["dep:memchr"]
+object-io = ["dep:ring", "dep:uuid", "uuid/v4"]
+sealed-jsonl = ["dep:memchr", "dep:ring", "dep:serde", "dep:serde_json", "dep:uuid"]
+sqlite-row-io = ["dep:rusqlite"]
+
+[dependencies]
+anyhow = "1"
+memchr = { version = "2", optional = true }
+ring = { version = "0.17", optional = true }
+rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled", "cache"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+uuid = { version = "1", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

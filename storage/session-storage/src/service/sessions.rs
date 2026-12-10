@@ -31,7 +31,7 @@ pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescr
         path
     };
     let path = canonicalize_unmaterialized_path(path)?;
-    let control = super::control::load(&path)?;
+    let control = super::control::load_locator_state(&path)?;
     if control.deleted || !path.try_exists()? {
         return Err(SessionStorageFailure::MissingSession.into());
     }
@@ -51,11 +51,9 @@ pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescr
     {
         modified = modified.max(wal_modified);
     }
-    let observed = super::control::load(&path)?;
+    let observed = super::control::load_locator_state(&path)?;
     ensure!(
-        !observed.deleted
-            && super::control::locator_incarnation(&observed)
-                == super::control::locator_incarnation(&control),
+        !observed.deleted && observed.incarnation == control.incarnation,
         SessionStorageFailure::MissingSession
     );
     Ok(StorageSessionDescriptor {
@@ -97,6 +95,15 @@ fn catalog_order(a: &StorageSessionDescriptor, b: &StorageSessionDescriptor) -> 
         .then_with(|| b.session.key.cmp(&a.session.key))
 }
 
+// Audit must not silently omit a failed directory entry at either level.
+fn catalog_entry<T>(entry: std::io::Result<T>, audit: bool) -> Result<Option<T>> {
+    match entry {
+        Ok(entry) => Ok(Some(entry)),
+        Err(error) if audit => Err(error.into()),
+        Err(_) => Ok(None),
+    }
+}
+
 fn visit_candidate_paths(
     root: &Path,
     workspace: Option<&Path>,
@@ -113,11 +120,12 @@ fn visit_candidate_paths(
                 let mut directories = Vec::new();
                 for entry in entries {
                     catalog::check_cancelled(cancelled)?;
-                    if let Ok(entry) = entry {
-                        let path = entry.path();
-                        if path.is_dir() {
-                            directories.push(path);
-                        }
+                    let Some(entry) = catalog_entry(entry, audit)? else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    if path.is_dir() {
+                        directories.push(path);
                     }
                 }
                 directories
@@ -135,11 +143,10 @@ fn visit_candidate_paths(
         };
         for entry in entries {
             catalog::check_cancelled(cancelled)?;
-            let path = match entry {
-                Ok(entry) => entry.path(),
-                Err(error) if audit => return Err(error.into()),
-                Err(_) => continue,
+            let Some(entry) = catalog_entry(entry, audit)? else {
+                continue;
             };
+            let path = entry.path();
             if !path.is_dir() {
                 continue;
             }
@@ -258,7 +265,7 @@ impl State {
     }
     pub(super) fn describe(&self, session: &SessionLocator) -> Result<StorageSessionDescriptor> {
         let path = self.checked_path(session)?;
-        if !path.try_exists()? || super::control::load(&path)?.deleted {
+        if !path.try_exists()? || super::control::load_locator_state(&path)?.deleted {
             let key = super::locator::parse(session)?;
             return Ok(StorageSessionDescriptor {
                 session: session.clone(),
@@ -290,7 +297,7 @@ impl State {
         let descriptor = self.describe(&session)?;
         let path = self.checked_path(&session)?;
         crate::io::create_dir_all_durable(path.parent().context("session has no parent")?)?;
-        let ownership = SessionWriteOwnership::acquire(&path, session.session_id)?;
+        let ownership = SessionWriteOwnership::acquire_slot(&path)?;
         let mut control = super::control::load(&path)?;
         let key = super::locator::parse(&session)?;
         ensure!(
@@ -356,6 +363,19 @@ impl State {
 mod tests {
     use super::*;
     use crate::tests::Fixture;
+
+    #[test]
+    fn audit_propagates_the_same_directory_entry_error_everywhere() {
+        use std::io::{Error, ErrorKind};
+        let missing = || Err::<(), _>(Error::new(ErrorKind::PermissionDenied, "fixture"));
+        assert!(catalog_entry(missing(), false).unwrap().is_none());
+        let error = catalog_entry(missing(), true).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(catalog_entry(Ok(3), true).unwrap(), Some(3));
+    }
 
     #[test]
     fn oversized_catalog_schedules_resident_paths_without_dropping_candidates() {

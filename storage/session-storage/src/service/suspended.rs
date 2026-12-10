@@ -19,29 +19,6 @@ impl SuspendedWriter {
         &self.session
     }
 
-    pub(super) fn save(
-        session: SessionLocator,
-        dir: &Path,
-        head: catalog::WriterHead,
-        fold: &Fold,
-    ) -> Option<Self> {
-        let mut file = tempfile::tempfile_in(dir).ok()?;
-        let stream = LimitedWriter {
-            out: &mut file,
-            remaining: MAX_BYTES,
-        };
-        let mut stream = BufWriter::new(stream);
-        serde_json::to_writer(&mut stream, fold).ok()?;
-        stream.flush().ok()?;
-        drop(stream);
-        file.rewind().ok()?;
-        Some(Self {
-            session,
-            head,
-            file,
-        })
-    }
-
     pub(super) fn restore(
         self,
         dir: &Path,
@@ -92,13 +69,45 @@ impl SuspendedWriter {
         }
         Some((
             catalog::WriterHead {
-                stamps,
+                stamps: Box::new(stamps),
                 blobs,
                 extent: source.extent(),
                 hash: source.read_hash(),
             },
             fold,
         ))
+    }
+}
+
+// The staged fold does not keep a copy of the source inventory. Its owner
+// attaches that inventory only once the corresponding head can be offered.
+pub(super) struct StagedFold(File);
+
+impl StagedFold {
+    pub(super) fn capture(dir: &Path, fold: &Fold) -> Option<Self> {
+        let mut file = tempfile::tempfile_in(dir).ok()?;
+        let stream = LimitedWriter {
+            out: &mut file,
+            remaining: MAX_BYTES,
+        };
+        let mut stream = BufWriter::new(stream);
+        serde_json::to_writer(&mut stream, fold).ok()?;
+        stream.flush().ok()?;
+        drop(stream);
+        file.rewind().ok()?;
+        Some(Self(file))
+    }
+
+    pub(super) fn bind(
+        self,
+        session: SessionLocator,
+        head: catalog::WriterHead,
+    ) -> SuspendedWriter {
+        SuspendedWriter {
+            session,
+            head,
+            file: self.0,
+        }
     }
 }
 
@@ -145,9 +154,9 @@ impl State {
         if matches!(self.kind, BackendKind::Jsonl)
             && let (Some(fold), Some(head)) = (fold, head)
             && let Ok(dir) = checked_path(&lease.session)
-            && let Some(saved) = SuspendedWriter::save(lease.session.clone(), &dir, head, &fold)
+            && let Some(staged) = StagedFold::capture(&dir, &fold)
         {
-            self.suspended = Some(saved);
+            self.suspended = Some(staged.bind(lease.session.clone(), head));
         }
         Ok(had_fold)
     }

@@ -270,6 +270,57 @@ fn same_operation_id_with_different_content_is_conflict() {
 }
 
 #[test]
+fn commit_status_checks_complete_suffix_even_after_matching_a_record() {
+    use std::io::Write;
+
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        let operation = f.append(vec![text("first committed record")]).operation_id;
+        f.append(vec![text("later committed record")]);
+        let request = |operation_id| SessionStorageRequest::CommitStatus {
+            session: f.descriptor.session.clone(),
+            operation_id,
+        };
+        assert!(matches!(
+            f.service.execute(request(operation)).unwrap(),
+            SessionStorageResponse::CommitStatus { ack: Some(_) }
+        ));
+        f.service
+            .execute(SessionStorageRequest::ReleaseWriter {
+                lease: f.lease.clone(),
+            })
+            .unwrap();
+
+        let path = f.descriptor.record_location.clone().unwrap();
+        match kind {
+            BackendKind::Jsonl => {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b"invalid complete record\n")
+                    .unwrap();
+            }
+            BackendKind::Sqlite => {
+                let db = rusqlite::Connection::open(&path).unwrap();
+                assert_eq!(
+                    db.execute(
+                        "UPDATE journal SET payload=?1 WHERE sequence=2",
+                        [b"invalid record".as_slice()],
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+        }
+        let stored = std::fs::read(&path).unwrap();
+        assert!(f.service.execute(request(operation)).is_err());
+        assert!(f.service.execute(request(new_record_id())).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), stored);
+    }
+}
+
+#[test]
 fn snapshots_are_immutable_prefixes_and_released_prefix_can_be_compared() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
@@ -372,7 +423,12 @@ fn jsonl_writer_reopen_reuses_the_bounded_spill_for_multi_buffer_lines() {
 
     let mut f = Fixture::new(BackendKind::Jsonl);
     let expected: Vec<_> = (0..6)
-        .map(|i| text(&format!("ordinary paragraph {i}: {}", "x".repeat(72 * 1024))))
+        .map(|i| {
+            text(&format!(
+                "ordinary paragraph {i}: {}",
+                "x".repeat(72 * 1024)
+            ))
+        })
         .collect();
     for message in &expected {
         f.append(vec![message.clone()]);
@@ -388,7 +444,9 @@ fn jsonl_writer_reopen_reuses_the_bounded_spill_for_multi_buffer_lines() {
     assert_eq!(lengths.len(), expected.len());
     assert!(!path.join("blobs").exists());
     assert!(
-        lengths.iter().all(|&len| len > 64 * 1024 && len < 128 * 1024),
+        lengths
+            .iter()
+            .all(|&len| len > 64 * 1024 && len < 128 * 1024),
         "ordinary inline rows must need a temporary spill"
     );
 
@@ -404,7 +462,10 @@ fn jsonl_writer_reopen_reuses_the_bounded_spill_for_multi_buffer_lines() {
         assert_eq!(scratch.len(), length);
         assert!(scratch.capacity() <= 128 * 1024);
         if index > 0 {
-            assert!(had_capacity, "ordinary full-sized first fill retains the spill");
+            assert!(
+                had_capacity,
+                "ordinary full-sized first fill retains the spill"
+            );
             assert_eq!(scratch.as_ptr(), allocation);
         }
     }
@@ -416,11 +477,15 @@ fn jsonl_writer_reopen_reuses_the_bounded_spill_for_multi_buffer_lines() {
     // Actual writer first-open, resident history and head readback unchanged.
     let want = f.revision;
     f.service
-        .execute(SessionStorageRequest::ReleaseWriter { lease: f.lease.clone() })
+        .execute(SessionStorageRequest::ReleaseWriter {
+            lease: f.lease.clone(),
+        })
         .unwrap();
     let fresh = StorageService::new(BackendKind::Jsonl);
     let SessionStorageResponse::Writer { lease, revision } = fresh
-        .execute(SessionStorageRequest::AcquireWriter { session: session.clone() })
+        .execute(SessionStorageRequest::AcquireWriter {
+            session: session.clone(),
+        })
         .unwrap()
     else {
         panic!("reopened writer");

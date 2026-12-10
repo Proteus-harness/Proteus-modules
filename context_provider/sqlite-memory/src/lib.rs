@@ -40,7 +40,7 @@ pub fn config_schema() -> proteus_contracts::domain::ModuleConfigSchema {
             ConfigField::new(
                 "path",
                 "База памяти",
-                "Путь к SQLite относительно рабочей папки модуля.",
+                "Относительные пути отсчитываются от рабочей папки модуля. Если настройка не задана, используется указанный по умолчанию файл. Явно сохранённая пустая строка создаёт временную базу, которая исчезнет при закрытии соединения.",
                 ConfigValueSchema::text(),
             )
             .with_default(default_memory_db_path().to_string_lossy().into_owned()),
@@ -94,19 +94,26 @@ impl SqliteMemoryStore {
     }
 }
 
-fn flat_metadata(metadata: &Value) -> bool {
-    // Simple labels can be carried as typed values. Leave numbers and nested
-    // values on the legacy JSON path, with its numeric and depth semantics.
-    let label = |value: &Value| matches!(value, Value::Null | Value::Bool(_) | Value::String(_));
-    match metadata {
-        Value::Object(fields) => fields.values().all(label),
-        value => label(value),
+fn metadata_needs_no_roundtrip(value: &Value, levels: u8) -> bool {
+    // A small, number-free tree is unchanged by compact JSON. Leave number
+    // normalization and all deeper metadata to the existing serde path.
+    match value {
+        Value::Null | Value::Bool(_) | Value::String(_) => true,
+        Value::Array(items) if levels != 0 => items
+            .iter()
+            .all(|item| metadata_needs_no_roundtrip(item, levels - 1)),
+        Value::Object(fields) if levels != 0 => fields
+            .values()
+            .all(|item| metadata_needs_no_roundtrip(item, levels - 1)),
+        _ => false,
     }
 }
 
+const DIRECT_METADATA_LEVELS: u8 = 4;
+
 impl memory_adapter::MemoryStore for SqliteMemoryStore {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
-        let saved = if flat_metadata(&item.metadata) {
+        let saved = if metadata_needs_no_roundtrip(&item.metadata, DIRECT_METADATA_LEVELS) {
             remember_item(&self.conn, item)
         } else {
             let payload = serde_json::to_string(item)
@@ -120,13 +127,20 @@ impl memory_adapter::MemoryStore for SqliteMemoryStore {
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
         // These shallow shapes cannot hit the outer JSON recursion limit. Return
         // the typed rows directly rather than copying their text through JSON.
-        if items.iter().all(|item| flat_metadata(&item.metadata)) {
+        if items
+            .iter()
+            .all(|item| metadata_needs_no_roundtrip(&item.metadata, DIRECT_METADATA_LEVELS))
+        {
             return Ok(items);
         }
         let body = serde_json::to_string(&items)
             .map_err(|error| ProcessModuleError::new(error.to_string()))?;
         drop(items);
-        serde_json::from_str(&body).map_err(|error| ProcessModuleError::new(error.to_string()))
+        serde_json::from_str(&body).map_err(|error| {
+            ProcessModuleError::new(format!(
+                "failed to decode assembled SQLite memory recall result: {error}"
+            ))
+        })
     }
 }
 

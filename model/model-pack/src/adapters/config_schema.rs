@@ -254,7 +254,11 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
             Field::new(
                 "prompt_cache_key",
                 "Ключ кэша",
-                "Явный ключ, передаваемый провайдеру для маршрутизации кэша. Без значения адаптер формирует ключ из запроса; совпадение ключа не гарантирует попадание в кэш.",
+                if codex {
+                    "Ключ маршрутизации кэша. Если настройка отсутствует, используется ключ из запроса, когда он есть. Пустая или пробельная строка недопустима. Совпадение ключа не гарантирует попадание в кэш."
+                } else {
+                    "Ключ маршрутизации кэша. Если настройка отсутствует или содержит пустую или пробельную строку, используется ключ из запроса, когда он есть. Совпадение ключа не гарантирует попадание в кэш."
+                },
                 Kind::text(),
             )
             .advanced(),
@@ -334,10 +338,11 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
             Some(value) => value
                 .as_array()
                 .filter(|values| {
-                    values.iter().all(|value| {
-                        hosted_tool_choices
-                            .iter()
-                            .any(|(key, _)| value.as_str() == Some(*key))
+                    values.iter().enumerate().all(|(index, value)| {
+                        !values[..index].contains(value)
+                            && hosted_tool_choices
+                                .iter()
+                                .any(|(key, _)| value.as_str() == Some(*key))
                     })
                 })
                 .cloned()

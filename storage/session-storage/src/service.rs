@@ -1,6 +1,6 @@
 //! Typed storage service. No provider-, workflow- or tool-specific dispatch.
 use crate::{
-    backend::{JSONL_JOURNAL_FILE, JournalBackend, Jsonl, SQLITE_JOURNAL_FILE, Sqlite},
+    backend::{BackendKind, JournalBackend, Jsonl, Sqlite},
     identity,
     lease::SessionWriteOwnership,
     path_identity::canonicalize_unmaterialized_path,
@@ -22,7 +22,6 @@ use proteus_contracts::storage::journal::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::OsStr,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -42,14 +41,6 @@ mod views;
 
 const MAX_SNAPSHOTS: usize = 32;
 const MAX_CATALOG_ENTRIES: usize = 1024;
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackendKind {
-    #[default]
-    Jsonl,
-    Sqlite,
-}
 
 pub struct StorageService {
     kind: BackendKind,
@@ -75,31 +66,6 @@ struct Writer {
     fold: Option<Fold>,
     head: Option<catalog::WriterHead>,
     _ownership: SessionWriteOwnership,
-}
-impl BackendKind {
-    pub(crate) fn from_journal_file_name(name: &OsStr) -> Option<Self> {
-        if name == JSONL_JOURNAL_FILE {
-            Some(Self::Jsonl)
-        } else if name == SQLITE_JOURNAL_FILE {
-            Some(Self::Sqlite)
-        } else {
-            None
-        }
-    }
-
-    fn description_path(self, dir: &Path) -> PathBuf {
-        dir.join(match self {
-            Self::Jsonl => JSONL_JOURNAL_FILE,
-            Self::Sqlite => SQLITE_JOURNAL_FILE,
-        })
-    }
-
-    fn backend(self) -> Box<dyn JournalBackend> {
-        match self {
-            Self::Jsonl => Box::new(Jsonl::new()),
-            Self::Sqlite => Box::new(Sqlite::default()),
-        }
-    }
 }
 impl StorageService {
     pub fn new(kind: BackendKind) -> Self {
@@ -397,7 +363,7 @@ impl State {
                 let _temporary = if self.writers.contains_key(&session) {
                     None
                 } else {
-                    Some(SessionWriteOwnership::acquire(&path, session.session_id)?)
+                    Some(SessionWriteOwnership::acquire_slot(&path)?)
                 };
                 let dir = self.checked_path(&session)?;
                 let control = control::load(&dir)?;
@@ -453,9 +419,9 @@ impl State {
         // session lease still excludes another writer.
         let head = self.catalog_before_sqlite_close(session);
         drop(backend);
-        if let Some((dir, mut prefix, summary)) = head
+        if let Some((dir, prefix, summary)) = head
             && let Ok(stamps) = catalog::source_stamp(&dir, self.kind)
-            && stamps != prefix.stamps
+            && stamps != *prefix.stamps
             && stamps[2] == prefix.stamps[2]
             && stamps[0]
                 .as_ref()
@@ -464,8 +430,13 @@ impl State {
             && let Some(blobs) = catalog::durable::blob_stamps(&dir)
             && Some(catalog::durable::blob_stamp_digest(&blobs)) == prefix.blob_digest
         {
-            prefix.stamps = stamps;
-            self.save_catalog_head(&dir, summary, &prefix, blobs);
+            let prefix = views::PrefixCache {
+                stamps: Box::new(stamps),
+                revision: prefix.revision,
+                hint: prefix.hint.clone(),
+                blob_digest: prefix.blob_digest,
+            };
+            self.save_catalog_head(&dir, summary.clone(), &prefix, &blobs);
         }
     }
 
@@ -522,32 +493,16 @@ impl Writer {
             self.backend.recover(dir, id)?;
             let stamps = catalog::source_stamp(dir, kind)?;
             let blobs = catalog::durable::blob_stamps(dir);
-            let (source, fold) = match kind {
-                BackendKind::Sqlite => Sqlite::replay_snapshot_owned(
-                    dir,
-                    id,
-                    None,
-                    Fold::default,
-                    |fold, record, _| fold.apply_owned(id, record),
-                )?,
-                BackendKind::Jsonl => {
-                    let mut source = self.backend.snapshot(dir, id)?;
-                    let fold = crate::backend::replay_records_with(
-                        source.as_mut(),
-                        None,
-                        Fold::default(),
-                        &|fold, record, _, _| fold.apply_replayed(id, record),
-                    )?;
-                    (source, fold)
-                }
-            };
+            let (source, fold) = kind.replay_complete(dir, id, |fold: &mut Fold, record| {
+                fold.apply_replayed(id, record)
+            })?;
             self.head = blobs
                 .filter(|blobs| {
                     catalog::source_stamp(dir, kind).ok().as_ref() == Some(&stamps)
                         && catalog::durable::matches_blob_stamps(dir, blobs) == Some(true)
                 })
                 .map(|blobs| catalog::WriterHead {
-                    stamps,
+                    stamps: Box::new(stamps),
                     blobs,
                     extent: source.extent(),
                     hash: source.read_hash(),

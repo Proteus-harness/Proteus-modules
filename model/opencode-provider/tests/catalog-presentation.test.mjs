@@ -20,3 +20,14 @@ test('a configured default not among the advertised options stays absent', () =>
     assert.deepEqual(reasoningFields({ variants: [] }),
         { reasoning_efforts: [], default_reasoning_effort: null });
 });
+
+test('catalog label uses the stable model ID only when the native name is unusable', () => {
+    const named = { id: 'fixture/model-v2', name: '  Нативное имя 🦀\t', enabled: true,
+        status: 'deprecated', variants: [{ id: 'high' }], settings: { reasoningEffort: 'high' } };
+    const expected = { id: named.id, display_name: named.name, description: null, hidden: true,
+        reasoning_efforts: ['high'], default_reasoning_effort: 'high' };
+    assert.deepEqual(catalogEntry(named), expected);
+    for (const name of ['', ' \t\n', '\u00a0\u0085\u2003', undefined, null]) {
+        assert.deepEqual(catalogEntry({ ...named, name }), { ...expected, display_name: named.id });
+    }
+});

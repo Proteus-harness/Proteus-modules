@@ -5,7 +5,7 @@ use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_MAX_METADATA_BYTES, StorageMetadataDocument,
 };
 use ring::digest::{Context, SHA256};
-use serde::{Deserialize, Serialize, de};
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::{Borrow, Cow},
     collections::BTreeMap,
@@ -38,35 +38,7 @@ struct Receipt<Text = String> {
     document: Option<StoredDocument<Text>>,
 }
 // Reads still validate every receipt, but do not need an operation index.
-#[derive(Default)]
-struct CheckedReceipts;
-
-impl<'de> Deserialize<'de> for CheckedReceipts {
-    fn deserialize<D: de::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct CheckMap;
-        impl<'de> de::Visitor<'de> for CheckMap {
-            type Value = CheckedReceipts;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a map")
-            }
-
-            fn visit_map<M: de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> std::result::Result<Self::Value, M::Error> {
-                while map
-                    .next_entry::<Uuid, Receipt<BorrowedText<'de>>>()?
-                    .is_some()
-                {}
-                Ok(CheckedReceipts)
-            }
-        }
-        deserializer.deserialize_map(CheckMap)
-    }
-}
+type CheckedReceipts<'a> = crate::io::CheckedMap<Uuid, Receipt<BorrowedText<'a>>>;
 
 // Read-only envelope fields usually borrow the JSON input. Escaped keys and
 // values still use Serde's owning fallback. The writer still uses String.
@@ -104,7 +76,8 @@ fn lookup_document(dir: &Path, key: &str) -> Result<Option<Option<StoredDocument
     let Some(bytes) = envelope_bytes(dir)? else {
         return Ok(None);
     };
-    let mut envelope: Envelope<CheckedReceipts, BorrowedText<'_>> = serde_json::from_slice(&bytes)?;
+    let mut envelope: Envelope<CheckedReceipts<'_>, BorrowedText<'_>> =
+        serde_json::from_slice(&bytes)?;
     // Retain only the selected entry (including its tombstone) before dropping
     // the index and JSON input. Hydration need not hold either allocation.
     Ok(envelope.documents.remove(key).map(|document| {
@@ -127,7 +100,10 @@ fn metadata_object_path(dir: &Path, hash: &str) -> PathBuf {
     path.as_mut_os_string().push(EXTENSION);
     path
 }
-fn hydrate(dir: &Path, stored: Option<&StoredDocument>) -> Result<Option<StorageMetadataDocument>> {
+fn hydrate(
+    dir: &Path,
+    stored: Option<Cow<'_, StoredDocument>>,
+) -> Result<Option<StorageMetadataDocument>> {
     stored
         .map(|stored| {
             ensure!(
@@ -143,18 +119,34 @@ fn hydrate(dir: &Path, stored: Option<&StoredDocument>) -> Result<Option<Storage
                 crate::io::sha256_matches(&bytes, &stored.object_sha256),
                 "metadata object hash mismatch"
             );
-            Ok(StorageMetadataDocument {
-                etag: stored.etag.clone(),
-                value: serde_json::from_slice(&bytes)?,
-            })
+            let value = serde_json::from_slice(&bytes)?;
+            let etag = match stored {
+                Cow::Owned(stored) => stored.etag,
+                Cow::Borrowed(stored) => stored.etag.clone(),
+            };
+            Ok(StorageMetadataDocument { etag, value })
         })
         .transpose()
 }
-fn store(
+struct PreparedMetadata {
+    document: StorageMetadataDocument,
+    object_to_write: Option<(PathBuf, Vec<u8>)>,
+}
+
+impl PreparedMetadata {
+    fn publish(self) -> Result<StorageMetadataDocument> {
+        if let Some((path, bytes)) = self.object_to_write {
+            atomic_write(&path, &bytes)?;
+        }
+        Ok(self.document)
+    }
+}
+
+fn prepare_metadata(
     dir: &Path,
     operation_id: Uuid,
     value: serde_json::Value,
-) -> Result<(StorageMetadataDocument, StoredDocument)> {
+) -> Result<(PreparedMetadata, StoredDocument)> {
     let bytes = serde_json::to_vec(&value)?;
     ensure!(
         bytes.len() <= SESSION_STORAGE_MAX_METADATA_BYTES,
@@ -162,13 +154,12 @@ fn store(
     );
     let object_sha256 = sha256_hex(&bytes);
     let path = metadata_object_path(dir, &object_sha256);
-    if path.try_exists()? {
+    let needs_write = !path.try_exists()?;
+    if !needs_write {
         ensure!(
             bounded_file_eq(&path, &bytes, SESSION_STORAGE_MAX_METADATA_BYTES)?,
             "metadata object collision"
         );
-    } else {
-        atomic_write(&path, &bytes)?;
     }
     // Persisted etags hash the raw UUID followed by these same JSON bytes.
     let mut etag = Context::new(&SHA256);
@@ -176,9 +167,12 @@ fn store(
     etag.update(&bytes);
     let etag = digest_hex(etag.finish());
     Ok((
-        StorageMetadataDocument {
-            etag: etag.clone(),
-            value,
+        PreparedMetadata {
+            document: StorageMetadataDocument {
+                etag: etag.clone(),
+                value,
+            },
+            object_to_write: needs_write.then_some((path, bytes)),
         },
         StoredDocument {
             etag,
@@ -202,7 +196,7 @@ fn legacy(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
 }
 pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
     if let Some(document) = lookup_document(dir, key)? {
-        hydrate(dir, document.as_ref())
+        hydrate(dir, document.map(Cow::Owned))
     } else {
         legacy(dir, key)
     }
@@ -240,17 +234,17 @@ pub(crate) fn compare_exchange(
             receipt.request_sha256 == request_hash,
             "metadata operation id conflicts with earlier content"
         );
-        return hydrate(dir, receipt.document.as_ref());
+        return hydrate(dir, receipt.document.as_ref().map(Cow::Borrowed));
     }
     let actual = if let Some(document) = envelope.documents.get(&key) {
-        hydrate(dir, document.as_ref())?
+        hydrate(dir, document.as_ref().map(Cow::Borrowed))?
     } else {
         legacy(dir, &key)?
     };
     // Consume the verified old document before serializing its replacement.
     ensure!(actual.map(|d| d.etag) == expected, "metadata etag conflict");
-    let (document, stored) = value
-        .map(|value| store(dir, operation_id, value))
+    let (prepared, stored) = value
+        .map(|value| prepare_metadata(dir, operation_id, value))
         .transpose()?
         .unzip();
     envelope.documents.insert(key, stored.clone());
@@ -266,6 +260,9 @@ pub(crate) fn compare_exchange(
         bytes.len() <= MAX_ENVELOPE,
         "metadata document/operation ledger exceeds maximum"
     );
+    // A rejected envelope must not leave an unreferenced object. On success,
+    // the object is still published before the ledger can reference it.
+    let document = prepared.map(PreparedMetadata::publish).transpose()?;
     atomic_write(&dir.join(FILE), &bytes)?;
     Ok(document)
 }
@@ -273,6 +270,69 @@ pub(crate) fn compare_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_metadata_ledger_rejects_without_publishing_a_new_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let key = "settings";
+        let first = compare_exchange(
+            dir,
+            Uuid::from_u128(1),
+            key.into(),
+            None,
+            Some(serde_json::json!({"value": "current"})),
+        )
+        .unwrap()
+        .unwrap();
+        let mut envelope: Envelope = load(dir).unwrap();
+        // These are valid distinct operation receipts for deleting an already
+        // absent key (expected etag and response both stay None). Seed them
+        // directly to avoid writing a growing ledger for every test operation.
+        let absent = "fixture-tombstone";
+        let delete_hash =
+            hash_request(&(absent, None::<String>, None::<serde_json::Value>)).unwrap();
+        let deleted = || Receipt {
+            request_sha256: delete_hash.clone(),
+            document: None,
+        };
+        envelope.documents.insert(absent.into(), None);
+        let base_len = serde_json::to_vec(&envelope).unwrap().len();
+        envelope.receipts.insert(Uuid::from_u128(2), deleted());
+        let per_receipt = serde_json::to_vec(&envelope).unwrap().len() - base_len;
+        let remaining = (MAX_ENVELOPE - base_len) / per_receipt;
+        for i in 0..remaining - 1 {
+            envelope
+                .receipts
+                .insert(Uuid::from_u128(3 + i as u128), deleted());
+        }
+        let full = serde_json::to_vec(&envelope).unwrap();
+        drop(envelope);
+        assert!(full.len() <= MAX_ENVELOPE && MAX_ENVELOPE - full.len() < per_receipt);
+        let ledger = dir.join(FILE);
+        std::fs::write(&ledger, &full).unwrap();
+        let old_digest = sha256_hex(&full);
+        drop(full);
+
+        let next = serde_json::json!({"value": "must not create an object"});
+        let hash = sha256_hex(&serde_json::to_vec(&next).unwrap());
+        let object = metadata_object_path(dir, &hash);
+        assert!(!object.exists());
+        let error = compare_exchange(
+            dir,
+            Uuid::from_u128(1 << 96),
+            key.into(),
+            Some(first.etag),
+            Some(next),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "metadata document/operation ledger exceeds maximum"
+        );
+        assert!(!object.exists(), "rejected metadata left a new object");
+        assert_eq!(sha256_hex(&std::fs::read(ledger).unwrap()), old_digest);
+    }
 
     #[test]
     fn metadata_read_validates_every_receipt_even_when_unused() {

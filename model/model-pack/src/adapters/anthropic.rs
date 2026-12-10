@@ -219,6 +219,8 @@ impl AnthropicMessagesClient {
         }
 
         let response: Value = serde_json::from_str(&response_text)?;
+        // The parsed Value owns provider metadata; drop the wire copy before projection.
+        drop(response_text);
         let response = from_anthropic_response(response)?;
         if let Some(failure) = errors::context_window_stop_failure(
             status,
@@ -300,8 +302,7 @@ impl AnthropicMessagesClient {
         request: CanonicalModelRequest,
         stream: bool,
     ) -> Result<reqwest::RequestBuilder> {
-        let mut body = to_anthropic_request_with_cache(&request, &self.prompt_cache)?;
-        drop(request);
+        let mut body = to_anthropic_request_with_cache(request, &self.prompt_cache)?;
         if stream {
             body["stream"] = json!(true);
         }

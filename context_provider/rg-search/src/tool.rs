@@ -84,7 +84,7 @@ impl ToolModule for SearchTool {
 
 fn format_search_output(chunks: &[ContextChunk]) -> String {
     if chunks.is_empty() {
-        return "(no matches)".to_owned();
+        return "(no search results returned)".to_owned();
     }
     let mut output = String::new();
     for (index, chunk) in chunks.iter().enumerate() {
@@ -136,5 +136,11 @@ fn search_text_preserves_fallback_source_and_optional_line() {
         format_search_output(&results),
         "dir:sample.rs:2: первый результат\nfallback source: второй\nempty: "
     );
-    assert_eq!(format_search_output(&[]), "(no matches)");
+}
+
+#[test]
+fn search_text_empty_result_does_not_claim_the_query_ran() {
+    // Blank queries and queries with max_results = 0 can produce the same
+    // empty vector as a completed search with no matches.
+    assert_eq!(format_search_output(&[]), "(no search results returned)");
 }

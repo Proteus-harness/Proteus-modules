@@ -99,6 +99,7 @@ fn literal_path_filters_match_python_component() {
         PROCESS_CONTEXT_PROVIDER_METHOD, ProcessContextChunksResponse, ProcessContextProviderInput,
         ProcessContextProviderRequest,
     };
+    use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
     use proteus_module_protocol::{
         ProcessComponentBinding, ProcessExportBinding,
         v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
@@ -136,7 +137,12 @@ fn literal_path_filters_match_python_component() {
     let target = binding.export_ref();
     let broker = ComponentBroker::connect(
         ProcessSpec::new("python3").args(["-B".to_owned(), script.display().to_string()]),
-        ProcessComponentBinding::new("python-search-swap", [binding]).unwrap(),
+        ProcessComponentBinding::new(
+            "python-search-swap",
+            [binding],
+            PROCESS_CONTRACT_AUTHORITIES,
+        )
+        .unwrap(),
         ComponentBrokerOptions {
             handshake_timeout: Duration::from_secs(2),
             ..ComponentBrokerOptions::default()

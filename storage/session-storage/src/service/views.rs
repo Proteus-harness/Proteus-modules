@@ -3,24 +3,24 @@ use crate::backend::PrefixHint;
 
 #[derive(Clone)]
 pub(super) struct PrefixCache {
-    pub stamps: catalog::SourceStamp,
+    pub stamps: Box<catalog::SourceStamp>,
     pub revision: StorageRevision,
     pub hint: PrefixHint,
     pub blob_digest: Option<catalog::durable::BlobStampDigest>,
 }
 
 impl PrefixCache {
-    pub fn valid_at(&self, dir: &Path, stamps: &[Option<catalog::FileStamp>]) -> bool {
+    pub fn valid_at(&self, dir: &Path, stamps: &catalog::SourceStamp) -> bool {
         self.valid_at_with_cancellation(dir, stamps, &|| false)
     }
 
     pub(super) fn valid_at_with_cancellation(
         &self,
         dir: &Path,
-        stamps: &[Option<catalog::FileStamp>],
+        stamps: &catalog::SourceStamp,
         cancelled: &dyn Fn() -> bool,
     ) -> bool {
-        self.stamps == stamps
+        self.stamps.as_ref() == stamps
             && self.blob_digest.is_some_and(|digest| {
                 catalog::durable::blob_stamps_with_cancellation(dir, cancelled)
                     .as_ref()
@@ -56,11 +56,11 @@ impl State {
             warm(cached)?
         } else if let Some(writer) = self.writers.get(&session)
             && let (Some(fold), Some(head)) = (&writer.fold, &writer.head)
-            && head.stamps == stamps
+            && *head.stamps == stamps
             && catalog::durable::matches_blob_stamps(&dir, &head.blobs) == Some(true)
         {
             let prefix = PrefixCache {
-                stamps,
+                stamps: Box::new(stamps),
                 revision: fold.revision(),
                 hint: PrefixHint {
                     extent: head.extent,
@@ -83,39 +83,22 @@ impl State {
                 .get(&session)
                 .map(|cache| cache.revision.session_seq);
             let apply =
-                |(state, boundary): &mut (Fold, Option<_>), record: &JournalRecord, hash| {
-                    state.apply_validated(session.session_id, record)?;
+                |(state, boundary): &mut (Fold, Option<_>), record: JournalReadRecord, hash| {
+                    state.apply_validated_replayed(session_id, record)?;
                     if let Some(hash) = hash {
                         *boundary = Some((state.revision(), hash));
                     }
                     Ok(())
                 };
-            let (source, (state, boundary)) = match self.kind {
-                BackendKind::Jsonl => Jsonl::replay_snapshot(
-                    &dir,
-                    session.session_id,
-                    cut,
-                    |(state, boundary): &mut (Fold, Option<_>), record, hash| {
-                        state.apply_validated_replayed_ref(session.session_id, record)?;
-                        if let Some(hash) = hash {
-                            *boundary = Some((state.revision(), hash));
-                        }
-                        Ok(())
-                    },
-                )?,
-                // Reuse the transaction-pinned replay that hashes and validates
-                // stock rows together, without constructing any display stage.
-                BackendKind::Sqlite => {
-                    Sqlite::replay_snapshot(&dir, session_id, cut, Default::default, apply)?
-                }
-            };
+            let (source, (state, boundary)) =
+                kind.replay_with_boundary(&dir, session_id, cut, apply)?;
             previous_boundary = boundary.or_else(|| {
                 (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
             });
             let blobs = blobs
                 .filter(|blobs| catalog::durable::matches_blob_stamps(&dir, blobs) == Some(true));
             let prefix = PrefixCache {
-                stamps,
+                stamps: Box::new(stamps),
                 revision: state.revision(),
                 hint: PrefixHint {
                     extent: source.extent(),
@@ -129,7 +112,7 @@ impl State {
             {
                 let summary = catalog::SessionListFacts::from_history(state.validation.history())
                     .with_descriptor(descriptor);
-                self.save_catalog_head(&dir, summary, &prefix, blobs);
+                self.save_catalog_head(&dir, summary, &prefix, &blobs);
             }
             verified = true;
             (source, revision)
@@ -174,11 +157,12 @@ impl State {
             .then(|| self.writers.get(&snapshot.session))
             .flatten()
             .and_then(|writer| {
+                let fold = writer.fold.as_ref()?;
                 let head = writer.head.as_ref()?;
-                (crate::io::digest_hex(head.hash.clone().finish()) == snapshot.content_sha256)
-                    .then_some(writer.fold.as_ref())?
-            })
-            .filter(|fold| fold.revision() == snapshot.revision);
+                (fold.revision() == snapshot.revision
+                    && head.matches_fingerprint(&snapshot.content_sha256))
+                .then_some(fold)
+            });
         let observations = if let Some(fold) = resident {
             fold.model_context.before_turn(turn_id)
         } else {
@@ -201,7 +185,7 @@ impl State {
             && let Some(writer) = self.writers.get(&snapshot.session)
             && let (Some(fold), Some(head)) = (&writer.fold, &writer.head)
             && fold.revision() == snapshot.revision
-            && crate::io::digest_hex(head.hash.clone().finish()) == snapshot.content_sha256
+            && head.matches_fingerprint(&snapshot.content_sha256)
         {
             // The writer has already validated this exact prefix. A warm
             // snapshot's own descriptor is only a hint, and an external blob

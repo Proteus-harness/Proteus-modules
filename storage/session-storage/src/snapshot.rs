@@ -28,10 +28,6 @@ impl Fold {
         self.apply_projected::<true, true>(id, record)
     }
 
-    pub fn apply_owned(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
-        self.apply_replayed(id, record.into())
-    }
-
     pub fn apply_replayed(&mut self, id: SessionId, record: JournalReadRecord) -> Result<()> {
         self.apply_owned_projected::<true, true>(id, record)
     }
@@ -58,11 +54,6 @@ impl Fold {
         self.validation.apply_decoded_ref(id, record, &mut next)?;
         self.session_seq = record.session_seq;
         Ok(())
-    }
-
-    /// Validate every journal fact without constructing unused query projections.
-    pub fn apply_validated(&mut self, id: SessionId, record: &JournalRecord) -> Result<()> {
-        self.apply_projected::<false, false>(id, record)
     }
 
     fn apply_projected<const MODEL_CONTEXT: bool, const USAGE: bool>(
@@ -168,7 +159,7 @@ impl Fold {
             conversation: StorageConversation {
                 messages: self.validation.into_history(),
                 revision,
-                model_context: self.model_context.snapshot(),
+                model_context: self.model_context.into_snapshot(),
             },
             usage: self.usage.into_snapshot(id),
             last_history_turn,
@@ -295,9 +286,9 @@ impl SnapshotState {
         self.source.reset()?;
         let mut state = Fold::default();
         let id = self.identity.session.session_id;
-        let mut validate = |record: &JournalRecord| -> Result<()> {
+        let mut validate = |record: JournalRecord| -> Result<()> {
             if record.session_seq <= prefix.revision.session_seq {
-                state.apply_validated(id, record)?;
+                state.apply_validated_owned(id, record)?;
             }
             Ok(())
         };
@@ -306,11 +297,11 @@ impl SnapshotState {
         if self.identity.revision.session_seq <= 1
             || !self
                 .source
-                .try_visit_rows(None, &mut |record, _| validate(&record))?
+                .try_visit_rows(None, &mut |record, _| validate(record))?
         {
             let mut line = Vec::new();
             while let Some(record) = self.source.next_with_scratch(&mut line)? {
-                validate(&record)?;
+                validate(record)?;
             }
         }
         let revision = state.revision();
@@ -324,7 +315,7 @@ impl SnapshotState {
         &mut self,
         turn_id: proteus_contracts::domain::TurnId,
     ) -> Result<Option<Vec<proteus_contracts::contracts::ModelContextObservation>>> {
-        let mut context = ModelContextProjection::current_only();
+        let mut context = Some(ModelContextProjection::current_only());
         let mut observations = None;
         self.fold_snapshot(false, |state, id, record| {
             let mut next = state.next_sequence()?;
@@ -333,11 +324,18 @@ impl SnapshotState {
                 if let JournalEntry::TurnOpened(_) = &record.entry
                     && let Some(admitted) = record.turn_id
                 {
-                    // Keep only the latest admitted turn's prior context, and
-                    // only if it is the turn this reader actually requested.
-                    observations = (admitted == turn_id).then(|| context.snapshot());
+                    // Validation rejects repeated turn IDs. Once the target
+                    // opens, only a later admission can invalidate the answer;
+                    // no later fact belongs in its prior context.
+                    observations = if admitted == turn_id {
+                        context.take().map(ModelContextProjection::into_snapshot)
+                    } else {
+                        None
+                    };
                 }
-                context.apply(record);
+                if let Some(context) = &mut context {
+                    context.apply(record);
+                }
             };
             // The temporary validator can keep owned history messages
             // instead of copying them from the decoded journal record.
@@ -611,7 +609,7 @@ impl SnapshotState {
                 .0;
             return Ok(StorageConversation {
                 revision: state.revision(),
-                model_context: state.model_context.snapshot(),
+                model_context: state.model_context.into_snapshot(),
                 messages: state.validation.into_history(),
             });
         }

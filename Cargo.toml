@@ -45,6 +45,7 @@ members = [
     "context_provider/sqlite-memory",
     "components/process-module",
     "components/session-storage-module",
+    "storage/record-store",
     "storage/session-storage",
 ]
 
@@ -72,12 +73,12 @@ default-members = [
 ]
 
 [workspace.dependencies]
-proteus-session-semantics = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "139bd8e0568b5c6224fe959a4b2b68c732eae0c5" }
-proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "139bd8e0568b5c6224fe959a4b2b68c732eae0c5", default-features = false }
-proteus-contracts = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "139bd8e0568b5c6224fe959a4b2b68c732eae0c5" }
-proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "139bd8e0568b5c6224fe959a4b2b68c732eae0c5" }
-proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "139bd8e0568b5c6224fe959a4b2b68c732eae0c5" }
-proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "139bd8e0568b5c6224fe959a4b2b68c732eae0c5" }
+proteus-session-semantics = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41" }
+proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41", default-features = false }
+proteus-contracts = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41" }
+proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41" }
+proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41" }
+proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "7d39b05719c2f8dffc6ca2de9e1e2aa4a6aaed41" }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -28,8 +28,7 @@ fn canonical_prefix_preserves_legacy_system_and_cache_semantics() {
                 100,
             )])
             .with_cache(crate::domain::CacheHints::new(cache_instructions, false));
-            let source = serde_json::to_value(&request).unwrap();
-            let body = to_anthropic_request_with_cache(&request, &cache).unwrap();
+            let body = to_anthropic_request_with_cache(request, &cache).unwrap();
             let expected_system = expected.map(|text| {
                 if cache_instructions {
                     json!([{
@@ -45,7 +44,6 @@ fn canonical_prefix_preserves_legacy_system_and_cache_semantics() {
             assert!(body.get("cache_control").is_none());
             assert_eq!(body["messages"].as_array().unwrap().len(), 1);
             assert_eq!(body["messages"][0]["content"][0]["text"], "question");
-            assert_eq!(serde_json::to_value(&request).unwrap(), source);
         }
     }
 }

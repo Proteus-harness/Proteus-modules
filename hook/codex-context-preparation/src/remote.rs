@@ -15,7 +15,7 @@ use proteus_contracts::{
 use serde_json::json;
 
 use crate::{
-    config::CompactorConfig,
+    config::{CompactorConfig, REMOTE_STREAM_RETRY_LIMIT},
     history::HistoryParts,
     host_call::{ensure_not_cancelled, retry_delay, suppress_stream_deltas, wait_for_retry},
     remote_history::{estimate_messages_with_estimates, select_recent_users},
@@ -98,7 +98,7 @@ fn complete_checkpoint(
     config: &CompactorConfig,
     host: &mut dyn HookModuleHost,
 ) -> Result<CanonicalMessage, ProcessModuleError> {
-    let max_retries = config.stream_max_retries.min(2);
+    let max_retries = config.stream_max_retries.min(REMOTE_STREAM_RETRY_LIMIT);
     let request = serde_json::to_string(&request).map_err(super::error)?;
     let mut retries = 0;
     loop {

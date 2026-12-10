@@ -2,6 +2,9 @@
 
 use std::{path::Path, time::Duration};
 
+use proteus_contracts::standard_process_authority::{
+    PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
+};
 use proteus_contracts::{
     contracts::{
         ExecutionAttribution, PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD,
@@ -10,7 +13,7 @@ use proteus_contracts::{
     domain::{ToolCall, ToolSafety, new_call_id, new_execution_id},
 };
 use proteus_module_protocol::{
-    ProcessComponentBinding, ProcessExportBinding, current_process_contract_authority,
+    ProcessComponentBinding, ProcessExportBinding,
     v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
 };
 use proteus_process_host::ProcessSpec;
@@ -24,7 +27,9 @@ fn broker(workspace: &Path, module_id: &str) -> ComponentBroker {
         .contract_version;
     let export = ProcessExportBinding::new("tool", module_id, version, json!({}))
         .expect("patch tool export");
-    let binding = ProcessComponentBinding::new("reference-patch", [export]).unwrap();
+    let binding =
+        ProcessComponentBinding::new("reference-patch", [export], PROCESS_CONTRACT_AUTHORITIES)
+            .unwrap();
     ComponentBroker::connect(
         ProcessSpec::new(env!("CARGO_BIN_EXE_proteus-reference-module")).cwd(workspace),
         binding,

@@ -16,7 +16,7 @@ pub(in crate::service) type BlobStampDigest = [u8; 32];
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Index<S = StorageSessionSummary, T = SourceStamp, F = String, B = BlobStamps> {
+struct Index<S = StorageSessionSummary, T = Box<SourceStamp>, F = String, B = BlobStamps> {
     summary: S,
     stamps: T,
     blobs: B,
@@ -338,18 +338,21 @@ pub(super) fn load(
     kind: BackendKind,
     dir: &Path,
     descriptor: &StorageSessionDescriptor,
-    stamps: &[Option<FileStamp>],
+    stamps: &SourceStamp,
 ) -> Option<(StorageSessionSummary, super::super::views::PrefixCache)> {
-    load_with_cancellation(kind, dir, descriptor, stamps, &|| false)
+    let (facts, prefix) =
+        load_facts_with_cancellation(kind, dir, &descriptor.session, stamps, &|| false)?;
+    Some((facts.with_descriptor(descriptor.clone()), prefix))
 }
 
-pub(in crate::service) fn load_with_cancellation(
+/// Recover the cached history-derived fields without owning a fresh descriptor.
+pub(in crate::service) fn load_facts_with_cancellation(
     kind: BackendKind,
     dir: &Path,
-    descriptor: &StorageSessionDescriptor,
-    stamps: &[Option<FileStamp>],
+    session: &SessionLocator,
+    stamps: &SourceStamp,
     cancelled: &dyn Fn() -> bool,
-) -> Option<(StorageSessionSummary, super::super::views::PrefixCache)> {
+) -> Option<(SessionListFacts, super::super::views::PrefixCache)> {
     let bytes = crate::io::bounded_read(&dir.join(FILE), MAX_BYTES).ok()?;
     let Envelope {
         checksum: expected,
@@ -357,8 +360,8 @@ pub(in crate::service) fn load_with_cancellation(
     } = serde_json::from_slice(&bytes).ok()?;
     // Never re-encode an index that already disagrees with the live identity
     // or source stamp. A usable index must still pass the same checksum first.
-    if index.summary.descriptor.session != descriptor.session
-        || index.stamps != stamps
+    if &index.summary.descriptor.session != session
+        || index.stamps.as_ref() != stamps
         || cancelled()
         || expected != checksum(bytes, &index)?
         || !matches_with_cancellation(dir, &index.blobs, cancelled)?
@@ -381,9 +384,11 @@ pub(in crate::service) fn load_with_cancellation(
         },
         blob_digest: Some(blob_stamp_digest(&index.blobs)),
     };
-    let mut summary = index.summary;
-    summary.descriptor = descriptor.clone();
-    Some((summary, prefix))
+    let facts = SessionListFacts {
+        message_count: index.summary.message_count,
+        preview: index.summary.preview,
+    };
+    Some((facts, prefix))
 }
 
 /// Write the compact v1 envelope in field order, leaving room to backfill
@@ -602,7 +607,7 @@ mod tests {
                 blob_stamps(dir).map(|observed| observed == inventory),
                 outcome
             );
-            assert!(source_stamp(dir, BackendKind::Jsonl).unwrap() == prefix.stamps);
+            assert!(source_stamp(dir, BackendKind::Jsonl).unwrap() == *prefix.stamps);
             save(BackendKind::Jsonl, dir, &summary, &prefix, &inventory);
             assert_eq!(std::fs::read(&sidecar).unwrap(), expected);
             assert_eq!(std::fs::read(journal).unwrap(), original_journal);

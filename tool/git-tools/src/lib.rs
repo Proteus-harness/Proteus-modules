@@ -246,8 +246,19 @@ fn invoke_impl(call: &ToolCallDto, cwd: &Path, command_kind: GitCommand) -> Resu
         wait_with_timeout(child, Duration::from_millis(TIMEOUT_MS), max_bytes)
             .map_err(|e| format!("failed to wait for git: {e}"))?;
 
+    Ok(finish_git_result(&call, command_kind, output, timed_out, max_bytes))
+}
+
+fn finish_git_result(
+    call: &ToolCallDto,
+    command_kind: GitCommand,
+    output: GitOutput,
+    timed_out: bool,
+    max_bytes: usize,
+) -> String {
+    let ok = output.status.success() && !timed_out;
     let mut rendered = render_git_output(output.stdout.bytes, &output.stderr.bytes);
-    if rendered.is_empty() && output.status.success() {
+    if rendered.is_empty() && ok {
         rendered = match command_kind {
             GitCommand::Status => "(clean working tree)".to_owned(),
             GitCommand::Diff => "(no diff)".to_owned(),
@@ -255,7 +266,6 @@ fn invoke_impl(call: &ToolCallDto, cwd: &Path, command_kind: GitCommand) -> Resu
     }
 
     let status = output.status.code();
-    let ok = output.status.success() && !timed_out;
     let error = if timed_out {
         Some(format!("git command timed out after {TIMEOUT_MS}ms"))
     } else if ok {
@@ -277,7 +287,7 @@ fn invoke_impl(call: &ToolCallDto, cwd: &Path, command_kind: GitCommand) -> Resu
         "max_bytes": max_bytes,
     });
 
-    Ok(tool_result(&call.id, &call.name, ok, rendered, error, metadata).to_string())
+    tool_result(&call.id, &call.name, ok, rendered, error, metadata).to_string()
 }
 
 fn render_git_output(stdout: Vec<u8>, stderr: &[u8]) -> String {
