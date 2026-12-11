@@ -29,7 +29,7 @@ impl Fold {
     }
 
     pub fn apply_replayed(&mut self, id: SessionId, record: JournalReadRecord) -> Result<()> {
-        self.apply_owned_projected::<true, true>(id, record)
+        self.apply_owned_projected::<true, true>(id, record, |_| {})
     }
 
     /// Validate an already-decoded row without copying its owned messages.
@@ -42,7 +42,7 @@ impl Fold {
         id: SessionId,
         record: JournalReadRecord,
     ) -> Result<()> {
-        self.apply_owned_projected::<false, false>(id, record)
+        self.apply_owned_projected::<false, false>(id, record, |_| {})
     }
 
     pub fn apply_validated_replayed_ref(
@@ -76,6 +76,7 @@ impl Fold {
         &mut self,
         id: SessionId,
         record: JournalReadRecord,
+        observe: impl FnOnce(&JournalRecord),
     ) -> Result<()> {
         let mut next = self.next_sequence()?;
         let sequence = record.session_seq;
@@ -88,6 +89,7 @@ impl Fold {
                 if USAGE {
                     self.usage.apply(record);
                 }
+                observe(record);
             })?;
         self.session_seq = sequence;
         Ok(())
@@ -108,7 +110,7 @@ impl Fold {
         let Cow::Owned(record) = record else {
             return self.apply_projected::<MODEL_CONTEXT, USAGE>(id, &record);
         };
-        self.apply_owned_projected::<MODEL_CONTEXT, USAGE>(id, record.into())
+        self.apply_owned_projected::<MODEL_CONTEXT, USAGE>(id, record.into(), |_| {})
     }
 
     pub fn revision(&self) -> StorageRevision {
@@ -124,16 +126,7 @@ impl Fold {
         record: JournalReadRecord,
         observe: impl FnOnce(&JournalRecord),
     ) -> Result<()> {
-        let mut next = self.next_sequence()?;
-        let sequence = record.session_seq;
-        self.validation
-            .apply_decoded_for_read(id, record, &mut next, |record| {
-                self.model_context.apply(record);
-                self.usage.apply(record);
-                observe(record);
-            })?;
-        self.session_seq = sequence;
-        Ok(())
+        self.apply_owned_projected::<true, true>(id, record, observe)
     }
 
     pub fn conversation(&self) -> StorageConversation {

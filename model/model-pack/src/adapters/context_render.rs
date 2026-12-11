@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use serde_json::{Map, Value};
 
@@ -6,10 +6,6 @@ use crate::{
     domain::{ContextChunk, ContextRenderMode},
     model_standard::InstructionBlock,
 };
-
-pub(super) fn context_text_block(kind: &str, chunk: &ContextChunk) -> Value {
-    text_block(kind, context_text(chunk))
-}
 
 pub(super) fn file_reference_block(kind: &str, path: &Path, content: Option<&str>) -> Value {
     const PREFIX: &str = "File reference: ";
@@ -30,9 +26,12 @@ pub(super) fn text_block(kind: &str, text: String) -> Value {
 }
 
 /// Shared model-facing formatting; provider-specific JSON shaping stays in adapters.
-pub(super) fn context_text(chunk: &ContextChunk) -> String {
-    match chunk.render_mode {
-        ContextRenderMode::Verbatim => chunk.content.clone(),
+pub(super) fn context_text_block(kind: &str, chunk: Cow<'_, ContextChunk>) -> Value {
+    let text = match chunk.render_mode {
+        ContextRenderMode::Verbatim => match chunk {
+            Cow::Borrowed(chunk) => chunk.content.clone(),
+            Cow::Owned(chunk) => chunk.content,
+        },
         ContextRenderMode::SourceAnnotated => {
             let path = chunk.path.as_deref().map(Path::to_string_lossy);
             let (before_path, path, after_path) = path
@@ -49,7 +48,8 @@ pub(super) fn context_text(chunk: &ContextChunk) -> String {
             ]
             .concat()
         }
-    }
+    };
+    text_block(kind, text)
 }
 
 /// Canonical instruction prefix only; legacy system messages and wire shaping

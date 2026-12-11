@@ -79,7 +79,8 @@ impl Default for JsonlMemoryStoreModule {
 
 impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
-        remember_impl(&self.path, &self.lock, item)
+        encode_memory_line(item)
+            .and_then(|line| self.append_line(&line))
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
     }
     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
@@ -106,36 +107,42 @@ fn stable_metadata(metadata: &serde_json::Value) -> bool {
     }
 }
 
-fn remember_impl(path: &PathBuf, lock: &Mutex<()>, item: &MemoryItem) -> Result<()> {
+fn encode_memory_line(item: &MemoryItem) -> Result<Vec<u8>> {
     let item_json = serde_json::to_string(item)?;
-    // Plain tags (e.g. {"source":"user"}) are already in their final spelling.
-    let normalized = if stable_metadata(&item.metadata) {
-        None
+    // Preserve legacy numeric/depth normalization for nontrivial metadata.
+    let mut line = if stable_metadata(&item.metadata) {
+        item_json.into_bytes()
     } else {
-        Some(serde_json::from_str::<MemoryItem>(&item_json).context("invalid MemoryItem JSON")?)
+        let normalized: MemoryItem =
+            serde_json::from_str(&item_json).context("invalid MemoryItem JSON")?;
+        let mut bytes = item_json.into_bytes();
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &normalized)?;
+        bytes
     };
-    let _guard = lock
-        .lock()
-        .map_err(|_| anyhow!("jsonl memory mutex poisoned"))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("failed to open memory {}", path.display()))?;
-    let mut line = item_json.into_bytes();
-    if let Some(item) = &normalized {
-        // Keep the legacy numeric and depth semantics for other metadata.
-        line.clear();
-        serde_json::to_writer(&mut line, item)?;
-    }
     line.push(b'\n');
-    file.write_all(&line)?;
-    file.flush()?;
-    Ok(())
+    Ok(line)
+}
+
+impl JsonlMemoryStoreModule {
+    fn append_line(&self, line: &[u8]) -> Result<()> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| anyhow!("jsonl memory mutex poisoned"))?;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("failed to open memory {}", self.path.display()))?;
+        file.write_all(line)?;
+        file.flush()?;
+        Ok(())
+    }
 }
 
 fn recall_impl(path: &PathBuf, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {

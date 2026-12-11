@@ -3,7 +3,7 @@ use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::OpenOptions,
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Write},
 };
 
 const FILE: &str = ".storage-catalog-v1.json";
@@ -14,6 +14,17 @@ const STREAM_CHECKSUM_AT_CAPACITY: usize = 64 * 1024;
 const CHECKSUM_BUFFER_BYTES: usize = 4 * 1024;
 pub(in crate::service) type BlobStamps = BTreeMap<PathBuf, FileStamp>;
 pub(in crate::service) type BlobStampDigest = [u8; 32];
+
+// Keep an already-owned path on replacement. True means a distinct key was added.
+fn set_blob_stamp(stamps: &mut BlobStamps, path: &Path, stamp: FileStamp) -> bool {
+    if let Some(current) = stamps.get_mut(path) {
+        *current = stamp;
+        false
+    } else {
+        stamps.insert(path.to_owned(), stamp);
+        true
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,17 +207,12 @@ impl<'a> BlobRefresh<'a> {
                 if *last == Some(false) {
                     self.changed.remove(path);
                 }
-            } else if let Some(previous) = self.changed.get_mut(path) {
-                *previous = stamp;
             } else {
-                self.changed.insert(path.to_owned(), stamp);
+                set_blob_stamp(&mut self.changed, path, stamp);
             }
             *last = Some(equal);
-        } else if let Some(previous) = self.changed.get_mut(path) {
-            *previous = stamp;
-        } else {
+        } else if set_blob_stamp(&mut self.changed, path, stamp) {
             self.extra += 1;
-            self.changed.insert(path.to_owned(), stamp);
         }
         self.seen + self.extra
     }
@@ -303,31 +309,13 @@ pub(super) fn update_blobs(
                 return None;
             }
             let stamp = file_stamp(&meta).ok()?;
-            // Recheck every path, but keep the key already owned by the map.
-            if let Some(current) = stamps.get_mut(path) {
-                *current = stamp;
-            } else {
-                stamps.insert(path.to_owned(), stamp);
-            }
+            set_blob_stamp(stamps, path, stamp);
         }
         if stamps.len() > MAX_BLOBS {
             return None;
         }
     }
     Some(())
-}
-
-struct DigestWriter(ring::digest::Context);
-
-impl Write for DigestWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn checksum(mut bytes: Vec<u8>, index: &Index) -> Option<String> {
@@ -340,13 +328,11 @@ fn checksum(mut bytes: Vec<u8>, index: &Index) -> Option<String> {
     // The parsed index owns its data. Hash the same compact encoding without
     // retaining the large read buffer or growing a whole canonical byte copy.
     drop(bytes);
-    let mut writer = BufWriter::with_capacity(
-        CHECKSUM_BUFFER_BYTES,
-        DigestWriter(ring::digest::Context::new(&ring::digest::SHA256)),
-    );
+    let mut writer =
+        BufWriter::with_capacity(CHECKSUM_BUFFER_BYTES, crate::io::Sha256Writer::new());
     serde_json::to_writer(&mut writer, index).ok()?;
     let writer = writer.into_inner().ok()?;
-    Some(crate::io::digest_hex(writer.0.finish()))
+    Some(writer.finish_hex())
 }
 
 pub(super) fn load(
@@ -420,11 +406,7 @@ fn verified_index(
         || !matches_with_cancellation(dir, &index.blobs, cancelled)?
         || cancelled()
         || !source_matches(dir, kind, stamps).ok()?
-        || index.fingerprint.len() != 64
-        || !index
-            .fingerprint
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
+        || !crate::io::is_sha256_hex(&index.fingerprint)
     {
         return None;
     }

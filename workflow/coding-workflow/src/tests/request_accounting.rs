@@ -1,22 +1,29 @@
 use super::*;
+use crate::metadata::insert_metadata;
 
 #[test]
-fn insert_request_metadata_u32_preserves_existing_object_fields() {
+fn insert_numeric_metadata_preserves_existing_object_fields() {
     let mut request = CanonicalModelRequest::new(ModelRef::new("fake", "model"), Vec::new())
         .with_metadata(json!({ "existing": true }));
 
-    insert_request_metadata_u32(&mut request, "compaction_trigger_tokens", 12_800);
+    insert_metadata(
+        &mut request.metadata,
+        [("compaction_trigger_tokens", 12_800_u32.into())],
+    );
 
     assert_eq!(request.metadata["existing"], true);
     assert_eq!(request.metadata["compaction_trigger_tokens"], 12_800);
 }
 
 #[test]
-fn insert_request_metadata_u32_wraps_non_object_metadata() {
+fn insert_numeric_metadata_wraps_non_object_metadata() {
     let mut request = CanonicalModelRequest::new(ModelRef::new("fake", "model"), Vec::new())
         .with_metadata(json!("previous"));
 
-    insert_request_metadata_u32(&mut request, "compaction_trigger_tokens", 12_800);
+    insert_metadata(
+        &mut request.metadata,
+        [("compaction_trigger_tokens", 12_800_u32.into())],
+    );
 
     assert_eq!(request.metadata["compaction_trigger_tokens"], 12_800);
     assert_eq!(request.metadata["previous_metadata"], "previous");
@@ -24,12 +31,10 @@ fn insert_request_metadata_u32_wraps_non_object_metadata() {
 
 #[test]
 fn request_metadata_moves_telemetry_and_keeps_legacy_wrap_precedence() {
-    use crate::metadata::insert_request_metadata_value;
-
     let mut request = CanonicalModelRequest::new(ModelRef::new("fake", "model"), Vec::new());
     let telemetry = json!({ "selected_tools": ["read_workspace"] });
     let tool_name = telemetry["selected_tools"][0].as_str().unwrap().as_ptr();
-    insert_request_metadata_value(&mut request, "tool_selection", telemetry);
+    insert_metadata(&mut request.metadata, [("tool_selection", telemetry)]);
     assert_eq!(
         request.metadata,
         json!({ "tool_selection": { "selected_tools": ["read_workspace"] } })
@@ -44,7 +49,10 @@ fn request_metadata_moves_telemetry_and_keeps_legacy_wrap_precedence() {
 
     request.metadata = json!(["existing metadata"]);
     let previous_text = request.metadata[0].as_str().unwrap().as_ptr();
-    insert_request_metadata_value(&mut request, "previous_metadata", json!("new field"));
+    insert_metadata(
+        &mut request.metadata,
+        [("previous_metadata", json!("new field"))],
+    );
     assert_eq!(
         request.metadata,
         json!({ "previous_metadata": ["existing metadata"] })

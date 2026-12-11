@@ -35,13 +35,13 @@ use uuid::Uuid;
 use super::control::{self, Control, ConversationOwner};
 use crate::{
     backend::{BackendKind, JSONL_JOURNAL_FILE, SQLITE_JOURNAL_FILE},
+    identity::SESSION_METADATA_FILE,
     io::{atomic_write, bounded_read, sha256_matches, sync_directory},
     lease::SessionWriteOwnership,
     snapshot::Fold,
 };
 
 const SOURCE_MANIFEST: &str = "legacy-source.json";
-const SOURCE_ROWS: &str = "legacy-history.sqlite";
 const PREPARED_RECEIPT: &str = "prepared-conversation.json";
 const MAX_MANIFEST_BYTES: usize = 1 << 20;
 const MANAGED_ROOT: &str = ".conversation";
@@ -76,6 +76,10 @@ pub struct PreparedConversation {
 
 pub(super) fn managed_root(source: &Path) -> PathBuf {
     source.join(MANAGED_ROOT)
+}
+
+pub(super) fn stage_path(root: &Path) -> PathBuf {
+    root.join("legacy-history.sqlite")
 }
 
 pub fn prepare(
@@ -143,7 +147,7 @@ pub fn prepare(
     let mut scratch = Vec::new();
     let mut encoded = Vec::new();
     let receipt = write_stage_from(
-        &destination.join(SOURCE_ROWS),
+        &stage_path(&destination),
         &StageIdentity {
             scope: &binding.scope.to_string(),
             log_id: &binding.log_id.into_uuid().to_string(),
@@ -238,7 +242,7 @@ fn check_legacy_control(control: Option<&Control>) -> Result<()> {
 }
 
 fn source_metadata_sha256(source: &Path) -> Result<Sha256> {
-    let bytes = read_regular(&source.join("session.json"), MAX_MANIFEST_BYTES)?;
+    let bytes = read_regular(&source.join(SESSION_METADATA_FILE), MAX_MANIFEST_BYTES)?;
     Sha256::new(crate::io::sha256_hex(&bytes))
 }
 
@@ -251,7 +255,7 @@ pub(super) struct PreparedArtifact {
 
 impl PreparedArtifact {
     pub(super) fn stage_path(&self) -> PathBuf {
-        self.root.join(SOURCE_ROWS)
+        stage_path(&self.root)
     }
 
     pub(super) fn with_stage_identity<T>(&self, visit: impl FnOnce(StageIdentity<'_>) -> T) -> T {

@@ -40,29 +40,17 @@ impl ToolModule for SearchTool {
         context_json: String,
         host: &mut dyn ToolModuleHost,
     ) -> ProcessModuleResult<String> {
-        let call: ToolCall = serde_json::from_str(&call_json).map_err(error)?;
-        let context: ToolModuleInvocationContext =
-            serde_json::from_str(&context_json).map_err(error)?;
-        if host.is_cancelled()? {
-            return Err(ProcessModuleError::new("search was canceled"));
-        }
-        let query = call
-            .args
-            .get("query")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ProcessModuleError::new("search requires string arg 'query'"))?;
-        let max_results = call
-            .args
-            .get("max_results")
-            .and_then(Value::as_u64)
-            .unwrap_or(20) as usize;
-        let mut query = SearchQuery::new(query, context.cwd, max_results).with_path_filters(
-            string_array_arg(&call.args, "starts_with")?,
-            string_array_arg(&call.args, "ends_with")?,
-        );
-        if let Some(use_case) = call.args.get("use_case").and_then(Value::as_str) {
-            query = query.with_use_case(use_case);
-        }
+        let (call_id, query) = {
+            let call: ToolCall = serde_json::from_str(&call_json).map_err(error)?;
+            drop(call_json);
+            let context: ToolModuleInvocationContext =
+                serde_json::from_str(&context_json).map_err(error)?;
+            drop(context_json);
+            if host.is_cancelled()? {
+                return Err(ProcessModuleError::new("search was canceled"));
+            }
+            (call.id, search_query(call.args, context.cwd)?)
+        };
         // The metadata owns a JSON copy; release typed rows before encoding it.
         let result = {
             let chunks = super::run_rg_cancellable(query, || {
@@ -70,7 +58,7 @@ impl ToolModule for SearchTool {
             })
             .map_err(ProcessModuleError::new)?;
             ToolResult::new(
-                call.id,
+                call_id,
                 true,
                 format_search_output(&chunks),
                 Vec::new(),
@@ -105,18 +93,31 @@ fn format_search_output(chunks: &[ContextChunk]) -> String {
     output
 }
 
-fn string_array_arg(args: &Value, name: &str) -> ProcessModuleResult<Vec<String>> {
-    let Some(value) = args.get(name) else {
-        return Ok(Vec::new());
+// The search runner owns the decoded strings, not the entire call and host context.
+fn search_query(mut args: Value, cwd: std::path::PathBuf) -> ProcessModuleResult<SearchQuery> {
+    let Some(Value::String(text)) = args.get_mut("query").map(Value::take) else {
+        return Err(ProcessModuleError::new(
+            "search requires string arg 'query'",
+        ));
     };
-    let message =
-        || ProcessModuleError::new(format!("search arg '{name}' must be an array of strings"));
-    value
-        .as_array()
-        .ok_or_else(message)?
-        .iter()
-        .map(|item| item.as_str().map(str::to_owned).ok_or_else(message))
-        .collect()
+    let max_results = args
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .unwrap_or(20) as usize;
+    let mut filters = |name: &str| -> ProcessModuleResult<Vec<String>> {
+        match args.get_mut(name) {
+            None => Ok(Vec::new()),
+            Some(value) => serde_json::from_value(value.take()).map_err(|_| {
+                ProcessModuleError::new(format!("search arg '{name}' must be an array of strings"))
+            }),
+        }
+    };
+    let mut query = SearchQuery::new(text, cwd, max_results)
+        .with_path_filters(filters("starts_with")?, filters("ends_with")?);
+    if let Some(Value::String(use_case)) = args.get_mut("use_case").map(Value::take) {
+        query = query.with_use_case(use_case);
+    }
+    Ok(query)
 }
 
 fn error(error: serde_json::Error) -> ProcessModuleError {

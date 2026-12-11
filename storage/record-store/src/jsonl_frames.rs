@@ -1,5 +1,6 @@
 //! Physical append, recovery and pinned reading for complete LF frames.
-use crate::{bounded_jsonl::with_bounded_lf_frame, sync_directory};
+pub use crate::bounded_jsonl::with_bounded_lf_frame;
+use crate::sync_directory;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{File, Metadata, OpenOptions},

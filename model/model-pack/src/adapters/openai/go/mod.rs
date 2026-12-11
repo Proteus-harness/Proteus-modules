@@ -167,14 +167,7 @@ impl Go {
         };
         let (usage, budgets) = tokio::join!(get(usage_url, 15), get(budgets_url, 5));
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let mut snapshot = quota::usage(&usage?, now)?;
-        match budgets.and_then(|b| quota::budgets(&b)) {
-            Ok(values) => snapshot.buckets.extend(values),
-            Err(error) => snapshot.notices.push(format!(
-                "Не удалось получить денежные бюджеты OpenCode. {error}"
-            )),
-        }
-        snapshot.validate().map_err(anyhow::Error::msg)?;
+        let snapshot = quota::snapshot(usage, budgets, now)?;
         *cache = Some((Instant::now(), fingerprint, snapshot.clone()));
         Ok(snapshot)
     }

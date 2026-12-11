@@ -1,16 +1,15 @@
 //! Codex /models metadata stays inside the provider; no remote instructions
 //! or capabilities are imported into the configured Proteus assembly.
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
 use serde::{Deserialize, Deserializer, de::Visitor};
 use serde_json::Value;
 
-use super::OpenAiResponsesClient;
-use crate::adapters::{codex_auth::CODEX_CLIENT_VERSION, usable_catalog_label};
+use super::{OpenAiResponsesClient, catalog_display_name};
+use crate::adapters::codex_auth::CODEX_CLIENT_VERSION;
 
-pub(super) type CatalogCache = tokio::sync::Mutex<Option<(Instant, ModelCatalog)>>;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Accepts a plain `MAJOR.MINOR.PATCH` version, as upstream sends it.
@@ -29,6 +28,21 @@ pub(super) fn validate_client_version(version: &str) -> Result<()> {
 #[derive(Deserialize)]
 struct ModelsResponse {
     models: Vec<RemoteModel>,
+}
+
+impl ModelsResponse {
+    fn into_catalog(mut self) -> Result<ModelCatalog> {
+        self.models.sort_by_key(|model| model.priority);
+        let catalog = ModelCatalog {
+            models: self
+                .models
+                .into_iter()
+                .map(RemoteModel::into_catalog_entry)
+                .collect(),
+        };
+        catalog.validate().map_err(anyhow::Error::msg)?;
+        Ok(catalog)
+    }
 }
 
 #[derive(Deserialize)]
@@ -67,11 +81,7 @@ struct RemoteEffort {
 
 impl RemoteModel {
     fn into_catalog_entry(self) -> ModelCatalogEntry {
-        let display_name = if usable_catalog_label(&self.display_name) {
-            self.display_name
-        } else {
-            self.slug.clone()
-        };
+        let display_name = catalog_display_name(Some(self.display_name), &self.slug);
         ModelCatalogEntry {
             id: self.slug,
             display_name,
@@ -99,39 +109,28 @@ impl OpenAiResponsesClient {
         let Some(auth) = &self.codex_auth else {
             return Ok(None);
         };
-        tokio::time::timeout(Duration::from_secs(30), async {
-            // The caller's total budget includes coalescing behind another
-            // reader, not only the HTTP request after acquiring the cache.
-            let mut cache = self.catalog_cache.lock().await;
-            if let Some((fetched, catalog)) = &*cache {
-                if fetched.elapsed() < CACHE_TTL {
-                    return Ok(Some(catalog.clone()));
-                }
-            }
-            let response = super::transport::send_metadata_request(auth, "model catalog", || {
-                self.http
-                    .get(format!("{}/models", self.base_url))
-                    .query(&[("client_version", self.catalog_client_version())])
-            })
-            .await?;
-            let mut response: ModelsResponse = response
-                .json()
-                .await
-                .context("invalid ChatGPT model catalog response")?;
-            response.models.sort_by_key(|model| model.priority);
-            let catalog = ModelCatalog {
-                models: response
-                    .models
-                    .into_iter()
-                    .map(RemoteModel::into_catalog_entry)
-                    .collect(),
-            };
-            catalog.validate().map_err(anyhow::Error::msg)?;
-            *cache = Some((Instant::now(), catalog.clone()));
-            Ok(Some(catalog))
-        })
+        super::codex_metadata::get_or_refresh(
+            &self.catalog_cache,
+            CACHE_TTL,
+            super::codex_metadata::ExpiredEntry::DropBeforeRefresh,
+            "ChatGPT model catalog timed out",
+            async {
+                let response =
+                    super::transport::send_metadata_request(auth, "model catalog", || {
+                        self.http
+                            .get(format!("{}/models", self.base_url))
+                            .query(&[("client_version", self.catalog_client_version())])
+                    })
+                    .await?;
+                let response: ModelsResponse = response
+                    .json()
+                    .await
+                    .context("invalid ChatGPT model catalog response")?;
+                response.into_catalog()
+            },
+        )
         .await
-        .context("ChatGPT model catalog timed out")?
+        .map(Some)
     }
 }
 

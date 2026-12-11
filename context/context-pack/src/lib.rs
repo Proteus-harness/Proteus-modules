@@ -18,8 +18,8 @@ use config::{CodexContextConfig, RepoAwareContextConfig, SimpleContextConfig};
 use proteus_contracts::{
     contracts::ProcessContextProviderInput,
     domain::{
-        ContextBundle, ContextChunk, ContextRenderMode, ENVIRONMENT_CONTEXT_TAG, EXEC_SHELL,
-        MemoryQuery, SearchQuery,
+        AgentTask, ContextBundle, ContextChunk, ContextRenderMode, ENVIRONMENT_CONTEXT_TAG,
+        EXEC_SHELL, MemoryQuery,
     },
     process_module::{
         ContextBuilderModule, ContextBuilderModuleHostMut, ContextBuilderModuleInput,
@@ -79,7 +79,7 @@ impl ContextBuilderModule for CodexContextBuilderModule {
 }
 
 fn build_simple_context(
-    input: ContextBuilderModuleInput,
+    task: AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
     config: SimpleContextConfig,
 ) -> anyhow::Result<ContextBundle> {
@@ -90,7 +90,7 @@ fn build_simple_context(
     ];
 
     chunks.extend(recall_memory(
-        &input,
+        &task,
         host,
         config.memory_provider.as_deref(),
         5,
@@ -102,26 +102,22 @@ fn build_simple_context(
         .filter(|_| config.max_search_results > 0)
     {
         chunks.extend(search_best_effort(
-            &input,
+            &task,
             host,
             provider_id,
-            SearchQuery::new(
-                input.task.text.clone(),
-                input.task.cwd.clone(),
-                config.max_search_results,
-            )
-            .with_use_case("simple_context"),
+            &task.text,
+            config.max_search_results,
             "simple_context",
         )?);
     }
 
-    chunks[0].content = input.task.text;
+    chunks[0].content = task.text;
     let token_estimate = token_estimate(&chunks);
     Ok(ContextBundle::new(chunks).with_token_estimate(token_estimate))
 }
 
 fn build_repo_aware_context(
-    input: ContextBuilderModuleInput,
+    task: AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
     config: RepoAwareContextConfig,
 ) -> anyhow::Result<ContextBundle> {
@@ -136,37 +132,39 @@ fn build_repo_aware_context(
 
     for provider in &config.providers {
         match provider.as_str() {
-            "project_instructions" => chunks.extend(project_instruction_chunks(&input, &config)?),
-            "environment" => chunks.extend(environment_chunks(&input)),
+            "project_instructions" => {
+                chunks.extend(project_instruction_chunks(&task.cwd, &config)?)
+            }
+            "environment" => chunks.push(environment_chunk(&task.cwd)),
             "manifest" => chunks.extend(manifest_chunks(
-                &input,
+                &task.cwd,
                 &config.manifest_files,
                 config.max_bytes_per_file,
             )?),
-            "git_status" => chunks.extend(git_status_chunks(&input)?),
+            "git_status" => chunks.extend(git_status_chunks(&task.cwd)?),
             "repo_tree" => chunks.extend(repo_tree_chunks(
-                &input,
+                &task.cwd,
                 config.repo_tree_max_entries,
                 config.repo_tree_max_depth,
                 &config.repo_tree_skip_entries,
             )?),
             "memory" => chunks.extend(memory_chunks(
-                &input,
+                &task,
                 host,
                 config.memory_provider.as_deref(),
                 config.memory_limit,
             )?),
             "search" => chunks.extend(search_chunks(
-                &input,
+                &task,
                 host,
                 config.search_provider.as_deref(),
                 config.max_search_results,
             )?),
-            external => chunks.extend(external_provider_chunks(&input, host, external)?),
+            external => chunks.extend(external_provider_chunks(&task, host, external)?),
         }
     }
 
-    chunks[0].content = input.task.text;
+    chunks[0].content = task.text;
     let chunks = apply_byte_budget(chunks, config.max_context_bytes)?;
     Ok(project_context_bundle(
         REPO_AWARE_MODULE_ID,
@@ -176,11 +174,11 @@ fn build_repo_aware_context(
 }
 
 fn project_instruction_chunks(
-    input: &ContextBuilderModuleInput,
+    cwd: &Path,
     config: &RepoAwareContextConfig,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let root = project_instruction_root(&input.task.cwd)?;
-    project_instruction_chunks_from_root(&input.task.cwd, &root, config)
+    let root = project_instruction_root(cwd)?;
+    project_instruction_chunks_from_root(cwd, &root, config)
 }
 
 fn project_instruction_root(cwd: &Path) -> anyhow::Result<PathBuf> {
@@ -202,7 +200,17 @@ fn project_instruction_chunks_from_root(
     let root = root.canonicalize()?;
     let mut chunks = Vec::new();
     for dir in project_instruction_dirs(&root, cwd)? {
-        if let Some(chunk) = project_instruction_chunk_for_dir(&root, &dir, config)? {
+        if let Some(chunk) = project_instruction_chunk_for_dir(
+            &root,
+            &dir,
+            &config.project_instruction_files,
+            |path| {
+                Ok(
+                    read_bounded_workspace_utf8_file(&root, path, config.max_bytes_per_file)?
+                        .filter(|content| !content.trim().is_empty()),
+                )
+            },
+        )? {
             chunks.push(chunk);
         }
     }
@@ -233,21 +241,17 @@ fn project_instruction_dirs(root: &Path, cwd: &Path) -> anyhow::Result<Vec<PathB
 fn project_instruction_chunk_for_dir(
     root: &Path,
     dir: &Path,
-    config: &RepoAwareContextConfig,
+    files: &[String],
+    mut read_nonblank: impl FnMut(&Path) -> anyhow::Result<Option<String>>,
 ) -> anyhow::Result<Option<ContextChunk>> {
-    for file in &config.project_instruction_files {
+    for file in files {
         let Some(relative_path) = safe_relative_path(file) else {
             continue;
         };
         let path = dir.join(&relative_path);
-        let Some(content) =
-            read_bounded_workspace_utf8_file(root, &path, config.max_bytes_per_file)?
-        else {
+        let Some(content) = read_nonblank(&path)? else {
             continue;
         };
-        if content.trim().is_empty() {
-            continue;
-        }
         let display_path = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
         return Ok(Some(chunk(
             "repo_aware:project_instructions",
@@ -262,7 +266,7 @@ fn project_instruction_chunk_for_dir(
 }
 
 fn manifest_chunks(
-    input: &ContextBuilderModuleInput,
+    cwd: &Path,
     manifest_files: &[String],
     max_bytes_per_file: usize,
 ) -> anyhow::Result<Vec<ContextChunk>> {
@@ -271,9 +275,8 @@ fn manifest_chunks(
         let Some(relative_path) = safe_relative_path(file) else {
             continue;
         };
-        let path = input.task.cwd.join(&relative_path);
-        let Some(content) =
-            read_bounded_workspace_utf8_file(&input.task.cwd, &path, max_bytes_per_file)?
+        let path = cwd.join(&relative_path);
+        let Some(content) = read_bounded_workspace_utf8_file(cwd, &path, max_bytes_per_file)?
         else {
             continue;
         };
@@ -289,26 +292,25 @@ fn manifest_chunks(
     Ok(chunks)
 }
 
-fn environment_chunks(input: &ContextBuilderModuleInput) -> Vec<ContextChunk> {
+fn environment_chunk(cwd: &Path) -> ContextChunk {
     let content = format!(
         "{ENVIRONMENT_CONTEXT_TAG}\n  <cwd>{}</cwd>\n  <operating_system>{}</operating_system>\n  <architecture>{}</architecture>\n  <shell>{EXEC_SHELL}</shell>\n</environment_context>",
-        input.task.cwd.display(),
+        cwd.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
     );
-    vec![chunk(
+    chunk(
         "repo_aware:environment",
         None,
         content,
         0.95,
         "environment",
         "runtime environment (os/arch/shell/cwd)",
-    )]
+    )
 }
 
-fn git_status_chunks(input: &ContextBuilderModuleInput) -> anyhow::Result<Vec<ContextChunk>> {
-    let Some(content) = git::output(&input.task.cwd, &["status", "--short", "--branch"], 65536)?
-    else {
+fn git_status_chunks(cwd: &Path) -> anyhow::Result<Vec<ContextChunk>> {
+    let Some(content) = git::output(cwd, &["status", "--short", "--branch"], 65536)? else {
         return Ok(Vec::new());
     };
     if content.is_empty() {
@@ -326,12 +328,12 @@ fn git_status_chunks(input: &ContextBuilderModuleInput) -> anyhow::Result<Vec<Co
 }
 
 fn repo_tree_chunks(
-    input: &ContextBuilderModuleInput,
+    cwd: &Path,
     max_entries: usize,
     max_depth: usize,
     skip_entries: &[String],
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let tree = render_workspace_tree(&input.task.cwd, max_entries, max_depth, skip_entries)?;
+    let tree = render_workspace_tree(cwd, max_entries, max_depth, skip_entries)?;
     if tree.is_empty() {
         return Ok(Vec::new());
     }
@@ -433,16 +435,16 @@ fn build_json<T: Default + DeserializeOwned>(
     input_json: String,
     host: &mut ContextBuilderModuleHostMut<'_>,
     build: impl FnOnce(
-        ContextBuilderModuleInput,
+        AgentTask,
         &mut ContextBuilderModuleHostMut<'_>,
         T,
     ) -> anyhow::Result<ContextBundle>,
 ) -> Result<String, ProcessModuleError> {
     (|| -> anyhow::Result<_> {
-        let mut input: ContextBuilderModuleInput = serde_json::from_str(&input_json)?;
+        let ContextBuilderModuleInput { task, config, .. } = serde_json::from_str(&input_json)?;
         drop(input_json);
-        let config = config_or_default(input.config.take())?;
-        let bundle = build(input, host, config)?;
+        let config = config_or_default(config)?;
+        let bundle = build(task, host, config)?;
         Ok(serde_json::to_string(&bundle)?)
     })()
     .map_err(|error| ProcessModuleError::new(error.to_string()))

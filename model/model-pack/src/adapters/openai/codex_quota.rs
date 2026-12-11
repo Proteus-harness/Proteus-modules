@@ -1,5 +1,5 @@
 //! ChatGPT quota HTTP/DTO details stay inside the provider implementation.
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use proteus_contracts::contracts::{
@@ -10,7 +10,6 @@ use serde::Deserialize;
 use super::OpenAiResponsesClient;
 
 pub(super) const DEFAULT_QUOTA_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
-pub(super) type QuotaCache = tokio::sync::Mutex<Option<(Instant, ModelQuotaSnapshot)>>;
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
@@ -121,26 +120,23 @@ impl OpenAiResponsesClient {
             .quota_url
             .as_ref()
             .context("ChatGPT quota endpoint is not configured")?;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            // Serialize readers of this configured export; expiry never serves stale data.
-            let mut cache = self.quota_cache.lock().await;
-            if let Some((fetched, snapshot)) = &*cache {
-                if fetched.elapsed() < CACHE_TTL {
-                    return Ok(Some(snapshot.clone()));
-                }
-            }
-            let response =
-                super::transport::send_metadata_request(auth, "quota", || self.http.get(url))
-                    .await?;
-            let response: QuotaResponse = response
-                .json()
-                .await
-                .map_err(|_| anyhow::anyhow!("invalid ChatGPT quota response"))?;
-            let snapshot = response.into_snapshot()?;
-            *cache = Some((Instant::now(), snapshot.clone()));
-            Ok(Some(snapshot))
-        })
+        super::codex_metadata::get_or_refresh(
+            &self.quota_cache,
+            CACHE_TTL,
+            super::codex_metadata::ExpiredEntry::RetainUntilReplacement,
+            "ChatGPT quota timed out",
+            async {
+                let response =
+                    super::transport::send_metadata_request(auth, "quota", || self.http.get(url))
+                        .await?;
+                let response: QuotaResponse = response
+                    .json()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("invalid ChatGPT quota response"))?;
+                response.into_snapshot()
+            },
+        )
         .await
-        .context("ChatGPT quota timed out")?
+        .map(Some)
     }
 }

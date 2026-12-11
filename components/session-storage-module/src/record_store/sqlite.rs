@@ -84,11 +84,15 @@ impl ExecutionSnapshot {
     }
 }
 
+fn uuid_text_matches(id: Uuid, text: &str) -> bool {
+    id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == text
+}
+
 fn operation_key(row: &rusqlite::Row<'_>) -> Result<Uuid> {
     let raw_key = row.get_ref(1)?.as_str()?;
     let key = Uuid::parse_str(raw_key)?;
     ensure!(
-        !key.is_nil() && key.to_string() == raw_key,
+        !key.is_nil() && uuid_text_matches(key, raw_key),
         "invalid stored operation id"
     );
     Ok(key)
@@ -246,7 +250,7 @@ impl RecordStore {
         let row = rows
             .next()?
             .ok_or_else(|| anyhow::anyhow!("RecordStore identity missing"))?;
-        let measured = (
+        let (singleton, scope, log_id, format, incarnation) = (
             row.get::<_, i64>(0)?,
             row.get_ref(1)?.as_str()?,
             row.get_ref(2)?.as_str()?,
@@ -254,14 +258,11 @@ impl RecordStore {
             row.get_ref(4)?.as_str()?,
         );
         ensure!(
-            measured
-                == (
-                    1,
-                    self.scope.to_string().as_str(),
-                    self.log_id.to_string().as_str(),
-                    self.format_tag(),
-                    self.incarnation.to_string().as_str()
-                ),
+            singleton == 1
+                && uuid_text_matches(self.scope, scope)
+                && uuid_text_matches(self.log_id, log_id)
+                && self.format_tag() == format
+                && uuid_text_matches(self.incarnation, incarnation),
             "RecordStore identity mismatch"
         );
         let head = u64::try_from(row.get::<_, i64>(5)?)?;

@@ -23,24 +23,18 @@ pub(crate) fn estimate_text_tokens(text: &str) -> usize {
 
 pub(crate) fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
     let max_bytes = max_tokens.saturating_mul(4);
-    if text.is_empty() || (max_tokens > 0 && text.len() <= max_bytes) {
+    if text.len() <= max_bytes {
         return text.to_owned();
     }
-    truncate_middle_with_token_budget(text, max_tokens)
-}
 
-fn truncate_middle_with_token_budget(text: &str, max_tokens: usize) -> String {
-    let max_bytes = max_tokens.saturating_mul(4);
     if max_bytes == 0 {
         return format!("…{} tokens truncated…", estimate_text_tokens(text));
     }
     let left_budget = max_bytes / 2;
     let right_budget = max_bytes - left_budget;
-    let tail_start = text.len().saturating_sub(right_budget);
     let prefix_end = text.floor_char_boundary(left_budget);
-    let suffix_start = text.ceil_char_boundary(tail_start.max(prefix_end));
-    let removed_bytes = text.len().saturating_sub(max_bytes);
-    let marker_tokens = removed_bytes.saturating_add(3) / 4;
+    let suffix_start = text.ceil_char_boundary(text.len() - right_budget);
+    let marker_tokens = estimate_text_bytes(text.len() - max_bytes);
     format!(
         "{}…{marker_tokens} tokens truncated…{}",
         &text[..prefix_end],

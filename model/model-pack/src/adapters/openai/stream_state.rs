@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::{Value, json};
 
 use super::{
+    compaction::Checkpoint,
     response::{item_key, parse_message_phase, parse_output_item},
     stream::{finalize_completed_event, translate_non_message_event, translate_tool_call_delta},
 };
@@ -20,20 +21,34 @@ struct TextPosition {
     last_visible_part: Option<u64>,
 }
 
+enum Completed {
+    Response(Vec<Value>),
+    Compact(Checkpoint),
+}
+
+impl Default for Completed {
+    fn default() -> Self {
+        Self::Response(Vec::new())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct OpenAiStreamState {
-    compact: bool,
     call_ids: HashMap<String, String>,
     ids: HashMap<String, MessageId>,
     text_positions: HashMap<String, TextPosition>,
-    completed_items: Vec<Value>,
+    completed: Completed,
     streamed_items: BTreeMap<usize, (String, BTreeMap<u64, (String, bool)>)>,
 }
 
 impl OpenAiStreamState {
     pub(super) fn for_compaction(compact: bool) -> Self {
         Self {
-            compact,
+            completed: if compact {
+                Completed::Compact(Checkpoint::default())
+            } else {
+                Completed::default()
+            },
             ..Self::default()
         }
     }
@@ -57,13 +72,16 @@ impl OpenAiStreamState {
                 let Some(item) = parsed.get_mut("item") else {
                     return Vec::new();
                 };
-                // Ordinary responses can recover any item; compaction recovers only checkpoints.
-                let item: &Value =
-                    if done && (!self.compact || super::compaction::is_checkpoint(item)) {
-                        self.completed_items.push_mut(item.take())
-                    } else {
-                        item
-                    };
+                let item: &Value = match &mut self.completed {
+                    Completed::Response(items) if done => items.push_mut(item.take()),
+                    Completed::Compact(checkpoint)
+                        if done && super::compaction::is_checkpoint(item) =>
+                    {
+                        checkpoint.record(item.take());
+                        return Vec::new();
+                    }
+                    _ => item,
+                };
                 if !matches!(
                     item.get("type").and_then(Value::as_str),
                     Some(
@@ -83,7 +101,7 @@ impl OpenAiStreamState {
                 ) {
                     self.call_ids.insert(id.to_owned(), call_id.to_owned());
                 }
-                let key = item_key(item, index);
+                let key = item_key(item, index).into_owned();
                 let message_id = *self.ids.entry(key.clone()).or_insert_with(new_message_id);
                 match parse_message_phase(item) {
                     Ok(phase) => {
@@ -123,9 +141,9 @@ impl OpenAiStreamState {
                 };
                 let key = match parsed.get_mut("item_id").map(Value::take) {
                     Some(Value::String(key)) => key,
-                    _ => format!("output:{index}"),
+                    _ => super::response::indexed_item_key(index),
                 };
-                if self.compact {
+                if matches!(self.completed, Completed::Compact(_)) {
                     // Compact exposes only terminal responses/errors, and uses the
                     // completed checkpoint, never text/refusal deltas, as output.
                     // Keep the ID in case the terminal item resolves to this key.
@@ -185,42 +203,19 @@ impl OpenAiStreamState {
                 Vec::new()
             }
             "response.completed" => {
-                if self.compact {
-                    let checkpoint =
-                        match super::compaction::completed_checkpoint(&mut self.completed_items) {
-                            Ok(checkpoint) => checkpoint,
-                            Err(error) => {
-                                return vec![ModelStreamEvent::Error {
-                                    failure: crate::model_standard::ModelFailure::other(
-                                        error.to_string(),
-                                    ),
-                                }];
-                            }
-                        };
-                    let Some(response) = parsed
-                        .get_mut("response")
-                        .filter(|response| response.is_object())
-                    else {
-                        return vec![ModelStreamEvent::Error {
-                            failure: crate::model_standard::ModelFailure::other(
-                                "OpenAI compaction terminal response is missing",
-                            ),
-                        }];
-                    };
-                    if response
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .is_some_and(|status| status != "completed")
-                    {
-                        return vec![ModelStreamEvent::Error {
-                            failure: crate::model_standard::ModelFailure::other(
-                                "OpenAI compaction terminal response was not completed",
-                            ),
-                        }];
+                let completed_items = match &mut self.completed {
+                    Completed::Response(items) => std::mem::take(items),
+                    Completed::Compact(checkpoint) => {
+                        if let Err(error) = checkpoint.finish(&mut parsed) {
+                            return vec![ModelStreamEvent::Error {
+                                failure: crate::model_standard::ModelFailure::other(
+                                    error.to_string(),
+                                ),
+                            }];
+                        }
+                        return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
                     }
-                    response["output"] = Value::Array(vec![checkpoint]);
-                    return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
-                }
+                };
                 let streamed_items = || {
                     self.streamed_items
                         .values()
@@ -245,7 +240,6 @@ impl OpenAiStreamState {
                             item
                         })
                 };
-                let completed_items = std::mem::take(&mut self.completed_items);
                 finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {

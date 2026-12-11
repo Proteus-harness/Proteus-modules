@@ -8,7 +8,6 @@ use proteus_contracts::{
 };
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256, digest::common::hazmat::SerializableState};
-use std::io::{self, Write};
 
 const FOLD_LIMIT: usize = 16 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: u64 = 128;
@@ -220,24 +219,14 @@ fn checkpoint_matches(expected: &str, id: SessionId, seq: u64, bytes: &[u8]) -> 
 }
 
 fn bounded_json(fold: &Fold) -> Result<Option<Vec<u8>>> {
-    struct Limit(Vec<u8>);
-    impl Write for Limit {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > FOLD_LIMIT - self.0.len() {
-                return Err(io::Error::other(
-                    "SQLite writer checkpoint exceeds its byte budget",
-                ));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut bytes = Limit(Vec::new());
-    match serde_json::to_writer(&mut bytes, fold) {
-        Ok(()) => Ok(Some(bytes.0)),
+    let mut bytes = Vec::new();
+    let out = crate::io::limited_writer(
+        &mut bytes,
+        FOLD_LIMIT,
+        "SQLite writer checkpoint exceeds its byte budget",
+    );
+    match serde_json::to_writer(out, fold) {
+        Ok(()) => Ok(Some(bytes)),
         Err(error) if error.is_io() => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -425,9 +414,9 @@ pub(super) fn seed(
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
         hash.update(payload_bytes(row, 1)?);
-        let kind = row.get_ref(2)?.as_str()?;
-        if is_display_name(kind) {
-            index.execute(params![row.get::<_, i64>(0)?, kind == "history_mutated"])?;
+        let name = row.get_ref(2)?.as_str()?;
+        if let Some(history) = stored_kind(name).and_then(display_history_flag) {
+            index.execute(params![row.get::<_, i64>(0)?, history])?;
         }
     }
     drop(rows);
@@ -443,20 +432,35 @@ pub(super) fn seed(
     Ok(())
 }
 
-// Stable journal discriminants. Fresh appends use JournalKind directly.
-fn is_display_name(kind: &str) -> bool {
-    matches!(
-        kind,
-        "history_mutated"
-            | "model_message_recorded"
-            | "model_response_recorded"
-            | "tool_call_recorded"
-            | "tool_result_recorded"
-            | "tool_effect_recorded"
-            | "subagent_session_bound_recorded"
-            | "turn_opened"
-            | "turn_settled"
-    )
+// Decode just the stored discriminator, not the payload. An unknown string
+// has no row in the disposable display index, as on older builds.
+fn stored_kind(name: &str) -> Option<JournalKind> {
+    use serde::de::{self, Deserialize, value::StrDeserializer};
+    use std::fmt;
+
+    // The caller only needs Some/None. Do not format an unrecognized stored
+    // name (potentially very long) into a heap-allocated error to discard.
+    #[derive(Debug)]
+    struct Unknown;
+    impl fmt::Display for Unknown {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("unknown journal kind")
+        }
+    }
+    impl std::error::Error for Unknown {}
+    impl de::Error for Unknown {
+        fn custom<T: fmt::Display>(_: T) -> Self {
+            Self
+        }
+    }
+
+    JournalKind::deserialize(StrDeserializer::<Unknown>::new(name)).ok()
+}
+
+// None omits the row; true marks a history mutation for bounded tail reads.
+fn display_history_flag(kind: JournalKind) -> Option<bool> {
+    kind.is_display_record()
+        .then_some(kind == JournalKind::HistoryMutated)
 }
 
 pub(super) fn advance(
@@ -466,14 +470,10 @@ pub(super) fn advance(
     bytes: &[u8],
     fold: &Fold,
 ) -> Result<()> {
-    let kind = record.entry.kind();
-    if kind.is_display_record() {
+    if let Some(history) = display_history_flag(record.entry.kind()) {
         conn.execute(
             "INSERT INTO storage_display VALUES (?1,?2)",
-            params![
-                i64::try_from(record.session_seq)?,
-                kind == JournalKind::HistoryMutated
-            ],
+            params![i64::try_from(record.session_seq)?, history],
         )?;
     }
     let mut suffix_bytes = head.suffix_bytes.saturating_add(bytes.len());

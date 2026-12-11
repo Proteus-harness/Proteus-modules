@@ -1,4 +1,5 @@
 //! Provider configuration presentation stays with the HTTP implementations.
+use super::openai::{REQUEST_MAX_RETRIES, STREAM_IDLE_TIMEOUT_MS};
 use proteus_contracts::domain::{
     ConfigField as Field, ConfigValueSchema as Kind, ModuleConfigSchema,
 };
@@ -216,15 +217,15 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
             .unit("токенов")
             .advanced(),
         );
-        fields.push(Field::new("request_max_retries","Повторы запроса","Повторы при транспортных ошибках и HTTP 5xx; значения выше 100 ограничиваются сотней.",Kind::integer(0)).with_default(4).advanced());
+        fields.push(Field::new(REQUEST_MAX_RETRIES.key,"Повторы запроса","Повторы при транспортных ошибках и HTTP 5xx; значения выше 100 ограничиваются сотней.",Kind::integer(0)).with_default(REQUEST_MAX_RETRIES.default).advanced());
         fields.push(
             Field::new(
-                "stream_idle_timeout_ms",
+                STREAM_IDLE_TIMEOUT_MS.key,
                 "Ожидание фрагмента",
                 "Срок ожидания следующего события ответа.",
                 Kind::integer(0),
             )
-            .with_default(300_000)
+            .with_default(STREAM_IDLE_TIMEOUT_MS.default)
             .unit("мс")
             .advanced(),
         );
@@ -274,7 +275,7 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
                 .advanced(),
             );
         }
-        let capabilities = config.get("capabilities");
+        let capabilities = config.get("capabilities").unwrap_or(&Value::Null);
         let mut nested: Vec<_> = [
             (
                 "supports_image_input",
@@ -314,17 +315,14 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
         ]
         .into_iter()
         .map(|(key, title, description)| {
-            // Match the adapter's precedence, but never make invalid stored
-            // data a default in the typed presentation schema.
-            let configured = capabilities
-                .and_then(|capabilities| capabilities.get(key))
-                .or_else(|| config.get(key));
-            let default = match configured {
-                Some(value) => value.as_bool().map(Value::Bool),
-                None => Some(Value::Bool(
+            // Invalid explicit settings have no presentable default, never a fallback.
+            let default = match super::openai::configured_capability_bool(config, capabilities, key) {
+                Ok(Some(value)) => Some(Value::Bool(value)),
+                Ok(None) => Some(Value::Bool(
                     key == "supports_compaction"
                         && (codex || super::openai::default_compaction_support(config)),
                 )),
+                Err(_) => None,
             };
             with_presentable_default(Field::new(key, title, description, Kind::Boolean {}), default)
         })
@@ -333,18 +331,11 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
             ("web_search", "Поиск в интернете"),
             ("file_search", "Поиск в файлах"),
         ];
-        let hosted_default = match capabilities.and_then(|value| value.get("hosted_tools")) {
+        let hosted_default = match capabilities.get("hosted_tools") {
             None => Some(Value::Array(Vec::new())),
             Some(value) => value
                 .as_array()
-                .filter(|values| {
-                    values.iter().enumerate().all(|(index, value)| {
-                        !values[..index].contains(value)
-                            && hosted_tool_choices
-                                .iter()
-                                .any(|(key, _)| value.as_str() == Some(*key))
-                    })
-                })
+                .filter(|values| super::openai::checked_supported_kinds(values, |_| ()).is_ok())
                 .cloned()
                 .map(Value::Array),
         };

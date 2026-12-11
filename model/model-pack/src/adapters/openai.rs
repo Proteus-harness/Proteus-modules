@@ -4,6 +4,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures_util::stream as futures_stream;
+use proteus_contracts::contracts::{ModelCatalog, ModelQuotaSnapshot};
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
@@ -29,6 +30,7 @@ mod codex_catalog;
 #[cfg(test)]
 mod codex_catalog_tests;
 mod codex_config;
+mod codex_metadata;
 mod codex_quota;
 mod compaction;
 pub(super) use compaction::default_support as default_compaction_support;
@@ -41,11 +43,13 @@ mod compaction_tests;
 mod errors;
 pub(crate) mod go;
 mod hosted_tools;
+pub(super) use hosted_tools::checked_supported_kinds;
 mod http_retry;
 #[cfg(test)]
 mod image_tests;
 mod input_estimate;
 mod model_profile;
+pub(super) use model_profile::configured_bool as configured_capability_bool;
 mod request;
 #[cfg(test)]
 mod request_tests;
@@ -61,6 +65,32 @@ mod stream_state;
 mod tests;
 mod transport;
 
+/// One source for the settings form and the adapter's absent-value defaults.
+pub(super) struct TransportCount {
+    pub(super) key: &'static str,
+    pub(super) default: u64,
+}
+
+pub(super) const REQUEST_MAX_RETRIES: TransportCount = TransportCount {
+    key: "request_max_retries",
+    default: 4,
+};
+pub(super) const STREAM_IDLE_TIMEOUT_MS: TransportCount = TransportCount {
+    key: "stream_idle_timeout_ms",
+    default: 300_000,
+};
+
+impl TransportCount {
+    fn read(&self, config: &Value) -> Result<u64> {
+        match config.get(self.key) {
+            None => Ok(self.default),
+            Some(value) => value.as_u64().ok_or_else(|| {
+                anyhow::anyhow!("openai {} must be a non-negative integer", self.key)
+            }),
+        }
+    }
+}
+
 use http_retry::RequestRetry;
 use model_profile::OpenAiModelProfile;
 #[cfg(test)]
@@ -74,6 +104,13 @@ use stream_state::OpenAiStreamState;
 #[cfg(test)]
 use stream_state::translate_sse_event;
 
+// A catalog name is presentation only; keep usable provider spelling verbatim.
+fn catalog_display_name(label: Option<String>, model_id: &str) -> String {
+    label
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or_else(|| model_id.to_owned())
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenAiResponsesClient {
     http: reqwest::Client,
@@ -81,8 +118,8 @@ pub struct OpenAiResponsesClient {
     secret_config: Value,
     codex_auth: Option<CodexAuth>,
     go: Option<Arc<go::Go>>,
-    catalog_cache: Arc<codex_catalog::CatalogCache>,
-    quota_cache: Arc<codex_quota::QuotaCache>,
+    catalog_cache: Arc<codex_metadata::Cache<ModelCatalog>>,
+    quota_cache: Arc<codex_metadata::Cache<ModelQuotaSnapshot>>,
     quota_url: Option<String>,
     base_url: String,
     /// Включает SSE-стрим на `/responses`. Управляется через поле
@@ -93,9 +130,6 @@ pub struct OpenAiResponsesClient {
     /// Strict Codex-shaped profiles leave this disabled: replaying a full
     /// inference request after partial output can duplicate side effects.
     stream_error_fallback: bool,
-    /// Потолок контекстного окна (`max_input_tokens` в provider config).
-    /// Сообщается в capabilities и питает индикатор заполнения контекста.
-    max_input_tokens: Option<u32>,
     prompt_cache: OpenAiPromptCacheConfig,
     model_profile: OpenAiModelProfile,
     request_retry: RequestRetry,
@@ -142,11 +176,6 @@ impl OpenAiResponsesClient {
             })
             .transpose()?
             .unwrap_or(false);
-        let max_input_tokens = config
-            .get("max_input_tokens")
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-            .filter(|value| *value > 0);
         let prompt_cache = OpenAiPromptCacheConfig::from_provider_config(&config);
         let model_profile = OpenAiModelProfile::from_provider_config(&config)?;
         let request_retry = RequestRetry::from_config(&config)?;
@@ -178,7 +207,6 @@ impl OpenAiResponsesClient {
             base_url,
             stream_enabled,
             stream_error_fallback,
-            max_input_tokens,
             prompt_cache,
             model_profile,
             request_retry,
@@ -204,19 +232,10 @@ impl OpenAiPromptCacheConfig {
                 .get("prompt_cache")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-            key: non_empty_config_string(config, "prompt_cache_key"),
-            retention: non_empty_config_string(config, "prompt_cache_retention"),
+            key: super::cache_hint_text(config.get("prompt_cache_key")),
+            retention: super::cache_hint_text(config.get("prompt_cache_retention")),
         }
     }
-}
-
-fn non_empty_config_string(config: &Value, key: &str) -> Option<String> {
-    config
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
 }
 
 #[async_trait]
@@ -229,17 +248,17 @@ impl Model for OpenAiResponsesClient {
             return Ok(None);
         }
         request.validate().map_err(anyhow::Error::msg)?;
-        Ok(Some(input_estimate::estimate(&request)?))
+        Ok(Some(input_estimate::estimate(&request.parts)?))
     }
 
-    async fn quota(&self) -> Result<Option<proteus_contracts::contracts::ModelQuotaSnapshot>> {
+    async fn quota(&self) -> Result<Option<ModelQuotaSnapshot>> {
         if let Some(go) = &self.go {
             return Ok(Some(go.quota(&self.secret_config).await?));
         }
         self.codex_quota().await
     }
 
-    async fn catalog(&self) -> Result<Option<proteus_contracts::contracts::ModelCatalog>> {
+    async fn catalog(&self) -> Result<Option<ModelCatalog>> {
         if let Some(go) = &self.go {
             return Ok(Some(go.catalog().await?));
         }
@@ -261,7 +280,7 @@ impl Model for OpenAiResponsesClient {
         if let Some(go) = &self.go {
             return go.capabilities(&model.model);
         }
-        Ok(self.model_profile.capabilities(self.max_input_tokens))
+        Ok(self.model_profile.capabilities())
     }
 
     fn provider_hosted_tools(
@@ -303,7 +322,7 @@ impl OpenAiResponsesClient {
         request: CanonicalModelRequest,
     ) -> Result<CanonicalModelResponse> {
         let body = self.request_body(&request, false)?;
-        let identity_headers = self.request_identity_headers(&request)?;
+        let identity_headers = self.request_identity_headers(&request.client_metadata)?;
         drop(request);
         let response = self.send_response(body, &identity_headers).await?;
         let response: Value = response.json().await?;
@@ -314,7 +333,7 @@ impl OpenAiResponsesClient {
     async fn stream_response(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
         let compact = request.operation == ModelOperation::Compact;
         let body = self.request_body(&request, true)?;
-        let identity_headers = self.request_identity_headers(&request)?;
+        let identity_headers = self.request_identity_headers(&request.client_metadata)?;
         // Only diagnostic fallback needs the canonical request after encoding.
         // Drop it before network waits when replay is disabled (including Codex).
         let fallback_request = (self.stream_error_fallback && !compact).then_some(request);

@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
+use super::errors::incomplete_response_message;
 use crate::{
     adapters::token_counter,
     model_standard::{
@@ -18,11 +19,14 @@ pub(super) fn from_openai_response(response: Value) -> Result<CanonicalModelResp
     from_openai_response_with_ids(response, &HashMap::new())
 }
 
-pub(super) fn item_key(item: &Value, index: usize) -> String {
+pub(super) fn indexed_item_key(index: usize) -> String {
+    format!("output:{index}")
+}
+
+pub(super) fn item_key(item: &Value, index: usize) -> Cow<'_, str> {
     item.get("id")
         .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("output:{index}"))
+        .map_or_else(|| Cow::Owned(indexed_item_key(index)), Cow::Borrowed)
 }
 
 pub(super) fn from_openai_response_with_ids(
@@ -33,12 +37,7 @@ pub(super) fn from_openai_response_with_ids(
         return Err(anyhow!("OpenAI API error: {error}"));
     }
     if response.get("status").and_then(Value::as_str) == Some("incomplete") {
-        let reason = response
-            .get("incomplete_details")
-            .and_then(|details| details.get("reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        return Err(anyhow!("Incomplete response returned, reason: {reason}"));
+        return Err(anyhow!(incomplete_response_message(&response)));
     }
 
     let mut messages = Vec::new();
@@ -52,14 +51,10 @@ pub(super) fn from_openai_response_with_ids(
         .enumerate()
     {
         if let Some(mut message) = parse_output_item(item, Some(&mut tool_calls))? {
-            if !ids.is_empty() {
-                let id = match item.get("id").and_then(Value::as_str) {
-                    Some(key) => ids.get(key),
-                    None => ids.get(&format!("output:{index}")),
-                };
-                if let Some(id) = id {
-                    message.id = *id;
-                }
+            if !ids.is_empty()
+                && let Some(id) = ids.get(item_key(item, index).as_ref())
+            {
+                message.id = *id;
             }
             messages.push(message);
         }

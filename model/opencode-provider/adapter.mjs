@@ -94,7 +94,7 @@ export function modelExport(binding, dependencies = {}) {
             if (method === 'describe') return runtime.describe(params.model.model, signal);
             if (method !== 'stream') throw new Error('Unsupported OpenCode model operation');
             let count = 0, started = false;
-            const completedMessages = [];
+            let collector;
             try {
                 const r = params.request;
                 if (r.operation !== undefined && r.operation !== 'Complete')
@@ -102,7 +102,7 @@ export function modelExport(binding, dependencies = {}) {
                 signal?.throwIfAborted();
                 const [{ toNativeRequest }, { NativeResponseCollector }] = streamParts ?? await loadStreamParts();
                 signal?.throwIfAborted();
-                const collector = new NativeResponseCollector(randomUUID());
+                collector = new NativeResponseCollector(randomUUID());
                 const resolved = await runtime.resolve(r.model.model, r.reasoning.effort, await credential(signal, r.model.model), signal);
                 const request = await toNativeRequest(r, resolved.model, { signal, modelInfo: resolved.modelInfo });
                 await stream(request, signal, async event => {
@@ -111,7 +111,6 @@ export function modelExport(binding, dependencies = {}) {
                     const events = collector.push(event, params.stream || !started);
                     // A native end can supply the first visible text without a start event.
                     if (events.length) started = true;
-                    for (const event of events) if (event.MessageCompleted) completedMessages.push(event.MessageCompleted.message);
                     if (params.stream) for (const event of events) {
                         // Process model callbacks start at zero. Count only
                         // acknowledged deliveries so terminal event_count is
@@ -123,7 +122,7 @@ export function modelExport(binding, dependencies = {}) {
                 return { event_count: count, terminal: { kind: 'response', response: collector.finish() } };
             } catch (error) {
                 const failure = modelFailure(error, { signal, started });
-                failure.completed_messages = completedMessages;
+                if (collector) failure.completed_messages = collector.completedMessages;
                 return { event_count: count, terminal: { kind: started ? 'stream_error' : 'request_error',
                     failure } };
             }

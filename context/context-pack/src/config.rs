@@ -204,25 +204,31 @@ fn default_codex_context_git_diff_max_bytes() -> usize {
     16_000
 }
 
+// Both tree providers omit these generated or internal directories by default.
+const COMMON_TREE_SKIP_ENTRIES: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".proteus",
+    ".next",
+    "dist",
+    "build",
+];
+
 fn default_codex_context_repo_tree_skip_entries() -> Vec<String> {
-    [
-        ".git",
-        "target",
-        "node_modules",
-        ".proteus",
-        ".next",
-        "dist",
-        "build",
-        "sessions",
-        "examples/source",
-        "examples/research",
-        ".env",
-        "secrets.json",
-        "config.local.json",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+    COMMON_TREE_SKIP_ENTRIES
+        .iter()
+        .copied()
+        .chain([
+            "sessions",
+            "examples/source",
+            "examples/research",
+            ".env",
+            "secrets.json",
+            "config.local.json",
+        ])
+        .map(str::to_owned)
+        .collect()
 }
 
 fn default_codex_context_manifest_files() -> Vec<String> {
@@ -242,18 +248,11 @@ fn default_codex_context_manifest_files() -> Vec<String> {
 }
 
 fn default_repo_tree_skip_entries() -> Vec<String> {
-    [
-        ".git",
-        "target",
-        "node_modules",
-        ".proteus",
-        ".next",
-        "dist",
-        "build",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+    COMMON_TREE_SKIP_ENTRIES
+        .iter()
+        .copied()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn default_project_instruction_files() -> Vec<String> {

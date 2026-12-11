@@ -1620,6 +1620,7 @@ name = "memory-adapter"
 version = "0.1.0"
 dependencies = [
  "proteus-contracts",
+ "serde",
  "serde_json",
 ]
 

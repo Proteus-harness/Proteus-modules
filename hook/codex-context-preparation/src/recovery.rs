@@ -4,22 +4,20 @@ use crate::{
     summary::try_model_summary,
 };
 use proteus_contracts::{
-    contracts::ContextPreparationInput,
-    model_standard::{CanonicalMessage, ContentPart, ModelFailureKind},
+    model_standard::{CanonicalMessage, CanonicalModelRequest, ContentPart, ModelFailureKind},
     process_module::{HookModuleHost, ProcessModuleError},
 };
 use std::collections::HashSet;
 
 pub(crate) fn complete_summary_with_recovery(
-    input: &ContextPreparationInput,
-    config: &crate::config::CompactorConfig,
+    template: Option<&CanonicalModelRequest>,
+    max_retries: u64,
     mut history: Vec<CanonicalMessage>,
     host: &mut dyn HookModuleHost,
 ) -> Result<String, ProcessModuleError> {
-    let max_retries = config.stream_max_retries;
     let mut retries = 0;
     loop {
-        match try_model_summary(input, &history, host) {
+        match try_model_summary(template, &history, host) {
             Ok(summary) => return Ok(summary),
             Err(error) => match error.model_failure.as_ref().map(|failure| failure.kind) {
                 Some(ModelFailureKind::Interrupted | ModelFailureKind::SessionBudgetExceeded) => {

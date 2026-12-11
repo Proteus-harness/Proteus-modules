@@ -10,6 +10,11 @@ use record_store::{
 use ring::digest::{Context as HashContext, SHA256};
 use std::sync::Mutex as StageMutex;
 
+/// Companion of the canonical journal, not of the archived legacy stage.
+pub(super) fn wal_path(journal: &Path) -> PathBuf {
+    journal.with_file_name("conversation.sqlite-wal")
+}
+
 pub(super) fn owner(path: &Path) -> Result<Option<ConversationOwner>> {
     let state = control::load_locator_state(path)?;
     Ok(state.conversation.filter(|_| !state.deleted))

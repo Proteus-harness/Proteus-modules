@@ -7,9 +7,9 @@ const _: () = assert!(TIMEOUT_MS >= 60_000);
 
 fn invoke(tool_name: &str, cwd: &Path, args: Value) -> Value {
     let tool: &dyn ToolModule = if tool_name == "git_status" {
-        &GitStatusTool
+        &GitCommand::Status
     } else {
-        &GitDiffTool
+        &GitCommand::Diff
     };
     let call = json!({"id": "call_test", "name": tool_name, "args": args});
     let context = ToolModuleInvocationContext {

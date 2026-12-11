@@ -1,8 +1,8 @@
 use serde_json::Value;
 
-use super::response::thinking_part;
 use super::sanitize::{DsmlStreamFilter, sanitize_owned_provider_text};
 use super::stop::StopReason;
+use super::thinking::{RedactedThinking, thinking_part};
 use super::usage::AnthropicUsage;
 use crate::{
     domain::ToolCall,
@@ -42,9 +42,7 @@ enum AnthropicBlock {
         text: String,
         signature: Option<String>,
     },
-    Opaque {
-        data: Value,
-    },
+    Redacted(RedactedThinking),
     Text {
         text: String,
         filter: DsmlStreamFilter,
@@ -94,14 +92,14 @@ impl AnthropicStreamState {
                         signature: take_string(block, "signature"),
                     }),
                     "redacted_thinking" => {
-                        if block.get("data").and_then(Value::as_str).is_none() {
-                            return vec![ModelStreamEvent::Error {
-                                failure: ModelFailure::other(
-                                    "redacted_thinking missing opaque data",
-                                ),
-                            }];
+                        match RedactedThinking::parse(std::borrow::Cow::Owned(block.take())) {
+                            Ok(block) => Some(AnthropicBlock::Redacted(block)),
+                            Err(message) => {
+                                return vec![ModelStreamEvent::Error {
+                                    failure: ModelFailure::other(message),
+                                }];
+                            }
                         }
-                        Some(AnthropicBlock::Opaque { data: block.take() })
                     }
                     "text" => Some(AnthropicBlock::Text {
                         text: String::new(),
@@ -286,10 +284,7 @@ impl AnthropicStreamState {
         let accept_tool_calls = self.stop_reason == StopReason::ToolUse;
         for block in self.blocks.drain(..) {
             match block {
-                AnthropicBlock::Opaque { data } => parts.push(ContentPart::Opaque {
-                    format: super::REDACTED_THINKING_FORMAT.into(),
-                    data,
-                }),
+                AnthropicBlock::Redacted(block) => parts.push(block.into_part()),
                 AnthropicBlock::Thinking { text, signature } => {
                     parts.extend(thinking_part(text, signature));
                 }

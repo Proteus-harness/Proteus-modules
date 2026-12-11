@@ -3,7 +3,7 @@ use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
 use proteus_contracts::model_standard::ModelCapabilities;
 use serde::Deserialize;
 
-use crate::adapters::usable_catalog_label;
+use super::super::catalog_display_name;
 
 #[derive(Debug)]
 pub(super) struct Models {
@@ -85,8 +85,9 @@ pub(super) struct Entry {
     supports_reasoning: bool,
     temperature: bool,
     top_p: bool,
-    modalities: Modalities,
-    limit: Limits,
+    supports_image_input: bool,
+    max_input_tokens: Option<u32>,
+    max_output_tokens: Option<u32>,
 }
 #[derive(Default, Debug, Deserialize)]
 struct Modalities {
@@ -177,10 +178,7 @@ impl Models {
 
 impl wire::Entry<'_> {
     fn project(self) -> (ModelCatalogEntry, Entry) {
-        let display_name = self
-            .name
-            .filter(|name| usable_catalog_label(name))
-            .unwrap_or_else(|| self.id.clone());
+        let display_name = catalog_display_name(self.name, &self.id);
         let model = ModelCatalogEntry {
             id: self.id,
             display_name,
@@ -194,8 +192,9 @@ impl wire::Entry<'_> {
             supports_reasoning: self.capabilities.reasoning.supported,
             temperature: self.capabilities.temperature,
             top_p: self.capabilities.top_p,
-            modalities: self.modalities,
-            limit: self.limit,
+            supports_image_input: self.modalities.supports_image_input,
+            max_input_tokens: self.limit.input.or(self.limit.context),
+            max_output_tokens: self.limit.output,
         };
         (model, entry)
     }
@@ -207,14 +206,14 @@ impl Entry {
         let mut caps = ModelCapabilities::empty()
             .with_tools(tools)
             .with_parallel_tool_calls(tools)
-            .with_image_input(self.modalities.supports_image_input)
+            .with_image_input(self.supports_image_input)
             .with_streaming(true)
             .with_system_role(true)
             .with_developer_role(true)
             .with_cache_hints(true)
             .with_reasoning_config(self.supports_reasoning)
-            .with_max_input_tokens(self.limit.input.or(self.limit.context));
-        caps.max_output_tokens = self.limit.output;
+            .with_max_input_tokens(self.max_input_tokens);
+        caps.max_output_tokens = self.max_output_tokens;
         caps
     }
     pub(super) fn sampling(&self) -> (bool, bool) {

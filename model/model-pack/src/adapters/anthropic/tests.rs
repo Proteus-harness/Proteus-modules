@@ -457,11 +457,11 @@ fn stream_usage_merges_start_and_output_delta_like_json_response() {
 
 #[test]
 fn context_window_stop_is_typed_at_http_200_native_boundaries() {
-    let json_response = from_anthropic_response(json!({
+    let error = from_anthropic_response(json!({
         "stop_reason": "model_context_window_exceeded",
         "content": [{ "type": "text", "text": "partial" }]
     }))
-    .unwrap();
+    .unwrap_err();
     let events = run_trace(&[
         (
             "message_delta",
@@ -472,17 +472,7 @@ fn context_window_stop_is_typed_at_http_200_native_boundaries() {
     let ModelStreamEvent::Error { failure: streamed } = events.last().unwrap() else {
         panic!("expected typed context-window failure");
     };
-    // The status-blind decoder keeps its projection; the HTTP boundary selects
-    // recovery only after decoding has succeeded and HTTP 200 is known.
-    assert_eq!(json_response.finish_reason, FinishReason::Length);
-    let decoded = errors::context_window_stop_failure(
-        reqwest::StatusCode::OK,
-        json_response
-            .provider_metadata
-            .get("stop_reason")
-            .and_then(Value::as_str),
-    )
-    .expect("HTTP 200 context-window stop");
+    let decoded = ModelFailure::from_error(&error);
     assert_eq!(*streamed, decoded);
     assert_eq!(streamed.kind, ModelFailureKind::ContextWindowExceeded);
     assert!(streamed.completed_messages.is_empty());

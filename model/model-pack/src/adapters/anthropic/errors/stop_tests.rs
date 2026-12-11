@@ -1,4 +1,4 @@
-use super::super::{response::from_anthropic_response, stream::AnthropicStreamState};
+use super::super::{response::decode_response, stream::AnthropicStreamState};
 use super::*;
 use crate::model_standard::{FinishReason, ModelStreamEvent};
 use serde_json::json;
@@ -16,8 +16,12 @@ fn only_exact_http_200_context_stop_enables_recovery() {
             Some("future_stop"),
             Some(""),
         ] {
-            let failure =
-                context_window_stop_failure(reqwest::StatusCode::from_u16(status).unwrap(), stop);
+            let failure = decode_response(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                json!({"content": [], "stop_reason": stop}),
+            )
+            .err()
+            .map(|error| ModelFailure::from_error(&error));
             assert_eq!(
                 failure.is_some(),
                 status == 200 && stop == Some("model_context_window_exceeded")
@@ -150,33 +154,32 @@ fn nonstream_decoder_keeps_error_precedence_and_stop_metadata() {
         json!({"error": {"message": "provider error"}, "stop_reason": "model_context_window_exceeded", "content": []}),
         json!({"stop_reason": "model_context_window_exceeded"}),
     ] {
-        let error = from_anthropic_response(body).unwrap_err();
+        let error = decode_response(reqwest::StatusCode::OK, body).unwrap_err();
         assert_eq!(
             ModelFailure::from_error(&error).kind,
             ModelFailureKind::Other
         );
     }
     for stop in ["model_context_window_exceeded", "max_tokens", "future_stop"] {
-        let response = from_anthropic_response(json!({
-            "content": [{"type": "text", "text": "partial"}],
-            "stop_reason": stop,
-            "usage": {"input_tokens": 3, "output_tokens": 4}
-        }))
-        .unwrap();
-        assert_eq!(response.provider_metadata["stop_reason"], stop);
-        assert_eq!(response.usage.as_ref().unwrap().output_tokens, 4);
         for status in [200, 201, 204] {
-            let failure = context_window_stop_failure(
+            let result = decode_response(
                 reqwest::StatusCode::from_u16(status).unwrap(),
-                response
-                    .provider_metadata
-                    .get("stop_reason")
-                    .and_then(Value::as_str),
+                json!({
+                    "content": [{"type": "text", "text": "partial"}],
+                    "stop_reason": stop,
+                    "usage": {"input_tokens": 3, "output_tokens": 4}
+                }),
             );
-            assert_eq!(
-                failure.is_some(),
-                status == 200 && stop == "model_context_window_exceeded"
-            );
+            if status == 200 && stop == "model_context_window_exceeded" {
+                assert_eq!(
+                    ModelFailure::from_error(&result.unwrap_err()).kind,
+                    ModelFailureKind::ContextWindowExceeded
+                );
+            } else {
+                let response = result.unwrap();
+                assert_eq!(response.provider_metadata["stop_reason"], stop);
+                assert_eq!(response.usage.as_ref().unwrap().output_tokens, 4);
+            }
         }
     }
 }

@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::mem;
 
 pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> {
-    let messages = match &mut response {
+    let (messages, path, missing): (_, &[&str], _) = match &mut response {
         SessionStorageResponse::Metadata {
             document: Some(document),
         } => {
@@ -26,20 +26,18 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
             *slot = payload;
             return Ok(result);
         }
-        SessionStorageResponse::Conversation { conversation } => {
-            let messages = mem::take(&mut conversation.messages);
-            let mut result = serde_json::to_value(response)?;
-            let output = result
-                .get_mut("conversation")
-                .and_then(|value| value.get_mut("messages"))
-                .and_then(Value::as_array_mut)
-                .context("serialized storage conversation omitted its messages array")?;
-            move_messages(output, messages)?;
-            return Ok(result);
-        }
+        SessionStorageResponse::Conversation { conversation } => (
+            mem::take(&mut conversation.messages),
+            &["conversation", "messages"],
+            "serialized storage conversation omitted its messages array",
+        ),
         SessionStorageResponse::DisplaySnapshot {
             projection: Some(projection),
-        } => mem::take(&mut projection.state.conversation.messages),
+        } => (
+            mem::take(&mut projection.state.conversation.messages),
+            &["projection", "state", "conversation", "messages"],
+            "serialized display snapshot omitted its messages array",
+        ),
         SessionStorageResponse::Records { page } => {
             let records = mem::take(&mut page.records);
             return records_into_value(response, records, &["page", "records"]);
@@ -50,16 +48,7 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
         }
         _ => return Ok(serde_json::to_value(response)?),
     };
-    let mut result = serde_json::to_value(response)?;
-    let serialized_messages = result
-        .get_mut("projection")
-        .and_then(|value| value.get_mut("state"))
-        .and_then(|value| value.get_mut("conversation"))
-        .and_then(|value| value.get_mut("messages"))
-        .and_then(Value::as_array_mut)
-        .context("serialized display snapshot omitted its messages array")?;
-    move_messages(serialized_messages, messages)?;
-    Ok(result)
+    restore_messages(serde_json::to_value(response)?, messages, path, missing)
 }
 
 fn records_into_value(
@@ -97,14 +86,12 @@ fn records_into_value(
             _ => None,
         };
         if let Some((messages, path, missing)) = owned_messages {
-            let mut value = serde_json::to_value(record)?;
-            let output_messages = path
-                .iter()
-                .try_fold(&mut value, |node, field| node.get_mut(*field))
-                .and_then(Value::as_array_mut)
-                .context(missing)?;
-            move_messages(output_messages, messages)?;
-            output.push(value);
+            output.push(restore_messages(
+                serde_json::to_value(record)?,
+                messages,
+                path,
+                missing,
+            )?);
         } else if let JournalEntry::ToolResultRecorded(recorded)
         | JournalEntry::ToolEffectRecorded(recorded) = &mut record.entry
         {
@@ -245,10 +232,19 @@ impl ToolResultPayload {
     }
 }
 
-fn move_messages(
-    serialized_messages: &mut Vec<Value>,
+// The caller selects the DTO slot; lookup, order and owned-leaf restoration
+// are shared by ordinary conversation, display snapshot and journal replies.
+fn restore_messages(
+    mut envelope: Value,
     messages: Vec<CanonicalMessage>,
-) -> Result<()> {
+    path: &[&str],
+    missing: &'static str,
+) -> Result<Value> {
+    let serialized_messages = path
+        .iter()
+        .try_fold(&mut envelope, |node, field| node.get_mut(*field))
+        .and_then(Value::as_array_mut)
+        .context(missing)?;
     serialized_messages.reserve_exact(messages.len());
 
     // Use the pinned DTO serializer to emit every key and its position. Only
@@ -323,5 +319,5 @@ fn move_messages(
         serialized_messages.push(value);
     }
 
-    Ok(())
+    Ok(envelope)
 }

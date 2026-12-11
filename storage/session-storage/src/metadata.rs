@@ -105,15 +105,11 @@ fn metadata_object_path(dir: &Path, hash: &str) -> PathBuf {
     path.as_mut_os_string().push(EXTENSION);
     path
 }
-fn hydrate(
-    dir: &Path,
-    stored: Option<Cow<'_, StoredDocument>>,
-) -> Result<Option<StorageMetadataDocument>> {
+fn hydrate(dir: &Path, stored: Option<StoredDocument>) -> Result<Option<StorageMetadataDocument>> {
     stored
         .map(|stored| {
             ensure!(
-                stored.object_sha256.len() == 64
-                    && stored.object_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                crate::io::is_sha256_hex(&stored.object_sha256),
                 "invalid metadata object hash"
             );
             let bytes = bounded_read(
@@ -125,11 +121,10 @@ fn hydrate(
                 "metadata object hash mismatch"
             );
             let value = serde_json::from_slice(&bytes)?;
-            let etag = match stored {
-                Cow::Owned(stored) => stored.etag,
-                Cow::Borrowed(stored) => stored.etag.clone(),
-            };
-            Ok(StorageMetadataDocument { etag, value })
+            Ok(StorageMetadataDocument {
+                etag: stored.etag,
+                value,
+            })
         })
         .transpose()
 }
@@ -201,28 +196,16 @@ fn legacy(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
 }
 pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
     if let Some(document) = lookup_document(dir, key)? {
-        hydrate(dir, document.map(Cow::Owned))
+        hydrate(dir, document)
     } else {
         legacy(dir, key)
     }
 }
 // Keep hashing the original compact JSON tuple, without retaining its bytes.
 fn hash_request(request: &impl Serialize) -> Result<String> {
-    struct HashWriter(ring::digest::Context);
-    impl std::io::Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut writer = HashWriter(ring::digest::Context::new(&ring::digest::SHA256));
+    let mut writer = crate::io::Sha256Writer::new();
     serde_json::to_writer(&mut writer, request)?;
-    Ok(crate::io::digest_hex(writer.0.finish()))
+    Ok(writer.finish_hex())
 }
 
 pub(crate) fn compare_exchange(
@@ -242,10 +225,12 @@ pub(crate) fn compare_exchange(
         // This request was already committed. Keep only the recorded result
         // while reading its object, not the request body and the whole ledger.
         drop((envelope, value));
-        return hydrate(dir, receipt.document.map(Cow::Owned));
+        return hydrate(dir, receipt.document);
     }
-    let actual = if let Some(document) = envelope.documents.get(&key) {
-        hydrate(dir, document.as_ref().map(Cow::Borrowed))?
+    // This private ledger is published only after CAS succeeds; on success the
+    // slot is overwritten anyway. Move its old pointer into verification.
+    let actual = if let Some(document) = envelope.documents.get_mut(&key) {
+        hydrate(dir, document.take())?
     } else {
         legacy(dir, &key)?
     };

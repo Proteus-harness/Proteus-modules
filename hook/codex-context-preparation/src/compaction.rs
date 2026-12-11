@@ -109,7 +109,12 @@ pub(crate) fn compact(
     // Filter newest-first so exhausted budgets never classify or clone older users.
     let preserved_user_messages =
         select_recent_user_messages(&history.summary_history, user_message_budget_tokens());
-    let summary = complete_summary_with_recovery(&input, config, history.summary_history, host)?;
+    let summary = complete_summary_with_recovery(
+        input.request.as_ref(),
+        config.stream_max_retries,
+        history.summary_history,
+        host,
+    )?;
     let retained_count = preserved_user_messages.messages.len();
     let ephemeral_count = history.ephemeral_context.len();
     let replacement = replacement_messages(

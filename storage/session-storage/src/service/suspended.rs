@@ -3,7 +3,7 @@
 use super::*;
 use std::{
     fs::File,
-    io::{self, BufReader, BufWriter, Seek, Write},
+    io::{BufReader, BufWriter, Seek, Write},
 };
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -85,11 +85,7 @@ fn can_extend(
 ) -> bool {
     matches!(kind, BackendKind::Jsonl)
         && cfg!(unix)
-        && current[2] == previous[2]
-        && current[0]
-            .as_ref()
-            .zip(previous[0].as_ref())
-            .is_some_and(|(new, old)| new.same_file(old))
+        && catalog::same_journal_file_and_metadata(previous, current)
 }
 
 // The staged fold does not keep a copy of the source inventory. Its owner
@@ -99,10 +95,11 @@ pub(super) struct StagedFold(File);
 impl StagedFold {
     pub(super) fn capture(dir: &Path, fold: &Fold) -> Option<Self> {
         let mut file = tempfile::tempfile_in(dir).ok()?;
-        let stream = LimitedWriter {
-            out: &mut file,
-            remaining: MAX_BYTES,
-        };
+        let stream = crate::io::limited_writer(
+            &mut file,
+            MAX_BYTES,
+            "suspended writer exceeds its byte budget",
+        );
         let mut stream = BufWriter::new(stream);
         serde_json::to_writer(&mut stream, fold).ok()?;
         stream.flush().ok()?;
@@ -121,26 +118,6 @@ impl StagedFold {
             head,
             file: self.0,
         }
-    }
-}
-
-struct LimitedWriter<W> {
-    out: W,
-    remaining: usize,
-}
-
-impl<W: Write> Write for LimitedWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.remaining {
-            return Err(io::Error::other("suspended writer exceeds its byte budget"));
-        }
-        let count = self.out.write(bytes)?;
-        self.remaining -= count;
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
     }
 }
 

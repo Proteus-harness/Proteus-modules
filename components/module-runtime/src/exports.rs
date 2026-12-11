@@ -379,17 +379,26 @@ impl ModuleExport {
             PROCESS_POLICY_VISIBILITY_BATCH_METHOD, ProcessPolicyVisibilityBatchInput,
         };
         let policy = policy.ok_or_else(|| anyhow!("policy module was not registered"))?;
-        let evaluate_visibility = |cwd: &std::path::Path, tool_spec| {
-            if bridge.is_cancelled() {
-                bail!("policy evaluation canceled");
+        // Config and cwd belong to this request; only the tool changes per decision.
+        let visibility_in = |cwd: std::path::PathBuf| {
+            let mut context: Option<PolicyModuleVisibilityContext> = None;
+            move |tool_spec| -> Result<_> {
+                if bridge.is_cancelled() {
+                    bail!("policy evaluation canceled");
+                }
+                let context = match &mut context {
+                    Some(context) => {
+                        context.tool_spec = tool_spec;
+                        context
+                    }
+                    None => context.insert(PolicyModuleVisibilityContext {
+                        cwd: cwd.to_string_lossy().into_owned(),
+                        tool_spec,
+                        config: self.binding.module_config.clone(),
+                    }),
+                };
+                Ok(policy.evaluate_tool_visibility(context)?)
             }
-            Ok(
-                policy.evaluate_tool_visibility(&PolicyModuleVisibilityContext {
-                    cwd: cwd.to_string_lossy().into_owned(),
-                    tool_spec,
-                    config: self.binding.module_config.clone(),
-                })?,
-            )
         };
         match method {
             PROCESS_POLICY_VISIBILITY_BATCH_METHOD => {
@@ -397,7 +406,7 @@ impl ModuleExport {
                 let decisions = input
                     .tools
                     .into_iter()
-                    .map(|tool| evaluate_visibility(&input.cwd, tool))
+                    .map(visibility_in(input.cwd))
                     .collect::<Result<Vec<_>>>()?;
                 encode(ProcessModuleResponse::new(decisions))
             }
@@ -416,10 +425,8 @@ impl ModuleExport {
             }
             PROCESS_POLICY_VISIBILITY_METHOD => {
                 let input: ProcessPolicyVisibilityInput = decode(params)?;
-                encode(ProcessPolicyResponse::new(evaluate_visibility(
-                    &input.cwd,
-                    input.tool_spec,
-                )?))
+                let mut evaluate = visibility_in(input.cwd);
+                encode(ProcessPolicyResponse::new(evaluate(input.tool_spec)?))
             }
             _ => unreachable!(),
         }

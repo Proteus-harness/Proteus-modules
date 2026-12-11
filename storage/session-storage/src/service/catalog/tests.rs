@@ -395,7 +395,6 @@ fn audit_still_publishes_only_the_verified_prefix() {
         let state = service.lock_state().unwrap();
         assert_eq!(summary.message_count, 1);
         assert!(state.catalog.entries.is_empty());
-        assert!(state.catalog.order.is_empty());
         assert_eq!(
             state.prefixes.entries[&summary.descriptor.session]
                 .revision
@@ -414,7 +413,7 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
     let mut state = service.lock_state().unwrap();
     let summary = read.publish(&mut state, &dir, projection, true);
     let prefix = state.prefixes.remove(&summary.descriptor.session).unwrap();
-    assert!(state.prefixes.order.is_empty());
+    assert!(state.prefixes.entries.is_empty());
     let key = |i: usize| SessionLocator {
         key: format!("resident-{i}"),
         ..summary.descriptor.session.clone()
@@ -431,11 +430,11 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
     for i in 0..MAX_CATALOG_ENTRIES {
         remember(&mut state, i, 0);
     }
-    let first_key_buffer = state.prefixes.order.front().unwrap().key.as_ptr();
+    let first_key_buffer = state.prefixes.entries.front().unwrap().0.key.as_ptr();
     remember(&mut state, 0, 1);
     remember(&mut state, 0, 2);
     assert_eq!(
-        state.prefixes.order.back().unwrap().key.as_ptr(),
+        state.prefixes.entries.back().unwrap().0.key.as_ptr(),
         first_key_buffer,
         "refresh preserves the resident queue key's allocation"
     );
@@ -452,9 +451,8 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
         .chain([0, MAX_CATALOG_ENTRIES])
         .map(key)
         .collect();
-    for order in [&state.catalog.order, &state.prefixes.order] {
-        assert!(order.iter().map(Arc::as_ref).eq(&expected));
-    }
+    assert!(state.catalog.entries.keys().eq(&expected));
+    assert!(state.prefixes.entries.keys().eq(&expected));
     assert!(!state.catalog.entries.contains_key(&key(1)));
     assert!(!state.prefixes.entries.contains_key(&key(1)));
     assert_eq!(

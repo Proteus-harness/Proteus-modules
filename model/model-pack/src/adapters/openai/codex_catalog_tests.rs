@@ -147,6 +147,7 @@ async fn catalog_refreshes_rejected_auth_and_reports_failures_without_stale_fall
     let error = format!("{:#}", client.catalog().await.unwrap_err());
     assert!(error.contains("429"));
     assert!(!error.contains("never-log-this"));
+    assert!(client.catalog_cache.lock().await.is_none());
     assert!(client.catalog().await.unwrap().unwrap().models.is_empty());
     let requests = server.await.unwrap();
     assert_eq!(requests[1].target, "POST /oauth/token HTTP/1.1");

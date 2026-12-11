@@ -471,7 +471,10 @@ fn local_summary_keeps_exact_joins_and_empty_selected_suffix() {
     for (rows, expected) in cases {
         let response = CanonicalModelResponse::from_messages(rows, vec![], FinishReason::Stop);
         let mut host = TestHost::with_model_response(response);
-        assert_eq!(try_model_summary(&input, &[], &mut host).unwrap(), expected);
+        assert_eq!(
+            try_model_summary(input.request.as_ref(), &[], &mut host).unwrap(),
+            expected
+        );
         assert_eq!(host.requests.lock().unwrap().len(), 1);
     }
 }

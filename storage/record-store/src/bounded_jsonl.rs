@@ -1,4 +1,4 @@
-//! One bounded physical candidate reader, shared by both LF formats.
+//! One bounded physical candidate reader, shared by archive and journal codecs.
 
 use std::io::{self, BufRead};
 
@@ -9,7 +9,7 @@ const MAX_RETAINED_LINE_CAPACITY: usize = 128 * 1024;
 
 /// Visit one candidate with its literal LF, if present. The selected codec
 /// must reject a partial or oversized frame. None means no bytes were read.
-pub(crate) fn with_bounded_lf_frame<T>(
+pub fn with_bounded_lf_frame<T>(
     reader: &mut impl BufRead,
     spill: &mut Vec<u8>,
     max_frame_bytes: usize,

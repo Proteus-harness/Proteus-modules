@@ -281,7 +281,9 @@ fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> 
     for part in message.parts {
         match part.payload {
             ContentPart::Text { text } => blocks.push(text_block("text", text)),
-            ContentPart::Context { chunk } => blocks.push(context_text_block("text", &chunk)),
+            ContentPart::Context { chunk } => {
+                blocks.push(context_text_block("text", std::borrow::Cow::Owned(chunk)))
+            }
             ContentPart::ToolCall { call } => match call.surface {
                 ToolCallSurface::Function => blocks.push(json!({
                     "type": "tool_use",

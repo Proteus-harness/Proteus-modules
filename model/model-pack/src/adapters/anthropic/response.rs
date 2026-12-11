@@ -3,6 +3,7 @@ use serde_json::Value;
 
 use super::sanitize::sanitize_provider_text;
 use super::stop::StopReason;
+use super::thinking::{RedactedThinking, thinking_part};
 use super::usage::AnthropicUsage;
 use crate::{
     domain::ToolCall,
@@ -12,20 +13,28 @@ use crate::{
     },
 };
 
+#[cfg(test)]
 pub(super) fn from_anthropic_response(response: Value) -> Result<CanonicalModelResponse> {
+    decode_response(reqwest::StatusCode::OK, response)
+}
+
+pub(super) fn decode_response(
+    status: reqwest::StatusCode,
+    response: Value,
+) -> Result<CanonicalModelResponse> {
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
         return Err(anyhow!("Anthropic API error: {error}"));
     }
 
     let mut parts = Vec::new();
     let mut tool_calls = Vec::new();
-    let finish_reason = StopReason::parse(
+    let stop = StopReason::parse(
         response
             .get("stop_reason")
             .and_then(Value::as_str)
             .unwrap_or_default(),
-    )
-    .finish_reason();
+    );
+    let finish_reason = stop.finish_reason();
     let accept_tool_calls = finish_reason == FinishReason::ToolCalls;
 
     for item in response
@@ -41,13 +50,9 @@ pub(super) fn from_anthropic_response(response: Value) -> Result<CanonicalModelR
                 }
             }
             Some("redacted_thinking") => {
-                if item.get("data").and_then(Value::as_str).is_none() {
-                    return Err(anyhow!("redacted_thinking missing opaque data"));
-                }
-                parts.push(ContentPart::Opaque {
-                    format: super::REDACTED_THINKING_FORMAT.into(),
-                    data: item.clone(),
-                });
+                let block = RedactedThinking::parse(std::borrow::Cow::Borrowed(item))
+                    .map_err(anyhow::Error::msg)?;
+                parts.push(block.into_part());
             }
             Some("text") => {
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
@@ -78,6 +83,11 @@ pub(super) fn from_anthropic_response(response: Value) -> Result<CanonicalModelR
         }
     }
 
+    // A malformed block remains a decode error even on a context-window stop.
+    if let Some(failure) = stop.context_window_failure(status) {
+        return Err(failure.into());
+    }
+
     let message = CanonicalMessage::new(MessageRole::Assistant, parts);
     let usage = parse_usage(&response);
     let mut resp = CanonicalModelResponse::new(message, tool_calls, finish_reason);
@@ -86,21 +96,6 @@ pub(super) fn from_anthropic_response(response: Value) -> Result<CanonicalModelR
     }
     resp = resp.with_provider_metadata(response);
     Ok(resp)
-}
-
-// A signature, even an empty one, preserves the block independently of its text.
-// The JSON response borrows its fields; the streaming collector hands them over.
-pub(super) fn thinking_part<S: AsRef<str> + Into<String>>(
-    text: S,
-    signature: Option<S>,
-) -> Option<ContentPart> {
-    if signature.is_none() && text.as_ref().trim_start().is_empty() {
-        return None;
-    }
-    Some(ContentPart::Reasoning {
-        text: text.into(),
-        signature: signature.map(Into::into),
-    })
 }
 
 fn parse_usage(response: &Value) -> Option<TokenUsage> {

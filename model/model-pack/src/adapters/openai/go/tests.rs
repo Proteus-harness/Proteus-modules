@@ -40,12 +40,14 @@ fn quota_preserves_limit_reset_and_per_model_amount() {
     let meter = json!({"status":"ok","resetsAt":"2026-11-21T15:00:00Z","percent":15.5});
     let mut meters = json!({"usage":{"rolling":meter,"weekly":meter,"monthly":meter}});
     meters["usage"]["weekly"]["status"] = json!("rate-limited");
-    let mut got = quota::usage(&serde_json::to_vec(&meters).unwrap(), 5).unwrap();
     let rule = json!({"ruleID":"r","scope":"each","coverage":"models","per":"model","resetsAt":"2026-11-21T15:00:00Z","shared":false,"picked":true,
       "limitDollars":12.0,"spentDollars":30.0,"models":[{"providerID":"p","modelID":"m","name":"Model","spentDollars":3.0}],"vendors":[]});
-    got.buckets
-        .extend(quota::budgets(&serde_json::to_vec(&vec![rule]).unwrap()).unwrap());
-    got.validate().unwrap();
+    let got = quota::snapshot(
+        Ok(serde_json::to_vec(&meters).unwrap()),
+        Ok(serde_json::to_vec(&[rule]).unwrap()),
+        5,
+    )
+    .unwrap();
     assert_eq!(got.buckets[0].allowed, Some(false));
     assert_eq!(got.buckets[0].windows[0].duration_seconds, Some(18000));
     assert!(got.buckets[1].informational);
@@ -72,7 +74,11 @@ async fn go_streams_responses_tools_with_session_affinity() {
         ModelRef::new("opencode", id),
         vec![CanonicalMessage::text(MessageRole::User, "fixture")],
     );
-    assert!(client.request_identity_headers(&request).is_err());
+    assert!(
+        client
+            .request_identity_headers(&request.client_metadata)
+            .is_err()
+    );
     let request =
         request.with_client_metadata(BTreeMap::from([("session_id".into(), "case-1".into())]));
     let mut stream = client.stream(request).await.unwrap();

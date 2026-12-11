@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::errors::{failure_from_sse_error, failure_from_sse_failed};
+use super::errors::{failure_from_sse_error, failure_from_sse_failed, incomplete_response_message};
 use super::response::from_openai_response_with_ids;
 use crate::model_standard::{ModelFailure, ModelStreamEvent};
 
@@ -57,15 +57,8 @@ pub(super) fn translate_non_message_event(
     match event_type {
         "response.incomplete" => {
             let response = parsed.get("response").unwrap_or(parsed);
-            let reason = response
-                .get("incomplete_details")
-                .and_then(|details| details.get("reason"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
             vec![ModelStreamEvent::Error {
-                failure: ModelFailure::other(format!(
-                    "Incomplete response returned, reason: {reason}"
-                )),
+                failure: ModelFailure::other(incomplete_response_message(response)),
             }]
         }
         "response.error" | "error" => {

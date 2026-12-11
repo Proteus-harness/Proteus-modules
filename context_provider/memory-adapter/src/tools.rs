@@ -1,5 +1,5 @@
 use proteus_contracts::{
-    domain::{MemoryItem, MemoryQuery, ToolCall, ToolResult, ToolSafety, ToolSpec},
+    domain::{CallId, MemoryItem, MemoryQuery, ToolCall, ToolResult, ToolSafety, ToolSpec},
     process_module::{
         ProcessModuleError, ProcessModuleResult, ToolModule, ToolModuleHost,
         ToolModuleInvocationContext,
@@ -56,68 +56,99 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
         context_json: String,
         host: &mut dyn ToolModuleHost,
     ) -> ProcessModuleResult<String> {
-        let mut call: ToolCall = serde_json::from_str(&call_json).map_err(error)?;
-        let _: ToolModuleInvocationContext = serde_json::from_str(&context_json).map_err(error)?;
+        let (id, args) = invocation_args(call_json, context_json)?;
         if host.is_cancelled()? {
             return Err(ProcessModuleError::new("memory tool was canceled"));
         }
         let result = if self.remember {
-            // The decoded call owns these fields. Move them into the store item
-            // instead of cloning the content and arbitrary metadata tree.
-            let mut take = |key: &str| call.args.get_mut(key).map(Value::take);
-            let Some(Value::String(kind)) = take("kind") else {
-                return Err(ProcessModuleError::new("remember_fact: missing 'kind'"));
-            };
-            if !matches!(kind.as_str(), "preference" | "fact") {
-                return Err(ProcessModuleError::new(format!(
-                    "remember_fact: 'kind' must be 'preference' or 'fact', got '{kind}'"
-                )));
-            }
-            let Some(Value::String(content)) = take("content") else {
-                return Err(ProcessModuleError::new("remember_fact: missing 'content'"));
-            };
-            if content.trim().is_empty() {
-                return Err(ProcessModuleError::new(
-                    "remember_fact: 'content' must be non-empty",
-                ));
-            }
-            let item = MemoryItem::new(kind, content, take("metadata").unwrap_or(Value::Null));
+            let item = memory_item(args)?;
             self.store.remember(&item)?;
-            ToolResult::ok(
-                call.id,
-                format!("Remembered ({}): {}", item.kind, item.content),
-            )
+            ToolResult::ok(id, format!("Remembered ({}): {}", item.kind, item.content))
         } else {
-            let Some(Value::String(query)) = call.args.get_mut("query").map(Value::take) else {
-                return Err(ProcessModuleError::new(
-                    "recall_memory requires string arg 'query'",
-                ));
-            };
-            let limit = call
-                .args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_RECALL_LIMIT) as usize;
-            let items = self.store.recall(&MemoryQuery::new(query, limit))?;
-            let output = format_recalled_items(&items);
-            ToolResult::new(
-                call.id,
-                true,
-                output,
-                Vec::new(),
-                None,
-                recalled_items_metadata(items),
-            )
+            let items = self.store.recall(&memory_query(args)?)?;
+            let (output, metadata) = project_recalled_items(items);
+            ToolResult::ok(id, output).with_metadata(metadata)
         };
         serde_json::to_string(&result).map_err(error)
     }
 }
 
-// This is the existing MemoryItem wire shape. The lookup handed us the
-// strings and the metadata tree, so the result can own them directly.
-fn recalled_items_metadata(items: Vec<MemoryItem>) -> Value {
+// Validate both wire envelopes before consulting the host. Storage only needs the
+// typed item/query; do not retain raw JSON, provider arguments, or unrelated fields.
+fn invocation_args(
+    call_json: String,
+    context_json: String,
+) -> ProcessModuleResult<(CallId, Value)> {
+    let ToolCall { id, args, .. } = serde_json::from_str(&call_json).map_err(error)?;
+    drop(call_json);
+    let _: ToolModuleInvocationContext = serde_json::from_str(&context_json).map_err(error)?;
+    Ok((id, args))
+}
+
+fn memory_item(mut args: Value) -> ProcessModuleResult<MemoryItem> {
+    let mut take = |key: &str| args.get_mut(key).map(Value::take);
+    let Some(Value::String(kind)) = take("kind") else {
+        return Err(ProcessModuleError::new("remember_fact: missing 'kind'"));
+    };
+    if !matches!(kind.as_str(), "preference" | "fact") {
+        return Err(ProcessModuleError::new(format!(
+            "remember_fact: 'kind' must be 'preference' or 'fact', got '{kind}'"
+        )));
+    }
+    let Some(Value::String(content)) = take("content") else {
+        return Err(ProcessModuleError::new("remember_fact: missing 'content'"));
+    };
+    if content.trim().is_empty() {
+        return Err(ProcessModuleError::new(
+            "remember_fact: 'content' must be non-empty",
+        ));
+    }
+    Ok(MemoryItem::new(
+        kind,
+        content,
+        take("metadata").unwrap_or(Value::Null),
+    ))
+}
+
+fn memory_query(mut args: Value) -> ProcessModuleResult<MemoryQuery> {
+    let Some(Value::String(query)) = args.get_mut("query").map(Value::take) else {
+        return Err(ProcessModuleError::new(
+            "recall_memory requires string arg 'query'",
+        ));
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_RECALL_LIMIT) as usize;
+    Ok(MemoryQuery::new(query, limit))
+}
+
+// Emit both views from the same ordered store result. Each row moves its
+// owned strings and metadata into the public wire shape after writing its text.
+fn project_recalled_items(items: Vec<MemoryItem>) -> (String, Value) {
+    let bytes = items
+        .iter()
+        .try_fold(items.len().saturating_sub(1), |total, item| {
+            total
+                .checked_add(item.kind.len())?
+                .checked_add(2)?
+                .checked_add(item.content.len())
+        })
+        .expect("memory recall output capacity overflow");
+    let mut output = if items.is_empty() {
+        "(no memory entries returned)".to_owned()
+    } else {
+        String::with_capacity(bytes)
+    };
     let mut rows = Vec::with_capacity(items.len());
-    for item in items {
+    for (index, item) in items.into_iter().enumerate() {
+        if index != 0 {
+            output.push('\n');
+        }
+        output.push_str(&item.kind);
+        output.push_str(": ");
+        output.push_str(&item.content);
+
         let mut row = serde_json::Map::with_capacity(3);
         row.insert("kind".into(), Value::String(item.kind));
         row.insert("content".into(), Value::String(item.content));
@@ -126,34 +157,7 @@ fn recalled_items_metadata(items: Vec<MemoryItem>) -> Value {
     }
     let mut metadata = serde_json::Map::with_capacity(1);
     metadata.insert("items".into(), Value::Array(rows));
-    Value::Object(metadata)
-}
-
-fn format_recalled_items(items: &[MemoryItem]) -> String {
-    if items.is_empty() {
-        return "(no memory entries returned)".into();
-    }
-
-    // Reserve the final output from byte lengths, then write each item once.
-    let bytes = items
-        .iter()
-        .try_fold(items.len() - 1, |total, item| {
-            total
-                .checked_add(item.kind.len())?
-                .checked_add(2)?
-                .checked_add(item.content.len())
-        })
-        .expect("memory recall output capacity overflow");
-    let mut output = String::with_capacity(bytes);
-    for (index, item) in items.iter().enumerate() {
-        if index != 0 {
-            output.push('\n');
-        }
-        output.push_str(&item.kind);
-        output.push_str(": ");
-        output.push_str(&item.content);
-    }
-    output
+    (output, Value::Object(metadata))
 }
 
 fn error(error: serde_json::Error) -> ProcessModuleError {
@@ -212,21 +216,25 @@ mod tests {
             MemoryItem::new("", "", Value::Null),
         ];
         let expected = serde_json::to_string(&json!({"items": items})).unwrap();
-        let actual = serde_json::to_string(&recalled_items_metadata(items)).unwrap();
+        let (_, metadata) = project_recalled_items(items);
+        let actual = serde_json::to_string(&metadata).unwrap();
         assert_eq!(actual, expected);
     }
 
     #[test]
     fn recall_preserves_item_order_and_verbatim_text() {
-        let items = [
+        let items = vec![
             MemoryItem::new("факт", "  first\nline  ", Value::Null),
             MemoryItem::new("", "", json!({"tag": "ignored in text"})),
             MemoryItem::new("second", "中文🙂", Value::Null),
         ];
         assert_eq!(
-            format_recalled_items(&items),
+            project_recalled_items(items).0,
             "факт:   first\nline  \n: \nsecond: 中文🙂"
         );
-        assert_eq!(format_recalled_items(&[]), "(no memory entries returned)");
+        assert_eq!(
+            project_recalled_items(Vec::new()),
+            ("(no memory entries returned)".into(), json!({"items": []}))
+        );
     }
 }

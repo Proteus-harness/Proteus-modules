@@ -288,10 +288,7 @@ fn read_blob(session: &Path, sha256: &str, bytes: u64, path: &Path) -> Result<Ve
 }
 
 fn validate_blob(hash: &str, path: &Path) -> Result<()> {
-    ensure!(
-        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid blob sha256"
-    );
+    ensure!(crate::io::is_sha256_hex(hash), "invalid blob sha256");
     let mut parts = path.components();
     if let (Some(Component::Normal(dir)), Some(Component::Normal(file)), None) =
         (parts.next(), parts.next(), parts.next())

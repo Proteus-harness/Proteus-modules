@@ -62,13 +62,11 @@ pub(super) fn validate(config: &Value) -> Result<()> {
             bail!("openai_codex {key} must be a boolean");
         }
     }
-    if let Some(value) = object.get("max_input_tokens") {
-        if !value
-            .as_u64()
-            .is_some_and(|n| n > 0 && n <= u32::MAX as u64)
-        {
-            bail!("openai_codex max_input_tokens must be a positive u32");
-        }
+    if object
+        .get("max_input_tokens")
+        .is_some_and(|value| super::model_profile::input_token_limit(value).is_none())
+    {
+        bail!("openai_codex max_input_tokens must be a positive u32");
     }
     if object
         .get("prompt_cache_key")

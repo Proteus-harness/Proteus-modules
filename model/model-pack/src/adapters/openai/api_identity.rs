@@ -2,8 +2,7 @@
 use anyhow::{Context, Result, bail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::Value;
-
-use crate::model_standard::CanonicalModelRequest;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct ApiIdentity {
@@ -35,14 +34,13 @@ impl ApiIdentity {
         })
     }
 
-    pub(super) fn headers(&self, request: &CanonicalModelRequest) -> Result<HeaderMap> {
+    pub(super) fn headers(&self, client_metadata: &BTreeMap<String, String>) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         if let Some(value) = &self.user_agent {
             headers.insert(USER_AGENT, value.clone());
         }
         if let Some(name) = &self.session_header {
-            let session = request
-                .client_metadata
+            let session = client_metadata
                 .get("session_id")
                 .filter(|value| !value.is_empty())
                 .context("openai session_header requires request client_metadata.session_id")?;

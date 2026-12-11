@@ -46,37 +46,23 @@ fn text_reaches_page_budget(record: &JournalRecord) -> bool {
     let JournalEntry::HistoryMutated(change) = &record.entry else {
         return false;
     };
-    if change.new_revision != 1 {
-        return false;
-    }
-    let mut remaining = SESSION_STORAGE_PAGE_BYTE_BUDGET;
-    // Every Text value here is serialized in the staged row. JSON escaping
-    // can only increase its byte count, so this is a sufficient lower bound.
-    for part in change.messages.iter().flat_map(|message| &message.parts) {
+    change.new_revision == 1
+        && history_text_at_least(&change.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET)
+}
+
+// Raw UTF-8 bytes provide a lower bound, not an estimate of the full JSON:
+// escaping can only add bytes, and non-text fields are not counted here.
+fn history_text_at_least(messages: &[CanonicalMessage], min_bytes: usize) -> bool {
+    let mut remaining = min_bytes;
+    for part in messages.iter().flat_map(|message| &message.parts) {
         if let ContentPart::Text { text } = &part.payload {
             remaining = remaining.saturating_sub(text.len());
             if remaining == 0 {
-                return true;
+                break;
             }
         }
     }
-    false
-}
-
-// Every canonical Text is serialized as UTF-8 or an escape at least as
-// long. Raw text alone can prove overflow, but never prove that state fits.
-fn history_text_exceeds_display_state_budget(messages: &[CanonicalMessage]) -> bool {
-    messages
-        .iter()
-        .flat_map(|message| &message.parts)
-        .try_fold(
-            SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
-            |remaining, part| match &part.payload {
-                ContentPart::Text { text } => remaining.checked_sub(text.len()),
-                _ => Some(remaining),
-            },
-        )
-        .is_none()
+    remaining == 0
 }
 
 impl StorageService {
@@ -128,12 +114,11 @@ impl StorageService {
         {
             let state = fold.into_resume(session.session_id);
             if state_fits(&state) {
-                let identity = StorageSnapshot {
-                    session: session.clone(),
-                    snapshot_id: Uuid::new_v4().to_string(),
-                    revision: state.conversation.revision,
-                    content_sha256: source.fingerprint().to_owned(),
-                };
+                let identity = views::fresh_snapshot(
+                    session.clone(),
+                    state.conversation.revision,
+                    source.fingerprint(),
+                );
                 let mut snapshot = SnapshotState::new(identity.clone(), source, true, None)?;
                 snapshot.display = Some(display);
                 let mut service = lock_for_read(&self.state, cancelled)?;
@@ -242,12 +227,8 @@ impl StorageService {
         let previous_boundary = previous_boundary.or_else(|| {
             (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
         });
-        let identity = StorageSnapshot {
-            session: session.clone(),
-            snapshot_id: Uuid::new_v4().to_string(),
-            revision: state.revision(),
-            content_sha256: source.fingerprint().to_owned(),
-        };
+        let identity =
+            views::fresh_snapshot(session.clone(), state.revision(), source.fingerprint());
         let head = blobs.map(|blobs| {
             let prefix = views::PrefixCache {
                 stamps: Box::new(stamps),
@@ -274,7 +255,10 @@ impl StorageService {
                 return Ok(None);
             };
             if display.bytes >= SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64
-                && history_text_exceeds_display_state_budget(state.validation.history())
+                && history_text_at_least(
+                    state.validation.history(),
+                    SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES + 1,
+                )
             {
                 return Ok(None);
             }
@@ -353,12 +337,7 @@ impl StorageService {
         if !state_fits(&state) {
             return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
         }
-        let identity = StorageSnapshot {
-            session,
-            snapshot_id: Uuid::new_v4().to_string(),
-            revision,
-            content_sha256: source.fingerprint().to_owned(),
-        };
+        let identity = views::fresh_snapshot(session, revision, source.fingerprint());
         let mut snapshot = SnapshotState::new(identity.clone(), Box::new(source), true, None)?;
         snapshot.display = Some(display);
         service.remember_snapshot(snapshot);

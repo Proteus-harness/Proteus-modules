@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -10,8 +10,8 @@ use crate::{
         tool_view::ModelTool,
     },
     domain::{
-        FileSearchHostedToolConfig, HostedToolConfig, ResponseFormat, ToolCall, ToolCallSurface,
-        ToolChoice, ToolSurface, WebSearchHostedToolConfig,
+        CacheHints, FileSearchHostedToolConfig, HostedToolConfig, ResponseFormat, ToolCall,
+        ToolCallSurface, ToolChoice, ToolSurface, WebSearchHostedToolConfig,
     },
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, MessagePhase, MessageRole,
@@ -70,7 +70,8 @@ pub(super) fn to_openai_request_with_cache(
         profile.supports_compaction,
     )?);
 
-    if let Some(instructions) = joined_instructions(request) {
+    let instructions = instruction_text(&request.instructions);
+    if !instructions.is_empty() {
         body["instructions"] = Value::String(instructions);
     }
 
@@ -156,11 +157,13 @@ pub(super) fn to_openai_request_with_cache(
     );
     body["include"] = Value::Array(include);
 
-    apply_openai_prompt_cache(request, prompt_cache, &mut body);
+    apply_openai_prompt_cache(&request.cache, prompt_cache, &mut body);
     if let Some(service_tier) = profile.service_tier.as_deref() {
         body["service_tier"] = Value::String(service_tier.to_owned());
     }
-    if let Some(client_metadata) = openai_client_metadata(request, profile) {
+    if let Some(client_metadata) =
+        openai_client_metadata(&profile.client_metadata, &request.client_metadata)
+    {
         body["client_metadata"] = client_metadata;
     }
 
@@ -217,11 +220,9 @@ fn openai_text_controls(
 }
 
 fn openai_client_metadata(
-    request: &CanonicalModelRequest,
-    profile: &OpenAiModelProfile,
+    configured: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
 ) -> Option<Value> {
-    let configured = &profile.client_metadata;
-    let overrides = &request.client_metadata;
     if overrides.is_empty() {
         return (!configured.is_empty()).then(|| json!(configured));
     }
@@ -245,17 +246,16 @@ fn openai_client_metadata(
 }
 
 fn apply_openai_prompt_cache(
-    request: &CanonicalModelRequest,
+    hints: &CacheHints,
     prompt_cache: &OpenAiPromptCacheConfig,
     body: &mut Value,
 ) {
-    if !prompt_cache.enabled || !(request.cache.cache_instructions || request.cache.cache_context) {
+    if !prompt_cache.enabled || !(hints.cache_instructions || hints.cache_context) {
         return;
     }
 
     let key = prompt_cache.key.as_deref().or_else(|| {
-        request
-            .cache
+        hints
             .routing_key
             .as_deref()
             .map(str::trim)
@@ -267,11 +267,6 @@ fn apply_openai_prompt_cache(
     if let Some(retention) = prompt_cache.retention.as_deref() {
         body["prompt_cache_retention"] = Value::String(retention.to_owned());
     }
-}
-
-fn joined_instructions(request: &CanonicalModelRequest) -> Option<String> {
-    let text = instruction_text(&request.instructions);
-    if text.is_empty() { None } else { Some(text) }
 }
 
 fn to_openai_tool(tool: ModelTool<'_>) -> Result<Value> {
@@ -372,24 +367,32 @@ fn to_openai_input(
     // retained history. Only preceding freeform calls need an index entry.
     let mut freeform_call_ids = HashSet::new();
     for message in messages {
-        let mut text_message_index: Option<usize> = None;
+        let mut blocks: Option<Vec<Value>> = None;
         for part in &message.parts {
-            // Keep text parts of one message in one content array. Non-text
-            // items split the run to preserve reasoning/tool ordering; citation
-            // annotations do not introduce a separate model-facing item.
-            if !matches!(
-                part.payload,
-                ContentPart::Text { .. } | ContentPart::Image { .. } | ContentPart::Citation { .. }
-            ) {
-                text_message_index = None;
-            }
-            match &part.payload {
+            // Citations have no model-facing item and do not split a content run.
+            let block = match &part.payload {
                 ContentPart::Text { text } => {
-                    let block = json!({ "type": content_text_type(&message.role), "text": text });
-                    append_message_block(&mut input, &mut text_message_index, message, block);
+                    Some(json!({ "type": content_text_type(&message.role), "text": text }))
                 }
+                ContentPart::Image { image } => {
+                    Some(openai_image_block(super::super::images::data_url(image)?))
+                }
+                ContentPart::Citation { .. } => continue,
+                _ => None,
+            };
+            if let Some(block) = block {
+                blocks
+                    .get_or_insert_with(|| Vec::with_capacity(1))
+                    .push(block);
+                continue;
+            }
+            flush_message_blocks(&mut input, &mut blocks, &message.role, message.phase);
+            match &part.payload {
                 ContentPart::Context { chunk } => {
-                    input.push(user_input_message(context_text_block("input_text", chunk)));
+                    input.push(user_input_message(context_text_block(
+                        "input_text",
+                        std::borrow::Cow::Borrowed(chunk),
+                    )));
                 }
                 ContentPart::ToolCall { call } => {
                     match call.surface {
@@ -460,10 +463,6 @@ fn to_openai_input(
                     super::compaction::validate_item(data)?;
                     input.push(data.clone());
                 }
-                ContentPart::Image { image } => {
-                    let block = openai_image_block(super::super::images::data_url(image)?);
-                    append_message_block(&mut input, &mut text_message_index, message, block);
-                }
                 ContentPart::FileRef { path, content } => {
                     input.push(user_input_message(file_reference_block(
                         "input_text",
@@ -479,6 +478,7 @@ fn to_openai_input(
                 _ => {}
             }
         }
+        flush_message_blocks(&mut input, &mut blocks, &message.role, message.phase);
     }
     Ok(input)
 }
@@ -524,27 +524,21 @@ fn openai_image_block(url: String) -> Value {
 }
 
 /// The message role and phase belong to the whole run, not to its first block.
-fn append_message_block(
+fn flush_message_blocks(
     input: &mut Vec<Value>,
-    run: &mut Option<usize>,
-    message: &CanonicalMessage,
-    block: Value,
+    blocks: &mut Option<Vec<Value>>,
+    role: &MessageRole,
+    phase: Option<MessagePhase>,
 ) {
-    if let Some(index) = *run {
-        input[index]["content"]
-            .as_array_mut()
-            .expect("message content array")
-            .push(block);
-        return;
-    }
+    let Some(blocks) = blocks.take() else { return };
     let mut value = json!({
         "type": "message",
-        "role": role_to_openai(&message.role),
+        "role": role_to_openai(role),
         "content": null,
     });
-    value["content"] = Value::Array(vec![block]);
-    if message.role == MessageRole::Assistant
-        && let Some(phase) = message.phase
+    value["content"] = Value::Array(blocks);
+    if *role == MessageRole::Assistant
+        && let Some(phase) = phase
     {
         let phase = match phase {
             MessagePhase::Commentary => "commentary",
@@ -552,7 +546,6 @@ fn append_message_block(
         };
         value["phase"] = Value::String(phase.to_owned());
     }
-    *run = Some(input.len());
     input.push(value);
 }
 

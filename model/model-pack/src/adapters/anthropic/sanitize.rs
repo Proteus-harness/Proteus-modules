@@ -2,6 +2,8 @@ use std::borrow::Cow;
 
 // Both block and loose-tag delimiters contain this literal in full.
 const DSML_MARKER: &str = "｜｜DSML｜｜";
+const OPEN_BLOCK: &str = "<｜｜DSML｜｜tool_calls>";
+const CLOSE_BLOCK: &str = "</｜｜DSML｜｜tool_calls>";
 
 pub(super) fn sanitize_provider_text(text: &str) -> String {
     if !text.contains(DSML_MARKER) {
@@ -99,12 +101,6 @@ impl DsmlStreamFilter {
     }
 
     fn process(&mut self, mut rest: &str) -> (String, String) {
-        const OPEN_BLOCK: &str = "<｜｜DSML｜｜tool_calls>";
-        const CLOSE_BLOCK: &str = "</｜｜DSML｜｜tool_calls>";
-        const OPEN_TAG: &str = "<｜｜DSML｜｜";
-        const CLOSE_TAG: &str = "</｜｜DSML｜｜";
-        const MARKERS: &[&str] = &[OPEN_BLOCK, CLOSE_BLOCK, OPEN_TAG, CLOSE_TAG];
-
         let mut out = String::new();
         loop {
             if self.markup == Markup::ToolBlock {
@@ -119,7 +115,8 @@ impl DsmlStreamFilter {
             }
 
             let Some((start, end_marker)) = next_dsml_tag(rest) else {
-                let keep = longest_marker_suffix_len(rest, MARKERS);
+                // The loose open/close tag prefixes are also prefixes of these blocks.
+                let keep = longest_marker_suffix_len(rest, &[OPEN_BLOCK, CLOSE_BLOCK]);
                 let emit_len = rest.len().saturating_sub(keep);
                 out.push_str(&rest[..emit_len]);
                 return (out, rest[emit_len..].to_owned());
@@ -164,16 +161,13 @@ fn longest_marker_suffix_len(text: &str, markers: &[&str]) -> usize {
 }
 
 fn strip_dsml_tool_blocks(text: &str) -> Cow<'_, str> {
-    const OPEN: &str = "<｜｜DSML｜｜tool_calls>";
-    const CLOSE: &str = "</｜｜DSML｜｜tool_calls>";
-
     let mut out = String::new();
     let mut rest = text;
-    while let Some(start) = rest.find(OPEN) {
+    while let Some(start) = rest.find(OPEN_BLOCK) {
         out.push_str(&rest[..start]);
-        let after_open = &rest[start + OPEN.len()..];
-        if let Some(end) = after_open.find(CLOSE) {
-            rest = &after_open[end + CLOSE.len()..];
+        let after_open = &rest[start + OPEN_BLOCK.len()..];
+        if let Some(end) = after_open.find(CLOSE_BLOCK) {
+            rest = &after_open[end + CLOSE_BLOCK.len()..];
         } else {
             return Cow::Owned(out);
         }

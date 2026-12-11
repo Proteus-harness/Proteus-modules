@@ -50,14 +50,11 @@ impl ContextProviderModule for SkillsContextProvider {
                 input.provider_id
             )));
         }
-        let skills = match discover_skills(&input.task.cwd, &request.skills, BodyMode::Omit) {
-            Ok((skills, _)) => skills
-                .into_iter()
-                .filter(|skill| skill.enabled)
-                .collect::<Vec<_>>(),
-            Err(error) => return Err(ProcessModuleError::new(error)),
-        };
-        Ok(vec![available_skills_chunk(&skills)])
+        let (skills, _) = discover_skills(&input.task.cwd, &request.skills, BodyMode::Omit)
+            .map_err(ProcessModuleError::new)?;
+        Ok(vec![available_skills_chunk(
+            skills.into_iter().filter(|skill| skill.enabled),
+        )])
     }
 
     fn skill_catalog(
@@ -208,9 +205,11 @@ fn tool_error(call_id: &str, error: String) -> Value {
     })
 }
 
-fn available_skills_chunk(skills: &[SkillDocument]) -> ContextChunk {
+fn available_skills_chunk(skills: impl IntoIterator<Item = SkillDocument>) -> ContextChunk {
     let mut content = String::from("<available_skills>\n");
+    let mut count = 0usize;
     for skill in skills {
+        count += 1;
         content.push_str("<skill>\n");
         content.push_str("<name>");
         push_xml_escaped(&mut content, &skill.id);
@@ -235,7 +234,7 @@ fn available_skills_chunk(skills: &[SkillDocument]) -> ContextChunk {
         .with_metadata(json!({
             "provider": PROVIDER_ID,
             "reason": "docs-on-disk skills available to the current workspace",
-            "skill_count": skills.len()
+            "skill_count": count
         }))
 }
 
@@ -284,7 +283,7 @@ mod tests {
             source: discovery::SkillSource::Project,
         };
 
-        let chunk = available_skills_chunk(&[skill]);
+        let chunk = available_skills_chunk([skill]);
 
         assert_eq!(
             chunk.content,
@@ -310,7 +309,7 @@ mod tests {
             source: discovery::SkillSource::Project,
         };
 
-        let chunk = available_skills_chunk(&[skill]);
+        let chunk = available_skills_chunk([skill]);
 
         assert!(chunk.content.starts_with("<available_skills>\n"));
         assert!(chunk.content.contains("Check &lt;diff&gt; &amp; tests"));

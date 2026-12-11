@@ -3,8 +3,8 @@
 use anyhow::Result;
 
 use crate::{
-    contracts::{ModelInputEstimate, ModelInputEstimateRequest, ModelPartTokenEstimate},
-    model_standard::ContentPart,
+    contracts::{ModelInputEstimate, ModelPartTokenEstimate},
+    model_standard::{CanonicalPart, ContentPart},
 };
 
 /// Native Codex estimates decoded payload bytes without decoding base64, then
@@ -15,9 +15,9 @@ fn encrypted_tokens(encoded_bytes: usize) -> usize {
     visible_bytes.div_ceil(4)
 }
 
-pub(super) fn estimate(request: &ModelInputEstimateRequest) -> Result<ModelInputEstimate> {
+pub(super) fn estimate(parts: &[CanonicalPart]) -> Result<ModelInputEstimate> {
     let mut estimates = Vec::new();
-    for part in &request.parts {
+    for part in parts {
         let ContentPart::Opaque { format, data } = &part.payload else {
             // The public request validator rejects these before dispatch.
             anyhow::bail!("model input estimate accepts only opaque parts");
@@ -39,8 +39,9 @@ pub(super) fn estimate(request: &ModelInputEstimateRequest) -> Result<ModelInput
 mod tests {
     use super::*;
     use crate::{
+        contracts::ModelInputEstimateRequest,
         domain::ModelRef,
-        model_standard::{CanonicalPart, PartProvenance, PartScope},
+        model_standard::{PartProvenance, PartScope},
     };
     use serde_json::json;
 
@@ -96,7 +97,7 @@ mod tests {
         data["status"] = json!("completed");
         data["future_field"] = json!("wrapper".repeat(10000));
         let before = request.clone();
-        let result = estimate(&request).unwrap();
+        let result = estimate(&request.parts).unwrap();
         assert_eq!(result.parts.len(), 1);
         assert_eq!(result.parts[0].part_id, request.parts[0].part_id);
         assert_eq!(result.parts[0].tokens, 433);
@@ -109,15 +110,15 @@ mod tests {
     #[test]
     fn ciphertext_length_is_utf8_bytes_without_base64_or_json_escape_processing() {
         assert_eq!(
-            estimate(&request("é".repeat(500))).unwrap().parts[0].tokens,
+            estimate(&request("é".repeat(500)).parts).unwrap().parts[0].tokens,
             25
         );
         assert_eq!(
-            estimate(&request("\\".repeat(1000))).unwrap().parts[0].tokens,
+            estimate(&request("\\".repeat(1000)).parts).unwrap().parts[0].tokens,
             25
         );
         assert_eq!(
-            estimate(&request("x".repeat(867))).unwrap().parts[0].tokens,
+            estimate(&request("x".repeat(867)).parts).unwrap().parts[0].tokens,
             0
         );
     }
@@ -129,7 +130,7 @@ mod tests {
             unreachable!()
         };
         *format = "another.provider.opaque".into();
-        assert!(estimate(&request).unwrap().parts.is_empty());
+        assert!(estimate(&request.parts).unwrap().parts.is_empty());
         let unknown = request.parts[0].clone();
         let ContentPart::Opaque { format, .. } = &mut request.parts[0].payload else {
             unreachable!()
@@ -140,7 +141,7 @@ mod tests {
         let mut unknown = unknown;
         unknown.part_id = crate::domain::new_part_id();
         mixed.parts.push(unknown);
-        let result = estimate(&mixed).unwrap();
+        let result = estimate(&mixed.parts).unwrap();
         assert_eq!(result.parts.len(), 1);
         assert_eq!(result.parts[0].part_id, request.parts[0].part_id);
         assert_eq!(result.parts[0].tokens, 25);
@@ -154,7 +155,7 @@ mod tests {
                 unreachable!()
             };
             *data = invalid;
-            assert!(estimate(&request).is_err());
+            assert!(estimate(&request.parts).is_err());
         }
     }
 

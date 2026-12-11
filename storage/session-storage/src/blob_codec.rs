@@ -18,17 +18,16 @@ const MAX_CHUNKS: usize = MAX_PAYLOAD_BYTES / MIN_CHUNK + 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ManifestFields<'a, 'chunks> {
+struct ManifestFields<'a, Chunks> {
     bytes: usize,
     #[serde(borrow)]
     sha256: Cow<'a, str>,
-    #[serde(borrow)]
-    chunks: Vec<Chunk<'chunks>>,
+    chunks: Chunks,
 }
 
-// Parsed fields borrow the same input. A writer can instead own its chunk list
-// while borrowing the already-verified whole-body digest for serialization.
-type Manifest<'a> = ManifestFields<'a, 'a>;
+// Readers own the decoded descriptors; the writer only borrows its list.
+// Both use the same wire schema, including field order and strict decoding.
+type Manifest<'a> = ManifestFields<'a, Vec<Chunk<'a>>>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,7 +58,7 @@ fn chunk_directory(session: &Path) -> PathBuf {
 }
 
 fn push_chunk_file(path: &mut PathBuf, hash: &str) -> Result<()> {
-    validate_chunk_hash(hash)?;
+    ensure!(crate::io::is_sha256_hex(hash), "invalid shared blob hash");
     path.push(hash);
     path.set_extension("bin");
     Ok(())
@@ -70,14 +69,6 @@ fn chunk_file(hash: &str) -> Result<PathBuf> {
     path.push("shared");
     push_chunk_file(&mut path, hash)?;
     Ok(path)
-}
-
-fn validate_chunk_hash(hash: &str) -> Result<()> {
-    ensure!(
-        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "invalid shared blob hash"
-    );
-    Ok(())
 }
 
 /// Gear shifts the previous state left one bit for every byte. After 64
@@ -182,13 +173,13 @@ fn pack_inner(
         chunks.as_slice(),
     ) {
         (Some(id), _) => Cow::Borrowed(id.sha256()),
-        (None, [only]) => Cow::Owned(only.sha256.as_ref().to_owned()),
+        (None, [only]) => Cow::Borrowed(only.sha256.as_ref()),
         (None, _) => Cow::Owned(sha256_hex(bytes)),
     };
     let manifest = ManifestFields {
         bytes: bytes.len(),
         sha256,
-        chunks,
+        chunks: chunks.as_slice(),
     };
     let mut packed = MAGIC.to_vec();
     serde_json::to_writer(&mut packed, &manifest)?;
@@ -198,7 +189,7 @@ fn pack_inner(
     );
     Ok(PackedBlob {
         stored: packed,
-        chunks: Some(manifest.chunks),
+        chunks: Some(chunks),
     })
 }
 

@@ -2,10 +2,11 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader},
     path::{Component, Path, PathBuf},
 };
 
+use ::record_store::jsonl_frames::with_bounded_lf_frame;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -53,31 +54,13 @@ fn archive_blob_path_matches(path: &Path, hash: &str) -> bool {
 
 fn read_envelope(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<Envelope>> {
     const MAX_LINE: usize = MAX_PAYLOAD_BYTES * 2;
-    match reader.fill_buf() {
-        Ok(bytes) => {
-            if let Some(end) = memchr::memchr(b'\n', bytes)
-                && end < MAX_LINE
-            {
-                let count = end + 1;
-                let envelope = serde_json::from_slice(&bytes[..count]);
-                reader.consume(count);
-                return Ok(Some(envelope?));
-            }
-        }
-        // read_until retries interrupted reads.
-        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-        Err(error) => return Err(error.into()),
-    }
-    line.clear();
-    let count = reader.take((MAX_LINE + 1) as u64).read_until(b'\n', line)?;
-    if count == 0 {
-        return Ok(None);
-    }
-    ensure!(
-        line.len() <= MAX_LINE && line.ends_with(b"\n"),
-        "archive contains an incomplete or oversized journal record"
-    );
-    Ok(Some(serde_json::from_slice(line)?))
+    with_bounded_lf_frame(reader, line, MAX_LINE, |frame| {
+        ensure!(
+            frame.len() <= MAX_LINE && frame.ends_with(b"\n"),
+            "archive contains an incomplete or oversized journal record"
+        );
+        Ok(serde_json::from_slice(frame)?)
+    })
 }
 
 /// Rewrite each referenced blob atomically while preserving journal bytes and payload hashes.
@@ -103,7 +86,7 @@ pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
         } = envelope.payload
         {
             ensure!(
-                sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                crate::io::is_sha256_hex(&sha256),
                 "invalid archive payload hash"
             );
             ensure!(

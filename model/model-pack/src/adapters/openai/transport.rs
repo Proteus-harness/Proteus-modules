@@ -6,7 +6,7 @@ use reqwest::{
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{OpenAiResponsesClient, errors::ensure_success, go::Go, to_openai_request_with_cache};
 use crate::{
@@ -169,10 +169,10 @@ impl OpenAiResponsesClient {
 
     pub(super) fn request_identity_headers(
         &self,
-        request: &CanonicalModelRequest,
+        client_metadata: &BTreeMap<String, String>,
     ) -> Result<HeaderMap> {
         if self.codex_auth.is_none() {
-            let mut headers = self.api_identity.headers(request)?;
+            let mut headers = self.api_identity.headers(client_metadata)?;
             if self.go.is_some() {
                 let session = headers["x-opencode-session"].clone();
                 for name in [
@@ -194,7 +194,7 @@ impl OpenAiResponsesClient {
         for (metadata_key, header_name) in
             [("session_id", "session-id"), ("thread_id", "thread-id")]
         {
-            if let Some(value) = request.client_metadata.get(metadata_key) {
+            if let Some(value) = client_metadata.get(metadata_key) {
                 let mut value = HeaderValue::from_str(value)
                     .map_err(|_| anyhow::anyhow!("invalid ChatGPT {header_name} header"))?;
                 value.set_sensitive(true);

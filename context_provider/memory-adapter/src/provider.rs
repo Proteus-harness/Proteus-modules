@@ -3,6 +3,7 @@ use proteus_contracts::{
     domain::{ContextChunk, MemoryItem, MemoryQuery},
     process_module::{ContextProviderModule, ProcessModuleError, ProcessModuleResult},
 };
+use serde::Serializer as _;
 use std::sync::Arc;
 
 pub(super) struct MemoryProvider<S> {
@@ -25,20 +26,15 @@ impl<S: super::MemoryStore> ContextProviderModule for MemoryProvider<S> {
 }
 
 fn recalled_chunks_json(items: Vec<MemoryItem>) -> ProcessModuleResult<String> {
+    // Move one row at a time into the sequence serializer; no projected batch.
+    let chunks = items.into_iter().map(|item| {
+        ContextChunk::new(format!("memory:{}", item.kind), item.content)
+            .with_metadata(item.metadata)
+    });
     let mut json = Vec::new();
-    json.push(b'[');
-    for (index, item) in items.into_iter().enumerate() {
-        if index != 0 {
-            json.push(b',');
-        }
-        // Encode and drop each owned chunk instead of holding the entire
-        // projected batch alongside its final response bytes.
-        let chunk = ContextChunk::new(format!("memory:{}", item.kind), item.content)
-            .with_metadata(item.metadata);
-        serde_json::to_writer(&mut json, &chunk)
-            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-    }
-    json.push(b']');
+    serde_json::Serializer::new(&mut json)
+        .collect_seq(chunks)
+        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
     String::from_utf8(json).map_err(|error| ProcessModuleError::new(error.to_string()))
 }
 

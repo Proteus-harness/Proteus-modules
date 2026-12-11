@@ -15,6 +15,7 @@ pub(super) struct OpenAiModelProfile {
     pub supports_json_schema: bool,
     pub supports_reasoning_config: bool,
     pub supports_compaction: bool,
+    max_input_tokens: Option<u32>,
     verbosity: Option<&'static str>,
     pub service_tier: Option<String>,
     pub client_metadata: BTreeMap<String, String>,
@@ -71,6 +72,7 @@ impl OpenAiModelProfile {
             .unwrap_or(false),
             supports_compaction: configured_bool(config, capabilities, "supports_compaction")?
                 .unwrap_or_else(|| super::default_compaction_support(config)),
+            max_input_tokens: config.get("max_input_tokens").and_then(input_token_limit),
             verbosity: verbosity.or(default_verbosity),
             service_tier: optional_non_empty_string(config, "service_tier")?.map(str::to_owned),
             client_metadata: string_map(config, "client_metadata")?,
@@ -78,7 +80,7 @@ impl OpenAiModelProfile {
         })
     }
 
-    pub fn capabilities(&self, max_input_tokens: Option<u32>) -> ModelCapabilities {
+    pub fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities::empty()
             .with_tools(true)
             .with_image_input(self.supports_image_input)
@@ -92,7 +94,7 @@ impl OpenAiModelProfile {
             .with_compaction(self.supports_compaction)
             .with_streaming(true)
             .with_provider_hosted_tools(self.hosted_tools.supported_kinds().to_vec())
-            .with_max_input_tokens(max_input_tokens)
+            .with_max_input_tokens(self.max_input_tokens)
     }
 
     pub fn effective_verbosity(&self) -> Option<&str> {
@@ -100,7 +102,16 @@ impl OpenAiModelProfile {
     }
 }
 
-fn configured_bool(config: &Value, capabilities: &Value, key: &str) -> Result<Option<bool>> {
+/// A missing or invalid optional API limit is unknown. Codex rejects an explicit invalid limit.
+pub(super) fn input_token_limit(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok().filter(|n| *n > 0)
+}
+
+pub(in crate::adapters) fn configured_bool(
+    config: &Value,
+    capabilities: &Value,
+    key: &str,
+) -> Result<Option<bool>> {
     if let Some(value) = capabilities.get(key) {
         return value
             .as_bool()

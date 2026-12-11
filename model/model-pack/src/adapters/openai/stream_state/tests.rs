@@ -8,10 +8,20 @@ fn compact_drops_completed_noncheckpoints_after_projecting_them() {
     let done = |item| json!({"type":"response.output_item.done","item":item}).to_string();
     assert!(matches!(state.translate(&done(text)).as_slice(),
         [ModelStreamEvent::MessageCompleted { message }] if message.display_text() == "visible"));
-    assert!(state.completed_items.is_empty());
+    assert!(matches!(
+        state.completed,
+        Completed::Compact(Checkpoint::Missing)
+    ));
     let checkpoint = json!({"type":"compaction_summary","encrypted_content":"example"});
     assert!(state.translate(&done(checkpoint.clone())).is_empty());
-    assert_eq!(state.completed_items, [checkpoint]);
+    assert!(
+        matches!(&state.completed, Completed::Compact(Checkpoint::One(item)) if item == &checkpoint)
+    );
+    assert!(state.translate(&done(checkpoint)).is_empty());
+    assert!(matches!(
+        state.completed,
+        Completed::Compact(Checkpoint::Multiple)
+    ));
 }
 
 #[test]

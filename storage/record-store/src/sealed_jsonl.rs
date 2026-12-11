@@ -166,6 +166,27 @@ fn frame_view(line: &[u8], sequence: u64, layout: SealedLayout) -> Result<FrameV
     })
 }
 
+// Reopen and snapshot projection consume exactly the same physical prefix.
+// Each caller still owns its own index, end check, and final adoption policy.
+fn scan_frames(
+    input: &mut impl BufRead,
+    head: u64,
+    layout: SealedLayout,
+    mut accept: impl FnMut(FrameView<'_>, &[u8]) -> Result<()>,
+) -> Result<digest::Context> {
+    let mut hash = digest::Context::new(&SHA256);
+    let mut spill = Vec::new();
+    for sequence in 1..=head {
+        with_bounded_lf_frame(input, &mut spill, layout.max_frame_bytes, |line| {
+            accept(frame_view(line, sequence, layout)?, line)?;
+            hash.update(line);
+            Ok(())
+        })?
+        .context("invalid RecordStore frame key")?;
+    }
+    Ok(hash)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     dev: u64,
@@ -281,8 +302,7 @@ impl RecordFile {
         );
         let mut file = OpenOptions::new().read(true).write(writable).open(&path)?;
         let initial = stamp(&path, &file)?;
-        let mut hash = digest::Context::new(&SHA256);
-        let mut header = seal(id, 0, 0, &hex(hash.clone().finish().as_ref()));
+        let mut header = seal(id, 0, 0, &hex(digest::digest(&SHA256, b"").as_ref()));
         file.read_exact(&mut header)?;
         let (n, end, want) = parse_seal(&header, id)?;
         ensure!(
@@ -292,28 +312,23 @@ impl RecordFile {
         let mut frames = HashMap::new();
         let mut offset = header.len() as u64;
         let mut input = frame_reader(&mut file, end - offset);
-        let mut line = Vec::new();
-        for sequence in 1..=n {
-            with_bounded_lf_frame(&mut input, &mut line, id.layout.max_frame_bytes, |line| {
-                let view = frame_view(line, sequence, id.layout)?;
-                let key = view.key;
-                validate(view)?;
-                let frame = FrameRef {
-                    sequence,
-                    offset,
-                    size: line.len(),
-                    hash: digest::digest(&SHA256, line),
-                };
-                ensure!(
-                    frames.insert(key, frame).is_none(),
-                    "duplicate RecordStore frame key"
-                );
-                hash.update(line);
-                offset += line.len() as u64;
-                Ok(())
-            })?
-            .context("invalid RecordStore frame key")?;
-        }
+        let hash = scan_frames(&mut input, n, id.layout, |view, line| {
+            let key = view.key;
+            let sequence = view.sequence;
+            validate(view)?;
+            let frame = FrameRef {
+                sequence,
+                offset,
+                size: line.len(),
+                hash: digest::digest(&SHA256, line),
+            };
+            ensure!(
+                frames.insert(key, frame).is_none(),
+                "duplicate RecordStore frame key"
+            );
+            offset += line.len() as u64;
+            Ok(())
+        })?;
         ensure!(
             offset == end && hex(hash.clone().finish().as_ref()) == want,
             "RecordStore prefix mismatch"
@@ -415,21 +430,9 @@ impl RecordFile {
             let head = self.head();
             let frame_bytes = self.stamp.len - self.seal.len() as u64;
             let mut input = frame_reader(&mut self.file, frame_bytes);
-            let mut hash = digest::Context::new(&SHA256);
-            let mut line = Vec::new();
-            for sequence in 1..=head {
-                with_bounded_lf_frame(
-                    &mut input,
-                    &mut line,
-                    self.identity.layout.max_frame_bytes,
-                    |line| {
-                        let view = frame_view(line, sequence, self.identity.layout)?;
-                        hash.update(line);
-                        visit(view)
-                    },
-                )?
-                .context("invalid RecordStore frame key")?;
-            }
+            let hash = scan_frames(&mut input, head, self.identity.layout, |view, _| {
+                visit(view)
+            })?;
             ensure!(
                 input.fill_buf()?.is_empty()
                     && hash.finish().as_ref() == self.hash.clone().finish().as_ref(),

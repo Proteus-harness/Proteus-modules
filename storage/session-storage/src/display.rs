@@ -688,20 +688,12 @@ impl DisplayRecords {
 }
 
 pub(crate) fn state_fits(state: &StorageResumeState) -> bool {
-    struct Limit(usize);
-    impl Write for Limit {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.0 {
-                return Err(io::Error::other("display state exceeds byte budget"));
-            }
-            self.0 -= bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(Limit(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES), state).is_ok()
+    let out = crate::io::limited_writer(
+        io::sink(),
+        SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
+        "display state exceeds byte budget",
+    );
+    serde_json::to_writer(out, state).is_ok()
 }
 
 #[cfg(test)]

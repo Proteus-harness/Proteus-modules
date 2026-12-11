@@ -42,7 +42,7 @@ pub(super) fn save(
 
 impl State {
     /// Publish directly from the validated writer before releasing its history.
-    pub(super) fn checkpoint_writer_display(&mut self, session: &SessionLocator) {
+    pub(super) fn checkpoint_writer_display(&self, session: &SessionLocator) {
         if !cfg!(unix) || !matches!(self.kind, BackendKind::Jsonl) {
             return;
         }
@@ -57,16 +57,8 @@ impl State {
         let Ok(dir) = self.checked_path(session) else {
             return;
         };
-        let prefix = views::PrefixCache {
-            stamps: head.stamps.clone(),
-            revision: fold.revision(),
-            hint: crate::backend::PrefixHint {
-                extent: head.extent,
-                fingerprint: crate::io::digest_hex(head.hash.clone().finish()),
-            },
-            blob_digest: None,
-        };
-        if has_fingerprint(&dir, &prefix.hint.fingerprint)
+        let hint = head.prefix_hint();
+        if has_fingerprint(&dir, &hint.fingerprint)
             || !head.matches_source(&dir, self.kind)
             || catalog::durable::matches_blob_stamps(&dir, &head.blobs) != Some(true)
         {
@@ -74,6 +66,12 @@ impl State {
         }
         let Ok(descriptor) = self.describe(session) else {
             return;
+        };
+        let prefix = views::PrefixCache {
+            stamps: head.stamps.clone(),
+            revision: fold.revision(),
+            hint,
+            blob_digest: None,
         };
         let summary = catalog::SessionListFacts::from_history(fold.validation.history())
             .with_descriptor(descriptor);
@@ -95,14 +93,18 @@ fn save_file(
     let mut hash = Digest::new(&SHA256);
     hash.update(fingerprint.as_bytes());
     let checksum = {
-        let mut stream = CheckpointWriter {
+        let mut hashed = CheckpointWriter {
             out: BufWriter::new(file.as_file_mut()),
             hash,
-            remaining: SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
         };
-        serde_json::to_writer(&mut stream, &(session, state))?;
-        stream.flush()?;
-        stream.hash.finish()
+        let stream = crate::io::limited_writer(
+            &mut hashed,
+            SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
+            "display checkpoint exceeds byte budget",
+        );
+        serde_json::to_writer(stream, &(session, state))?;
+        hashed.flush()?;
+        hashed.hash.finish()
     };
     file.seek(SeekFrom::Start(FINGERPRINT_BYTES as u64))?;
     file.write_all(checksum.as_ref())?;
@@ -113,16 +115,11 @@ fn save_file(
 struct CheckpointWriter<W> {
     out: W,
     hash: Digest,
-    remaining: usize,
 }
 
 impl<W: Write> Write for CheckpointWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.remaining {
-            return Err(io::Error::other("display checkpoint exceeds byte budget"));
-        }
         let written = self.out.write(bytes)?;
-        self.remaining -= written;
         self.hash.update(&bytes[..written]);
         Ok(written)
     }
@@ -202,12 +199,8 @@ pub(super) fn project(
     )
     .ok()?;
     let display = display.finish_projection(prefix.revision)?;
-    let identity = StorageSnapshot {
-        session: session.clone(),
-        snapshot_id: Uuid::new_v4().to_string(),
-        revision: prefix.revision,
-        content_sha256: prefix.hint.fingerprint.clone(),
-    };
+    let identity =
+        views::fresh_snapshot(session.clone(), prefix.revision, &prefix.hint.fingerprint);
     // This snapshot can serve the display stage. Its saved state is never an
     // in-process witness for writer admission or canonical snapshot reads.
     let mut snapshot = SnapshotState::new(identity.clone(), source, false, None).ok()?;

@@ -9,13 +9,13 @@ mod codex_recovery;
 mod codex_sampling;
 mod codex_stream;
 mod codex_tools;
-mod config_schema;
+mod config;
 mod dynamic_tools;
 mod history;
 mod host;
 mod intents;
 mod metadata;
-pub use config_schema::config_schema;
+pub use config::config_schema;
 mod model_context;
 mod output_text;
 mod plan_execute_review;
@@ -49,7 +49,7 @@ use token_accounting::{estimate_message_tokens, request_token_usage_snapshot};
 
 use codex_loop::run_codex_loop;
 #[cfg(test)]
-use metadata::{cache_routing_key, insert_request_metadata_u32};
+use metadata::cache_routing_key;
 #[cfg(test)]
 use output_text::message_text;
 use plan_execute_review::run_plan_execute_review;

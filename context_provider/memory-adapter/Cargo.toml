@@ -6,4 +6,5 @@ publish = false
 
 [dependencies]
 proteus-contracts = { workspace = true }
+serde = "1"
 serde_json = "1"

@@ -29,6 +29,20 @@ impl PrefixCache {
             })
     }
 }
+/// Issue a new read handle for the caller's already chosen journal prefix.
+pub(super) fn fresh_snapshot(
+    session: SessionLocator,
+    revision: StorageRevision,
+    fingerprint: &str,
+) -> StorageSnapshot {
+    StorageSnapshot {
+        session,
+        snapshot_id: Uuid::new_v4().to_string(),
+        revision,
+        content_sha256: fingerprint.to_owned(),
+    }
+}
+
 impl State {
     pub(super) fn prepare_snapshot(&mut self, session: SessionLocator) -> Result<SnapshotState> {
         let dir = self.checked_path(&session)?;
@@ -47,12 +61,7 @@ impl State {
                         })?;
                     (Box::new(source), fold.revision())
                 };
-            let identity = StorageSnapshot {
-                session,
-                snapshot_id: Uuid::new_v4().to_string(),
-                revision,
-                content_sha256: source.fingerprint().to_owned(),
-            };
+            let identity = fresh_snapshot(session, revision, source.fingerprint());
             self.checked_path(&identity.session)?;
             return SnapshotState::new(identity, source, true, None);
         }
@@ -86,10 +95,7 @@ impl State {
             let prefix = PrefixCache {
                 stamps: Box::new(stamps),
                 revision: fold.revision(),
-                hint: PrefixHint {
-                    extent: head.extent,
-                    fingerprint: crate::io::digest_hex(head.hash.clone().finish()),
-                },
+                hint: head.prefix_hint(),
                 blob_digest: Some(catalog::durable::blob_stamp_digest(&head.blobs)),
             };
             let summary = catalog::SessionListFacts::from_history(fold.validation.history())
@@ -146,12 +152,7 @@ impl State {
             verified = true;
             (source, revision)
         };
-        let identity = StorageSnapshot {
-            session,
-            snapshot_id: Uuid::new_v4().to_string(),
-            revision,
-            content_sha256: source.fingerprint().to_owned(),
-        };
+        let identity = fresh_snapshot(session, revision, source.fingerprint());
         source.reset()?;
         SnapshotState::new(identity, source, verified, previous_boundary)
     }
@@ -182,17 +183,10 @@ impl State {
         // state. A writer can be newer than an older pinned snapshot.
         let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
         let verified = source.is_verified_unchanged()?;
-        let resident = verified
-            .then(|| self.writers.get(&snapshot.session))
-            .flatten()
-            .and_then(|writer| {
-                let fold = writer.fold.as_ref()?;
-                let head = writer.head.as_ref()?;
-                (fold.revision() == snapshot.revision
-                    && head.matches_fingerprint(&snapshot.content_sha256))
-                .then_some(fold)
-            });
-        let observations = if let Some(fold) = resident {
+        let observations = if verified
+            && let Some(writer) = self.writers.get(&snapshot.session)
+            && let Some((fold, _)) = writer.fold_at(snapshot.revision, &snapshot.content_sha256)
+        {
             fold.model_context.before_turn(turn_id)
         } else {
             source.model_context_before_turn(turn_id)?
@@ -216,9 +210,7 @@ impl State {
         if source_unchanged
             && matches!(self.kind, BackendKind::Jsonl)
             && let Some(writer) = self.writers.get(&snapshot.session)
-            && let (Some(fold), Some(head)) = (&writer.fold, &writer.head)
-            && fold.revision() == snapshot.revision
-            && head.matches_fingerprint(&snapshot.content_sha256)
+            && let Some((fold, head)) = writer.fold_at(snapshot.revision, &snapshot.content_sha256)
         {
             // The writer has already validated this exact prefix. A warm
             // snapshot's own descriptor is only a hint, and an external blob
@@ -243,6 +235,20 @@ impl State {
         snapshot: &StorageSnapshot,
     ) -> Result<&mut SnapshotState> {
         checked_snapshot(&mut self.snapshots, snapshot)
+    }
+}
+
+impl Writer {
+    // A matching prefix does not by itself establish that the source or its blobs are current.
+    fn fold_at(
+        &self,
+        revision: StorageRevision,
+        fingerprint: &str,
+    ) -> Option<(&Fold, &catalog::WriterHead)> {
+        let fold = self.fold.as_ref()?;
+        let head = self.head.as_ref()?;
+        (fold.revision() == revision && head.matches_fingerprint(fingerprint))
+            .then_some((fold, head))
     }
 }
 

@@ -11,7 +11,7 @@ use proteus_contracts::domain::SessionId;
 
 use proteus_contracts::storage::journal::JOURNAL_SCHEMA_VERSION;
 
-const SESSION_METADATA_FILE: &str = "session.json";
+pub(crate) const SESSION_METADATA_FILE: &str = "session.json";
 const SESSION_SCHEMA_VERSION: u32 = 4;
 const SHORT_SESSION_ID_MODULUS: u128 = 10_000_000_000;
 const SHORT_SESSION_ID_LEN: usize = 10;
@@ -102,7 +102,13 @@ pub(crate) fn resolve_session_identity(session_dir: &Path) -> Result<ResolvedSes
             session_dir.display()
         );
     };
-    let metadata = read_required_metadata(session_dir)?;
+    let path = metadata_path(session_dir);
+    let metadata = read_optional_metadata(&path)?.ok_or_else(|| {
+        anyhow!(
+            "10-digit session directory requires metadata: {}",
+            path.display()
+        )
+    })?;
     let expected_id = short_session_number(metadata.session_id);
     if number != expected_id {
         bail!(
@@ -121,10 +127,9 @@ pub(crate) fn ensure_writable_identity(
     workspace_path: &Path,
     directory_was_created: bool,
 ) -> Result<()> {
-    let metadata_path = metadata_path(session_dir);
-    match std::fs::read_to_string(&metadata_path) {
-        Ok(content) => {
-            let metadata = parse_session_identity(&metadata_path, &content)?;
+    let path = metadata_path(session_dir);
+    match read_optional_metadata(&path)? {
+        Some(metadata) => {
             if metadata.session_id != session_id {
                 bail!(
                     "short session directory collision at {}: metadata belongs to {}, attempted {}",
@@ -139,17 +144,14 @@ pub(crate) fn ensure_writable_identity(
             );
             Ok(())
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        None => {
             if !directory_was_created && directory_has_entries(session_dir)? {
                 bail!(
                     "short session directory is missing required metadata and already contains data: {}",
                     session_dir.display()
                 );
             }
-            write_metadata(session_dir, session_id, parent_session_id, workspace_path)
-        }
-        Err(error) => {
-            Err(error).with_context(|| format!("failed to read {}", metadata_path.display()))
+            write_metadata(&path, session_id, parent_session_id, workspace_path)
         }
     }
 }
@@ -170,19 +172,9 @@ fn metadata_path(session_dir: &Path) -> PathBuf {
     session_dir.join(SESSION_METADATA_FILE)
 }
 
-fn read_required_metadata(session_dir: &Path) -> Result<ResolvedSessionIdentity> {
-    read_optional_metadata(session_dir)?.ok_or_else(|| {
-        anyhow!(
-            "10-digit session directory requires metadata: {}",
-            metadata_path(session_dir).display()
-        )
-    })
-}
-
-fn read_optional_metadata(session_dir: &Path) -> Result<Option<ResolvedSessionIdentity>> {
-    let path = metadata_path(session_dir);
-    match std::fs::read_to_string(&path) {
-        Ok(content) => parse_session_identity(&path, &content).map(Some),
+fn read_optional_metadata(path: &Path) -> Result<Option<ResolvedSessionIdentity>> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => parse_session_identity(path, &content).map(Some),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
     }
@@ -260,12 +252,11 @@ fn directory_has_entries(session_dir: &Path) -> Result<bool> {
 }
 
 fn write_metadata(
-    session_dir: &Path,
+    path: &Path,
     session_id: SessionId,
     parent_session_id: Option<SessionId>,
     workspace_path: &Path,
 ) -> Result<()> {
-    let path = metadata_path(session_dir);
     let metadata = SessionMetadata {
         schema_version: SESSION_SCHEMA_VERSION,
         session_id,
@@ -275,7 +266,7 @@ fn write_metadata(
     };
     let mut content = serde_json::to_vec_pretty(&metadata)?;
     content.push(b'\n');
-    std::fs::write(&path, content).with_context(|| format!("failed to write {}", path.display()))
+    std::fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
 }
 
 #[cfg(test)]

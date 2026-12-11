@@ -7,6 +7,12 @@ pub(crate) use record_store::object_io::{
 };
 pub(crate) use record_store::{create_dir_all_durable, sync_directory};
 
+/// Shape only: legacy on-disk references allow either hex case. Each caller
+/// still owns path spelling and content verification.
+pub(crate) fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Validate all keys and values when a reader does not retain a map.
 pub(crate) struct CheckedMap<K, V>(std::marker::PhantomData<fn() -> (K, V)>);
 
@@ -46,6 +52,40 @@ impl<'de, K: serde::Deserialize<'de>, V: serde::Deserialize<'de>> serde::de::Vis
 
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Refuse an oversized chunk before delegating; charge only bytes actually written.
+pub(crate) fn limited_writer<W: std::io::Write>(
+    out: W,
+    remaining: usize,
+    exceeded: &'static str,
+) -> impl std::io::Write {
+    struct Limited<W> {
+        out: W,
+        remaining: usize,
+        exceeded: &'static str,
+    }
+
+    impl<W: std::io::Write> std::io::Write for Limited<W> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.remaining {
+                return Err(std::io::Error::other(self.exceeded));
+            }
+            let written = self.out.write(bytes)?;
+            self.remaining -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.out.flush()
+        }
+    }
+
+    Limited {
+        out,
+        remaining,
+        exceeded,
+    }
+}
+
 pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {
     struct Counter(usize);
     impl std::io::Write for Counter {
@@ -63,6 +103,30 @@ pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {
     let mut count = Counter(0);
     serde_json::to_writer(&mut count, value)?;
     Ok(count.0)
+}
+
+/// SHA-256 over the bytes written, in the storage format's lowercase hex.
+pub(crate) struct Sha256Writer(ring::digest::Context);
+
+impl Sha256Writer {
+    pub(crate) fn new() -> Self {
+        Self(ring::digest::Context::new(&ring::digest::SHA256))
+    }
+
+    pub(crate) fn finish_hex(self) -> String {
+        digest_hex(self.0.finish())
+    }
+}
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

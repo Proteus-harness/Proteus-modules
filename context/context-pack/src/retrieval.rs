@@ -1,5 +1,6 @@
 use super::*;
 use crate::search_queries::extract_search_queries;
+use proteus_contracts::domain::SearchQuery;
 
 use std::{
     collections::{
@@ -58,12 +59,12 @@ impl SearchBucket {
 }
 
 pub(super) fn memory_chunks(
-    input: &ContextBuilderModuleInput,
+    task: &AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: Option<&str>,
     limit: usize,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let mut chunks = recall_memory(input, host, provider_id, limit)?;
+    let mut chunks = recall_memory(task, host, provider_id, limit)?;
     for chunk in &mut chunks {
         chunk.source = format!("repo_aware:{}", chunk.source);
         chunk.score = Some(0.7);
@@ -73,7 +74,7 @@ pub(super) fn memory_chunks(
 }
 
 pub(super) fn search_chunks(
-    input: &ContextBuilderModuleInput,
+    task: &AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: Option<&str>,
     max_results: usize,
@@ -81,7 +82,7 @@ pub(super) fn search_chunks(
     let Some(provider_id) = provider_id.filter(|_| max_results > 0) else {
         return Ok(Vec::new());
     };
-    let queries = extract_search_queries(&input.task.text);
+    let queries = extract_search_queries(&task.text);
     if queries.is_empty() {
         return Ok(Vec::new());
     }
@@ -91,11 +92,11 @@ pub(super) fn search_chunks(
     let seed = RandomState::new();
     for query in queries {
         let results = search_best_effort(
-            input,
+            task,
             host,
             provider_id,
-            SearchQuery::new(query, input.task.cwd.clone(), per_query_limit)
-                .with_use_case("repo_aware_context"),
+            query,
+            per_query_limit,
             "repo_aware_context",
         )?;
         for mut chunk in results {
@@ -132,22 +133,22 @@ pub(super) fn search_chunks(
 }
 
 pub(super) fn external_provider_chunks(
-    input: &ContextBuilderModuleInput,
+    task: &AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: &str,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    provider_chunks(input, host, provider_id, Value::Null)
+    provider_chunks(task, host, provider_id, Value::Null)
 }
 
 fn provider_chunks(
-    input: &ContextBuilderModuleInput,
+    task: &AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: &str,
     query: Value,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     let request = ProcessContextProviderInput {
         provider_id: provider_id.to_owned(),
-        task: input.task.clone(),
+        task: task.clone(),
         metadata: query,
     };
     host.context_provider_chunks(request)
@@ -155,17 +156,19 @@ fn provider_chunks(
 }
 
 pub(super) fn search_best_effort(
-    input: &ContextBuilderModuleInput,
+    task: &AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: &str,
-    query: SearchQuery,
-    provider: &str,
+    text: &str,
+    max_results: usize,
+    use_case: &str,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    match provider_chunks(input, host, provider_id, serde_json::to_value(query)?) {
+    let query = SearchQuery::new(text, task.cwd.clone(), max_results).with_use_case(use_case);
+    match provider_chunks(task, host, provider_id, serde_json::to_value(query)?) {
         Ok(chunks) => Ok(chunks),
         Err(error) => Ok(vec![
             ContextChunk::new(
-                format!("{provider}:search_error"),
+                format!("{use_case}:search_error"),
                 format!("Workspace search was skipped: {error}"),
             )
             .with_score(0.05)
@@ -179,7 +182,7 @@ pub(super) fn search_best_effort(
 }
 
 pub(super) fn recall_memory(
-    input: &ContextBuilderModuleInput,
+    task: &AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: Option<&str>,
     limit: usize,
@@ -187,8 +190,8 @@ pub(super) fn recall_memory(
     let Some(provider_id) = provider_id else {
         return Ok(Vec::new());
     };
-    let query = MemoryQuery::new(input.task.text.clone(), limit);
-    provider_chunks(input, host, provider_id, serde_json::to_value(query)?)
+    let query = MemoryQuery::new(task.text.clone(), limit);
+    provider_chunks(task, host, provider_id, serde_json::to_value(query)?)
 }
 
 #[test]

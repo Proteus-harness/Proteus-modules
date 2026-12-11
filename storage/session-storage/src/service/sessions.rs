@@ -29,7 +29,7 @@ fn journal_files(
     if let Some(owner) = control.conversation.as_ref() {
         let binding = conversation_migration::carrier(&owner.launch);
         let journal = record_store::sqlite_conversation::canonical_path(&owner.root, &binding)?;
-        let wal = journal.with_file_name("conversation.sqlite-wal");
+        let wal = conversation::wal_path(&journal);
         return Ok((journal, Some(wal)));
     }
     let _ = control;
@@ -139,6 +139,31 @@ fn catalog_directory(path: &Path, audit: bool) -> Result<bool> {
     }
 }
 
+// Both directory levels use the same audit and cancellation policy.
+fn visit_child_directories(
+    parent: &Path,
+    audit: bool,
+    cancelled: &dyn Fn() -> bool,
+    mut visit: impl FnMut(PathBuf),
+) -> Result<()> {
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        catalog::check_cancelled(cancelled)?;
+        let Some(entry) = catalog_entry(entry, audit)? else {
+            continue;
+        };
+        let path = entry.path();
+        if catalog_directory(&path, audit)? {
+            visit(path);
+        }
+    }
+    Ok(())
+}
+
 fn visit_candidate_paths(
     root: &Path,
     workspace: Option<&Path>,
@@ -147,46 +172,17 @@ fn visit_candidate_paths(
     mut visit: impl FnMut(PathBuf),
 ) -> Result<()> {
     let sessions = root.join("sessions");
-    let workspace_dirs = if let Some(workspace) = workspace {
-        vec![sessions.join(workspace_dir::encode_workspace_path(workspace)?)]
-    } else {
-        match std::fs::read_dir(&sessions) {
-            Ok(entries) => {
-                let mut directories = Vec::new();
-                for entry in entries {
-                    catalog::check_cancelled(cancelled)?;
-                    let Some(entry) = catalog_entry(entry, audit)? else {
-                        continue;
-                    };
-                    let path = entry.path();
-                    if catalog_directory(&path, audit)? {
-                        directories.push(path);
-                    }
-                }
-                directories
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
-        }
-    };
-    for dir in workspace_dirs {
+    if let Some(workspace) = workspace {
+        let dir = sessions.join(workspace_dir::encode_workspace_path(workspace)?);
         catalog::check_cancelled(cancelled)?;
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        for entry in entries {
-            catalog::check_cancelled(cancelled)?;
-            let Some(entry) = catalog_entry(entry, audit)? else {
-                continue;
-            };
-            let path = entry.path();
-            if !catalog_directory(&path, audit)? {
-                continue;
-            }
-            visit(path);
-        }
+        return visit_child_directories(&dir, audit, cancelled, visit);
+    }
+    // Finish workspace discovery before publishing any candidate session.
+    let mut directories = Vec::new();
+    visit_child_directories(&sessions, audit, cancelled, |dir| directories.push(dir))?;
+    for dir in directories {
+        catalog::check_cancelled(cancelled)?;
+        visit_child_directories(&dir, audit, cancelled, &mut visit)?;
     }
     Ok(())
 }
@@ -248,6 +244,24 @@ impl StorageService {
     }
 }
 
+fn reserved_descriptor(
+    kind: BackendKind,
+    path: PathBuf,
+    workspace_path: PathBuf,
+    session: SessionLocator,
+    parent_session_id: Option<SessionId>,
+) -> StorageSessionDescriptor {
+    StorageSessionDescriptor {
+        session,
+        parent_session_id,
+        workspace_path,
+        record_location: Some(kind.description_path(&path)),
+        local_path: Some(path),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    }
+}
+
 impl State {
     pub(super) fn create(
         &mut self,
@@ -270,15 +284,7 @@ impl State {
         let session = super::locator::make(&path, &workspace, id, parent, control.incarnation)?;
         let descriptor = if may_create || control.deleted {
             check_selected_format(self.kind, &path)?;
-            StorageSessionDescriptor {
-                session,
-                parent_session_id: parent,
-                workspace_path: workspace,
-                record_location: Some(self.kind.description_path(&path)),
-                local_path: Some(path),
-                created_at_ms: 0,
-                updated_at_ms: 0,
-            }
+            reserved_descriptor(self.kind, path, workspace, session, parent)
         } else {
             let descriptor = self.open(&path)?;
             ensure!(
@@ -296,15 +302,13 @@ impl State {
         let path = self.checked_path(session)?;
         if !path.try_exists()? || super::control::load_locator_state(&path)?.deleted {
             let key = super::locator::parse(session)?;
-            return Ok(StorageSessionDescriptor {
-                session: session.clone(),
-                parent_session_id: key.parent_session_id,
-                workspace_path: key.workspace,
-                record_location: Some(self.kind.description_path(&path)),
-                local_path: Some(path),
-                created_at_ms: 0,
-                updated_at_ms: 0,
-            });
+            return Ok(reserved_descriptor(
+                self.kind,
+                path,
+                key.workspace,
+                session.clone(),
+                key.parent_session_id,
+            ));
         }
         let descriptor = self.open(&path)?;
         ensure!(
@@ -349,7 +353,7 @@ impl State {
             &descriptor.workspace_path,
             created,
         )?;
-        std::fs::File::open(path.join("session.json"))?.sync_all()?;
+        std::fs::File::open(path.join(identity::SESSION_METADATA_FILE))?.sync_all()?;
         crate::io::sync_directory(&path)?;
         if created {
             crate::io::sync_directory(path.parent().expect("parent validated"))?;

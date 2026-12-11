@@ -2,15 +2,6 @@ use serde_json::Value;
 
 use crate::model_standard::{ModelFailure, ModelFailureKind};
 
-/// A generated-but-truncated HTTP 200 response needs context recovery, not
-/// an unchanged retry. Output-token limits and unknown statuses remain unchanged.
-pub(super) fn context_window_stop_failure(
-    status: reqwest::StatusCode,
-    stop_reason: Option<&str>,
-) -> Option<ModelFailure> {
-    super::stop::StopReason::parse(stop_reason.unwrap_or_default()).context_window_failure(status)
-}
-
 pub(super) fn http_failure(status: reqwest::StatusCode, body: &str) -> ModelFailure {
     let parsed = serde_json::from_str::<Value>(body).ok();
     failure_from_error_value(

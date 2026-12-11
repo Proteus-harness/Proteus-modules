@@ -34,7 +34,24 @@ fn timestamp(s: &str) -> Result<u64> {
     Ok(t as u64)
 }
 
-pub(super) fn usage(body: &[u8], observed_at: u64) -> Result<ModelQuotaSnapshot> {
+// Usage is mandatory; missing or malformed budget details only add a notice.
+pub(super) fn snapshot(
+    usage_bytes: Result<Vec<u8>>,
+    budget_bytes: Result<Vec<u8>>,
+    observed_at: u64,
+) -> Result<ModelQuotaSnapshot> {
+    let mut snapshot = usage(&usage_bytes?, observed_at)?;
+    match budget_bytes.and_then(|bytes| budgets(&bytes)) {
+        Ok(values) => snapshot.buckets.extend(values),
+        Err(error) => snapshot.notices.push(format!(
+            "Не удалось получить денежные бюджеты OpenCode. {error}"
+        )),
+    }
+    snapshot.validate().map_err(anyhow::Error::msg)?;
+    Ok(snapshot)
+}
+
+fn usage(body: &[u8], observed_at: u64) -> Result<ModelQuotaSnapshot> {
     let Report { usage } = serde_json::from_slice(body).context("invalid OpenCode quota")?;
     let mut limited = false;
     let mut windows = Vec::new();
@@ -115,7 +132,7 @@ struct Vendor<'a> {
     #[serde(borrow)]
     name: Cow<'a, str>,
 }
-pub(super) fn budgets(bytes: &[u8]) -> Result<Vec<ModelQuotaBucket>> {
+fn budgets(bytes: &[u8]) -> Result<Vec<ModelQuotaBucket>> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let projected = serde::Deserializer::deserialize_seq(&mut deserializer, BudgetRows)
         .context("invalid OpenCode budgets")?;
@@ -152,6 +169,24 @@ struct BudgetProjection<'a> {
     ids: std::collections::HashSet<Cow<'a, str>>,
 }
 
+// Duplicate detection belongs only to validation. Release this per-rule
+// scratch before constructing output buckets (one bucket per model).
+fn validate_coverage(models: &[BudgetModel<'_>], vendors: &[Vendor<'_>]) -> Result<()> {
+    let mut model_ids = std::collections::HashSet::new();
+    ensure!(
+        models.iter().all(|m| !m.id.is_empty()
+            && !m.provider.is_empty()
+            && !m.name.is_empty()
+            && model_ids.insert((&m.provider, &m.id))
+            && m.spent.is_none_or(|v| v >= 0.))
+            && vendors
+                .iter()
+                .all(|v| !v.id.is_empty() && !v.name.is_empty()),
+        "invalid budget coverage"
+    );
+    Ok(())
+}
+
 impl<'a> BudgetProjection<'a> {
     fn add(&mut self, rule: Rule<'a>) -> Result<()> {
         let _flags = (rule.shared, rule.picked);
@@ -171,19 +206,7 @@ impl<'a> BudgetProjection<'a> {
             _ => anyhow::bail!("invalid budget scope"),
         };
         let reset = timestamp(&rule.resets_at)?;
-        let mut model_ids = std::collections::HashSet::new();
-        ensure!(
-            rule.models.iter().all(|m| !m.id.is_empty()
-                && !m.provider.is_empty()
-                && !m.name.is_empty()
-                && model_ids.insert((&m.provider, &m.id))
-                && m.spent.is_none_or(|v| v >= 0.))
-                && rule
-                    .vendors
-                    .iter()
-                    .all(|v| !v.id.is_empty() && !v.name.is_empty()),
-            "invalid budget coverage"
-        );
+        validate_coverage(&rule.models, &rule.vendors)?;
         let mut add = |id: String, name: String, used: f64| -> Result<()> {
             let limit = rule.limit_dollars;
             let pct = if limit == 0. {

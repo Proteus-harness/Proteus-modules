@@ -75,34 +75,35 @@ pub fn register_model(registry: &mut dyn ModuleRegistry, id: &str) -> ProcessMod
 }
 
 fn build(id: &str, config: &Value) -> ProcessModuleResult<Provider> {
-    let mut config = config
+    let fields = config
         .as_object()
-        .cloned()
         .ok_or_else(|| ProcessModuleError::new("model module_config must be an object"))?;
-    // The worker always follows ProcessModelInput.stream. The default in the
-    // provider configuration is only used by the standalone Model interface.
-    if id != "opencode_go" {
-        config.insert("stream".into(), true.into());
-    }
-    let config = Value::Object(config);
+    // Only these transport constructors own and override a config. The fake
+    // reads one scalar and Go receives its stream mode as a separate argument.
+    let streaming_config = || {
+        let mut fields = fields.clone();
+        fields.insert("stream".into(), true.into());
+        Value::Object(fields)
+    };
     match id {
         "openai" | "openai_compatible" => Ok(Provider::Responses(Box::new(
-            OpenAiResponsesClient::from_provider_config(config).map_err(error)?,
+            OpenAiResponsesClient::from_provider_config(streaming_config()).map_err(error)?,
         ))),
         "openai_codex" => Ok(Provider::Responses(Box::new(
-            OpenAiResponsesClient::from_codex_config(config).map_err(error)?,
+            OpenAiResponsesClient::from_codex_config(streaming_config()).map_err(error)?,
         ))),
         "opencode_go" => {
             let go = Go::new().map_err(error)?;
             Ok(Provider::Responses(Box::new(
-                OpenAiResponsesClient::from_opencode_go_config(&go, config, true).map_err(error)?,
+                OpenAiResponsesClient::from_opencode_go_config(&go, config.clone(), true)
+                    .map_err(error)?,
             )))
         }
         "anthropic" => Ok(Provider::Messages(Box::new(
-            AnthropicMessagesClient::from_provider_config(config).map_err(error)?,
+            AnthropicMessagesClient::from_provider_config(streaming_config()).map_err(error)?,
         ))),
         "fake" => Ok(Provider::Fake(FakeModelClient::with_streaming(
-            config.get("stream_delay_ms").and_then(Value::as_u64),
+            fields.get("stream_delay_ms").and_then(Value::as_u64),
         ))),
         _ => Err(ProcessModuleError::new(format!(
             "unknown reference model {id}"

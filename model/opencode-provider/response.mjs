@@ -59,7 +59,6 @@ export class NativeResponseCollector {
 
     constructor(messageId) {
         this.messageId = messageId;
-        this.parts = [];
         this.blocks = new Map();
         this.usage = undefined;
         this.providerMetadata = undefined;
@@ -76,7 +75,6 @@ export class NativeResponseCollector {
             if (!block) {
                 block = { type, id: event.id, text: '', partId: randomUUID() };
                 this.blocks.set(key, block);
-                this.parts.push(block);
             }
             this.#lastBlock = block;
         }
@@ -167,7 +165,6 @@ export class NativeResponseCollector {
             if (event.type === 'step-finish') return [];
             this.response = this.buildResponse(event.reason);
             // The response owns the final parts; no more events can use the builder.
-            this.parts.length = 0;
             this.blocks.clear();
             this.#lastBlock = undefined;
             const events = [];
@@ -182,7 +179,8 @@ export class NativeResponseCollector {
         const finish_reason = finishReasons.get(reason?.normalized);
         if (!finish_reason) throw malformed('Native model has no valid finish reason');
         const calls = [], parts = [], nativeParts = [];
-        for (const block of this.parts) {
+        // Map preserves first appearance even when later deltas revisit a block.
+        for (const block of this.blocks.values()) {
             let payload;
             if (block.type === 'text') payload = { Text: { text: block.text } };
             else if (block.type === 'reasoning') payload = { Reasoning: { text: block.text, signature: null } };
@@ -208,6 +206,9 @@ export class NativeResponseCollector {
                 ...(this.usage?.providerMetadata !== undefined ? { usage: this.usage.providerMetadata } : {}),
             } };
     }
+
+    // A transport or host callback can fail after the terminal was built.
+    get completedMessages() { return this.response?.messages ?? []; }
 
     finish() {
         if (this.failure) throw this.failure;

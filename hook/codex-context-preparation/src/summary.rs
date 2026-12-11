@@ -1,5 +1,4 @@
 use proteus_contracts::{
-    contracts::ContextPreparationInput,
     domain::{ResponseFormat, ToolChoice},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, FinishReason, MessageRole,
@@ -16,12 +15,14 @@ use crate::{
 pub(crate) const COMPACTION_PROMPT: &str = include_str!("upstream/compact_prompt.md");
 
 pub(crate) fn try_model_summary(
-    input: &ContextPreparationInput,
+    template: Option<&CanonicalModelRequest>,
     summary_history: &[CanonicalMessage],
     host: &mut dyn HookModuleHost,
 ) -> Result<String, ProcessModuleError> {
     ensure_not_cancelled(host)?;
-    let request = model_summary_request(input, summary_history)?;
+    let template = template
+        .ok_or_else(|| compaction_error("Codex summary requires a model request template"))?;
+    let request = model_summary_request(template, summary_history);
     let request_json =
         serde_json::to_string(&request).map_err(|error| compaction_error(error.to_string()))?;
     // Release the wire body before validating and rendering the owned response.
@@ -61,16 +62,12 @@ fn validate_summary_response(
 }
 
 fn model_summary_request(
-    input: &ContextPreparationInput,
+    template: &CanonicalModelRequest,
     summary_history: &[CanonicalMessage],
-) -> Result<CanonicalModelRequest, ProcessModuleError> {
+) -> CanonicalModelRequest {
     // Preserve the pending model request's model, base instructions, reasoning,
     // cache, limits, sampling, metadata and client metadata. Local Codex builds
     // a default Prompt then replaces only its input and base instructions.
-    let template = input
-        .request
-        .as_ref()
-        .ok_or_else(|| compaction_error("Codex summary requires a model request template"))?;
     // The summary replaces messages and excludes tools. Copy only the controls
     // it actually inherits, rather than cloning and then discarding both large
     // payloads from the pending request.
@@ -89,7 +86,7 @@ fn model_summary_request(
     request.response_format = ResponseFormat::Text;
     request.limits.max_output_tokens = None;
     suppress_stream_deltas(&mut request);
-    Ok(request)
+    request
 }
 
 fn compaction_error(message: impl Into<String>) -> ProcessModuleError {

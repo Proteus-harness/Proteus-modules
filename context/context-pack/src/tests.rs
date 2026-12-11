@@ -1,5 +1,6 @@
 use super::*;
 use crate::search_queries::extract_search_queries;
+use proteus_contracts::domain::SearchQuery;
 use std::process::Command;
 
 #[test]
@@ -8,13 +9,7 @@ fn first_task_chunk_reuses_the_input_allocation() {
 
     let text = "Ж🦀".repeat(32_768);
     let len = text.len();
-    let input = || ContextBuilderModuleInput {
-        task: proteus_contracts::domain::AgentTask::new(text.clone(), "fixture-root".into()),
-        attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
-            proteus_contracts::domain::new_execution_id(),
-        ),
-        config: Value::Null,
-    };
+    let input = || AgentTask::new(text.clone(), "fixture-root".into());
 
     struct FixtureHost(std::sync::atomic::AtomicUsize);
     impl ContextBuilderModuleHost for FixtureHost {
@@ -35,13 +30,13 @@ fn first_task_chunk_reuses_the_input_allocation() {
     }
     let mut host = FixtureHost(std::sync::atomic::AtomicUsize::new(0));
     let simple = input();
-    let pointer = simple.task.text.as_ptr();
+    let pointer = simple.text.as_ptr();
     let bundle = build_simple_context(simple, &mut host, SimpleContextConfig::default()).unwrap();
     assert_eq!(bundle.chunks[0].content.as_ptr(), pointer);
     assert_eq!(bundle.chunks[0].content, text);
 
     let repo = input();
-    let pointer = repo.task.text.as_ptr();
+    let pointer = repo.text.as_ptr();
     let bundle = build_repo_aware_context(
         repo,
         &mut host,
@@ -158,16 +153,7 @@ fn zero_search_limit_skips_host_search_in_all_builders() {
             panic!("disabled retrieval must not call a provider")
         }
     }
-    let input = ContextBuilderModuleInput {
-        task: proteus_contracts::domain::AgentTask::new(
-            "Find approval policy",
-            PathBuf::from("/ws"),
-        ),
-        config: Value::Null,
-        attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
-            proteus_contracts::domain::new_execution_id(),
-        ),
-    };
+    let input = AgentTask::new("Find approval policy", PathBuf::from("/ws"));
     let mut host = NoSearchHost;
     let simple = build_simple_context(
         input.clone(),
@@ -457,20 +443,11 @@ fn project_instruction_root_uses_git_root_when_available() {
 }
 
 #[test]
-fn environment_chunks_report_current_platform_and_sh() {
-    let input = ContextBuilderModuleInput {
-        task: proteus_contracts::domain::AgentTask::new("task", PathBuf::from("/ws")),
-        config: Value::Null,
-        attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
-            proteus_contracts::domain::new_execution_id(),
-        ),
-    };
+fn environment_chunk_reports_current_platform_and_sh() {
+    let chunk = environment_chunk(Path::new("/ws"));
 
-    let chunks = environment_chunks(&input);
-
-    assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].source, "repo_aware:environment");
-    let content = &chunks[0].content;
+    assert_eq!(chunk.source, "repo_aware:environment");
+    let content = &chunk.content;
     assert!(content.starts_with(ENVIRONMENT_CONTEXT_TAG), "{content}");
     assert!(content.contains("<cwd>/ws</cwd>"), "{content}");
     assert!(
@@ -674,7 +651,7 @@ fn search_terms_keep_request_order_and_utf8_fallback() {
         };
         let mut host = Capture::default();
         assert!(
-            search_chunks(&input, &mut host, Some("inert-search"), 10)
+            search_chunks(&input.task, &mut host, Some("inert-search"), 10)
                 .unwrap()
                 .is_empty()
         );

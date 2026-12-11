@@ -1,7 +1,8 @@
 //! Metadata-invalidated bounded catalog cache; never used to authorize execution.
 use super::*;
+use hashlink::LinkedHashMap;
 use proteus_contracts::model_standard::CanonicalMessage;
-use std::{borrow::Cow, fs::Metadata, sync::Arc, time::UNIX_EPOCH};
+use std::{borrow::Cow, collections::hash_map::RandomState, fs::Metadata, time::UNIX_EPOCH};
 pub(super) mod durable;
 #[cfg(test)]
 mod replay_tests;
@@ -21,12 +22,6 @@ pub(super) struct FileStamp {
     inode: u64,
     changed: (i64, i64),
 }
-impl FileStamp {
-    pub(super) fn same_file(&self, other: &Self) -> bool {
-        self.device == other.device && self.inode == other.inode
-    }
-}
-
 fn stamp(path: &Path) -> Result<Option<FileStamp>> {
     match std::fs::metadata(path) {
         Ok(meta) => Ok(Some(file_stamp(&meta)?)),
@@ -57,6 +52,19 @@ fn file_stamp(meta: &Metadata) -> Result<FileStamp> {
 // An observation covers the journal, its backend WAL (if any) and session.json.
 pub(super) type SourceStamp = [Option<FileStamp>; 3];
 
+// Ignores WAL and journal content stamps. Each caller still checks whether
+// its own prefix or post-close checkpoint can be reused.
+pub(super) fn same_journal_file_and_metadata(
+    [old_journal, _, old_metadata]: &SourceStamp,
+    [new_journal, _, new_metadata]: &SourceStamp,
+) -> bool {
+    old_metadata == new_metadata
+        && old_journal
+            .as_ref()
+            .zip(new_journal.as_ref())
+            .is_some_and(|(old, new)| old.device == new.device && old.inode == new.inode)
+}
+
 pub(super) fn source_matches(dir: &Path, kind: BackendKind, stamps: &SourceStamp) -> Result<bool> {
     Ok(&source_stamp(dir, kind)? == stamps)
 }
@@ -71,7 +79,7 @@ pub(super) fn source_stamp(dir: &Path, kind: BackendKind) -> Result<SourceStamp>
         None
     };
     dir.clone_into(&mut path);
-    path.push("session.json");
+    path.push(identity::SESSION_METADATA_FILE);
     Ok([
         journal_stamp,
         // Opening a read-only SQLite snapshot may create an empty WAL. It
@@ -129,6 +137,13 @@ pub(super) struct WriterHead {
 }
 
 impl WriterHead {
+    pub(super) fn prefix_hint(&self) -> crate::backend::PrefixHint {
+        crate::backend::PrefixHint {
+            extent: self.extent,
+            fingerprint: crate::io::digest_hex(self.hash.clone().finish()),
+        }
+    }
+
     pub(super) fn matches_source(&self, dir: &Path, kind: BackendKind) -> bool {
         source_matches(dir, kind, &self.stamps).unwrap_or(false)
     }
@@ -237,18 +252,15 @@ impl State {
     }
 }
 
-/// The map and eviction order share one locator for each resident. Lookup
-/// does not change eviction order; only a refresh renews a resident.
+/// Insertion and refresh renew residency; lookup leaves the eviction order alone.
 pub(super) struct CatalogCache<V> {
-    entries: HashMap<Arc<SessionLocator>, V>,
-    order: VecDeque<Arc<SessionLocator>>,
+    entries: LinkedHashMap<SessionLocator, V, RandomState>,
 }
 
 impl<V> Default for CatalogCache<V> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            entries: LinkedHashMap::with_hasher(RandomState::new()),
         }
     }
 }
@@ -259,52 +271,22 @@ impl<V> CatalogCache<V> {
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&SessionLocator, &V)> {
-        self.entries
-            .iter()
-            .map(|(key, value)| (key.as_ref(), value))
-    }
-
-    fn remove_from_order(&mut self, session: &SessionLocator) -> Option<Arc<SessionLocator>> {
-        if self.order.back().map(Arc::as_ref) == Some(session) {
-            self.order.pop_back()
-        } else {
-            self.order
-                .iter()
-                .position(|old| old.as_ref() == session)
-                .and_then(|index| self.order.remove(index))
-        }
+        self.entries.iter()
     }
 
     pub(super) fn remove(&mut self, session: &SessionLocator) -> Option<V> {
-        let entry = self.entries.remove(session)?;
-        self.remove_from_order(session);
-        Some(entry)
+        self.entries.remove(session)
     }
 
     pub(super) fn remember(&mut self, session: Cow<'_, SessionLocator>, value: V) {
-        let lookup = session.as_ref();
-        let key = if let Some(entry) = self.entries.get_mut(lookup) {
-            *entry = value;
-            if self.order.back().map(Arc::as_ref) == Some(lookup) {
-                return;
-            }
-            self.remove_from_order(lookup).unwrap_or_else(|| {
-                let (key, _) = self
-                    .entries
-                    .get_key_value(lookup)
-                    .expect("updated resident");
-                Arc::clone(key)
-            })
-        } else {
-            let key = Arc::new(session.into_owned());
-            self.entries.insert(Arc::clone(&key), value);
-            if self.order.len() == MAX_CATALOG_ENTRIES {
-                let oldest = self.order.pop_front().expect("full catalog queue");
-                self.entries.remove(oldest.as_ref());
-            }
-            key
-        };
-        self.order.push_back(key);
+        if let Some(current) = self.entries.to_back(session.as_ref()) {
+            *current = value;
+            return;
+        }
+        if self.entries.len() == MAX_CATALOG_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.insert(session.into_owned(), value);
     }
 }
 
@@ -416,10 +398,9 @@ impl StorageService {
                 .context("Conversation has no journal location")?;
             let current_stamps = || -> Result<SourceStamp> {
                 Ok([
-                    stamp(&owner.root.join("legacy-history.sqlite"))?,
+                    stamp(&conversation_migration::stage_path(&owner.root))?,
                     stamp(journal)?,
-                    stamp(&journal.with_file_name("conversation.sqlite-wal"))?
-                        .filter(|stamp| stamp.len != 0),
+                    stamp(&conversation::wal_path(journal))?.filter(|stamp| stamp.len != 0),
                 ])
             };
             let stamps = current_stamps()?;

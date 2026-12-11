@@ -2,7 +2,7 @@
 
 use std::{
     io::{self, BufReader, Read},
-    process::{ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, ExitStatus, Stdio},
     sync::mpsc::{self, TryRecvError},
     time::{Duration, Instant},
 };
@@ -73,10 +73,7 @@ pub fn capture_cancellable<T: Send + 'static>(
         }
         match received.take().map_or_else(|| rx.try_recv(), Ok) {
             Ok(Ok((chunks, true))) => match child.try_wait()? {
-                Some(status) if !status.success() && status.code() != Some(1) => {
-                    break Err(io::Error::other(format!("rg exited with {status}")));
-                }
-                Some(_) => break Ok(chunks),
+                Some(status) => break completed_capture(status, chunks),
                 None => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -104,10 +101,7 @@ pub fn capture_cancellable<T: Send + 'static>(
         if let Some(status) = child.try_wait()?
             && let Some(chunks) = pending_chunks.take()
         {
-            if status.success() || status.code() == Some(1) {
-                break Ok(chunks);
-            }
-            break Err(io::Error::other(format!("rg exited with {status}")));
+            break completed_capture(status, chunks);
         }
         if started.elapsed() >= timeout {
             let _ = child.kill();
@@ -143,6 +137,15 @@ pub fn capture_cancellable<T: Send + 'static>(
             )
         }
     })
+}
+
+// ripgrep also exits normally with code 1 when it finds no matches.
+fn completed_capture<T>(status: ExitStatus, chunks: T) -> io::Result<T> {
+    if status.success() || status.code() == Some(1) {
+        Ok(chunks)
+    } else {
+        Err(io::Error::other(format!("rg exited with {status}")))
+    }
 }
 
 #[cfg(all(test, unix))]

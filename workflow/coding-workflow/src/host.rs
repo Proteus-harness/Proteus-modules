@@ -13,7 +13,7 @@ use proteus_contracts::{
 
 use super::{
     dynamic_tools,
-    metadata::{cache_routing_key, insert_request_metadata_u32, insert_request_metadata_value},
+    metadata::{cache_routing_key, insert_metadata},
     token_accounting::{LastModelUsage, preflight_token_estimate, request_token_usage_snapshot},
 };
 
@@ -243,13 +243,19 @@ fn request_from_state_with_instruction_blocks_and_options(
         .and_then(|report| report.trigger_tokens)
         .or(options.compaction_trigger_tokens)
     {
-        insert_request_metadata_u32(&mut request, "compaction_trigger_tokens", trigger);
+        insert_metadata(
+            &mut request.metadata,
+            [("compaction_trigger_tokens", trigger.into())],
+        );
     }
     // Telemetry селектора (hidden count, saved schema tokens и т.п.) не должна
     // теряться на workflow-границе: кладём её в metadata запроса, откуда её
     // видят снимки usage и event log.
     if !selection_metadata.is_null() {
-        insert_request_metadata_value(&mut request, "tool_selection", selection_metadata);
+        insert_metadata(
+            &mut request.metadata,
+            [("tool_selection", selection_metadata)],
+        );
     }
     Ok(PreparedRequest {
         request,

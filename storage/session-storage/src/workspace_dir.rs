@@ -143,30 +143,26 @@ fn decode_workspace_component(encoded: &str) -> Result<Cow<'_, str>> {
         bail!("encoded workspace path contains an empty component");
     }
 
-    let input = encoded.as_bytes();
     // With no escapes, the input is already UTF-8. Use the encoder's
     // predicate to validate canonical spelling without a temporary buffer.
     if encoded.chars().all(unescaped_workspace_char) {
         return Ok(Cow::Borrowed(encoded));
     }
 
-    let mut decoded = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] != b'%' {
-            decoded.push(input[index]);
-            index += 1;
-            continue;
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut input = encoded.bytes();
+    while let Some(byte) = input.next() {
+        if byte == b'%' {
+            let (Some(high), Some(low)) = (
+                input.next().and_then(decode_hex),
+                input.next().and_then(decode_hex),
+            ) else {
+                bail!("invalid percent escape in workspace component {encoded:?}");
+            };
+            decoded.push((high << 4) | low);
+        } else {
+            decoded.push(byte);
         }
-        if index + 2 >= input.len() {
-            bail!("invalid percent escape in workspace component {encoded:?}");
-        }
-        let high = decode_hex(input[index + 1])
-            .ok_or_else(|| anyhow!("invalid percent escape in workspace component {encoded:?}"))?;
-        let low = decode_hex(input[index + 2])
-            .ok_or_else(|| anyhow!("invalid percent escape in workspace component {encoded:?}"))?;
-        decoded.push((high << 4) | low);
-        index += 3;
     }
 
     let decoded = String::from_utf8(decoded)

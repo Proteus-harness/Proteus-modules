@@ -13,15 +13,7 @@ pub(super) struct SseIdleTimeout(Duration);
 
 impl SseIdleTimeout {
     pub(super) fn from_config(config: &Value) -> anyhow::Result<Self> {
-        let milliseconds = config
-            .get("stream_idle_timeout_ms")
-            .map(|value| {
-                value.as_u64().ok_or_else(|| {
-                    anyhow::anyhow!("openai stream_idle_timeout_ms must be a non-negative integer")
-                })
-            })
-            .transpose()?
-            .unwrap_or(300_000);
+        let milliseconds = super::STREAM_IDLE_TIMEOUT_MS.read(config)?;
         Ok(Self(Duration::from_millis(milliseconds)))
     }
 

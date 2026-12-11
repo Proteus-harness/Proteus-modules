@@ -34,8 +34,6 @@ pub(crate) struct DiagnosticReport {
     pub(crate) document_version: i64,
     published_version: Option<i64>,
     diagnostic_count: usize,
-    returned_diagnostics: usize,
-    truncated: bool,
     diagnostics: Vec<RustDiagnostic>,
 }
 
@@ -112,6 +110,7 @@ impl DiagnosticReport {
     }
 
     pub(crate) fn metadata(self, path: &Path, uri: &str) -> Value {
+        let returned_diagnostics = self.diagnostics.len();
         let mut metadata = json!({
             "tool": "lsp_diagnostics",
             "language": "rust",
@@ -121,8 +120,8 @@ impl DiagnosticReport {
             "document_version": self.document_version,
             "published_version": self.published_version,
             "diagnostic_count": self.diagnostic_count,
-            "returned_diagnostics": self.returned_diagnostics,
-            "truncated": self.truncated,
+            "returned_diagnostics": returned_diagnostics,
+            "truncated": returned_diagnostics < self.diagnostic_count,
             "diagnostics": [],
         });
         metadata["diagnostics"] = Value::Array(
@@ -175,14 +174,11 @@ pub(crate) fn parse_publish_diagnostics(
         .take(MAX_DIAGNOSTICS)
         .map(parse_diagnostic)
         .collect::<Result<Vec<_>>>()?;
-    let returned_diagnostics = diagnostics.len();
 
     Ok(Some(DiagnosticReport {
         document_version,
         published_version,
         diagnostic_count,
-        returned_diagnostics,
-        truncated: returned_diagnostics < diagnostic_count,
         diagnostics,
     }))
 }

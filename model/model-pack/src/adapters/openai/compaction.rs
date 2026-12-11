@@ -1,5 +1,5 @@
 //! Opaque Responses checkpoints and strict V2 compaction output collection.
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::Value;
 
 pub(crate) const FORMAT: &str = "openai.responses.compaction.v1";
@@ -73,18 +73,46 @@ fn normalize_checkpoint(mut item: Value) -> Value {
 /// duplicate output array on response.completed. Nothing is published before
 /// that terminal event, and a terminal output array cannot repair a missing
 /// output_item.done checkpoint.
-pub(super) fn completed_checkpoint(items: &mut [Value]) -> Result<Value> {
-    let mut checkpoints = items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| is_checkpoint(item).then_some(index));
-    let index = checkpoints.next().ok_or_else(|| {
-        anyhow!("OpenAI compaction expected exactly one completed checkpoint, got 0")
-    })?;
-    if checkpoints.next().is_some() {
-        bail!("OpenAI compaction expected exactly one completed checkpoint, got multiple");
+#[derive(Default)]
+pub(super) enum Checkpoint {
+    #[default]
+    Missing,
+    One(Value),
+    Multiple,
+}
+
+impl Checkpoint {
+    pub(super) fn record(&mut self, item: Value) {
+        *self = match self {
+            Self::Missing => Self::One(item),
+            _ => Self::Multiple,
+        };
     }
-    let item = items[index].take();
-    validate_checkpoint(&item, true)?;
-    Ok(normalize_checkpoint(item))
+
+    pub(super) fn finish(&mut self, envelope: &mut Value) -> Result<()> {
+        let item = match self {
+            Self::Missing => {
+                bail!("OpenAI compaction expected exactly one completed checkpoint, got 0")
+            }
+            Self::Multiple => {
+                bail!("OpenAI compaction expected exactly one completed checkpoint, got multiple")
+            }
+            Self::One(item) => item.take(),
+        };
+        *self = Self::Missing;
+        validate_checkpoint(&item, true)?;
+        let response = envelope
+            .get_mut("response")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| anyhow!("OpenAI compaction terminal response is missing"))?;
+        ensure!(
+            response
+                .get("status")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s == "completed"),
+            "OpenAI compaction terminal response was not completed"
+        );
+        response["output"] = Value::Array(vec![normalize_checkpoint(item)]);
+        Ok(())
+    }
 }

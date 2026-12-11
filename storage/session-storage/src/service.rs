@@ -433,11 +433,7 @@ impl State {
         if let Some((dir, prefix, summary)) = head
             && let Ok(stamps) = catalog::source_stamp(&dir, self.kind)
             && stamps != *prefix.stamps
-            && stamps[2] == prefix.stamps[2]
-            && stamps[0]
-                .as_ref()
-                .zip(prefix.stamps[0].as_ref())
-                .is_some_and(|(new, old)| new.same_file(old))
+            && catalog::same_journal_file_and_metadata(&prefix.stamps, &stamps)
             && let Some(blobs) = catalog::durable::blob_stamps(&dir)
             && Some(catalog::durable::blob_stamp_digest(&blobs)) == prefix.blob_digest
         {

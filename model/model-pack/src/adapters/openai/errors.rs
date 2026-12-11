@@ -62,6 +62,15 @@ fn failure_from_error_value(
     ModelFailure::new(kind, message)
 }
 
+pub(super) fn incomplete_response_message(response: &Value) -> String {
+    let reason = response
+        .get("incomplete_details")
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    format!("Incomplete response returned, reason: {reason}")
+}
+
 pub(super) fn failure_from_sse_error(
     payload: &Value,
     fallback_message: impl Into<String>,

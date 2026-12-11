@@ -170,8 +170,8 @@ fn project_tail(
     if window.is_empty() {
         return Ok(Vec::new());
     }
-    let mut candidates = Vec::new();
-    let mut history_candidates = 0;
+    let mut history = Vec::new();
+    let mut other = Vec::new();
     let mut next_seq = None;
     // Walk delimiters once, newest first. The final zero includes the first
     // line (including an empty one, so malformed leading lines still fail).
@@ -202,15 +202,17 @@ fn project_tail(
                     .context("missing display tail blob size")?,
             };
             let payload_bytes = payload_bytes.max(header.message_sequence_bytes.unwrap_or(0));
-            if header.kind == JournalKind::HistoryMutated {
+            let selected = if header.kind == JournalKind::HistoryMutated {
                 // Selection stops at its first unusable history row or the
                 // record cap. Still check every discarded row's header above.
-                if history_candidates == SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS {
+                if history.len() == SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS {
                     continue;
                 }
-                history_candidates += 1;
-            }
-            candidates.push(Candidate {
+                &mut history
+            } else {
+                &mut other
+            };
+            selected.push(Candidate {
                 seq: header.session_seq,
                 kind: header.kind,
                 payload_bytes,
@@ -224,16 +226,9 @@ fn project_tail(
     let mut checkpoint = None;
     // Prioritize the latest full history, plus newer appends. A skipped history
     // mutation could be a reset, so do not backtrack through it to an older base.
-    // Both class counts are exact after header validation. Once a class is
-    // exhausted its filter need not walk the remaining unrelated candidates.
-    let other_candidates = candidates.len() - history_candidates;
-    for candidate in candidates
-        .iter()
-        .filter(|row| row.kind == JournalKind::HistoryMutated)
-        .take(history_candidates)
-    {
+    for candidate in history {
         check_cancelled(cancelled)?;
-        let Some(record) = hydrate(dir, session, candidate, &mut remaining)? else {
+        let Some(record) = hydrate(dir, session, &candidate, &mut remaining)? else {
             checkpoint = Some(candidate.seq);
             break;
         };
@@ -247,11 +242,7 @@ fn project_tail(
             break;
         }
     }
-    for candidate in candidates
-        .into_iter()
-        .filter(|row| row.kind != JournalKind::HistoryMutated)
-        .take(other_candidates)
-    {
+    for candidate in other {
         check_cancelled(cancelled)?;
         if records.len() == SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS {
             break;

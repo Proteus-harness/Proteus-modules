@@ -36,6 +36,7 @@ mod response;
 mod sanitize;
 mod stop;
 mod stream;
+mod thinking;
 #[cfg(test)]
 mod transport_tests;
 mod usage;
@@ -48,6 +49,7 @@ mod opaque_tests;
 #[cfg(test)]
 use request::to_anthropic_request;
 use request::to_anthropic_request_with_cache;
+#[cfg(test)]
 use response::from_anthropic_response;
 #[cfg(test)]
 use sanitize::sanitize_provider_text;
@@ -133,18 +135,9 @@ impl AnthropicPromptCacheConfig {
                 Some(value) => value.as_bool().unwrap_or(true),
                 None => prompt_cache_default(config),
             },
-            ttl: non_empty_config_string(config, "prompt_cache_ttl"),
+            ttl: super::cache_hint_text(config.get("prompt_cache_ttl")),
         }
     }
-}
-
-fn non_empty_config_string(config: &Value, key: &str) -> Option<String> {
-    config
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,17 +215,7 @@ impl AnthropicMessagesClient {
         let response: Value = serde_json::from_str(&response_text)?;
         // The parsed Value owns provider metadata; drop the wire copy before projection.
         drop(response_text);
-        let response = from_anthropic_response(response)?;
-        if let Some(failure) = errors::context_window_stop_failure(
-            status,
-            response
-                .provider_metadata
-                .get("stop_reason")
-                .and_then(Value::as_str),
-        ) {
-            return Err(failure.into());
-        }
-        Ok(response)
+        response::decode_response(status, response)
     }
 
     async fn stream_response(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {

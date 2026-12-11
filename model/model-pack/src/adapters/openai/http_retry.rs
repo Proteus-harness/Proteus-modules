@@ -12,16 +12,7 @@ pub(super) struct RequestRetry {
 
 impl RequestRetry {
     pub(super) fn from_config(config: &Value) -> anyhow::Result<Self> {
-        let max_retries = config
-            .get("request_max_retries")
-            .map(|value| {
-                value.as_u64().ok_or_else(|| {
-                    anyhow::anyhow!("openai request_max_retries must be a non-negative integer")
-                })
-            })
-            .transpose()?
-            .unwrap_or(4)
-            .min(100);
+        let max_retries = super::REQUEST_MAX_RETRIES.read(config)?.min(100);
         Ok(Self { max_retries })
     }
 

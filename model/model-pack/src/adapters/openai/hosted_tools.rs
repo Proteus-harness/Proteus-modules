@@ -129,24 +129,39 @@ fn parse_supported_kinds(capabilities: &Value) -> Result<Vec<HostedToolKind>> {
     let values = value
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("openai capabilities.hosted_tools must be an array"))?;
+    let kinds = checked_supported_kinds(values, |message| {
+        anyhow::anyhow!("openai capabilities.hosted_tools {message}")
+    })?;
+    let mut supported = Vec::with_capacity(values.len());
+    supported.extend(kinds);
+    Ok(supported)
+}
+
+// Validate eagerly, but format diagnostics only for the consumer that reports them.
+// The form ignores the canonical-order iterator to keep the user's display order.
+pub(in crate::adapters) fn checked_supported_kinds<E>(
+    values: &[Value],
+    error: impl Fn(std::fmt::Arguments<'_>) -> E,
+) -> Result<impl Iterator<Item = HostedToolKind>, E> {
     // Capability order follows the canonical HostedToolKind order.
     const KNOWN: &[HostedToolKind] = &[HostedToolKind::WebSearch, HostedToolKind::FileSearch];
     let mut seen = [false; KNOWN.len()];
     for value in values {
-        let value = value.as_str().ok_or_else(|| {
-            anyhow::anyhow!("openai capabilities.hosted_tools entries must be strings")
-        })?;
+        let value = value
+            .as_str()
+            .ok_or_else(|| error(format_args!("entries must be strings")))?;
         let Some(index) = KNOWN.iter().position(|kind| kind.as_str() == value) else {
-            bail!("openai capabilities.hosted_tools contains unsupported kind '{value}'");
+            return Err(error(format_args!("contains unsupported kind '{value}'")));
         };
         if std::mem::replace(&mut seen[index], true) {
-            bail!("openai capabilities.hosted_tools contains duplicate '{value}'");
+            return Err(error(format_args!("contains duplicate '{value}'")));
         }
     }
-    let mut kinds = Vec::with_capacity(values.len());
-    let selected = KNOWN.iter().copied().zip(seen);
-    kinds.extend(selected.filter_map(|(kind, seen)| seen.then_some(kind)));
-    Ok(kinds)
+    Ok(KNOWN
+        .iter()
+        .copied()
+        .zip(seen)
+        .filter_map(|(kind, seen)| seen.then_some(kind)))
 }
 
 fn require_capability(supported: &[HostedToolKind], kind: HostedToolKind) -> Result<()> {

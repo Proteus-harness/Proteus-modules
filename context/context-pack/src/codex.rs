@@ -1,50 +1,45 @@
 use super::*;
 
 pub(super) fn build_codex_context(
-    input: ContextBuilderModuleInput,
+    task: AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
     config: CodexContextConfig,
 ) -> anyhow::Result<ContextBundle> {
     let mut chunks = Vec::new();
 
     for provider in &config.providers {
-        let mut provider_chunks = match provider.as_str() {
-            "project_instructions" => codex_project_instruction_chunks(
-                &input.task.cwd,
-                &config,
-                project_instruction_root,
-            )?,
-            "environment" => environment_chunks(&input),
-            "manifest" => {
-                manifest_chunks(&input, &config.manifest_files, config.max_bytes_per_file)?
+        let provider_chunks = match provider.as_str() {
+            "project_instructions" => {
+                codex_project_instruction_chunks(&task.cwd, &config, project_instruction_root)?
             }
-            "git_status" => git_status_chunks(&input)?,
-            "git_diff" => git_diff_chunks(&input, &config)?,
+            "environment" => {
+                vec![environment_chunk(&task.cwd).with_render_mode(ContextRenderMode::Verbatim)]
+            }
+            "manifest" => {
+                manifest_chunks(&task.cwd, &config.manifest_files, config.max_bytes_per_file)?
+            }
+            "git_status" => git_status_chunks(&task.cwd)?,
+            "git_diff" => git_diff_chunks(&task.cwd, &config)?,
             "repo_tree" => repo_tree_chunks(
-                &input,
+                &task.cwd,
                 config.repo_tree_max_entries,
                 config.repo_tree_max_depth,
                 &config.repo_tree_skip_entries,
             )?,
             "memory" => memory_chunks(
-                &input,
+                &task,
                 host,
                 config.memory_provider.as_deref(),
                 config.memory_limit,
             )?,
             "search" => search_chunks(
-                &input,
+                &task,
                 host,
                 config.search_provider.as_deref(),
                 config.max_search_results,
             )?,
-            external => external_provider_chunks(&input, host, external)?,
+            external => external_provider_chunks(&task, host, external)?,
         };
-        if provider == "environment" {
-            for chunk in &mut provider_chunks {
-                chunk.render_mode = ContextRenderMode::Verbatim;
-            }
-        }
         chunks.extend(retag_context_chunks(
             provider_chunks,
             "repo_aware",
@@ -60,10 +55,7 @@ pub(super) fn build_codex_context(
     ))
 }
 
-fn git_diff_chunks(
-    input: &ContextBuilderModuleInput,
-    config: &CodexContextConfig,
-) -> anyhow::Result<Vec<ContextChunk>> {
+fn git_diff_chunks(cwd: &Path, config: &CodexContextConfig) -> anyhow::Result<Vec<ContextChunk>> {
     let mut content = String::new();
     let mut total = 0;
     let limit = config.git_diff_max_bytes;
@@ -76,7 +68,7 @@ fn git_diff_chunks(
         let mut args = ["diff", "--no-ext-diff", "--no-textconv", "", ""];
         let end = 3 + options.len();
         args[3..end].copy_from_slice(options);
-        if let Some(text) = git::output(&input.task.cwd, &args[..end], limit)? {
+        if let Some(text) = git::output(cwd, &args[..end], limit)? {
             let separator = if total == 0 { "" } else { "\n\n" };
             for piece in [separator, label, "\n", &text] {
                 append_git_diff_prefix(&mut content, &mut total, limit, piece);
@@ -144,50 +136,25 @@ fn codex_project_instruction_chunks_from_root(
         if remaining == 0 {
             break;
         }
-        if let Some(chunk) = codex_project_instruction_chunk_for_dir(
+        if let Some(chunk) = project_instruction_chunk_for_dir(
             &root,
             &dir,
             &config.project_instruction_files,
-            &mut remaining,
+            |path| {
+                let Some(prefix) =
+                    workspace_files::read_bounded_workspace_utf8_prefix(&root, path, remaining)?
+                        .filter(|prefix| !prefix.content.trim().is_empty())
+                else {
+                    return Ok(None);
+                };
+                remaining = remaining.saturating_sub(prefix.bytes_read);
+                Ok(Some(prefix.content))
+            },
         )? {
             chunks.push(chunk);
         }
     }
     Ok(chunks)
-}
-
-fn codex_project_instruction_chunk_for_dir(
-    root: &Path,
-    dir: &Path,
-    project_instruction_files: &[String],
-    remaining: &mut usize,
-) -> anyhow::Result<Option<ContextChunk>> {
-    for file in project_instruction_files {
-        let Some(relative_path) = safe_relative_path(file) else {
-            continue;
-        };
-        let path = dir.join(&relative_path);
-        let Some(content) =
-            workspace_files::read_bounded_workspace_utf8_prefix(root, &path, *remaining)?
-        else {
-            continue;
-        };
-        if content.content.trim().is_empty() {
-            continue;
-        }
-
-        *remaining = remaining.saturating_sub(content.bytes_read);
-        let display_path = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-        return Ok(Some(chunk(
-            "repo_aware:project_instructions",
-            Some(display_path),
-            content.content,
-            0.95,
-            "project_instructions",
-            "project instruction file",
-        )));
-    }
-    Ok(None)
 }
 
 fn shape_codex_project_instructions(chunk: &mut ContextChunk, root: &Path) {

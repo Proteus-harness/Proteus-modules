@@ -14,7 +14,6 @@ use std::{
 
 use proteus_contracts::process_module::{
     ModuleRegistry, ProcessModuleError, ToolModule, ToolModuleHostMut, ToolModuleInvocationContext,
-    ToolModuleObject,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,12 +24,15 @@ const MAX_MAX_BYTES: usize = 200 * 1024;
 
 mod exit_wait;
 
-struct GitStatusTool;
-struct GitDiffTool;
+#[derive(Debug, Clone, Copy)]
+enum GitCommand {
+    Status,
+    Diff,
+}
 
-impl ToolModule for GitStatusTool {
-    fn spec_json(&self) -> String {
-        let spec = json!({
+impl GitCommand {
+    fn status_spec() -> Value {
+        json!({
             "name": "git_status",
             "description": "Show the current git branch and working tree status in short format.",
             "input_schema": {
@@ -53,27 +55,11 @@ impl ToolModule for GitStatusTool {
                 "tags": ["git", "status", "workspace"],
                 "aliases": ["git status", "working tree", "changed files"]
             }
-        });
-        String::from(spec.to_string())
+        })
     }
 
-    fn invoke_json(
-        &self,
-        call_json: String,
-        context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
-    ) -> Result<String, ProcessModuleError> {
-        invoke_tool(
-            call_json.as_str(),
-            context_json.as_str(),
-            GitCommand::Status,
-        )
-    }
-}
-
-impl ToolModule for GitDiffTool {
-    fn spec_json(&self) -> String {
-        let spec = json!({
+    fn diff_spec() -> Value {
+        json!({
             "name": "git_diff",
             "description": "Show a bounded git diff for the workspace, optionally scoped to staged changes or a relative path.",
             "input_schema": {
@@ -113,8 +99,17 @@ impl ToolModule for GitDiffTool {
                 "tags": ["git", "diff", "patch", "changes"],
                 "aliases": ["git diff", "show changes", "review diff"]
             }
-        });
-        String::from(spec.to_string())
+        })
+    }
+}
+
+impl ToolModule for GitCommand {
+    fn spec_json(&self) -> String {
+        match self {
+            Self::Status => Self::status_spec(),
+            Self::Diff => Self::diff_spec(),
+        }
+        .to_string()
     }
 
     fn invoke_json(
@@ -123,7 +118,7 @@ impl ToolModule for GitDiffTool {
         context_json: String,
         _host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        invoke_tool(call_json.as_str(), context_json.as_str(), GitCommand::Diff)
+        invoke_tool(call_json.as_str(), context_json.as_str(), *self)
     }
 }
 
@@ -133,12 +128,6 @@ struct ToolCallDto {
     name: String,
     #[serde(default)]
     args: Value,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum GitCommand {
-    Status,
-    Diff,
 }
 
 fn invoke_tool(
@@ -450,17 +439,8 @@ fn join_reader(
 }
 
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
-    let status: ToolModuleObject = Box::new(GitStatusTool);
-    if let Err(err) = registry.register_tool(status) {
-        return Err(err);
-    }
-
-    let diff: ToolModuleObject = Box::new(GitDiffTool);
-    if let Err(err) = registry.register_tool(diff) {
-        return Err(err);
-    }
-
-    Ok(())
+    registry.register_tool(Box::new(GitCommand::Status))?;
+    registry.register_tool(Box::new(GitCommand::Diff))
 }
 
 #[cfg(test)]

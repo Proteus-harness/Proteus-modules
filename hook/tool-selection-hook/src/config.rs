@@ -11,7 +11,7 @@ pub(super) struct DynamicSelectionConfig {
 
 impl DynamicSelectionConfig {
     pub fn from_value(value: &Value) -> Result<Self, ProcessModuleError> {
-        let config: Self = serde_json::from_value(value.clone()).map_err(|error| {
+        let config = Self::deserialize(value).map_err(|error| {
             ProcessModuleError::new(format!("invalid tool_selection.dynamic config: {error}"))
         })?;
         if config.max_hot_tools == 0

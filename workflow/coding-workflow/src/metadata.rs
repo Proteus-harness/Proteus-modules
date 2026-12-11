@@ -1,7 +1,4 @@
-use proteus_contracts::{
-    model_standard::{CanonicalMessage, CanonicalModelRequest},
-    process_module::WorkflowModuleInput,
-};
+use proteus_contracts::{model_standard::CanonicalMessage, process_module::WorkflowModuleInput};
 use serde_json::{Map, Value, json};
 
 use crate::token_accounting::estimate_message_tokens;
@@ -71,22 +68,6 @@ pub(crate) fn with_workflow_phase(
         ],
     );
     message
-}
-
-pub(crate) fn insert_request_metadata_u32(
-    request: &mut CanonicalModelRequest,
-    key: &str,
-    value: u32,
-) {
-    insert_request_metadata_value(request, key, json!(value));
-}
-
-pub(crate) fn insert_request_metadata_value(
-    request: &mut CanonicalModelRequest,
-    key: &str,
-    value: Value,
-) {
-    insert_metadata(&mut request.metadata, [(key, value)]);
 }
 
 /// Extend object metadata or wrap non-object metadata without copying its contents.

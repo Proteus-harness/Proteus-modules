@@ -9,8 +9,9 @@ use proteus_contracts::{
 use serde_json::{Value, json};
 
 use crate::{
-    codex_sampling::{StreamRetryConfig, complete_sampling_request},
+    codex_sampling::complete_sampling_request,
     codex_tools::CodexToolRun,
+    config::StreamRetryConfig,
     host::{
         PreparedRequest, emit_event, first_sampling_request, pre_turn_request,
         request_from_state_with_instruction_blocks,

@@ -121,19 +121,11 @@ fn append_tree_directory(
     root: &Path,
     current: &Path,
     max_entries: usize,
-    max_depth: usize,
+    remaining_depth: usize,
     skip_entries: &[String],
     tree: &mut TreeEntries,
 ) -> anyhow::Result<()> {
     if tree.count >= max_entries {
-        return Ok(());
-    }
-    let depth = current
-        .strip_prefix(root)
-        .ok()
-        .map(|path| path.components().count())
-        .unwrap_or(0);
-    if depth > max_depth {
         return Ok(());
     }
 
@@ -174,7 +166,9 @@ fn append_tree_directory(
         tree.count += 1;
         if file_type.is_dir() {
             tree.text.push('/');
-            append_tree_directory(root, &path, max_entries, max_depth, skip_entries, tree)?;
+            if let Some(child_depth) = remaining_depth.checked_sub(1) {
+                append_tree_directory(root, &path, max_entries, child_depth, skip_entries, tree)?;
+            }
         }
     }
     Ok(())
