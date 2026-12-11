@@ -414,17 +414,20 @@ impl StorageService {
             }
             drop(state);
             let id = descriptor.session.session_id;
-            let (_, fold) = conversation::replay(&owner, id, cancelled, |fold, record| {
-                fold.apply_validated_owned(id, record)
-            })?;
+            let facts = {
+                let (_, fold) = conversation::replay(&owner, id, cancelled, |fold, record| {
+                    fold.apply_validated_owned(id, record)
+                })?;
+                SessionListFacts::from_history(fold.validation.history())
+            };
+            // The full validated history need not wait for the writer lock.
             let mut state = display::lock_for_read(&self.state, cancelled)?;
             let observed = state.open(dir)?;
             ensure!(
                 observed.session == descriptor.session,
                 "catalog session incarnation changed"
             );
-            let summary =
-                SessionListFacts::from_history(fold.validation.history()).with_descriptor(observed);
+            let summary = facts.with_descriptor(observed);
             if stamps == current_stamps()? {
                 state.remember_summary(Box::new(stamps), summary.clone());
             }

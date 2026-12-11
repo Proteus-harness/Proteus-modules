@@ -1,15 +1,9 @@
-import * as pi from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
-const packageEntry = new URL(import.meta.resolve("@earendil-works/pi-coding-agent"));
-const packageInfo = JSON.parse(readFileSync(new URL("../package.json", packageEntry), "utf8"));
-if (packageInfo.version !== "1.5.2") throw new Error(`Pi runtime requires 1.5.2, found ${packageInfo.version}`);
-export const importPi = relative => import(new URL(relative, packageEntry));
+import { importPi } from "./package-entry.mjs";
+export { importPi };
 const { createCodingToolDefinitions, createToolDefinition } = await importPi("./core/tools/index.js");
 // Match the four tools in Pi 1.5.2's createCodingToolDefinitions, not the
 // wider set supported by createToolDefinition.
 const codingToolNames = ["read", "bash", "edit", "write"];
-
-export const loadPi = () => pi;
 
 export function createPiDefinitions(cwd) {
     return createCodingToolDefinitions(cwd);

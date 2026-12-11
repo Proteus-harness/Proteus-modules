@@ -35,8 +35,13 @@ impl HookModule for CodexPreparationHook {
         input_json: String,
         host: &mut dyn HookModuleHost,
     ) -> Result<String, ProcessModuleError> {
-        let hook: HookInput = serde_json::from_str(&input_json).map_err(error)?;
-        let response = match hook.event {
+        let event = serde_json::from_str::<HookInput>(&input_json)
+            .map_err(error)?
+            .event;
+        // The owned event is authoritative after decoding; do not retain its wire copy
+        // while compacting history or waiting for the summary model.
+        drop(input_json);
+        let response = match event {
             HookEvent::BeforeContext {
                 mut input,
                 mut output,

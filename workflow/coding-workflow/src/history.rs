@@ -17,35 +17,35 @@ pub(crate) fn tool_result_message(result: ToolResult) -> CanonicalMessage {
 /// prompt-only "aborted" outputs. This does not assert whether an effect ran.
 /// The journal and durable history retain the original unresolved call.
 pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage>) {
-    let mut first_tool_call = messages.len();
-    let completed = messages
+    let parts = messages
         .iter()
         .enumerate()
-        .flat_map(|(index, message)| message.parts.iter().map(move |part| (index, part)))
-        .filter_map(|(index, part)| match &part.payload {
-            ContentPart::ToolResult { result } => Some(&result.call_id),
-            ContentPart::ToolCall { .. } => {
-                first_tool_call = first_tool_call.min(index);
-                None
-            }
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    if first_tool_call == messages.len() {
+        .flat_map(|(index, message)| message.parts.iter().map(move |part| (index, part)));
+    let results = parts.clone().filter_map(|(_, part)| match &part.payload {
+        ContentPart::ToolResult { result } => Some(&result.call_id),
+        _ => None,
+    });
+    let mut calls = parts.filter_map(|(index, part)| match &part.payload {
+        ContentPart::ToolCall { call } => Some((index, &call.id)),
+        _ => None,
+    });
+    // One forward-only result cursor proves that the usual ordered calls are
+    // already closed without indexing the entire history. Non-tool parts do
+    // not affect this comparison. Stop at the first mismatch.
+    let mut cursor = results.clone();
+    let Some(first) = calls.find(|(_, id)| cursor.next() != Some(*id)) else {
         return;
-    }
+    };
+
+    // An earlier result may still close this call (including a reused ID).
+    // Check only the unproven suffix against the full set before synthesizing.
+    let completed: HashSet<_> = results.collect();
     let mut inserts = Vec::new();
-    // Only the synthesis pass can skip the prefix. It may contain a real
-    // result that closes a later call in a restored or imported history.
-    for (index, message) in messages.iter().enumerate().skip(first_tool_call) {
-        for part in &message.parts {
-            if let ContentPart::ToolCall { call } = &part.payload
-                && !completed.contains(&call.id)
-            {
-                let mut output = tool_result_message(ToolResult::error(call.id.clone(), "aborted"));
-                output.parts[0].scope = PartScope::Request;
-                inserts.push((index + 1, output));
-            }
+    for (index, id) in std::iter::once(first).chain(calls) {
+        if !completed.contains(id) {
+            let mut output = tool_result_message(ToolResult::error(id.clone(), "aborted"));
+            output.parts[0].scope = PartScope::Request;
+            inserts.push((index + 1, output));
         }
     }
     for (index, output) in inserts.into_iter().rev() {

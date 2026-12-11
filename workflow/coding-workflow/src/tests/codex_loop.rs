@@ -143,7 +143,7 @@ fn repeated_overflow_does_not_force_compaction_estimate() {
     let prepared = &compactions[0];
     assert_eq!(
         prepared.token_estimate,
-        estimate_message_tokens(&prepared.messages)
+        Some(estimate_message_tokens(&prepared.messages))
     );
 }
 

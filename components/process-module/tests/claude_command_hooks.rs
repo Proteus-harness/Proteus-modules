@@ -211,7 +211,14 @@ async fn stop_continues_the_same_turn_then_persists_its_success() {
         "env":{"PYTHONDONTWRITEBYTECODE":"1","PYTHONPATH":harness("examples/modules")},
         "exports":{"tool":{"project-check-fixture-tools":{}}}
     })).unwrap());
-    attach(&mut config, workspace.path(), "Stop", "stop-once", None);
+    let callbacks = workspace.path().join("stop-callbacks.jsonl");
+    attach(
+        &mut config,
+        workspace.path(),
+        "Stop",
+        "stop-once",
+        Some(callbacks.to_str().unwrap()),
+    );
     let runtime = runtime(
         config,
         workspace.path(),
@@ -222,6 +229,7 @@ async fn stop_continues_the_same_turn_then_persists_its_success() {
     )
     .await;
     runtime.run("check the project".into()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(callbacks).unwrap(), "false\ntrue\n");
     let projection = crate::session_storage::open(runtime.session_dir().unwrap().to_path_buf())
         .unwrap()
         .load_projection()
@@ -237,7 +245,12 @@ async fn stop_continues_the_same_turn_then_persists_its_success() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(attempts, [0, 1]);
+    // Only full tracing records the second callback's no-op Continue.
+    if std::env::var_os("PROTEUS_HOOK_TRACE").is_some_and(|mode| mode == "full") {
+        assert_eq!(attempts, [0, 1]);
+    } else {
+        assert_eq!(attempts, [0]);
+    }
     assert_eq!(
         projection
             .records

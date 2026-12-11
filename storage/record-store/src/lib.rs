@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 
 #[cfg(any(feature = "jsonl-frame-io", feature = "sealed-jsonl"))]
 mod bounded_jsonl;
+#[cfg(any(feature = "object-io", feature = "sealed-jsonl"))]
+mod digest_hex;
 #[cfg(feature = "jsonl-frame-io")]
 pub mod jsonl_frames;
 mod lease;

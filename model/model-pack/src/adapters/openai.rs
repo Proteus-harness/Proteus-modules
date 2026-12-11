@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
 use futures_util::stream as futures_stream;
 use proteus_contracts::contracts::{ModelCatalog, ModelQuotaSnapshot};
 use serde_json::Value;
@@ -145,7 +144,18 @@ struct OpenAiPromptCacheConfig {
 
 impl OpenAiResponsesClient {
     pub fn from_provider_config(config: Value) -> Result<Self> {
-        Self::from_provider_config_with_http(config, reqwest::Client::builder())
+        let mut client = Self::from_provider_config_with_http(config, reqwest::Client::builder())?;
+        // The API-key adapter now owns the typed versions. Do not also pin
+        // these maps in the raw config kept for per-request secret resolution.
+        if let Some(raw) = client.secret_config.as_object_mut() {
+            raw.retain(|name, _| {
+                !matches!(
+                    name.as_str(),
+                    "capabilities" | "client_metadata" | "hosted_tools"
+                )
+            });
+        }
+        Ok(client)
     }
 
     fn from_provider_config_with_http(
@@ -253,14 +263,14 @@ impl Model for OpenAiResponsesClient {
 
     async fn quota(&self) -> Result<Option<ModelQuotaSnapshot>> {
         if let Some(go) = &self.go {
-            return Ok(Some(go.quota(&self.secret_config).await?));
+            return Ok(Some(go.quota(&self.http, &self.secret_config).await?));
         }
         self.codex_quota().await
     }
 
     async fn catalog(&self) -> Result<Option<ModelCatalog>> {
         if let Some(go) = &self.go {
-            return Ok(Some(go.catalog().await?));
+            return Ok(Some(go.catalog(&self.http).await?));
         }
         self.codex_catalog().await
     }
@@ -345,9 +355,9 @@ impl OpenAiResponsesClient {
         let idle_timeout = self.stream_idle_timeout;
         // Only the optional replay needs the adapter after opening the stream.
         let fallback = fallback_request.map(|request| (self.clone(), request));
-        let mut sse = response.bytes_stream().eventsource();
+        let mut sse = super::sse::events(response);
         let events = async_stream::stream! {
-            let mut state = OpenAiStreamState::for_compaction(compact);
+            let mut state = OpenAiStreamState::for_http_stream(compact);
             let mut saw_terminal_event = false;
             loop {
                 let chunk = match idle_timeout.next(&mut sse).await {
@@ -361,28 +371,29 @@ impl OpenAiResponsesClient {
                 };
                 match chunk {
                     Ok(event) => {
-                        let mapped = state.translate(&event.data);
-                        // The mapped events are owned; release the raw SSE frame before yielding.
+                        let Some(mapped) = state.translate(&event.data) else {
+                            continue;
+                        };
+                        // The mapped event is owned; release the raw SSE frame before yielding.
                         drop(event);
-                        for mapped in mapped {
-                            if compact && !matches!(mapped, ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }) {
-                                continue;
-                            }
-                            if matches!(
-                                mapped,
-                                ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }
-                            ) {
-                                // Nothing after this frame can use the accumulated repair data.
-                                state = OpenAiStreamState::default();
-                                saw_terminal_event = true;
-                            }
+                        if matches!(
+                            mapped,
+                            ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }
+                        ) {
+                            // Nothing after this frame can use the accumulated repair data.
+                            drop(state);
+                            saw_terminal_event = true;
                             yield Ok(mapped);
-                        }
-                        if saw_terminal_event {
                             break;
+                        }
+                        if !compact {
+                            yield Ok(mapped);
                         }
                     }
                     Err(error) => {
+                        // The broken stream will never repair or complete this response.
+                        // A diagnostic retry builds its result from a separate HTTP response.
+                        drop(state);
                         if let Some((client, request)) = fallback {
                             match client.complete_response(request).await {
                                 Ok(response) => yield Ok(ModelStreamEvent::Response { response }),

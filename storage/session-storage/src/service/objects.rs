@@ -224,7 +224,12 @@ impl State {
             "session generation is retired"
         );
         // Keep ownership until both directory removal and durable receipt finish.
-        let writer = self.writers.remove(&lease.session);
+        let mut writer = self.writers.remove(&lease.session);
+        // Only the backend and its ownership need to survive the filesystem work.
+        // A failed deletion is resumed from its durable receipt, not this Fold.
+        if let Some(writer) = &mut writer {
+            writer.fold = None;
+        }
         let response = self.finish_delete(&dir, &lease.session, control, operation_id);
         drop((writer, recovered_ownership));
         response
@@ -327,8 +332,6 @@ impl State {
         self.catalog.remove(session);
         self.snapshots
             .retain(|_, snapshot| &snapshot.identity.session != session);
-        self.snapshot_order
-            .retain(|key| self.snapshots.contains_key(key));
         Ok(SessionStorageResponse::Done)
     }
 }

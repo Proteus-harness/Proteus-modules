@@ -28,7 +28,7 @@ pub(crate) fn output_metadata_with_extra(
     context_token_estimate: Option<u32>,
     extra: Value,
 ) -> Value {
-    let token_estimate = estimate_message_tokens(messages).or(context_token_estimate);
+    let token_estimate = estimate_message_tokens(messages);
     let mut metadata = json!({
         "session_id": input.runtime.conversation.as_ref().map(|c| c.session_id),
         "thread_id": input.runtime.conversation.as_ref().map(|c| c.thread_id),

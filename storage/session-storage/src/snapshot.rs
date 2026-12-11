@@ -5,11 +5,27 @@ use proteus_contracts::contracts::session_storage::{
     StorageHistoryPoint, StorageRecordPage, StorageResumeState, StorageRevision, StorageSnapshot,
 };
 use proteus_contracts::domain::SessionId;
+use proteus_contracts::model_standard::{CanonicalMessage, ContentPart};
 use proteus_contracts::storage::journal::{
     HistoryMutationKind, JournalEntry, JournalReadRecord, JournalRecord,
 };
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
 use std::borrow::Cow;
+
+// Raw UTF-8 bytes provide a lower bound, not an estimate of the full JSON:
+// escaping can only add bytes, and non-text fields are not counted here.
+pub(crate) fn history_text_at_least(messages: &[CanonicalMessage], min_bytes: usize) -> bool {
+    let mut remaining = min_bytes;
+    for part in messages.iter().flat_map(|message| &message.parts) {
+        if let ContentPart::Text { text } = &part.payload {
+            remaining = remaining.saturating_sub(text.len());
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    remaining == 0
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Fold {
@@ -290,10 +306,18 @@ impl SnapshotState {
         }
         self.source.reset()?;
         let mut state = Fold::default();
+        let mut completed = None;
         let id = self.identity.session.session_id;
+        let end = self.identity.revision.session_seq;
         let mut validate = |record: JournalRecord| -> Result<()> {
             if record.session_seq <= prefix.revision.session_seq {
                 state.apply_validated_owned(id, record)?;
+                if state.session_seq == prefix.revision.session_seq && state.session_seq < end {
+                    // The suffix still needs to be decoded and authenticated, but not
+                    // projected. Keep session_seq to reject a later out-of-order row.
+                    completed = Some(state.revision());
+                    state.validation = JournalValidationState::default();
+                }
             }
             Ok(())
         };
@@ -309,7 +333,7 @@ impl SnapshotState {
                 validate(record)?;
             }
         }
-        let revision = state.revision();
+        let revision = completed.unwrap_or_else(|| state.revision());
         let matches = revision == prefix.revision;
         if matches && revision.session_seq < self.identity.revision.session_seq {
             self.compared_boundary = Some((revision, hash));
@@ -366,11 +390,19 @@ impl SnapshotState {
             .map(|(fold, _)| fold.usage)
     }
 
-    fn fold_canonical_read<const USAGE: bool>(
-        &mut self,
-        capture: bool,
-    ) -> Result<(Fold, Option<Terminal>)> {
-        self.fold_snapshot(capture, Fold::apply_read::<false, USAGE>)
+    fn fold_canonical_read(&mut self, capture: bool) -> Result<Option<Terminal>> {
+        let (fold, mut terminal) = self.fold_snapshot(capture, Fold::apply_read::<false, false>)?;
+        // An accepted append cannot be empty. Restore a moved singleton
+        // only after its complete prefix has passed validation.
+        if let Some(Terminal { record, .. }) = &mut terminal
+            && record.session_seq == 1
+            && let JournalEntry::HistoryMutated(row) = &mut record.entry
+            && row.mutation == HistoryMutationKind::Append
+            && row.messages.is_empty()
+        {
+            row.messages = fold.validation.into_history();
+        }
+        Ok(terminal)
     }
 
     fn fold_snapshot(
@@ -406,7 +438,29 @@ impl SnapshotState {
         let mut visit = |record: JournalRecord, external| -> Result<()> {
             ensure!(!cancelled(), "storage read canceled");
             if capture && record.session_seq == boundary {
-                apply(&mut state, id, Cow::Borrowed(&record))?;
+                let record = if singleton
+                    && let JournalEntry::HistoryMutated(row) = &record.entry
+                    && row.mutation == HistoryMutationKind::Append
+                    && history_text_at_least(&row.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET)
+                {
+                    use proteus_contracts::storage::journal::HistoryMutated;
+                    // Validate the original unchanged. An accepted append cannot
+                    // carry a compaction report or tool bindings.
+                    let envelope = JournalRecord {
+                        entry: JournalEntry::HistoryMutated(HistoryMutated {
+                            messages: Vec::new(),
+                            compaction: None,
+                            tool_results: Vec::new(),
+                            ..*row
+                        }),
+                        ..record
+                    };
+                    apply(&mut state, id, Cow::Owned(record))?;
+                    envelope
+                } else {
+                    apply(&mut state, id, Cow::Borrowed(&record))?;
+                    record
+                };
                 terminal = Some(Terminal { record, external });
             } else {
                 apply(&mut state, id, Cow::Owned(record))?;
@@ -466,7 +520,7 @@ impl SnapshotState {
             let capture =
                 limit > 0 && self.identity.revision.session_seq.checked_sub(1) == Some(after);
             // Canonical pages need full verification, not the derived views.
-            terminal = self.fold_canonical_read::<false>(capture)?.1;
+            terminal = self.fold_canonical_read(capture)?;
         }
         // Failed pages leave no reusable cursor. Cover repositioning as well
         // as streaming with the same source-version check.
@@ -487,10 +541,12 @@ impl SnapshotState {
             if terminal.is_some() && before != page_version {
                 self.source.verify_fixed_prefix()?;
             }
+            // Without a reusable witness we must decode the row again. Drop its
+            // previous owner before rewinding, not at the end of the page.
             if let Some(Terminal {
                 record,
                 external: Some(external),
-            }) = terminal
+            }) = terminal.take()
                 && before == page_version
             {
                 reuse = Some((external, record));

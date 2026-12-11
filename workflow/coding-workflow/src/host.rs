@@ -1,7 +1,7 @@
 use proteus_contracts::{
     contracts::{
-        ContextPreparationInput, ContextPreparationTarget, ToolSelectionRequest,
-        ToolSelectionSnapshot,
+        ContextPreparationInput, ContextPreparationTarget, ToolSelectionOutput,
+        ToolSelectionRequest,
     },
     domain::{CacheHints, ContextBundle, Event, HistoryCompactionReport, ToolCall, ToolResult},
     model_standard::{
@@ -151,14 +151,8 @@ fn request_from_state_with_instruction_blocks_and_options(
     if let Some(text) = super::intents::instructions(input)? {
         instructions.push(InstructionBlock::new(InstructionKind::Developer, text, 95));
     }
-    let selected = select_tools(host, input, phase)?;
-    let selection_metadata = selected.output.metadata;
-    let mut tools = selected.output.tools;
-    if phase == "plan" {
-        tools.retain(|tool| matches!(tool.safety, proteus_contracts::domain::ToolSafety::ReadOnly));
-    }
-    let dynamic_tools_enabled = options.include_dynamic_meta_tools
-        && dynamic_tools::append_meta_tools_if_hidden(&mut tools, &selected.candidates, phase);
+    let (selection, dynamic_tools_enabled) =
+        select_request_tools(host, input, phase, options.include_dynamic_meta_tools)?;
     if let Some(developer_instructions) = developer_instructions {
         instructions.push(InstructionBlock::new(
             InstructionKind::Developer,
@@ -182,7 +176,7 @@ fn request_from_state_with_instruction_blocks_and_options(
         messages.to_vec(),
     )
     .with_instructions(instructions)
-    .with_tools(tools)
+    .with_tools(selection.tools)
     .with_reasoning(input.runtime.reasoning.clone())
     .with_cache(CacheHints::new(true, true).with_routing_key(cache_routing_key(input)));
     // Прокидываем потолок окна из capabilities в лимиты запроса, чтобы снимок
@@ -251,10 +245,10 @@ fn request_from_state_with_instruction_blocks_and_options(
     // Telemetry селектора (hidden count, saved schema tokens и т.п.) не должна
     // теряться на workflow-границе: кладём её в metadata запроса, откуда её
     // видят снимки usage и event log.
-    if !selection_metadata.is_null() {
+    if !selection.metadata.is_null() {
         insert_metadata(
             &mut request.metadata,
-            [("tool_selection", selection_metadata)],
+            [("tool_selection", selection.metadata)],
         );
     }
     Ok(PreparedRequest {
@@ -295,7 +289,7 @@ fn compact_messages(
     source.write_metadata(&mut request.metadata);
     let compaction_input = ContextPreparationInput::from_request(request)
         .with_reason(reason)
-        .with_token_estimate(token_estimate)
+        .with_token_estimate(Some(token_estimate))
         .with_window_tokens(input.runtime.max_input_tokens);
     let result = host.prepare_context(&compaction_input)?;
     let output = result.output;
@@ -338,17 +332,34 @@ pub(super) fn complete_model(
     Ok(response)
 }
 
-fn select_tools(
+// The candidate inventory belongs to tool selection, not to history preparation.
+fn select_request_tools(
     host: &WorkflowModuleHostMut<'_>,
     input: &WorkflowModuleInput,
     phase: &str,
-) -> Result<ToolSelectionSnapshot, ProcessModuleError> {
+    include_dynamic_meta_tools: bool,
+) -> Result<(ToolSelectionOutput, bool), ProcessModuleError> {
     ensure_not_cancelled(host)?;
-    let request = ToolSelectionRequest::new(input.task.clone())
-        .with_reason("before_model_request")
-        .with_phase(phase);
-    host.select_tools(&request)
-        .map_err(|error| ProcessModuleError::new(error.message))
+    let mut selection = {
+        let request = ToolSelectionRequest::new(input.task.clone())
+            .with_reason("before_model_request")
+            .with_phase(phase);
+        host.select_tools(&request)
+            .map_err(|error| ProcessModuleError::new(error.message))?
+    };
+    if phase == "plan" {
+        selection
+            .output
+            .tools
+            .retain(|tool| matches!(tool.safety, proteus_contracts::domain::ToolSafety::ReadOnly));
+    }
+    let dynamic = include_dynamic_meta_tools
+        && dynamic_tools::append_meta_tools_if_hidden(
+            &mut selection.output.tools,
+            &selection.candidates,
+            phase,
+        );
+    Ok((selection.output, dynamic))
 }
 
 /// Выполняет батч tool calls одного ответа модели. Workflow-owned meta-tools

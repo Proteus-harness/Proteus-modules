@@ -33,7 +33,6 @@ pub(crate) struct Go {
     catalog_snapshot: Option<PathBuf>,
     refresh_after: Mutex<Option<Instant>>,
     quota: Mutex<Option<(Instant, [u8; 32], ModelQuotaSnapshot)>>,
-    http: Client,
 }
 
 impl Go {
@@ -51,9 +50,6 @@ impl Go {
             catalog_snapshot,
             refresh_after: Mutex::new(None),
             quota: Mutex::new(None),
-            http: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
         }))
     }
     pub(super) fn key(&self, config: &Value) -> Result<String> {
@@ -93,22 +89,25 @@ impl Go {
         }
         Ok(())
     }
-    pub(crate) async fn catalog(&self) -> Result<ModelCatalog> {
-        self.catalog_from(MODELS).await
+    pub(crate) async fn catalog(&self, http: &Client) -> Result<ModelCatalog> {
+        self.catalog_from(http, MODELS).await
     }
 
-    async fn catalog_from(&self, url: &str) -> Result<ModelCatalog> {
+    async fn catalog_from(&self, http: &Client, url: &str) -> Result<ModelCatalog> {
         let mut refresh_after = self.refresh_after.lock().await;
-        Ok(match self.refresh_if_due(url, &mut refresh_after).await {
-            Some(catalog) => catalog,
-            None => self.models.read().unwrap().catalog(),
-        })
+        Ok(
+            match self.refresh_if_due(http, url, &mut refresh_after).await {
+                Some(catalog) => catalog,
+                None => self.models.read().unwrap().catalog(),
+            },
+        )
     }
 
     // A newly fetched list still needs a validated public projection. At a
     // warm/backoff hit, only a caller actually requesting the list needs it.
     async fn refresh_if_due(
         &self,
+        http: &Client,
         url: &str,
         refresh_after: &mut Option<Instant>,
     ) -> Option<ModelCatalog> {
@@ -116,7 +115,7 @@ impl Go {
             return None;
         }
         let fresh = bytes(
-            self.http.get(url).timeout(Duration::from_secs(3)),
+            http.get(url).timeout(Duration::from_secs(3)),
             CATALOG_MAX_BYTES,
         )
         .await
@@ -129,19 +128,23 @@ impl Go {
             if let Some(path) = self.catalog_snapshot.clone() {
                 let _ =
                     tokio::task::spawn_blocking(move || write_catalog_snapshot(&path, &raw)).await;
+            } else {
+                drop(raw);
             }
-            return Some(catalog);
+            // Materialize the exact published generation after retiring the old rows and body.
+            return Some(Arc::unwrap_or_clone(catalog));
         }
         // Keep the last valid list or the packaged offline snapshot. Retry in 15 seconds.
         *refresh_after = Some(Instant::now() + Duration::from_secs(15));
         None
     }
-    pub(super) async fn quota(&self, config: &Value) -> Result<ModelQuotaSnapshot> {
-        self.quota_from(config, USAGE, BUDGETS).await
+    pub(super) async fn quota(&self, http: &Client, config: &Value) -> Result<ModelQuotaSnapshot> {
+        self.quota_from(http, config, USAGE, BUDGETS).await
     }
 
     async fn quota_from(
         &self,
+        http: &Client,
         config: &Value,
         usage_url: &str,
         budgets_url: &str,
@@ -150,16 +153,17 @@ impl Go {
         let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
         let fingerprint: [u8; 32] = digest.as_ref().try_into().unwrap();
         let mut cache = self.quota.lock().await;
-        if let Some((at, hash, value)) = &*cache
+        // Expired quotas cannot be reused on failure. Keep a fresh entry
+        // for its original account if a different account's refresh fails.
+        cache.take_if(|(at, _, _)| at.elapsed() >= Duration::from_secs(30));
+        if let Some((_, hash, value)) = &*cache
             && *hash == fingerprint
-            && at.elapsed() < Duration::from_secs(30)
         {
             return Ok(value.clone());
         }
         let get = |url, seconds| {
             bytes(
-                self.http
-                    .get(url)
+                http.get(url)
                     .bearer_auth(&key)
                     .timeout(Duration::from_secs(seconds)),
                 1_048_576,
@@ -185,10 +189,13 @@ fn catalog_snapshot_path() -> Option<PathBuf> {
 }
 
 fn read_catalog_snapshot(path: &Path) -> Option<Models> {
-    let mut data = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(CATALOG_MAX_BYTES as u64 + 1)
+    let file = std::fs::File::open(path).ok()?;
+    // Length is only a reservation hint. Keep the extra byte and check the actual read.
+    let capacity = file
+        .metadata()
+        .map_or(0, |m| m.len().min(CATALOG_MAX_BYTES as u64) as usize + 1);
+    let mut data = Vec::with_capacity(capacity);
+    file.take(CATALOG_MAX_BYTES as u64 + 1)
         .read_to_end(&mut data)
         .ok()?;
     if data.len() > CATALOG_MAX_BYTES {

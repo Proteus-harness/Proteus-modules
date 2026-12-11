@@ -4,10 +4,11 @@ use proteus_contracts::model_standard::ModelCapabilities;
 use serde::Deserialize;
 
 use super::super::catalog_display_name;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(super) struct Models {
-    catalog: ModelCatalog,
+    catalog: Arc<ModelCatalog>,
     // Build both collections together, and never edit either in place.
     entries: Vec<Entry>,
 }
@@ -154,12 +155,15 @@ impl Models {
         );
         let catalog = ModelCatalog { models };
         catalog.validate().map_err(anyhow::Error::msg)?;
-        Ok(Self { catalog, entries })
+        Ok(Self {
+            catalog: Arc::new(catalog),
+            entries,
+        })
     }
 
-    pub(super) fn parse_with_catalog(bytes: &[u8]) -> Result<(Self, ModelCatalog)> {
+    pub(super) fn parse_with_catalog(bytes: &[u8]) -> Result<(Self, Arc<ModelCatalog>)> {
         let models = Self::parse(bytes)?;
-        let catalog = models.catalog();
+        let catalog = Arc::clone(&models.catalog);
         Ok((models, catalog))
     }
 
@@ -172,7 +176,7 @@ impl Models {
     }
 
     pub(super) fn catalog(&self) -> ModelCatalog {
-        self.catalog.clone()
+        self.catalog.as_ref().clone()
     }
 }
 

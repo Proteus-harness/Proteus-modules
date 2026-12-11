@@ -120,7 +120,7 @@ impl SampleProgress {
                 tools.tool_rounds += 1;
                 self.had_tools = true;
             }
-            let batch = tools.prepare(host, input, turn, &calls, &request.tools)?;
+            let batch = tools.prepare(host, input, turn, calls, &request.tools)?;
             let parallel = batch.permits_parallel(&request.tools);
             start(batch, parallel)?;
         } else if changed {

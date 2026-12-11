@@ -8,8 +8,10 @@ use std::{
 
 const CACHE_ENVELOPE_ALLOWANCE: usize = 1024 * 1024;
 const MAX_CACHE_FILE_BYTES: usize = SESSION_STORAGE_MAX_CACHE_BYTES + CACHE_ENVELOPE_ALLOWANCE;
-// Hint only ordinary small cache documents; other object readers keep no hint.
-const CACHE_READ_HINT_MAX_BYTES: usize = 64 * 1024;
+// Size the input once for ordinary pages plus their envelope. Larger files
+// still grow on demand; the byte limit is checked on the actual read.
+const CACHE_READ_HINT_MAX_BYTES: usize =
+    SESSION_STORAGE_PAGE_BYTE_BUDGET + CACHE_ENVELOPE_ALLOWANCE;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cache<'a, S = StorageSnapshot, V = serde_json::Value> {

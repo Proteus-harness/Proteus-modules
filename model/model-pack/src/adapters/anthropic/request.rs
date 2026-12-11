@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use super::AnthropicPromptCacheConfig;
 use crate::{
     adapters::context_render::{
-        context_text_block, file_reference_block, instruction_text, text_block,
+        context_text_block, file_reference_block, into_instruction_text, text_block,
     },
     domain::{ToolCallSurface, ToolChoice, ToolSurface},
     model_standard::{
@@ -144,16 +144,10 @@ fn anthropic_system_value(system: String, cache: Option<&AnthropicPromptCacheCon
 }
 
 fn joined_instructions(
-    mut instructions: Vec<InstructionBlock>,
+    instructions: Vec<InstructionBlock>,
     mut systems: Vec<String>,
 ) -> Option<String> {
-    let mut text = match instructions.as_mut_slice() {
-        [only] if only.text.trim().is_empty() => String::new(),
-        [only] => std::mem::take(&mut only.text)
-            .into_boxed_str()
-            .into_string(),
-        many => instruction_text(many),
-    };
+    let mut text = into_instruction_text(instructions);
     // A single group is already the final system prefix.
     if text.is_empty() {
         let systems = if systems.len() == 1 {
@@ -237,7 +231,7 @@ fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>,
             } else {
                 &mut pending_tool_results
             };
-            target.extend(tool_result_blocks(&message));
+            target.extend(tool_result_blocks(message));
             continue;
         }
 
@@ -285,12 +279,14 @@ fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> 
                 blocks.push(context_text_block("text", std::borrow::Cow::Owned(chunk)))
             }
             ContentPart::ToolCall { call } => match call.surface {
-                ToolCallSurface::Function => blocks.push(json!({
-                    "type": "tool_use",
-                    "id": call.id,
-                    "name": call.name,
-                    "input": call.args,
-                })),
+                ToolCallSurface::Function => {
+                    let mut block = serde_json::Map::with_capacity(4);
+                    block.insert("type".into(), Value::String("tool_use".into()));
+                    block.insert("id".into(), Value::String(call.id));
+                    block.insert("name".into(), Value::String(call.name));
+                    block.insert("input".into(), call.args);
+                    blocks.push(Value::Object(block));
+                }
                 ToolCallSurface::Freeform => {
                     return Err(anyhow!(
                         "tool call '{}' uses freeform surface, which anthropic.messages does not support",
@@ -304,15 +300,22 @@ fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> 
                     ));
                 }
             },
-            ContentPart::ToolResult { result } => blocks.push(tool_result_block(&result)),
+            ContentPart::ToolResult { result } => blocks.push(tool_result_block(result)),
             ContentPart::ReasoningSummary { text } => {
                 blocks.push(text_block("text", format!("Reasoning summary: {text}")));
             }
-            ContentPart::Reasoning { text, signature } => blocks.push(json!({
-                "type": "thinking",
-                "thinking": text,
-                "signature": signature.as_deref().unwrap_or_default(),
-            })),
+            ContentPart::Reasoning { text, signature } => {
+                let mut block = serde_json::Map::with_capacity(3);
+                block.insert("type".into(), "thinking".into());
+                // Reuse owned replay fields without retaining spare streaming capacity.
+                block.insert(
+                    "thinking".into(),
+                    Value::String(text.into_boxed_str().into_string()),
+                );
+                let signature = signature.unwrap_or_default().into_boxed_str().into_string();
+                block.insert("signature".into(), Value::String(signature));
+                blocks.push(Value::Object(block));
+            }
             ContentPart::Opaque { format, data } => {
                 if format != super::REDACTED_THINKING_FORMAT {
                     return Err(anyhow!(
@@ -340,11 +343,14 @@ fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> 
     Ok(())
 }
 
-fn tool_result_blocks(message: &CanonicalMessage) -> impl Iterator<Item = Value> + '_ {
-    message.parts.iter().filter_map(|part| match &part.payload {
-        ContentPart::ToolResult { result } => Some(tool_result_block(result)),
-        _ => None,
-    })
+fn tool_result_blocks(message: CanonicalMessage) -> impl Iterator<Item = Value> {
+    message
+        .parts
+        .into_iter()
+        .filter_map(|part| match part.payload {
+            ContentPart::ToolResult { result } => Some(tool_result_block(result)),
+            _ => None,
+        })
 }
 
 /// Provider wire shape shared by local attachments and inline tool images.
@@ -375,19 +381,35 @@ fn image_block_moves_the_encoded_payload_and_keeps_the_wire_layout() {
     );
 }
 
-fn tool_result_block(result: &crate::domain::ToolResult) -> Value {
-    let mut images = super::super::images::tool_images(&result.content).peekable();
+fn tool_result_block(result: crate::domain::ToolResult) -> Value {
+    // A plain successful result is already the complete wire text.
+    let text = if result.ok
+        && result.error.is_none()
+        && result.content.is_empty()
+        && !result.output.is_empty()
+    {
+        result.output.into_boxed_str().into_string()
+    } else {
+        result.text_or_status()
+    };
+    // This encoder owns the history. Keep inline image bytes instead of cloning them.
+    let mut images = result
+        .content
+        .into_iter()
+        .filter_map(|part| match part {
+            crate::domain::ToolContent::Image { mime_type, data } => Some((mime_type, data)),
+            _ => None,
+        })
+        .peekable();
     let content = if images.peek().is_some() {
         // Retain the existing text/error projection, then preserve inline images.
-        let mut text = json!({ "type": "text", "text": null });
-        text["text"] = Value::String(result.text_or_status());
-        let mut blocks = vec![text];
+        let mut blocks = vec![text_block("text", text)];
         for (mime_type, data) in images {
-            blocks.push(image_block(mime_type, data.to_owned()));
+            blocks.push(image_block(&mime_type, data.into_boxed_str().into_string()));
         }
         Value::Array(blocks)
     } else {
-        Value::String(result.text_or_status())
+        Value::String(text)
     };
     let mut block = json!({
         "type": "tool_result",

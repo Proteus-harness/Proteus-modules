@@ -4,7 +4,10 @@ use super::*;
 use serde_json::json;
 
 fn translate(state: &mut AnthropicStreamState, kind: &str, data: Value) -> Vec<ModelStreamEvent> {
-    state.translate(kind, &data.to_string())
+    state
+        .translate(kind, &data.to_string())
+        .into_iter()
+        .collect()
 }
 
 fn start(state: &mut AnthropicStreamState, index: usize, block: Value) -> Vec<ModelStreamEvent> {
@@ -25,8 +28,10 @@ fn finish(state: &mut AnthropicStreamState, reason: &str) -> CanonicalModelRespo
         "message_delta",
         json!({"delta": {"stop_reason": reason}}),
     );
-    let mut events = state.translate("message_stop", "{}");
-    match events.pop().expect("terminal event") {
+    match state
+        .translate("message_stop", "{}")
+        .expect("terminal event")
+    {
         ModelStreamEvent::Response { response } => response,
         other => panic!("expected Response, got {other:?}"),
     }

@@ -4,7 +4,9 @@ use ::record_store::sqlite_rows::{
     self as encoded_rows, PrefixRows, PrefixStatus, is_writer_journal, payload_bytes,
 };
 use anyhow::{Context, ensure};
-use proteus_contracts::contracts::StorageRevision;
+use proteus_contracts::contracts::{
+    StorageRevision, session_storage::SESSION_STORAGE_PAGE_BYTE_BUDGET,
+};
 use ring::digest::{Context as HashContext, SHA256};
 use rusqlite::{Connection, params};
 mod projection;
@@ -126,7 +128,7 @@ impl Sqlite {
     ) -> Result<
         Option<(
             Box<dyn RecordSnapshot>,
-            Fold,
+            proteus_contracts::contracts::session_storage::StorageResumeState,
             crate::display::DisplayRecords,
         )>,
     > {
@@ -139,12 +141,19 @@ impl Sqlite {
         let Some(fold) = projection::restore(&conn, id, &head)? else {
             return Ok(None);
         };
+        // Only the resume state must survive the independent display scan.
+        let state = fold.into_resume(id);
         let Some(display) = projection::stage_display(&conn, id, head.revision, budget, cancelled)?
         else {
             return Ok(None);
         };
+        // Display pages now read the private stage. Keep the transaction pinned
+        // for canonical reads, but don't retain its scan cache on every live handle.
+        if display.bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64 {
+            let _ = conn.release_memory();
+        }
         let source = SqliteSnapshot::projected(conn, id, head);
-        Ok(Some((Box::new(source), fold, display)))
+        Ok(Some((Box::new(source), state, display)))
     }
 
     pub(crate) fn indexed_tail(

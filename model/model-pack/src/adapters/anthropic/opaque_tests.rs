@@ -41,7 +41,7 @@ fn stream_response(blocks: &Value) -> CanonicalModelResponse {
         );
         // Encrypted data belongs only to the canonical response, never a display delta.
         if block["type"] == "redacted_thinking" {
-            assert!(start_events.is_empty());
+            assert!(start_events.is_none());
         }
         events.extend(start_events);
         let deltas = match block["type"].as_str().unwrap() {
@@ -214,9 +214,6 @@ fn malformed_redacted_response_is_an_error_in_both_transports() {
             "content_block_start",
             &json!({"index": 0, "content_block": block}).to_string(),
         );
-        assert!(matches!(
-            events.as_slice(),
-            [ModelStreamEvent::Error { .. }]
-        ));
+        assert!(matches!(events, Some(ModelStreamEvent::Error { .. })));
     }
 }

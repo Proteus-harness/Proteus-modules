@@ -192,13 +192,13 @@ fn non_string_delta_keeps_the_last_stop_but_an_unknown_string_replaces_it() {
         (json!("future"), FinishReason::Unknown),
     ] {
         let mut state = AnthropicStreamState::default();
-        state.translate("message_delta", r#"{"delta":{"stop_reason":"end_turn"}}"#);
-        state.translate(
+        let _ = state.translate("message_delta", r#"{"delta":{"stop_reason":"end_turn"}}"#);
+        let _ = state.translate(
             "message_delta",
             &json!({"delta":{"stop_reason":next}}).to_string(),
         );
         let events = state.translate("message_stop", "{}");
-        let [ModelStreamEvent::Response { response }] = &events[..] else {
+        let Some(ModelStreamEvent::Response { response }) = events else {
             panic!("expected terminal response");
         };
         assert_eq!(response.finish_reason, expected);

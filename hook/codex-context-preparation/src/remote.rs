@@ -99,18 +99,23 @@ fn complete_checkpoint(
     host: &mut dyn HookModuleHost,
 ) -> Result<CanonicalMessage, ProcessModuleError> {
     let max_retries = config.stream_max_retries.min(REMOTE_STREAM_RETRY_LIMIT);
-    let request = serde_json::to_string(&request).map_err(super::error)?;
+    let mut encoded = serde_json::to_string(&request).map_err(super::error)?;
+    drop(request);
     let mut retries = 0;
     loop {
         ensure_not_cancelled(host)?;
-        let response = host
-            .complete_model_json(request.clone())
-            .and_then(|response| {
-                ensure_not_cancelled(host)?;
-                let response: CanonicalModelResponse =
-                    serde_json::from_str(&response).map_err(super::error)?;
-                checkpoint(response)
-            });
+        // Keep a copy only while a later attempt can still need it.
+        let attempt = if retries == max_retries {
+            std::mem::take(&mut encoded)
+        } else {
+            encoded.clone()
+        };
+        let response = host.complete_model_json(attempt).and_then(|response| {
+            ensure_not_cancelled(host)?;
+            let response: CanonicalModelResponse =
+                serde_json::from_str(&response).map_err(super::error)?;
+            checkpoint(response)
+        });
         match response {
             Ok(checkpoint) => return Ok(checkpoint),
             Err(error) => {

@@ -39,9 +39,19 @@ pub(super) struct OpenAiStreamState {
     text_positions: HashMap<String, TextPosition>,
     completed: Completed,
     streamed_items: BTreeMap<usize, (String, BTreeMap<u64, (String, bool)>)>,
+    take_terminal_items: bool,
 }
 
 impl OpenAiStreamState {
+    pub(super) fn for_http_stream(compact: bool) -> Self {
+        // HTTP stops at the first terminal frame, so it can move the repair
+        // strings into the response before canonical parsing.
+        Self {
+            take_terminal_items: true,
+            ..Self::for_compaction(compact)
+        }
+    }
+
     pub(super) fn for_compaction(compact: bool) -> Self {
         Self {
             completed: if compact {
@@ -53,15 +63,11 @@ impl OpenAiStreamState {
         }
     }
 
-    pub(super) fn translate(&mut self, data: &str) -> Vec<ModelStreamEvent> {
-        let Ok(mut parsed) = serde_json::from_str::<Value>(data) else {
-            return Vec::new();
-        };
+    pub(super) fn translate(&mut self, data: &str) -> Option<ModelStreamEvent> {
+        let mut parsed = serde_json::from_str::<Value>(data).ok()?;
         // Responses dispatches on the JSON envelope. The SSE event-name field
         // may be absent or unrelated; it is never a second protocol reader.
-        let Some(event_type) = parsed.get("type").and_then(Value::as_str) else {
-            return Vec::new();
-        };
+        let event_type = parsed.get("type")?.as_str()?;
         let index = parsed
             .get("output_index")
             .and_then(Value::as_u64)
@@ -69,16 +75,14 @@ impl OpenAiStreamState {
         match event_type {
             "response.output_item.added" | "response.output_item.done" => {
                 let done = event_type == "response.output_item.done";
-                let Some(item) = parsed.get_mut("item") else {
-                    return Vec::new();
-                };
+                let item = parsed.get_mut("item")?;
                 let item: &Value = match &mut self.completed {
                     Completed::Response(items) if done => items.push_mut(item.take()),
                     Completed::Compact(checkpoint)
                         if done && super::compaction::is_checkpoint(item) =>
                     {
                         checkpoint.record(item.take());
-                        return Vec::new();
+                        return None;
                     }
                     _ => item,
                 };
@@ -93,7 +97,7 @@ impl OpenAiStreamState {
                             | "file_search_call"
                     )
                 ) {
-                    return Vec::new();
+                    return None;
                 }
                 if let (Some(id), Some(call_id)) = (
                     item.get("id").and_then(Value::as_str),
@@ -106,38 +110,39 @@ impl OpenAiStreamState {
                 match parse_message_phase(item) {
                     Ok(phase) => {
                         // A phase can arrive after the first visible delta.
-                        self.text_positions.entry(key).or_default().phase = phase;
+                        if phase.is_some() {
+                            self.text_positions.entry(key).or_default().phase = phase;
+                        } else if let Some(position) = self.text_positions.get_mut(&key) {
+                            // Reset an earlier phase without forgetting visible part boundaries.
+                            position.phase = None;
+                        }
                     }
                     Err(error) => {
-                        return vec![ModelStreamEvent::Error {
+                        return Some(ModelStreamEvent::Error {
                             failure: crate::model_standard::ModelFailure::other(error.to_string()),
-                        }];
+                        });
                     }
                 }
-                if done {
-                    match parse_output_item(item, None) {
-                        Ok(Some(mut message)) => {
-                            message.id = message_id;
-                            return vec![ModelStreamEvent::MessageCompleted { message }];
-                        }
-                        Ok(None) => return Vec::new(),
-                        Err(error) => {
-                            return vec![ModelStreamEvent::Error {
-                                failure: crate::model_standard::ModelFailure::other(
-                                    error.to_string(),
-                                ),
-                            }];
-                        }
-                    }
+                if !done {
+                    return None;
                 }
-                Vec::new()
+                match parse_output_item(item, None) {
+                    Ok(Some(mut message)) => {
+                        message.id = message_id;
+                        Some(ModelStreamEvent::MessageCompleted { message })
+                    }
+                    Ok(None) => None,
+                    Err(error) => Some(ModelStreamEvent::Error {
+                        failure: crate::model_standard::ModelFailure::other(error.to_string()),
+                    }),
+                }
             }
             "response.output_text.delta" | "response.refusal.delta" | "response.refusal.done" => {
                 let refusal = event_type.starts_with("response.refusal.");
                 let done = event_type == "response.refusal.done";
                 let field = if done { "refusal" } else { "delta" };
                 let Some(Value::String(text)) = parsed.get_mut(field).map(Value::take) else {
-                    return Vec::new();
+                    return None;
                 };
                 let key = match parsed.get_mut("item_id").map(Value::take) {
                     Some(Value::String(key)) => key,
@@ -148,7 +153,7 @@ impl OpenAiStreamState {
                     // completed checkpoint, never text/refusal deltas, as output.
                     // Keep the ID in case the terminal item resolves to this key.
                     self.ids.entry(key).or_insert_with(new_message_id);
-                    return Vec::new();
+                    return None;
                 }
                 let message_id = self.ids.get(key.as_str()).copied().unwrap_or_else(|| {
                     let id = new_message_id();
@@ -177,7 +182,7 @@ impl OpenAiStreamState {
                     text
                 };
                 if emitted.is_empty() {
-                    return Vec::new();
+                    return None;
                 }
                 let text = emitted;
                 let position = self.text_positions.entry(key).or_default();
@@ -188,59 +193,53 @@ impl OpenAiStreamState {
                 } else {
                     text
                 };
-                vec![ModelStreamEvent::TextDelta {
+                Some(ModelStreamEvent::TextDelta {
                     message_id,
                     phase,
                     text,
-                }]
+                })
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_summary.delta" => {
                 if let Some(Value::String(delta)) = parsed.get_mut("delta") {
-                    return vec![ModelStreamEvent::ReasoningSummaryDelta {
+                    return Some(ModelStreamEvent::ReasoningSummaryDelta {
                         text: std::mem::take(delta),
-                    }];
+                    });
                 }
-                Vec::new()
+                None
             }
             "response.completed" => {
                 let completed_items = match &mut self.completed {
                     Completed::Response(items) => std::mem::take(items),
                     Completed::Compact(checkpoint) => {
                         if let Err(error) = checkpoint.finish(&mut parsed) {
-                            return vec![ModelStreamEvent::Error {
+                            return Some(ModelStreamEvent::Error {
                                 failure: crate::model_standard::ModelFailure::other(
                                     error.to_string(),
                                 ),
-                            }];
+                            });
                         }
                         return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
                     }
                 };
-                let streamed_items = || {
-                    self.streamed_items
-                        .values()
-                        .map(|(key, parts)| {
-                            let mut item = json!({
-                                "id": key, "type": "message", "role": "assistant",
-                                "phase": self.text_positions.get(key).and_then(|position| position.phase),
-                                "content": [],
-                            });
-                            item["content"] = Value::Array(
-                                parts
-                                    .values()
-                                    .map(|(text, refusal)| {
-                                        if *refusal {
-                                            json!({"type": "refusal", "refusal": text})
-                                        } else {
-                                            json!({"type": "output_text", "text": text})
-                                        }
-                                    })
-                                    .collect(),
-                            );
-                            item
+                let positions = &self.text_positions;
+                if self.take_terminal_items {
+                    let rows = std::mem::take(&mut self.streamed_items);
+                    let streamed_items = || {
+                        rows.into_values().map(|(key, parts)| {
+                            let phase = positions.get(&key).and_then(|position| position.phase);
+                            reconstruct_item(key, phase, parts.into_values())
                         })
-                };
-                finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
+                    };
+                    finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
+                } else {
+                    let streamed_items = || {
+                        self.streamed_items.values().map(|(key, parts)| {
+                            let phase = positions.get(key).and_then(|position| position.phase);
+                            reconstruct_item(key.clone(), phase, parts.values().cloned())
+                        })
+                    };
+                    finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
+                }
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 translate_tool_call_delta(&mut parsed, &self.call_ids)
@@ -250,7 +249,34 @@ impl OpenAiStreamState {
     }
 }
 
+fn reconstruct_item(
+    key: String,
+    phase: Option<MessagePhase>,
+    parts: impl Iterator<Item = (String, bool)>,
+) -> Value {
+    let mut item = json!({
+        "id": null, "type": "message", "role": "assistant", "phase": phase,
+        "content": [],
+    });
+    item["id"] = Value::String(key);
+    item["content"] = Value::Array(
+        parts
+            .map(|(text, refusal)| {
+                let (kind, field) = if refusal {
+                    ("refusal", "refusal")
+                } else {
+                    ("output_text", "text")
+                };
+                let mut part = json!({"type": kind});
+                part[field] = Value::String(text);
+                part
+            })
+            .collect(),
+    );
+    item
+}
+
 #[cfg(test)]
-pub(super) fn translate_sse_event(data: &str) -> Vec<ModelStreamEvent> {
+pub(super) fn translate_sse_event(data: &str) -> Option<ModelStreamEvent> {
     OpenAiStreamState::default().translate(data)
 }

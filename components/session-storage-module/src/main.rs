@@ -56,6 +56,19 @@ impl Export for StorageExport {
             return self.standard.invoke(method, params, host);
         }
         match params.get("operation").and_then(Value::as_str) {
+            Some(
+                "resume"
+                | "read_committed_turn"
+                | "commit"
+                | "compare_exchange_metadata"
+                | "compare_exchange_session_metadata",
+            ) => {
+                // Keep writer-backed operations on the standard (non-cancellable)
+                // path. Move owned history and metadata into the same wire slots as reads.
+                let request: SessionStorageRequest = serde_json::from_value(params)?;
+                request.validate()?;
+                return display_reply::writer_into_value(self.backend.0.execute(request)?);
+            }
             // Canonical reads, metadata and disposable caches do not
             // require projection negotiation.
             Some(

@@ -32,7 +32,10 @@ struct ModelsResponse {
 
 impl ModelsResponse {
     fn into_catalog(mut self) -> Result<ModelCatalog> {
-        self.models.sort_by_key(|model| model.priority);
+        // Stable sort still reserves a scratch buffer for a long, already ordered list.
+        if !self.models.is_sorted_by_key(|model| model.priority) {
+            self.models.sort_by_key(|model| model.priority);
+        }
         let catalog = ModelCatalog {
             models: self
                 .models
@@ -112,7 +115,6 @@ impl OpenAiResponsesClient {
         super::codex_metadata::get_or_refresh(
             &self.catalog_cache,
             CACHE_TTL,
-            super::codex_metadata::ExpiredEntry::DropBeforeRefresh,
             "ChatGPT model catalog timed out",
             async {
                 let response =

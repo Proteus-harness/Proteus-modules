@@ -267,7 +267,7 @@ pub(crate) fn preflight_token_estimate(
     messages: &[CanonicalMessage],
     last_usage: Option<&LastModelUsage>,
     context_hint: Option<u32>,
-) -> (Option<u32>, ContextTokenEstimateSource) {
+) -> (u32, ContextTokenEstimateSource) {
     let last = last_usage.filter(|last| last.message_count <= messages.len());
     if last.is_none() && context_hint.is_none() {
         return (
@@ -280,18 +280,17 @@ pub(crate) fn preflight_token_estimate(
         .iter()
         .flat_map(|message| &message.parts)
         .any(|part| matches!(part.payload, ContentPart::Opaque { .. }));
-    let estimate = match (last, has_opaque) {
-        (Some(last), _) => Some(effective_token_estimate(messages, last, has_opaque)),
-        // A restored hint covers this checkpoint. The generic estimate
-        // cannot interpret it and would be discarded.
-        (None, true) => context_hint,
-        (None, false) => estimate_message_tokens(messages),
+    let estimate = match (last, context_hint, has_opaque) {
+        (Some(last), _, _) => effective_token_estimate(messages, last, has_opaque),
+        // A restored hint covers this checkpoint, including a valid zero.
+        (None, Some(hint), true) => hint,
+        (None, _, _) => estimate_message_tokens(messages),
     };
     (
         if has_opaque {
             estimate
         } else {
-            estimate.max(context_hint)
+            estimate.max(context_hint.unwrap_or_default())
         },
         ContextTokenEstimateSource::Observed,
     )
@@ -330,11 +329,8 @@ fn effective_token_estimate(
     whole.max(known.saturating_add(delta))
 }
 
-pub(crate) fn estimate_message_tokens(messages: &[CanonicalMessage]) -> Option<u32> {
-    Some(tokens_from_message_bytes(
-        message_text_bytes(messages),
-        messages.len(),
-    ))
+pub(crate) fn estimate_message_tokens(messages: &[CanonicalMessage]) -> u32 {
+    tokens_from_message_bytes(message_text_bytes(messages), messages.len())
 }
 
 fn message_text_bytes(messages: &[CanonicalMessage]) -> usize {
@@ -393,12 +389,12 @@ mod effective_estimate_tests {
         };
         assert_eq!(
             preflight_token_estimate(&messages, Some(&last), None).0,
-            Some(214)
+            214
         );
         messages.push(text_message(&"x".repeat(400)));
         assert_eq!(
             preflight_token_estimate(&messages, Some(&last), None).0,
-            Some(315)
+            315
         );
     }
 
@@ -418,7 +414,7 @@ mod effective_estimate_tests {
         for usage in [None, Some(&stale)] {
             assert_eq!(
                 preflight_token_estimate(&messages, usage, Some(0)),
-                (Some(0), ContextTokenEstimateSource::Observed),
+                (0, ContextTokenEstimateSource::Observed),
             );
             assert_eq!(
                 preflight_token_estimate(&messages, usage, None),
@@ -448,9 +444,7 @@ mod effective_estimate_tests {
             message_count: 2,
         };
 
-        let estimate = preflight_token_estimate(&messages, Some(&last), None)
-            .0
-            .expect("estimate");
+        let estimate = preflight_token_estimate(&messages, Some(&last), None).0;
 
         assert!(estimate >= 52_000, "{estimate}");
     }
@@ -462,14 +456,10 @@ mod effective_estimate_tests {
             usage: TokenUsage::new(10_000, 500),
             message_count: 2,
         };
-        let base = preflight_token_estimate(&messages, Some(&last), None)
-            .0
-            .expect("base");
+        let base = preflight_token_estimate(&messages, Some(&last), None).0;
 
         messages.push(text_message(&"y".repeat(4_000)));
-        let grown = preflight_token_estimate(&messages, Some(&last), None)
-            .0
-            .expect("grown");
+        let grown = preflight_token_estimate(&messages, Some(&last), None).0;
 
         assert!(grown >= base + 900, "base={base}, grown={grown}");
     }

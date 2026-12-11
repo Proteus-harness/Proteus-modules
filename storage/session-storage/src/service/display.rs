@@ -2,10 +2,8 @@
 use super::*;
 use crate::backend::RecordSnapshot;
 use crate::display::{DisplayWriter, MAX_STAGING_BYTES, state_fits};
-use proteus_contracts::{
-    contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
-    model_standard::{CanonicalMessage, ContentPart},
-};
+use crate::snapshot::history_text_at_least;
+use proteus_contracts::contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES;
 use std::{
     sync::{MutexGuard, TryLockError},
     thread,
@@ -48,21 +46,6 @@ fn text_reaches_page_budget(record: &JournalRecord) -> bool {
     };
     change.new_revision == 1
         && history_text_at_least(&change.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET)
-}
-
-// Raw UTF-8 bytes provide a lower bound, not an estimate of the full JSON:
-// escaping can only add bytes, and non-text fields are not counted here.
-fn history_text_at_least(messages: &[CanonicalMessage], min_bytes: usize) -> bool {
-    let mut remaining = min_bytes;
-    for part in messages.iter().flat_map(|message| &message.parts) {
-        if let ContentPart::Text { text } = &part.payload {
-            remaining = remaining.saturating_sub(text.len());
-            if remaining == 0 {
-                break;
-            }
-        }
-    }
-    remaining == 0
 }
 
 impl StorageService {
@@ -109,10 +92,9 @@ impl StorageService {
             return self.open_conversation_display(session, &owner, budget, cancelled);
         }
         if matches!(self.kind, BackendKind::Sqlite)
-            && let Some((source, fold, display)) =
+            && let Some((source, state, display)) =
                 Sqlite::indexed_display(&dir, session.session_id, budget, cancelled)?
         {
-            let state = fold.into_resume(session.session_id);
             if state_fits(&state) {
                 let identity = views::fresh_snapshot(
                     session.clone(),
@@ -171,12 +153,13 @@ impl StorageService {
                 state.apply_display_read(session.session_id, record, |record| {
                     if record.entry.kind().is_display_record()
                         && let Some(writer) = display
-                        && ((record.session_seq == 1
-                            && replay_source.is_some_and(|source| source.at_pinned_end())
-                            && text_reaches_page_budget(record))
-                            || writer.push(record).is_err())
                     {
-                        *display = None;
+                        let at_end = replay_source.is_some_and(|source| source.at_pinned_end());
+                        if (record.session_seq == 1 && at_end && text_reaches_page_budget(record))
+                            || writer.push(record, at_end).is_err()
+                        {
+                            *display = None;
+                        }
                     }
                 })?;
                 if let Some(hash) = boundary {
@@ -184,7 +167,7 @@ impl StorageService {
                 }
                 Ok(())
             };
-        let (source, (state, previous_boundary, display)) = match self.kind {
+        let (source, (state, previous_boundary, mut display)) = match self.kind {
             BackendKind::Jsonl if cfg!(unix) => Jsonl::replay_snapshot_with(
                 &dir,
                 session.session_id,
@@ -224,6 +207,9 @@ impl StorageService {
             }
         };
         check_cancelled(cancelled)?;
+        if let Some(writer) = &mut display {
+            writer.finish_checkpoint_comparisons();
+        }
         let previous_boundary = previous_boundary.or_else(|| {
             (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
         });
@@ -317,26 +303,45 @@ impl StorageService {
     ) -> Result<SessionStorageResponse> {
         let id = session.session_id;
         let mut display = DisplayWriter::new(budget);
-        let (source, fold) = conversation::replay(owner, id, cancelled, |fold, record| {
-            fold.apply_display_read(id, record.into(), |record| {
-                if record.entry.kind().is_display_record()
-                    && let Some(writer) = &mut display
-                    && writer.push(record).is_err()
-                {
-                    display = None;
+        let (mut source, fold) =
+            conversation::replay_with_head(owner, id, cancelled, |fold, record, head| {
+                fold.apply_display_read(id, record.into(), |record| {
+                    // finish_projection discards this singleton. Only the full
+                    // pinned head, including the canonical tail, can establish it.
+                    if record.entry.kind().is_display_record()
+                        && let Some(writer) = &mut display
+                        && ((head.session_seq == 1
+                            && record.session_seq == 1
+                            && text_reaches_page_budget(record))
+                            || writer
+                                .push(record, record.session_seq == head.session_seq)
+                                .is_err())
+                    {
+                        display = None;
+                    }
+                })
+            })?;
+        let revision = fold.revision();
+        // Prepare privately. A rejected stage must not retain its validated history
+        // or pinned sources while another session owns the publication lock.
+        let prepared = display
+            .and_then(|writer| writer.finish_projection(revision))
+            .and_then(move |display| {
+                let state = fold.into_resume(id);
+                if !state_fits(&state) {
+                    return None;
                 }
-            })
-        })?;
+                // Display paging now uses its own stage, not the sealed SQLite base.
+                if display.bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64 {
+                    source.release_exclusive_stage_cache();
+                }
+                Some((source, state, display))
+            });
         let mut service = lock_for_read(&self.state, cancelled)?;
         service.checked_path(&session)?;
-        let revision = fold.revision();
-        let Some(display) = display.and_then(|writer| writer.finish_projection(revision)) else {
+        let Some((source, state, display)) = prepared else {
             return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
         };
-        let state = fold.into_resume(id);
-        if !state_fits(&state) {
-            return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
-        }
         let identity = views::fresh_snapshot(session, revision, source.fingerprint());
         let mut snapshot = SnapshotState::new(identity.clone(), Box::new(source), true, None)?;
         snapshot.display = Some(display);

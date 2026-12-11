@@ -3,7 +3,6 @@
 //! that lease: a complete seal is only a candidate until adoption sync succeeds.
 use std::{
     collections::HashMap,
-    fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -14,7 +13,11 @@ use ring::digest::{self, SHA256};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{bounded_jsonl::with_bounded_lf_frame, sync_directory};
+use crate::{
+    bounded_jsonl::with_bounded_lf_frame,
+    digest_hex::{append_digest_hex, digest_hex, digest_matches},
+    sync_directory,
+};
 
 /// Static layout selected by the trusted adapter, never inferred from a file.
 #[derive(Clone, Copy)]
@@ -89,26 +92,20 @@ fn frame_reader(file: &mut File, frame_bytes: u64) -> BufReader<&mut File> {
     BufReader::with_capacity(frame_bytes.clamp(1, 8 * 1024) as usize, file)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(s, "{b:02x}").unwrap();
-    }
-    s
-}
-
 fn seal(id: &SealBinding, head: u64, end: u64, prefix: &str) -> Vec<u8> {
     let mut body = format!(
         r#"{{"format":"{}","scope":"{}","log":"{}","generation":"{}","head":"{head:016x}","end":"{end:016x}","prefix":"{prefix}"}}"#,
         id.layout.format, id.scope, id.log_id, id.incarnation
     );
-    let checksum = hex(digest::digest(&SHA256, body.as_bytes()).as_ref());
+    let checksum = digest::digest(&SHA256, body.as_bytes());
     body.pop(); // Seal the complete canonical object above, then append its checksum.
-    writeln!(body, r#","seal":"{checksum}"}}"#).unwrap();
+    body.push_str(r#","seal":""#);
+    append_digest_hex(&mut body, checksum);
+    body.push_str("\"}\n");
     body.into_bytes()
 }
 
-fn parse_seal(raw: &[u8], id: &SealBinding) -> Result<(u64, u64, String)> {
+fn parse_seal<'a>(raw: &'a [u8], id: &SealBinding) -> Result<(u64, u64, &'a str)> {
     #[derive(Deserialize)]
     struct Fields<'a> {
         head: &'a str,
@@ -129,7 +126,7 @@ fn parse_seal(raw: &[u8], id: &SealBinding) -> Result<(u64, u64, String)> {
             && seal(id, n, end, f.prefix) == raw,
         "invalid RecordStore seal"
     );
-    Ok((n, end, f.prefix.to_owned()))
+    Ok((n, end, f.prefix))
 }
 
 // The longest canonical prefix has one hyphenated UUID and one decimal u64.
@@ -262,7 +259,7 @@ impl RecordFile {
         let mut file = opts.open(&path)?;
         stamp(&path, &file)?;
         let hash = digest::Context::new(&SHA256);
-        let empty = hex(hash.clone().finish().as_ref());
+        let empty = digest_hex(hash.clone().finish());
         let header_len = seal(id, 0, 0, &empty).len() as u64;
         let header = seal(id, 0, header_len, &empty);
         file.write_all(&header)?;
@@ -302,7 +299,7 @@ impl RecordFile {
         );
         let mut file = OpenOptions::new().read(true).write(writable).open(&path)?;
         let initial = stamp(&path, &file)?;
-        let mut header = seal(id, 0, 0, &hex(digest::digest(&SHA256, b"").as_ref()));
+        let mut header = seal(id, 0, 0, &digest_hex(digest::digest(&SHA256, b"")));
         file.read_exact(&mut header)?;
         let (n, end, want) = parse_seal(&header, id)?;
         ensure!(
@@ -330,7 +327,7 @@ impl RecordFile {
             Ok(())
         })?;
         ensure!(
-            offset == end && hex(hash.clone().finish().as_ref()) == want,
+            offset == end && digest_matches(hash.clone().finish(), want),
             "RecordStore prefix mismatch"
         );
         ensure!(
@@ -508,7 +505,7 @@ impl RecordFile {
             &self.identity,
             sequence,
             end,
-            &hex(next.clone().finish().as_ref()),
+            &digest_hex(next.clone().finish()),
         );
         let frame = FrameRef {
             sequence,

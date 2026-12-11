@@ -22,13 +22,14 @@ impl CodexToolRun {
         host: &WorkflowModuleHostMut<'_>,
         input: &WorkflowModuleInput,
         turn: &mut TurnScaffold,
-        calls: &[ToolCall],
+        calls: Vec<ToolCall>,
         request_tools: &[ToolSpec],
     ) -> Result<CodexToolBatch, ProcessModuleError> {
+        // Keep only the reported names; the dispatch batch owns the argument payloads.
+        let names: Vec<_> = calls.iter().map(|call| call.name.clone()).collect();
         let batch = CodexToolBatch::prepare(calls, request_tools);
         turn.checkpoint_tools(host, input, &batch.calls, "codex_loop")?;
-        self.executed_tools
-            .extend(calls.iter().map(|call| call.name.clone()));
+        self.executed_tools.extend(names);
         Ok(batch)
     }
 }
@@ -40,12 +41,13 @@ pub(crate) struct CodexToolBatch {
 }
 
 impl CodexToolBatch {
-    pub(crate) fn prepare(calls: &[ToolCall], request_tools: &[ToolSpec]) -> Self {
+    pub(crate) fn prepare(calls: Vec<ToolCall>, request_tools: &[ToolSpec]) -> Self {
         let mut batch = Self {
             calls: Vec::new(),
             rejected: Vec::new(),
         };
-        for (index, call) in calls.iter().enumerate() {
+        let count = calls.len();
+        for (index, call) in calls.into_iter().enumerate() {
             // Visibility belongs to the original model request. A hidden
             // shell must not become executable through a visible patch tool.
             if !request_tools.iter().any(|spec| spec.name == call.name) {
@@ -57,17 +59,17 @@ impl CodexToolBatch {
                 batch.rejected.push((
                     index,
                     ToolResult::error(
-                        call.id.clone(),
+                        call.id,
                         format!("unsupported {kind}: {}", call.name),
                     ),
                 ));
             } else {
                 if batch.calls.is_empty() {
-                    batch.calls.reserve_exact(calls.len() - index);
+                    batch.calls.reserve_exact(count - index);
                 }
                 batch
                     .calls
-                    .push(intercept_apply_patch_call(call).unwrap_or_else(|| call.clone()));
+                    .push(intercept_apply_patch_call(&call).unwrap_or(call));
             }
         }
         batch
@@ -181,7 +183,7 @@ mod tests {
             ToolSpec::new("apply_patch", "patch", json!({}), ToolSafety::WritesFiles),
         ];
         let permits = |name, args| {
-            CodexToolBatch::prepare(&[ToolCall::new("call", name, args)], &tools)
+            CodexToolBatch::prepare(vec![ToolCall::new("call", name, args)], &tools)
                 .permits_parallel(&tools)
         };
         assert!(!permits("read", json!({})));

@@ -101,6 +101,11 @@ impl OpenAiResponsesClient {
         client.base_url = base_url;
         client.codex_auth = Some(auth);
         client.quota_url = Some(quota_url);
+        // Codex owns its parsed settings. Only the catalog version is still
+        // read from the raw profile; move that pair out and release the tree.
+        if let Some(raw) = client.secret_config.as_object_mut() {
+            *raw = raw.remove_entry("client_version").into_iter().collect();
+        }
         Ok(client)
     }
 

@@ -28,6 +28,10 @@ enum Reply {
     Display,
     Records,
     Conversation,
+    Resumed,
+    Committed,
+    Ack,
+    Status,
     Tail(bool),
 }
 
@@ -71,6 +75,39 @@ impl Reply {
             }),
         };
         match self {
+            Self::Ack | Self::Status => {
+                let record = record(conversation().messages);
+                let ack = proteus_contracts::contracts::session_storage::StorageCommitAck {
+                    operation_id: record.record_id,
+                    revision,
+                    record,
+                };
+                if matches!(self, Self::Ack) {
+                    SessionStorageResponse::Committed { ack }
+                } else {
+                    SessionStorageResponse::CommitStatus { ack: Some(ack) }
+                }
+            }
+            Self::Resumed => SessionStorageResponse::Resumed {
+                state: StorageResumeState {
+                    conversation: conversation(),
+                    usage: SessionUsageSnapshot {
+                        session_id,
+                        revision: 23,
+                        latest_turn_id: None,
+                        requests: vec![],
+                    },
+                    last_history_turn: None,
+                    interrupted_turns: vec![],
+                },
+            },
+            Self::Committed => SessionStorageResponse::CommittedTurn {
+                state: proteus_contracts::contracts::StorageCommittedTurn {
+                    messages: conversation().messages,
+                    revision,
+                    changed_compactions: 5,
+                },
+            },
             Self::Display => SessionStorageResponse::DisplaySnapshot {
                 projection: Some(StorageDisplaySnapshot {
                     snapshot,
@@ -106,11 +143,56 @@ impl Reply {
 
     fn messages(self, wire: &Value) -> &Value {
         match self {
+            Self::Ack | Self::Status => &wire["ack"]["record"]["entry"]["payload"]["messages"],
+            Self::Resumed => &wire["state"]["conversation"]["messages"],
+            Self::Committed => &wire["state"]["messages"],
             Self::Display => &wire["projection"]["state"]["conversation"]["messages"],
             Self::Records => &wire["page"]["records"][0]["entry"]["payload"]["messages"],
             Self::Conversation => &wire["conversation"]["messages"],
             Self::Tail(_) => &wire["records"][0]["entry"]["payload"]["messages"],
         }
+    }
+}
+
+#[test]
+fn file_reference_content_moves_only_when_already_compact() {
+    for reply in [
+        Reply::Records,
+        Reply::Conversation,
+        Reply::Display,
+        Reply::Tail(false),
+        Reply::Tail(true),
+    ] {
+        let long = compact(4096);
+        let pointer = long.as_ptr();
+        let mut spare = compact(8192);
+        spare.reserve(16384);
+        let response = reply.wrap(vec![CanonicalMessage::new(
+            MessageRole::User,
+            [
+                None,
+                Some(String::new()),
+                Some(compact(4095)),
+                Some(long),
+                Some(spare),
+            ]
+            .into_iter()
+            .map(|content| ContentPart::FileRef {
+                path: "relative/🦀-сессия.txt".into(),
+                content,
+            })
+            .collect(),
+        )]);
+        let expected = serde_json::to_vec(&serde_json::to_value(&response).unwrap()).unwrap();
+        let actual = display_reply::into_value(response).unwrap();
+        assert_eq!(serde_json::to_vec(&actual).unwrap(), expected);
+        let parts = &reply.messages(&actual)[0]["parts"];
+        let stored = parts[3]["payload"]["FileRef"]["content"].as_str().unwrap();
+        assert_eq!(stored.as_ptr(), pointer);
+        let Value::String(compacted) = &parts[4]["payload"]["FileRef"]["content"] else {
+            panic!()
+        };
+        assert_eq!(compacted.capacity(), compacted.len());
     }
 }
 
@@ -122,6 +204,10 @@ fn reasoning_reply_moves_only_compact_strings_and_preserves_exact_wire() {
         Reply::Conversation,
         Reply::Tail(true),
         Reply::Tail(false),
+        Reply::Resumed,
+        Reply::Committed,
+        Reply::Ack,
+        Reply::Status,
     ] {
         let text = compact(4096);
         let signature = compact(8192);
@@ -132,6 +218,8 @@ fn reasoning_reply_moves_only_compact_strings_and_preserves_exact_wire() {
         spare.reserve_exact(4096);
         assert!(spare.capacity() > spare.len());
         let plain = compact(48);
+        let mut spare_plain = compact(512);
+        spare_plain.reserve_exact(8192);
         let opaque = compact(4096);
         let leaves = [
             (0, "Reasoning", "text", text.as_ptr(), true),
@@ -141,6 +229,7 @@ fn reasoning_reply_moves_only_compact_strings_and_preserves_exact_wire() {
             (3, "Reasoning", "text", short.as_ptr(), false),
             (4, "Reasoning", "signature", spare.as_ptr(), false),
             (5, "Text", "text", plain.as_ptr(), true),
+            (8, "Text", "text", spare_plain.as_ptr(), false),
         ];
         let mut opaque_data = Map::new();
         opaque_data.insert("type".into(), Value::String("compaction".into()));
@@ -175,6 +264,7 @@ fn reasoning_reply_moves_only_compact_strings_and_preserves_exact_wire() {
                     text: String::new(),
                     signature: Some(String::new()),
                 },
+                ContentPart::Text { text: spare_plain },
             ],
         )]);
         let expected = serde_json::to_value(&response).unwrap();
@@ -196,6 +286,57 @@ fn reasoning_reply_moves_only_compact_strings_and_preserves_exact_wire() {
         );
         assert!(parts[3]["payload"]["Reasoning"]["signature"].is_null());
         assert_eq!(parts[7]["payload"]["Reasoning"]["signature"], "");
+    }
+}
+
+#[test]
+fn raw_tool_arguments_keep_exact_provider_bytes_without_retaining_spare_capacity() {
+    use proteus_contracts::domain::ToolCall;
+    for reply in [
+        Reply::Display,
+        Reply::Records,
+        Reply::Conversation,
+        Reply::Tail(true),
+        Reply::Tail(false),
+        Reply::Resumed,
+        Reply::Committed,
+    ] {
+        let mut spare = compact(4096);
+        spare.reserve_exact(16384);
+        let big = compact(4096);
+        let ptr = big.as_ptr();
+        let parts = [
+            None,
+            Some(String::new()),
+            Some(compact(4095)),
+            Some(big),
+            Some(spare),
+        ]
+        .into_iter()
+        .map(|raw_arguments| {
+            let mut call = ToolCall::new(
+                "fixture",
+                "offline",
+                serde_json::json!({"query": "preserved"}),
+            );
+            call.raw_arguments = raw_arguments;
+            ContentPart::ToolCall { call }
+        })
+        .collect();
+        let response = reply.wrap(vec![CanonicalMessage::new(MessageRole::Assistant, parts)]);
+        let expected = serde_json::to_value(&response).unwrap();
+        let wire = display_reply::into_value(response).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&wire).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        let parts = &reply.messages(&wire)[0]["parts"];
+        let raw = |i: usize| &parts[i]["payload"]["ToolCall"]["call"]["raw_arguments"];
+        assert_eq!(raw(3).as_str().unwrap().as_ptr(), ptr);
+        let Value::String(saved) = raw(4) else {
+            panic!()
+        };
+        assert_eq!(saved.capacity(), saved.len());
     }
 }
 
@@ -374,7 +515,15 @@ fn context_reply_moves_only_compact_content_and_preserves_exact_wire() {
     use proteus_contracts::domain::{ContextChunk, ContextRenderMode};
     use serde_json::json;
 
-    for reply in [Reply::Display, Reply::Records, Reply::Conversation] {
+    for reply in [
+        Reply::Display,
+        Reply::Records,
+        Reply::Conversation,
+        Reply::Resumed,
+        Reply::Committed,
+        Reply::Ack,
+        Reply::Status,
+    ] {
         let mut spare = compact(8192);
         spare.reserve_exact(4096);
         let mut contents = [
@@ -423,7 +572,15 @@ fn non_utf8_context_path_keeps_serde_error() {
     use proteus_contracts::domain::ContextChunk;
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
-    for reply in [Reply::Display, Reply::Records, Reply::Conversation] {
+    for reply in [
+        Reply::Display,
+        Reply::Records,
+        Reply::Conversation,
+        Reply::Resumed,
+        Reply::Committed,
+        Reply::Ack,
+        Reply::Status,
+    ] {
         let chunk = ContextChunk::new("fixture", compact(4096))
             .with_path(OsString::from_vec(vec![255]).into());
         let response = reply.wrap(vec![CanonicalMessage::new(
@@ -435,5 +592,113 @@ fn non_utf8_context_path_keeps_serde_error() {
             display_reply::into_value(response).unwrap_err().to_string(),
             expected
         );
+    }
+}
+
+#[test]
+fn completed_stream_message_uses_the_same_owned_part_encoding_as_history() {
+    use proteus_contracts::{domain::new_exchange_id, storage::journal::ModelMessageRecorded};
+    // Retained and fallback arms both keep exact SDK Value bytes.
+
+    for reply in [Reply::Records, Reply::Tail(false), Reply::Tail(true)] {
+        for (n, kind) in [(0usize, 0), (4095, 1), (4096, 1), (4096, 2), (1 << 20, 1)] {
+            let mut text = if n == 0 { String::new() } else { compact(n) };
+            if kind == 2 {
+                text.reserve_exact(1024);
+            }
+            let ptr = text.as_ptr();
+            let row = CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![
+                    ContentPart::ReasoningSummary { text },
+                    ContentPart::Text {
+                        text: "роль, кавычки \" и 🦀".to_string(),
+                    },
+                ],
+            );
+            let mut response = reply.wrap(vec![]);
+            let records = match &mut response {
+                SessionStorageResponse::Records { page } => &mut page.records,
+                SessionStorageResponse::DisplayTail { records, .. } => records,
+                _ => unreachable!(),
+            };
+            records[0].entry = JournalEntry::ModelMessageRecorded(ModelMessageRecorded {
+                exchange_id: new_exchange_id(),
+                message: row,
+            });
+            let expected = serde_json::to_vec(&serde_json::to_value(&response).unwrap()).unwrap();
+            let wire = display_reply::into_value(response).unwrap();
+            assert_eq!(serde_json::to_vec(&wire).unwrap(), expected);
+            let rec = if let Reply::Records = reply {
+                &wire["page"]["records"][0]
+            } else {
+                &wire["records"][0]
+            };
+            let observed = rec["entry"]["payload"]["message"]["parts"][0]["payload"]["ReasoningSummary"]["text"].as_str().unwrap();
+            if n > 0 {
+                assert_eq!(
+                    observed.as_ptr() == ptr,
+                    kind == 1 && n >= 4096,
+                    "{kind} / {n}"
+                );
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let mut response = Reply::Records.wrap(Vec::new());
+        let SessionStorageResponse::Records { page } = &mut response else {
+            unreachable!()
+        };
+        page.records[0].entry = JournalEntry::ModelMessageRecorded(ModelMessageRecorded {
+            exchange_id: new_exchange_id(),
+            message: CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::FileRef {
+                    path: OsString::from_vec(vec![255]).into(),
+                    content: Some("synthetic".repeat(1024)),
+                }],
+            ),
+        });
+        assert_eq!(
+            serde_json::to_value(&response).unwrap_err().to_string(),
+            display_reply::into_value(response).unwrap_err().to_string()
+        );
+    }
+}
+
+#[test]
+fn metadata_ack_moves_text_without_retaining_array_slack() {
+    use proteus_contracts::contracts::session_storage::StorageMetadataDocument;
+    for array in [false, true] {
+        let text = compact(4096);
+        let original = text.as_ptr();
+        let mut fields = Map::new();
+        fields.insert("text".into(), Value::String(text));
+        if array {
+            let mut rows = Vec::with_capacity(256);
+            rows.push(Value::Null);
+            fields.insert("rows".into(), Value::Array(rows));
+        }
+        let response = SessionStorageResponse::Metadata {
+            document: Some(StorageMetadataDocument {
+                etag: "a".repeat(64),
+                value: Value::Object(fields),
+            }),
+        };
+        let expected = serde_json::to_value(&response).unwrap();
+        let actual = display_reply::writer_into_value(response).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        let value = &actual["document"]["value"];
+        if array {
+            let rows = value["rows"].as_array().unwrap();
+            assert_eq!(rows.capacity(), rows.len());
+        } else {
+            assert_eq!(value["text"].as_str().unwrap().as_ptr(), original);
+        }
     }
 }

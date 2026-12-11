@@ -8,7 +8,7 @@ use record_store::{
     sqlite_stage::PinnedStage,
 };
 use ring::digest::{Context as HashContext, SHA256};
-use std::sync::Mutex as StageMutex;
+use std::sync::{Arc, Mutex as StageMutex};
 
 /// Companion of the canonical journal, not of the archived legacy stage.
 pub(super) fn wal_path(journal: &Path) -> PathBuf {
@@ -53,6 +53,15 @@ pub(super) fn replay(
     cancelled: &dyn Fn() -> bool,
     mut apply: impl FnMut(&mut Fold, JournalRecord) -> Result<()>,
 ) -> Result<(ConversationSnapshot, Fold)> {
+    replay_with_head(owner, id, cancelled, |fold, record, _| apply(fold, record))
+}
+
+pub(super) fn replay_with_head(
+    owner: &ConversationOwner,
+    id: SessionId,
+    cancelled: &dyn Fn() -> bool,
+    mut apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
+) -> Result<(ConversationSnapshot, Fold)> {
     ensure!(
         owner.launch.binding.session_id == id,
         "Conversation owner session mismatch"
@@ -67,6 +76,7 @@ pub(super) fn replay(
     let base = owner.source_revision;
     let tail = CanonicalSnapshot::open(&owner.root, &binding, base.session_seq)?;
     let mut hash = HashContext::new(&SHA256);
+    let head = revision(tail.head());
     let mut fold = Fold::default();
     let stage = artifact.with_stage_identity(|identity| {
         PinnedStage::open(
@@ -78,6 +88,7 @@ pub(super) fn replay(
                 apply(
                     &mut fold,
                     decode(id, sequence, Uuid::parse_str(key)?, body)?,
+                    head,
                 )?;
                 hash.update(body);
                 Ok(())
@@ -98,6 +109,7 @@ pub(super) fn replay(
         apply(
             &mut fold,
             decode(id, receipt.current.session_seq, receipt.record_id, row.body)?,
+            head,
         )?;
         ensure!(
             revision(receipt.current) == fold.revision(),
@@ -107,7 +119,7 @@ pub(super) fn replay(
         Ok(())
     })?;
     ensure!(
-        revision(tail.head()) == fold.revision() && !cancelled(),
+        head == fold.revision() && !cancelled(),
         "Conversation head changed or read was canceled"
     );
     let source = ConversationSnapshot::new(
@@ -148,6 +160,16 @@ impl ConversationSnapshot {
             fingerprint,
             position: 0,
             hash: HashContext::new(&SHA256),
+        }
+    }
+
+    pub(super) fn release_exclusive_stage_cache(&mut self) {
+        // A writer can lend its verified prefix to canonical snapshots. Never
+        // evict the cache of a shared prefix on behalf of one display handle.
+        if let Some(stage) = Arc::get_mut(&mut self.prefix.stage)
+            && let Ok(stage) = stage.get_mut()
+        {
+            stage.release_read_cache();
         }
     }
 
@@ -313,6 +335,12 @@ impl JournalBackend for WriterBackend {
         Ok(())
     }
 
+    fn discard_fold_projection(&mut self) {
+        // restore_fold validates the complete source on wake. Outstanding read
+        // handles retain their own Arc to the original, verified stage.
+        self.verified = None;
+    }
+
     fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
         let (snapshot, fold) = replay(&self.owner, id, &|| false, |fold, record| {
             fold.apply_replayed(id, record.into())
@@ -435,4 +463,51 @@ fn live_writer_pins_each_revision_without_decoding_the_base_again() {
     assert_eq!(page.records.len(), 1);
     assert_eq!(page.records[0].session_seq, after_seq + 1);
     assert_eq!(page.next_after_seq, None);
+}
+
+#[cfg(test)]
+#[test]
+fn suspending_a_writer_releases_only_its_own_verified_stage() {
+    use crate::tests::Fixture;
+    use SessionStorageRequest::*;
+
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    f.append(vec![crate::tests::text("pinned row")]);
+    let path = f.descriptor.local_path.as_ref().unwrap();
+    let id = f.descriptor.session.session_id;
+    f.service
+        .execute(ReleaseWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    activate_conversation(path, id).unwrap();
+    let owner = owner(path).unwrap().unwrap();
+    let binding = conversation_migration::carrier(&owner.launch);
+    let writer =
+        CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq).unwrap();
+    let mut backend = WriterBackend {
+        owner,
+        writer,
+        verified: None,
+    };
+    let revision = backend.restore_fold(id).unwrap().unwrap().revision();
+    let old_stage = Arc::downgrade(&backend.verified.as_ref().unwrap().0.stage);
+    let pinned = backend.snapshot(path, id).unwrap();
+
+    backend.discard_fold_projection();
+    assert!(
+        old_stage.upgrade().is_some(),
+        "the pinned snapshot still owns its original stage"
+    );
+    let digest = pinned.fingerprint().to_owned();
+    drop(pinned);
+    assert!(
+        old_stage.upgrade().is_none(),
+        "an idle writer must not keep that stage alive"
+    );
+    assert_eq!(
+        backend.restore_fold(id).unwrap().unwrap().revision(),
+        revision
+    );
+    assert_eq!(backend.snapshot(path, id).unwrap().fingerprint(), digest);
 }

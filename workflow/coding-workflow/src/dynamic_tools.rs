@@ -282,8 +282,10 @@ fn handle_describe(
         ));
     }
 
-    let tools = all_policy_visible_tools(host, input)?;
-    let Some(tool) = tools.iter().find(|tool| tool.name == name) else {
+    let Some(tool) = all_policy_visible_tools(host, input)?
+        .into_iter()
+        .find(|tool| tool.name == name)
+    else {
         return Ok(ToolResult::error(
             call.id.clone(),
             format!("tool '{name}' is not available or is denied by policy"),
@@ -296,14 +298,14 @@ fn handle_describe(
     };
     json_result(
         call,
-        json!({
-            "name": tool.name,
-            "description": tool.description,
-            "safety": safety_label(&tool.safety),
-            "input_schema": tool.input_schema,
-            "metadata": tool.metadata,
-            "usage_hint": usage_hint,
-        }),
+        Value::Object(serde_json::Map::from_iter([
+            ("name".into(), tool.name.into()),
+            ("description".into(), tool.description.into()),
+            ("safety".into(), safety_label(&tool.safety).into()),
+            ("input_schema".into(), tool.input_schema),
+            ("metadata".into(), tool.metadata),
+            ("usage_hint".into(), usage_hint.into()),
+        ])),
     )
 }
 

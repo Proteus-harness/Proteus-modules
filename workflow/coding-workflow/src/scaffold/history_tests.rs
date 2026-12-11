@@ -68,7 +68,7 @@ fn terminal_projection_matches_borrowed_history_including_empty_replacement() {
         turn.persistent_messages
             .push(CanonicalMessage::text(MessageRole::Assistant, "result"));
         turn.history_replacement_len = boundary;
-        let expected = turn.checkpoint_history_parts().unwrap();
+        let expected = turn.history_update().unwrap().unwrap();
         assert_eq!(turn.history_update_parts().unwrap(), expected);
     }
 }
@@ -81,7 +81,7 @@ fn terminal_projection_keeps_original_history_if_validation_fails() {
     for boundary in [Some(original.len() + 1), None] {
         turn.history_replacement_len = boundary;
         turn.current_user_message_id = proteus_contracts::domain::new_message_id();
-        let expected = turn.checkpoint_history_parts().unwrap_err().message;
+        let expected = turn.history_update().unwrap_err().message;
         assert_eq!(turn.history_update_parts().unwrap_err().message, expected);
         assert_eq!(turn.persistent_messages, original);
         assert_eq!(turn.compactions, reports);

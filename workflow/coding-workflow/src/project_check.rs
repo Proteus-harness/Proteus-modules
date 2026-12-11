@@ -62,7 +62,7 @@ pub(crate) fn run_project_check(
     host: &mut WorkflowModuleHostMut<'_>,
 ) -> Result<WorkflowModuleOutput, ProcessModuleError> {
     super::intents::reject(&input)?;
-    let mut turn = TurnScaffold::begin_without_context(host, &mut input)?;
+    let mut turn = TurnScaffold::begin_persistent(host, &mut input)?;
 
     let git_status = run_tool(host, &input, "git-status", "git_status", json!({}))?;
     if !git_status.ok {
@@ -74,6 +74,7 @@ pub(crate) fn run_project_check(
         );
     }
     let git_dirty = git_status_is_dirty(&git_status.output);
+    drop(git_status);
 
     let root_entries = run_tool(
         host,
@@ -91,7 +92,9 @@ pub(crate) fn run_project_check(
         );
     }
 
-    let Some(project) = detect_project(&root_entries.output) else {
+    let project = detect_project(&root_entries.output);
+    drop(root_entries);
+    let Some(project) = project else {
         return finish(
             host,
             &input,
@@ -192,6 +195,8 @@ pub(crate) fn run_project_check(
         );
     };
     let diagnostic = diagnostic_prompt(&input, project, git_dirty, &test_result);
+    // The explanation uses only this bounded diagnostic, not the full tool result.
+    drop(test_result);
     let mut request = CanonicalModelRequest::new(
         model_ref,
         vec![CanonicalMessage::text(MessageRole::User, diagnostic)],

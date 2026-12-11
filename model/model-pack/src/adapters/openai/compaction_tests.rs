@@ -233,7 +233,7 @@ fn strict_collector_waits_for_terminal_and_accepts_upstream_alias() {
         let mut state = OpenAiStreamState::for_compaction(true);
         let mut item = checkpoint();
         item["type"] = json!(kind);
-        assert!(state.translate(&done(item.clone()).to_string()).is_empty());
+        assert!(state.translate(&done(item.clone()).to_string()).is_none());
         let events = state.translate(&completed().to_string());
         let [ModelStreamEvent::Response { response }] = events.as_slice() else {
             panic!("one successful terminal response: {events:?}");
@@ -263,7 +263,7 @@ fn strict_collector_rejects_missing_duplicate_or_malformed_done_checkpoint() {
     ] {
         let mut state = OpenAiStreamState::for_compaction(true);
         for item in items {
-            assert!(state.translate(&done(item).to_string()).is_empty());
+            assert!(state.translate(&done(item).to_string()).is_none());
         }
         let mut end = completed();
         // A final output array is not a substitute for an OutputItemDone.

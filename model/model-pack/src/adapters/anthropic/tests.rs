@@ -289,7 +289,7 @@ fn stream_thinking_delta_becomes_reasoning_summary_delta() {
                 })
                 .to_string()
             )
-            .is_empty()
+            .is_none()
     );
     let events = state.translate(
         "content_block_delta",
@@ -302,9 +302,9 @@ fn stream_thinking_delta_becomes_reasoning_summary_delta() {
 
     assert_eq!(
         events,
-        vec![ModelStreamEvent::ReasoningSummaryDelta {
+        Some(ModelStreamEvent::ReasoningSummaryDelta {
             text: "checked constraints".to_owned()
-        }]
+        })
     );
     assert!(
         state
@@ -316,11 +316,11 @@ fn stream_thinking_delta_becomes_reasoning_summary_delta() {
                 })
                 .to_string()
             )
-            .is_empty()
+            .is_none()
     );
     let final_events = state.translate("message_stop", &json!({}).to_string());
-    match &final_events[0] {
-        ModelStreamEvent::Response { response } => {
+    match final_events {
+        Some(ModelStreamEvent::Response { response }) => {
             assert!(matches!(
                 &response.messages[0].parts[0].payload,
                 ContentPart::Reasoning { text, signature }
@@ -825,37 +825,37 @@ fn stream_missing_or_unknown_finish_is_not_success() {
     for reason in [None, Some("future_reason")] {
         let mut state = AnthropicStreamState::default();
         if let Some(reason) = reason {
-            state.translate(
+            let _ = state.translate(
                 "message_delta",
                 &json!({"delta":{"stop_reason":reason}}).to_string(),
             );
         }
         let events = state.translate("message_stop", "{}");
         assert!(
-            matches!(&events[0], ModelStreamEvent::Response { response } if response.finish_reason == FinishReason::Unknown)
+            matches!(events, Some(ModelStreamEvent::Response { response }) if response.finish_reason == FinishReason::Unknown)
         );
     }
     assert!(matches!(
-        &AnthropicStreamState::default().translate("message_delta", "bad JSON")[0],
-        ModelStreamEvent::Error { .. }
+        AnthropicStreamState::default().translate("message_delta", "bad JSON"),
+        Some(ModelStreamEvent::Error { .. })
     ));
 }
 
 #[test]
 fn truncated_stream_discards_partial_tool_arguments_without_hiding_length() {
     let mut state = AnthropicStreamState::default();
-    state.translate("content_block_start", &json!({"index":0,"content_block":{"type":"tool_use","id":"call","name":"shell","input":{}}}).to_string());
-    state.translate(
+    let _ = state.translate("content_block_start", &json!({"index":0,"content_block":{"type":"tool_use","id":"call","name":"shell","input":{}}}).to_string());
+    let _ = state.translate(
         "content_block_delta",
         &json!({"index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}).to_string(),
     );
-    state.translate(
+    let _ = state.translate(
         "message_delta",
         &json!({"delta":{"stop_reason":"max_tokens"}}).to_string(),
     );
     let events = state.translate("message_stop", "{}");
     assert!(
-        matches!(&events[0], ModelStreamEvent::Response { response } if response.finish_reason == FinishReason::Length && response.tool_calls.is_empty())
+        matches!(events, Some(ModelStreamEvent::Response { response }) if response.finish_reason == FinishReason::Length && response.tool_calls.is_empty())
     );
 }
 

@@ -137,18 +137,23 @@ impl State {
     }
 
     pub(super) fn suspend_writer(&mut self, lease: &StorageWriterLease) -> Result<bool> {
-        self.writer(lease)?;
-        self.checkpoint_writer_display(&lease.session);
         let writer = self.writer(lease)?;
         let fold = writer.fold.take();
         let head = writer.head.take();
         let had_fold = fold.is_some();
+        writer.backend.discard_fold_projection();
         if matches!(self.kind, BackendKind::Jsonl)
             && let (Some(fold), Some(head)) = (fold, head)
-            && let Ok(dir) = checked_path(&lease.session)
-            && let Some(staged) = StagedFold::capture(&dir, &fold)
         {
-            self.suspended = Some(staged.bind(lease.session.clone(), head));
+            // Recovery must capture the full validator. Once captured (or declined),
+            // the display checkpoint can consume its messages rather than clone them.
+            let staged = checked_path(&lease.session)
+                .ok()
+                .and_then(|dir| StagedFold::capture(&dir, &fold));
+            self.checkpoint_writer_display(&lease.session, fold, &head);
+            if let Some(staged) = staged {
+                self.suspended = Some(staged.bind(lease.session.clone(), head));
+            }
         }
         Ok(had_fold)
     }

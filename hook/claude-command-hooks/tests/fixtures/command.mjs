@@ -1,6 +1,6 @@
 // Original fixture: no copied or downloaded upstream hook code is executed.
 import { join } from "node:path";
-import { writeFile } from "node:fs/promises";
+import { appendFile, writeFile } from "node:fs/promises";
 
 let text = "";
 for await (const chunk of process.stdin) text += chunk;
@@ -29,6 +29,7 @@ switch (mode) {
     break;
   case "stop": console.log(JSON.stringify({ decision: "block", reason: JSON.stringify(input) })); break;
   case "stop-once":
+    if (value !== undefined) await appendFile(value, `${JSON.stringify(input.stop_hook_active)}\n`);
     console.log(JSON.stringify(input.stop_hook_active ? {} : { decision: "block", reason: "Check the candidate once more" }));
     break;
   case "raw": console.log(value); break;

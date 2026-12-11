@@ -61,7 +61,7 @@ fn estimates_tokens_from_text_context_and_tool_results() {
         CanonicalMessage::new(MessageRole::Tool, vec![ContentPart::ToolResult { result }]),
     ];
 
-    assert_eq!(estimate_message_tokens(&messages), Some(4));
+    assert_eq!(estimate_message_tokens(&messages), 4);
 }
 
 #[test]

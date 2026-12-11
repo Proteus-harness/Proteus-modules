@@ -21,9 +21,9 @@ use proteus_contracts::storage::journal::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 use uuid::Uuid;
 
@@ -54,13 +54,15 @@ pub struct StorageService {
     catalog_scan: Mutex<()>,
     display_scan: Mutex<()>,
 }
+// Lookup and FIFO eviction must release the same resident snapshot.
+type Snapshots = hashlink::LinkedHashMap<Box<str>, SnapshotState, std::hash::RandomState>;
+
 struct State {
     kind: BackendKind,
     writers: HashMap<SessionLocator, Writer>,
     suspended: Option<suspended::SuspendedWriter>,
     preparing_writer: Option<SessionLocator>,
-    snapshots: HashMap<Arc<str>, SnapshotState>,
-    snapshot_order: VecDeque<Arc<str>>,
+    snapshots: Snapshots,
     catalog: catalog::CatalogCache<catalog::CachedSummary>,
     prefixes: catalog::CatalogCache<views::PrefixCache>,
 }
@@ -83,8 +85,7 @@ impl StorageService {
                 writers: HashMap::new(),
                 suspended: None,
                 preparing_writer: None,
-                snapshots: HashMap::new(),
-                snapshot_order: VecDeque::new(),
+                snapshots: Snapshots::default(),
                 catalog: catalog::CatalogCache::default(),
                 prefixes: catalog::CatalogCache::default(),
             }),
@@ -176,9 +177,6 @@ impl StorageService {
                 let released_large_payload =
                     state.get_snapshot(&snapshot)?.released_large_payload();
                 state.snapshots.remove(snapshot.snapshot_id.as_str());
-                state
-                    .snapshot_order
-                    .retain(|id| id.as_ref() != snapshot.snapshot_id.as_str());
                 drop(state);
                 // Large snapshot replies have left the wire by the time their
                 // reader releases its handle. Return their free glibc pages once,
@@ -236,8 +234,10 @@ impl State {
                 let writer = self.writer(&lease)?;
                 writer.tokens.remove(&lease.token);
                 if writer.tokens.is_empty() {
-                    self.checkpoint_writer_display(&lease.session);
-                    let writer = self.writers.remove(&lease.session).expect("writer exists");
+                    let mut writer = self.writers.remove(&lease.session).expect("writer exists");
+                    if let (Some(fold), Some(head)) = (writer.fold.take(), writer.head.as_ref()) {
+                        self.checkpoint_writer_display(&lease.session, fold, head);
+                    }
                     self.close_writer(&lease.session, writer);
                 }
                 Ok(SessionStorageResponse::Done)
@@ -504,9 +504,10 @@ impl Writer {
             }
             let stamps = catalog::source_stamp(dir, kind)?;
             let blobs = catalog::durable::blob_stamps(dir);
-            let (source, fold) = kind.replay_complete(dir, id, |fold: &mut Fold, record| {
-                fold.apply_replayed(id, record)
-            })?;
+            let (source, fold) =
+                kind.replay_with_boundary(dir, id, None, |fold: &mut Fold, record, _| {
+                    fold.apply_replayed(id, record)
+                })?;
             self.head = blobs
                 .filter(|blobs| {
                     catalog::source_stamp(dir, kind).ok().as_ref() == Some(&stamps)

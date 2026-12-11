@@ -130,10 +130,17 @@ impl State {
             previous_boundary = boundary.or_else(|| {
                 (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
             });
-            let blobs = blobs
-                .filter(|blobs| catalog::durable::matches_blob_stamps(&dir, blobs) == Some(true));
             let revision = state.revision();
-            if let Some(blobs) = blobs
+            // The canonical reader is already pinned. Only the bounded preview
+            // and count are needed while rechecking and publishing its catalog.
+            let catalog = blobs.map(|blobs| {
+                let summary = catalog::SessionListFacts::from_history(state.validation.history())
+                    .with_descriptor(descriptor);
+                (blobs, summary)
+            });
+            drop(state);
+            if let Some((blobs, summary)) = catalog
+                && catalog::durable::matches_blob_stamps(&dir, &blobs) == Some(true)
                 && catalog::source_matches(&dir, self.kind, &stamps)?
             {
                 let prefix = PrefixCache {
@@ -145,8 +152,6 @@ impl State {
                     },
                     blob_digest: Some(catalog::durable::blob_stamp_digest(&blobs)),
                 };
-                let summary = catalog::SessionListFacts::from_history(state.validation.history())
-                    .with_descriptor(descriptor);
                 self.save_catalog_head(&dir, summary, &prefix, &blobs);
             }
             verified = true;
@@ -163,16 +168,11 @@ impl State {
         Ok(identity)
     }
     pub(super) fn remember_snapshot(&mut self, prepared: SnapshotState) {
-        while self.snapshots.len() >= MAX_SNAPSHOTS {
-            if let Some(id) = self.snapshot_order.pop_front() {
-                self.snapshots.remove(&id);
-            } else {
-                break;
-            }
-        }
-        let id: Arc<str> = prepared.identity.snapshot_id.as_str().into();
-        self.snapshot_order.push_back(Arc::clone(&id));
+        let id: Box<str> = prepared.identity.snapshot_id.as_str().into();
         self.snapshots.insert(id, prepared);
+        if self.snapshots.len() > MAX_SNAPSHOTS {
+            self.snapshots.pop_front();
+        }
     }
     pub(super) fn read_model_context_before_turn(
         &mut self,
@@ -253,7 +253,7 @@ impl Writer {
 }
 
 fn checked_snapshot<'a>(
-    snapshots: &'a mut HashMap<Arc<str>, SnapshotState>,
+    snapshots: &'a mut Snapshots,
     snapshot: &StorageSnapshot,
 ) -> Result<&'a mut SnapshotState> {
     let source = snapshots

@@ -493,13 +493,13 @@ fn empty_completed_output_recovers_streamed_text_in_adapter() {
     .to_string();
 
     let mut stream = super::stream_state::OpenAiStreamState::default();
-    stream.translate(&json!({"type": "response.output_item.added","output_index": 0, "item": {
+    let _ = stream.translate(&json!({"type": "response.output_item.added","output_index": 0, "item": {
         "id": "real-provider-id", "type": "message", "role": "assistant", "phase": "commentary", "content": []
     }}).to_string());
     let deltas = stream.translate(&json!({"type": "response.output_text.delta",
         "output_index": 0, "item_id": "real-provider-id", "content_index": 0, "delta": "streamed answer"
     }).to_string());
-    let ModelStreamEvent::TextDelta { message_id, .. } = deltas[0] else {
+    let ModelStreamEvent::TextDelta { message_id, .. } = deltas.unwrap() else {
         panic!("delta")
     };
     let events = stream.translate(&completed);
@@ -1015,8 +1015,7 @@ fn translate_sse_text_delta() {
     let events = translate_sse_event(
         &json!({"type": "response.output_text.delta", "delta": "hello" }).to_string(),
     );
-    assert_eq!(events.len(), 1);
-    match &events[0] {
+    match events.as_ref().unwrap() {
         ModelStreamEvent::TextDelta { text, .. } => assert_eq!(text, "hello"),
         other => panic!("expected TextDelta, got {other:?}"),
     }
@@ -1029,9 +1028,8 @@ fn translate_sse_reasoning_delta_both_variants() {
         "response.reasoning_summary.delta",
     ] {
         let events = translate_sse_event(&json!({"type": name, "delta": "thinking" }).to_string());
-        assert_eq!(events.len(), 1, "{name}");
         assert!(matches!(
-            &events[0],
+            events.as_ref().unwrap(),
             ModelStreamEvent::ReasoningSummaryDelta { .. }
         ));
     }
@@ -1262,11 +1260,11 @@ fn translate_sse_incomplete_event_is_terminal_error() {
 #[test]
 fn translate_sse_unknown_event_is_ignored() {
     let events = translate_sse_event(&json!({"type": "response.weird.thing"}).to_string());
-    assert!(events.is_empty());
+    assert!(events.is_none());
 }
 
 #[test]
 fn translate_sse_done_sentinel_ignored() {
     let events = translate_sse_event("[DONE]");
-    assert!(events.is_empty());
+    assert!(events.is_none());
 }

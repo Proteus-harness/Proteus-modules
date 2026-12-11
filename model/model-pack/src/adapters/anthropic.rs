@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
 use futures_util::{StreamExt, stream as futures_stream};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{Value, json};
@@ -237,48 +236,37 @@ impl AnthropicMessagesClient {
         // закрывает. Для tool_use input_json_delta приходит инкрементально;
         // собираем всё в state и на message_stop отдаём Response.
         let mut state = AnthropicStreamState::new(status);
-        let mut sse = response.bytes_stream().eventsource();
+        let mut sse = super::sse::events(response);
         let events = async_stream::stream! {
-            let mut saw_terminal_event = false;
-            while let Some(chunk) = sse.next().await {
-                match chunk {
-                    Ok(event) => {
-                        let mapped = state.translate(&event.event, &event.data);
-                        // The mapped events are owned; release the raw SSE frame before yielding.
-                        drop(event);
-                        for mut mapped in mapped {
-                            if let ModelStreamEvent::Error { failure } = &mut mapped {
-                                failure.kind = errors::stream_failure_kind(status, failure.kind);
-                            }
-                            if matches!(
-                                mapped,
-                                ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }
-                            ) {
-                                saw_terminal_event = true;
-                            }
-                            yield Ok(mapped);
-                        }
-                        if saw_terminal_event {
-                            break;
-                        }
+            let terminal = loop {
+                let event = match sse.next().await {
+                    Some(Ok(event)) => event,
+                    Some(Err(error)) => break ModelStreamEvent::Error {
+                        failure: ModelFailure::other(format!("sse transport error: {error}")),
+                    },
+                    None => break ModelStreamEvent::Error {
+                        failure: ModelFailure::new(
+                            errors::stream_failure_kind(status, ModelFailureKind::StreamDisconnected),
+                            "anthropic messages stream ended without a terminal event",
+                        ),
+                    },
+                };
+                let Some(mapped) = state.translate(&event.event, &event.data) else {
+                    continue;
+                };
+                drop(event);
+                match mapped {
+                    ModelStreamEvent::Error { mut failure } => {
+                        failure.kind = errors::stream_failure_kind(status, failure.kind);
+                        break ModelStreamEvent::Error { failure };
                     }
-                    Err(error) => {
-                        yield Ok(ModelStreamEvent::Error {
-                            failure: ModelFailure::other(format!("sse transport error: {error}")),
-                        });
-                        saw_terminal_event = true;
-                        break;
-                    }
+                    response @ ModelStreamEvent::Response { .. } => break response,
+                    delta => yield Ok(delta),
                 }
-            }
-            if !saw_terminal_event {
-                yield Ok(ModelStreamEvent::Error {
-                    failure: ModelFailure::new(
-                        errors::stream_failure_kind(status, ModelFailureKind::StreamDisconnected),
-                        "anthropic messages stream ended without a terminal event",
-                    ),
-                });
-            }
+            };
+            // A terminal event owns its payload, including on partial-stream failure.
+            drop(state);
+            yield Ok(terminal);
         };
         Ok(Box::pin(events))
     }

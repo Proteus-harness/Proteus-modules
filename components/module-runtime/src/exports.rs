@@ -241,7 +241,7 @@ impl ModuleExport {
                 &response,
             )?
         } else {
-            proteus_contracts::contracts::apply_hook_response(&input.event, &response)?;
+            proteus_contracts::contracts::validate_hook_response_owned(input.event, &response)?;
             response
         };
         encode(proteus_contracts::contracts::ProcessHookResponse { result: response })

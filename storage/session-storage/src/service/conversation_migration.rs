@@ -143,9 +143,7 @@ pub fn prepare(
         session_id: expected_id,
         incarnation: Uuid::new_v4(),
     };
-    let mut fold = Fold::default();
-    let mut scratch = Vec::new();
-    let mut encoded = Vec::new();
+    let mut revision = StorageRevision::default();
     let receipt = write_stage_from(
         &stage_path(&destination),
         &StageIdentity {
@@ -155,6 +153,11 @@ pub fn prepare(
             source_manifest: &source_manifest,
         },
         |emit| {
+            // Only the verified revision is needed when sealing the stage
+            // and creating the new writer. Keep the donor snapshot pinned.
+            let mut fold = Fold::default();
+            let mut scratch = Vec::new();
+            let mut encoded = Vec::new();
             while let Some(record) = snapshot.next_with_scratch(&mut scratch)? {
                 check_images(&manifest.images, &record.entry)?;
                 encoded.clear();
@@ -174,10 +177,10 @@ pub fn prepare(
                 snapshot.consumed_fingerprint() == manifest.fingerprint.as_str(),
                 "legacy journal changed during preparation"
             );
+            revision = fold.revision();
             Ok(())
         },
     )?;
-    let revision = fold.revision();
     ensure!(
         receipt.rows == revision.session_seq,
         "staged record count differs"

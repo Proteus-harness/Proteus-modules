@@ -157,6 +157,11 @@ impl PinnedStage {
         open_stage(path, id, expected_seal_sha256, visit)
     }
 
+    /// Free evictable pager pages without ending the authenticated read transaction.
+    pub fn release_read_cache(&self) {
+        let _ = self.db.release_memory();
+    }
+
     pub fn rows(&self) -> u64 {
         self.end
     }

@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 import { runComponent } from "../../components/module-runtime-js/component.mjs";
-import { createPiToolsExport } from "./adapter.mjs";
+// Validate the locked Pi distribution before the handshake for every slot.
+import "./package-entry.mjs";
 
 await runComponent(async binding => {
     if (binding.slot === "model") {
         const {modelExport} = await import("../../model/pi-provider/adapter.mjs");
         return modelExport(binding);
     }
-    if (binding.slot === "tool") return createPiToolsExport(binding);
+    if (binding.slot === "tool") {
+        const { createPiToolsExport } = await import("./adapter.mjs");
+        return createPiToolsExport(binding);
+    }
     const { createJsonLineExport } = await import("../../workflow/pi-runtime/exports.mjs");
     const handler = createJsonLineExport(binding);
     if (binding.slot !== "hook") return handler;

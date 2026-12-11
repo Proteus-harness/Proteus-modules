@@ -93,6 +93,7 @@ async fn sse_preserves_initial_content_and_inline_tool_images_on_the_wire() {
             json!({"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}),
         ),
         ("message_stop", json!({})),
+        ("error", json!({"error":{"message":"late frame"}})),
     ]);
     let (url, server) = test_http::server(vec![(200, "text/event-stream", body)]).await;
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -117,6 +118,10 @@ async fn sse_preserves_initial_content_and_inline_tool_images_on_the_wire() {
         .unwrap()
         .collect::<Vec<_>>()
         .await;
+    assert!(matches!(
+        events.last(),
+        Some(Ok(ModelStreamEvent::Response { .. }))
+    ));
     let text: String = events
         .iter()
         .filter_map(|event| match event {

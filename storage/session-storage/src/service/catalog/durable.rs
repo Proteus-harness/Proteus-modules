@@ -3,7 +3,7 @@ use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::OpenOptions,
-    io::{BufWriter, Write},
+    io::{BufWriter, Seek, SeekFrom, Write},
 };
 
 const FILE: &str = ".storage-catalog-v1.json";
@@ -180,7 +180,8 @@ fn matches_with_cancellation(
 
 /// A second observation borrows all unchanged keys and stores only differences.
 struct BlobRefresh<'a> {
-    known: HashMap<&'a Path, (&'a FileStamp, Option<bool>)>,
+    // Only track whether an old path was visited. The delta itself records differences.
+    known: HashMap<&'a Path, (&'a FileStamp, bool)>,
     changed: BlobStamps,
     seen: usize,
     extra: usize,
@@ -191,7 +192,7 @@ impl<'a> BlobRefresh<'a> {
         Self {
             known: previous
                 .iter()
-                .map(|(p, s)| (p.as_path(), (s, None)))
+                .map(|(p, s)| (p.as_path(), (s, false)))
                 .collect(),
             changed: BlobStamps::new(),
             seen: 0,
@@ -200,17 +201,15 @@ impl<'a> BlobRefresh<'a> {
     }
 
     fn observe(&mut self, path: &Path, stamp: FileStamp) -> usize {
-        if let Some((expected, last)) = self.known.get_mut(path) {
-            self.seen += usize::from(last.is_none());
-            let equal = **expected == stamp;
-            if equal {
-                if *last == Some(false) {
-                    self.changed.remove(path);
-                }
-            } else {
+        if let Some((expected, seen)) = self.known.get_mut(path) {
+            self.seen += usize::from(!*seen);
+            if **expected != stamp {
                 set_blob_stamp(&mut self.changed, path, stamp);
+            } else if *seen {
+                // A repeated observation may restore the original stamp.
+                self.changed.remove(path);
             }
-            *last = Some(equal);
+            *seen = true;
         } else if set_blob_stamp(&mut self.changed, path, stamp) {
             self.extra += 1;
         }
@@ -226,7 +225,7 @@ impl<'a> BlobRefresh<'a> {
         } else {
             self.known
                 .into_iter()
-                .filter(|(_, (_, last))| last.is_none())
+                .filter(|(_, (_, seen))| !seen)
                 .map(|(path, _)| path.to_owned())
                 .collect()
         };
@@ -413,25 +412,45 @@ fn verified_index(
     Some(index)
 }
 
-/// Write the compact v1 envelope in field order, leaving room to backfill
-/// the lowercase SHA-256 of exactly the serialized `data` value.
-fn encode<S: Serialize, T: Serialize, F: Serialize, B: Serialize>(
-    data: &Index<S, T, F, B>,
-) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(128);
-    bytes.extend_from_slice(br#"{"checksum":""#);
-    let checksum = bytes.len()..bytes.len() + 64;
-    bytes.resize(checksum.end, b'0');
-    bytes.extend_from_slice(br#"","data":"#);
-    let data_start = bytes.len();
-    serde_json::to_writer(&mut bytes, data)?;
-    // The closing brace costs one more byte. Reject the non-publishable
-    // envelope before hashing it or growing a full buffer for that last byte.
-    ensure!(bytes.len() < MAX_BYTES, "catalog index exceeds maximum");
-    let hash = crate::io::sha256_hex(&bytes[data_start..]);
-    bytes[checksum].copy_from_slice(hash.as_bytes());
-    bytes.push(b'}');
-    Ok(bytes)
+/// Write the existing v1 envelope to a fresh, unpublished file. Hash only the
+/// compact data value and patch the fixed-size checksum before atomic rename.
+fn encode_to(
+    out: &mut (impl Write + Seek),
+    data: &impl Serialize,
+    blob_count: usize,
+) -> Result<()> {
+    const HEADER: &[u8] = concat!(
+        r#"{"checksum":""#,
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        r#"","data":"#,
+    )
+    .as_bytes();
+    const CHECKSUM_AT: u64 = br#"{"checksum":""#.len() as u64;
+    const BODY_BUDGET: usize = MAX_BYTES - HEADER.len() - 1;
+    out.write_all(HEADER)?;
+    let mut hash = crate::io::Sha256Writer::with_output(&mut *out);
+    {
+        // Ordinary inventories need only a small buffer. This hint, unlike the
+        // exact byte budget, does not affect which documents can be published.
+        let buffer_bytes = 256 + 128 * blob_count.min(62);
+        let limited =
+            crate::io::limited_writer(&mut hash, BODY_BUDGET, "catalog index exceeds maximum");
+        let mut body = BufWriter::with_capacity(buffer_bytes, limited);
+        serde_json::to_writer(&mut body, data)?;
+        body.flush()?;
+    }
+    let checksum = hash.finish_hex();
+    out.write_all(b"}")?;
+    out.seek(SeekFrom::Start(CHECKSUM_AT))?;
+    out.write_all(checksum.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn encode(data: &Index) -> Result<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    encode_to(&mut out, data, data.blobs.len())?;
+    Ok(out.into_inner())
 }
 
 pub(in crate::service) fn save(
@@ -451,22 +470,23 @@ pub(in crate::service) fn save(
             matches_blob_stamps(dir, blobs) == Some(true),
             "catalog blobs changed"
         );
-        let bytes = encode(&Index {
+        let data = Index {
             summary,
             stamps: &prefix.stamps,
             blobs,
             revision: prefix.revision,
             extent: prefix.hint.extent,
             fingerprint: &prefix.hint.fingerprint,
-        })?;
+        };
         let temporary = dir.join(format!(".storage-catalog-{}.tmp", Uuid::new_v4()));
+        // Only clean up a temporary file this invocation successfully created.
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
         let write = (|| -> Result<()> {
-            // Never create a session directory from a cache write.
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
+            encode_to(&mut file, &data, blobs.len())?;
+            drop(file);
             // Missing, partial, and stale indexes all fall back to journal
             // replay. Publishing the cache does not need a durability barrier.
             std::fs::rename(&temporary, dir.join(FILE))?;

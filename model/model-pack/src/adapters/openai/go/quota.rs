@@ -40,7 +40,14 @@ pub(super) fn snapshot(
     budget_bytes: Result<Vec<u8>>,
     observed_at: u64,
 ) -> Result<ModelQuotaSnapshot> {
-    let mut snapshot = usage(&usage_bytes?, observed_at)?;
+    let primary = usage_bucket(&usage_bytes?)?;
+    let mut snapshot = ModelQuotaSnapshot {
+        observed_at,
+        plan: Some("OpenCode Go".into()),
+        credits: None,
+        notices: vec![],
+        buckets: vec![primary],
+    };
     match budget_bytes.and_then(|bytes| budgets(&bytes)) {
         Ok(values) => snapshot.buckets.extend(values),
         Err(error) => snapshot.notices.push(format!(
@@ -51,7 +58,7 @@ pub(super) fn snapshot(
     Ok(snapshot)
 }
 
-fn usage(body: &[u8], observed_at: u64) -> Result<ModelQuotaSnapshot> {
+fn usage_bucket(body: &[u8]) -> Result<ModelQuotaBucket> {
     let Report { usage } = serde_json::from_slice(body).context("invalid OpenCode quota")?;
     let mut limited = false;
     let mut windows = Vec::new();
@@ -75,19 +82,13 @@ fn usage(body: &[u8], observed_at: u64) -> Result<ModelQuotaSnapshot> {
             amount: None,
         });
     }
-    Ok(ModelQuotaSnapshot {
-        observed_at,
-        plan: Some("OpenCode Go".into()),
-        credits: None,
-        notices: vec![],
-        buckets: vec![ModelQuotaBucket {
-            id: "opencode-go".into(),
-            name: Some("OpenCode Go · общий лимит".into()),
-            allowed: Some(!limited),
-            limit_reached: Some(limited),
-            windows,
-            informational: false,
-        }],
+    Ok(ModelQuotaBucket {
+        id: "opencode-go".into(),
+        name: Some("OpenCode Go · общий лимит".into()),
+        allowed: Some(!limited),
+        limit_reached: Some(limited),
+        windows,
+        informational: false,
     })
 }
 

@@ -61,33 +61,6 @@ impl BackendKind {
         }
     }
 
-    /// Replay all records of one pinned prefix, including any suffix after a
-    /// match. Only the caller defines and checks record semantics.
-    pub(crate) fn replay_complete<T: Default>(
-        self,
-        dir: &Path,
-        id: SessionId,
-        apply: impl Fn(&mut T, JournalReadRecord) -> Result<()>,
-    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
-        match self {
-            Self::Jsonl => {
-                let mut source = Jsonl::new().snapshot(dir, id)?;
-                let fold = replay_records_with(
-                    source.as_mut(),
-                    None,
-                    T::default(),
-                    &|fold, record, _, _| apply(fold, record),
-                )?;
-                Ok((source, fold))
-            }
-            Self::Sqlite => {
-                Sqlite::replay_snapshot_owned(dir, id, None, T::default, |fold, record, _| {
-                    apply(fold, record.into())
-                })
-            }
-        }
-    }
-
     /// Validate a snapshot and optionally remember the physical prefix digest
     /// at a requested sequence. The backend may restart with a fresh fold.
     pub(crate) fn replay_with_boundary<T: Default>(
@@ -229,6 +202,8 @@ pub(crate) trait JournalBackend: Send {
     /// Caller holds the persistent writer lease. Only recovery may repair a torn tail.
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()>;
     fn append(&mut self, dir: &Path, record: &JournalRecord) -> Result<Append>;
+    /// Drop only read projections tied to the suspended fold, never its writer lease.
+    fn discard_fold_projection(&mut self) {}
     fn restore_fold(&mut self, _id: SessionId) -> Result<Option<Fold>> {
         Ok(None)
     }
@@ -254,6 +229,12 @@ pub(crate) fn replay_records_with<T>(
     let mut line = Vec::new();
     let mut cache = ReplayReadCache::default();
     while let Some(record) = source.next_replaying(&mut line, &mut cache)? {
+        if source.at_pinned_end() {
+            // The final record owns its decoded data. Reclaim buffers that only a later
+            // record could reuse before building the last projection; still verify EOF.
+            line = Vec::new();
+            cache = ReplayReadCache::default();
+        }
         let boundary = (cut == Some(record.session_seq)).then(|| {
             source.remember_page_boundary(record.session_seq);
             source.consumed_fingerprint()

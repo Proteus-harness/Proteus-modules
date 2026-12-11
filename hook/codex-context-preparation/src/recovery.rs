@@ -17,7 +17,7 @@ pub(crate) fn complete_summary_with_recovery(
 ) -> Result<String, ProcessModuleError> {
     let mut retries = 0;
     loop {
-        match try_model_summary(template, &history, host) {
+        match try_model_summary(template, &mut history, host) {
             Ok(summary) => return Ok(summary),
             Err(error) => match error.model_failure.as_ref().map(|failure| failure.kind) {
                 Some(ModelFailureKind::Interrupted | ModelFailureKind::SessionBudgetExceeded) => {

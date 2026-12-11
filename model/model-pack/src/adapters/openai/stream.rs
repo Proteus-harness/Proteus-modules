@@ -10,12 +10,12 @@ mod tests;
 pub(super) fn translate_tool_call_delta(
     parsed: &mut Value,
     call_ids: &std::collections::HashMap<String, String>,
-) -> Vec<ModelStreamEvent> {
+) -> Option<ModelStreamEvent> {
     let Some(Value::String(delta)) = parsed.get_mut("delta") else {
-        return Vec::new();
+        return None;
     };
     if delta.is_empty() {
-        return Vec::new();
+        return None;
     }
     let args_delta = std::mem::take(delta);
     let mapped = parsed
@@ -32,19 +32,19 @@ pub(super) fn translate_tool_call_delta(
                 "item_id"
             };
             let Some(Value::String(id)) = parsed.get_mut(field) else {
-                return Vec::new();
+                return None;
             };
             std::mem::take(id)
         }
     };
     if call_id.is_empty() {
-        return Vec::new();
+        return None;
     }
-    vec![ModelStreamEvent::ToolCallDelta {
+    Some(ModelStreamEvent::ToolCallDelta {
         call_id,
         name: None,
         args_delta,
-    }]
+    })
 }
 
 /// Остальные SSE events OpenAI Responses API после stateful dispatch.
@@ -53,25 +53,21 @@ pub(super) fn translate_tool_call_delta(
 pub(super) fn translate_non_message_event(
     event_type: &str,
     parsed: &Value,
-) -> Vec<ModelStreamEvent> {
+) -> Option<ModelStreamEvent> {
     match event_type {
         "response.incomplete" => {
             let response = parsed.get("response").unwrap_or(parsed);
-            vec![ModelStreamEvent::Error {
+            Some(ModelStreamEvent::Error {
                 failure: ModelFailure::other(incomplete_response_message(response)),
-            }]
+            })
         }
-        "response.error" | "error" => {
-            vec![ModelStreamEvent::Error {
-                failure: failure_from_sse_error(parsed, "unknown openai error"),
-            }]
-        }
-        "response.failed" => {
-            vec![ModelStreamEvent::Error {
-                failure: failure_from_sse_failed(parsed, "response.failed event received"),
-            }]
-        }
-        _ => Vec::new(),
+        "response.error" | "error" => Some(ModelStreamEvent::Error {
+            failure: failure_from_sse_error(parsed, "unknown openai error"),
+        }),
+        "response.failed" => Some(ModelStreamEvent::Error {
+            failure: failure_from_sse_failed(parsed, "response.failed event received"),
+        }),
+        _ => None,
     }
 }
 
@@ -84,7 +80,7 @@ pub(super) fn finalize_completed_event<I: IntoIterator<Item = Value>>(
     fallback_items: Vec<Value>,
     streamed_items: impl FnOnce() -> I,
     ids: &std::collections::HashMap<String, crate::domain::MessageId>,
-) -> Vec<ModelStreamEvent> {
+) -> Option<ModelStreamEvent> {
     let mut response_value = parsed
         .get_mut("response")
         .map(Value::take)
@@ -103,13 +99,15 @@ pub(super) fn finalize_completed_event<I: IntoIterator<Item = Value>>(
         // Reconstruct deltas only when terminal output and completed items
         // cannot supply emittable text or a tool call.
         merge_reconstructed(&mut output, streamed_items());
+    } else {
+        drop(streamed_items);
     }
     response_value["output"] = Value::Array(output);
     match from_openai_response_with_ids(response_value, ids) {
-        Ok(response) => vec![ModelStreamEvent::Response { response }],
-        Err(error) => vec![ModelStreamEvent::Error {
+        Ok(response) => Some(ModelStreamEvent::Response { response }),
+        Err(error) => Some(ModelStreamEvent::Error {
             failure: ModelFailure::other(format!("failed to parse final response: {error}")),
-        }],
+        }),
     }
 }
 

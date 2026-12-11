@@ -3,7 +3,7 @@
 //! Adapted from OpenAI Codex 67cc3c3 compact_remote.rs (Apache-2.0).
 use proteus_contracts::{
     domain::{new_message_id, new_part_id},
-    model_standard::{CanonicalMessage, ContentPart, InstructionBlock},
+    model_standard::{CanonicalMessage, CanonicalPart, ContentPart, InstructionBlock},
 };
 
 use crate::{budget::estimate_text_tokens, remote_history::estimate_messages};
@@ -32,6 +32,17 @@ pub(crate) fn trim_trailing_tool_outputs_with_estimates(
     estimates: &ModelInputEstimate,
 ) {
     let Some(window) = window_tokens else { return };
+    // If the tail cannot start a run of tool outputs, its token count cannot
+    // change the result. Check only one part before estimating a large history.
+    let is_tool_result =
+        |part: &CanonicalPart| matches!(part.payload, ContentPart::ToolResult { .. });
+    if !messages
+        .last()
+        .and_then(|message| message.parts.first())
+        .is_some_and(is_tool_result)
+    {
+        return;
+    }
     let base_tokens = instructions.iter().fold(0usize, |total, block| {
         total.saturating_add(estimate_text_tokens(&block.text))
     });
@@ -44,12 +55,7 @@ pub(crate) fn trim_trailing_tool_outputs_with_estimates(
         if estimate <= window as usize {
             break;
         }
-        if message.parts.is_empty()
-            || !message
-                .parts
-                .iter()
-                .all(|part| matches!(part.payload, ContentPart::ToolResult { .. }))
-        {
+        if message.parts.is_empty() || !message.parts.iter().all(is_tool_result) {
             break;
         }
         let before = estimate_messages(std::slice::from_ref(message)) as usize;

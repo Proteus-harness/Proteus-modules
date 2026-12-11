@@ -16,7 +16,7 @@ def main():
     destination = args.prefix.resolve() / "share/pi-runtime"
     tools = destination / "tool/pi-tools"
     tools.mkdir(parents=True, exist_ok=True)
-    for name in ["adapter.mjs", "worker.mjs", "package.json", "package-lock.json", "README.md", "NOTICE", "LICENSE.upstream"]:
+    for name in ["adapter.mjs", "package-entry.mjs", "worker.mjs", "package.json", "package-lock.json", "README.md", "NOTICE", "LICENSE.upstream"]:
         shutil.copy2(source / name, tools / name)
     shutil.copytree(source / "node_modules", tools / "node_modules", dirs_exist_ok=True)
     for relative in ["workflow/pi-runtime", "components/module-runtime-js", "components/pi-runtime-js", "components/model-runtime-js", "model/pi-provider"]:

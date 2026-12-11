@@ -152,6 +152,8 @@ fn run_loop(
             },
         )?;
         validate_codex_model_response("codex_loop", &request, &response)?;
+        // Streaming, usage accounting, and response validation have finished.
+        drop(request);
 
         let should_run_tools =
             response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();

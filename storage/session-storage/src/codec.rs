@@ -220,13 +220,14 @@ fn decode_record(
         turn_id: stored.turn_id,
     };
     let mut decode_sequences = |header, value, length| {
-        let mut scratch = message_sequences::NodeCache::default();
-        let nodes = cache
-            .as_mut()
-            .map_or(&mut scratch, |cache| &mut cache.messages);
-        let (payload, blocks) =
-            message_sequences::unpack(session, stored.kind, value, length, nodes)?;
-        let record = JournalReadRecord::decode_shared(header, stored.kind, payload, blocks)?;
+        let record = message_sequences::unpack(
+            session,
+            header,
+            stored.kind,
+            value,
+            length,
+            cache.as_mut().map(|cache| &mut cache.messages),
+        )?;
         Ok::<_, anyhow::Error>((record, true))
     };
     let entry = match stored.payload {
@@ -256,7 +257,12 @@ fn decode_record(
             let content =
                 crate::blob_codec::unpack_expected(session, &stored_content, &sha256, bytes)?;
             if let Some(length) = stored.message_sequence_bytes {
-                return decode_sequences(header, serde_json::from_slice(&content)?, length);
+                let payload = serde_json::from_slice(&content)?;
+                // The owned JSON now contains the sequence references and
+                // other fields. Release the verified source before opening nodes.
+                drop(content);
+                drop(stored_content);
+                return decode_sequences(header, payload, length);
             }
             let entry = match (stored.kind, cache) {
                 (JournalKind::HistoryMutated, Some(cache)) => {

@@ -19,8 +19,8 @@ fn terminal(output: Value) -> Value {
     })
 }
 
-fn response(events: &[ModelStreamEvent]) -> &CanonicalModelResponse {
-    let [ModelStreamEvent::Response { response }] = events else {
+fn response(events: &Option<ModelStreamEvent>) -> &CanonicalModelResponse {
+    let Some(ModelStreamEvent::Response { response }) = events else {
         panic!("expected one terminal response: {events:?}");
     };
     response
@@ -305,7 +305,7 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
 fn repeated_terminal_repair_keeps_stream_state_and_ordered_parts() {
     use super::super::stream_state::OpenAiStreamState;
     let mut state = OpenAiStreamState::default();
-    state.translate(&json!({"type":"response.output_item.added", "output_index":2,
+    let _ = state.translate(&json!({"type":"response.output_item.added", "output_index":2,
         "item":{"id":"later", "type":"message", "role":"assistant", "phase":"commentary", "content":[]}
     }).to_string());
     let later = state.translate(
@@ -336,7 +336,7 @@ fn repeated_terminal_repair_keeps_stream_state_and_ordered_parts() {
     else {
         panic!("earlier delta");
     };
-    state.translate(
+    let _ = state.translate(
         &json!({"type":"response.output_text.delta", "output_index":2,
         "item_id":"later", "content_index":0, "delta":"before refusal"})
         .to_string(),

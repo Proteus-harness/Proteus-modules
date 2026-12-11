@@ -1,5 +1,5 @@
 //! Shared text representation for compaction, independent of selection and model calls.
-use std::{borrow::Cow, fmt, path::Path};
+use std::{borrow::Cow, fmt, io, io::Write, path::Path};
 
 use proteus_contracts::model_standard::{CanonicalMessage, ContentPart};
 
@@ -40,23 +40,28 @@ pub(crate) fn message_text_len(message: &CanonicalMessage) -> Option<usize> {
 }
 
 fn part_text_len(part: &ContentPart) -> Option<usize> {
-    let ContentPart::FileRef { path, content } = part else {
-        return part_text(part).map(|text| text.len());
-    };
     let mut count = TextByteCount(0);
-    // Use the same Path::display formatter as the actual text, without
-    // allocating another string the size of the referenced content.
-    with_file_ref_text(path, content.as_ref()?, |text| fmt::write(&mut count, text))
-        .expect("counting FileRef text cannot fail");
+    match part {
+        ContentPart::FileRef { path, content } => {
+            with_file_ref_text(path, content.as_ref()?, |args| count.write_fmt(args))
+        }
+        ContentPart::ToolResult { result } => result.write_text_or_status(&mut count),
+        _ => return part_text(part).map(|text| text.len()),
+    }
+    .expect("counting rendered text cannot fail");
     assert!(count.0 <= isize::MAX as usize, "capacity overflow");
     Some(count.0)
 }
 
 struct TextByteCount(usize);
 
-impl fmt::Write for TextByteCount {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.0 = self.0.checked_add(text.len()).expect("capacity overflow");
+impl Write for TextByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.checked_add(bytes.len()).expect("capacity overflow");
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -71,15 +76,13 @@ fn with_file_ref_text<T>(
 
 pub(crate) fn message_text(message: &CanonicalMessage) -> Option<Cow<'_, str>> {
     let mut pieces = message_text_pieces(message);
-    if message.parts.len() <= 1 {
-        return pieces.next();
-    }
-    let pieces = pieces.collect::<Vec<_>>();
-    if pieces.is_empty() {
-        None
-    } else {
-        Some(Cow::Owned(pieces.join("\n")))
-    }
+    let first = pieces.next()?;
+    let Some(second) = pieces.next() else {
+        // Images, citations, and empty parts do not turn a single text into a join.
+        return Some(first);
+    };
+    let pieces: Vec<_> = [first, second].into_iter().chain(pieces).collect();
+    Some(Cow::Owned(pieces.join("\n")))
 }
 
 pub(crate) fn summary_text(message: Option<&CanonicalMessage>) -> String {

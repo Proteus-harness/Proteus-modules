@@ -46,7 +46,7 @@ impl TurnScaffold {
     pub(crate) fn failure(&self, error: ProcessModuleError) -> WorkflowFailure {
         let mut failure = WorkflowFailure::from(error);
         let history = match &self.pending_preparation {
-            Some(pending) => Ok(pending.previous.history.clone()),
+            Some(pending) => Ok(pending.previous.history()),
             None => self.history_update(),
         };
         match history {
@@ -96,6 +96,17 @@ impl TurnScaffold {
         host: &mut WorkflowModuleHostMut<'_>,
         input: &mut WorkflowModuleInput,
     ) -> Result<Self, ProcessModuleError> {
+        let mut turn = Self::begin_persistent(host, input)?;
+        turn.model_messages = turn.persistent_messages.clone();
+        turn.current_turn_messages_start = turn.model_messages.len();
+        Ok(turn)
+    }
+
+    /// Controllers that build independent requests need only the accepted history.
+    pub(crate) fn begin_persistent(
+        host: &mut WorkflowModuleHostMut<'_>,
+        input: &mut WorkflowModuleInput,
+    ) -> Result<Self, ProcessModuleError> {
         emit_event(
             host,
             &Event::TaskReceived {
@@ -138,17 +149,13 @@ impl TurnScaffold {
             })
             .unwrap_or_default();
 
-        // Reuse the decoded history for persistence. Request-only changes
-        // still need their own model projection.
         let persistent_messages = std::mem::take(&mut input.history);
-        let model_messages = persistent_messages.clone();
-        let current_turn_messages_start = model_messages.len();
 
         Ok(Self {
-            model_messages,
+            model_messages: Vec::new(),
             persistent_messages,
             current_user_message_id,
-            current_turn_messages_start,
+            current_turn_messages_start: 0,
             context_chunks: 0,
             context_token_estimate: None,
             compactions,
@@ -323,12 +330,12 @@ impl TurnScaffold {
     pub(crate) fn history_update(
         &self,
     ) -> Result<Option<WorkflowHistoryUpdate>, ProcessModuleError> {
-        let history = self.checkpoint_history_parts()?;
-        if history.new_messages.is_empty() && history.history_replacement.is_none() {
-            Ok(None)
-        } else {
-            Ok(Some(history))
-        }
+        Ok(copy_history_update(
+            &self.persistent_messages,
+            self.history_split_index()?,
+            self.history_replacement_len.is_some(),
+            &self.compactions,
+        ))
     }
 
     fn history_split_index(&self) -> Result<usize, ProcessModuleError> {
@@ -345,19 +352,6 @@ impl TurnScaffold {
                     )
                 }),
         }
-    }
-
-    fn checkpoint_history_parts(&self) -> Result<WorkflowHistoryUpdate, ProcessModuleError> {
-        let (prefix, suffix) = self
-            .persistent_messages
-            .split_at(self.history_split_index()?);
-        let history =
-            WorkflowHistoryUpdate::new(suffix.to_vec()).with_compactions(self.compactions.clone());
-        Ok(if self.history_replacement_len.is_some() {
-            history.with_history_replacement(prefix.to_vec())
-        } else {
-            history
-        })
     }
 
     fn history_update_parts(&mut self) -> Result<WorkflowHistoryUpdate, ProcessModuleError> {
@@ -382,6 +376,24 @@ impl TurnScaffold {
             history
         })
     }
+}
+
+fn copy_history_update(
+    messages: &[CanonicalMessage],
+    split: usize,
+    replace_prefix: bool,
+    compactions: &[HistoryCompactionReport],
+) -> Option<WorkflowHistoryUpdate> {
+    let (prefix, suffix) = messages.split_at(split);
+    if suffix.is_empty() && !replace_prefix {
+        return None;
+    }
+    let history = WorkflowHistoryUpdate::new(suffix.to_vec()).with_compactions(compactions.to_vec());
+    Some(if replace_prefix {
+        history.with_history_replacement(prefix.to_vec())
+    } else {
+        history
+    })
 }
 
 fn message_text_matches(message: &CanonicalMessage, mut expected: &str) -> bool {

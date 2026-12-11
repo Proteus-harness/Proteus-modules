@@ -84,7 +84,6 @@ pub(super) fn failure_from_sse_failed(
     payload: &Value,
     fallback_message: impl Into<String>,
 ) -> ModelFailure {
-    let fallback_message = fallback_message.into();
     let error = payload
         .get("response")
         .and_then(|response| response.get("error"))
@@ -99,7 +98,7 @@ pub(super) fn failure_from_sse_failed(
     };
     // This is the pinned Responses failure classification, not the HTTP/error
     // event classification. Unknown response.failed causes are transient.
-    let kind = match error.code.as_deref() {
+    let kind = match error.code {
         Some("context_length_exceeded") => ModelFailureKind::ContextWindowExceeded,
         Some(
             "insufficient_quota"
@@ -115,42 +114,37 @@ pub(super) fn failure_from_sse_failed(
             retry_delay_ms: retry_delay_ms(&error),
         },
     };
-    let message = match error.code.as_deref() {
+    let message = match error.code {
         Some("cyber_policy") => error
             .message
             .filter(|message| !message.trim().is_empty())
-            .unwrap_or_else(|| {
-                "This request has been flagged for possible cybersecurity risk.".into()
-            }),
+            .unwrap_or("This request has been flagged for possible cybersecurity risk."),
         Some("misalignment_policy_violation") => error
             .message
             .filter(|message| !message.trim().is_empty())
-            .unwrap_or_else(|| {
-                "This request was blocked due to a misalignment policy violation.".into()
-            }),
-        Some("invalid_prompt" | "bio_policy") => {
-            error.message.unwrap_or_else(|| "Invalid request.".into())
-        }
+            .unwrap_or("This request was blocked due to a misalignment policy violation."),
+        Some("invalid_prompt" | "bio_policy") => error.message.unwrap_or("Invalid request."),
         _ => error.message.unwrap_or_default(),
     };
     ModelFailure::new(kind, message)
 }
 
-// Validate the same error envelope fields as the pinned Responses parser.
+// Validate the same fields as the pinned parser, borrowing strings from the event.
 #[derive(Deserialize)]
 #[allow(dead_code)]
-struct FailedResponseError {
-    r#type: Option<String>,
-    code: Option<String>,
-    message: Option<String>,
-    plan_type: Option<String>,
+#[serde(bound(deserialize = "'de: 'a"))]
+struct FailedResponseError<'a> {
+    r#type: Option<&'a str>,
+    code: Option<&'a str>,
+    message: Option<&'a str>,
+    plan_type: Option<&'a str>,
     resets_at: Option<i64>,
     // Preserve the envelope field without cloning its already-parsed JSON subtree.
     misalignment: Option<serde::de::IgnoredAny>,
 }
 
-fn retry_delay_ms(error: &FailedResponseError) -> Option<u64> {
-    if error.code.as_deref() != Some("rate_limit_exceeded") {
+fn retry_delay_ms(error: &FailedResponseError<'_>) -> Option<u64> {
+    if error.code != Some("rate_limit_exceeded") {
         return None;
     }
     static RE: OnceLock<regex_lite::Regex> = OnceLock::new();
@@ -158,7 +152,7 @@ fn retry_delay_ms(error: &FailedResponseError) -> Option<u64> {
         regex_lite::Regex::new(r"(?i)try again in\s*(\d+(?:\.\d+)?)\s*(s|ms|seconds?)")
             .expect("valid pinned rate-limit regex")
     });
-    let captures = regex.captures(error.message.as_deref()?)?;
+    let captures = regex.captures(error.message?)?;
     let value = captures.get(1)?.as_str().parse::<f64>().ok()?;
     let unit = captures.get(2)?.as_str().to_ascii_lowercase();
     let delay = if unit == "s" || unit.starts_with("second") {

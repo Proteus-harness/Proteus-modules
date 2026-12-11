@@ -220,14 +220,26 @@ fn checkpoint_matches(expected: &str, id: SessionId, seq: u64, bytes: &[u8]) -> 
 
 fn bounded_json(fold: &Fold) -> Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
+    // A fold that cannot possibly fit still goes through the same serializer
+    // and limit. Preserve prior field errors without buffering doomed bytes.
+    // A shorter future encoding can still fall through and store its real bytes.
+    if crate::snapshot::history_text_at_least(fold.validation.history(), FOLD_LIMIT)
+        && !write_bounded_fold(std::io::sink(), fold)?
+    {
+        return Ok(None);
+    }
+    Ok(write_bounded_fold(&mut bytes, fold)?.then_some(bytes))
+}
+
+fn write_bounded_fold(writer: impl std::io::Write, fold: &Fold) -> Result<bool> {
     let out = crate::io::limited_writer(
-        &mut bytes,
+        writer,
         FOLD_LIMIT,
         "SQLite writer checkpoint exceeds its byte budget",
     );
     match serde_json::to_writer(out, fold) {
-        Ok(()) => Ok(Some(bytes)),
-        Err(error) if error.is_io() => Ok(None),
+        Ok(()) => Ok(true),
+        Err(error) if error.is_io() => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
@@ -332,7 +344,8 @@ pub(super) fn stage_display(
             record.entry.kind().is_display_record(),
             "SQLite display index does not match its record"
         );
-        if stage.push(&record).is_err() {
+        let at_end = record.session_seq == revision.session_seq;
+        if stage.push_owned(record, at_end).is_err() {
             return Ok(None);
         }
     }

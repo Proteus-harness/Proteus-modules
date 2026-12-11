@@ -74,7 +74,9 @@ fn run_loop(
             return turn.finish(host, text, metadata);
         }
 
-        // Tool rounds no longer need the original response messages.
+        // The canonical response was validated before this tool round. Neither
+        // checkpoints nor tools consume its separate raw provider envelope.
+        drop(response.provider_metadata);
         turn.persistent_messages.extend(response.messages);
         if let Some(usage) = response.usage {
             last_usage = Some(LastModelUsage {
@@ -128,6 +130,7 @@ fn checkpoint_output_text(
     // after the checkpoint, and use its acknowledged history for fallback.
     let rendered = response_output_message(phase, &response).map(rendered_message_text);
     turn.persistent_messages.extend(response.messages);
+    drop(response.provider_metadata);
     turn.checkpoint(host, &[])?;
     Ok(output_text_from_rendered(
         rendered?,

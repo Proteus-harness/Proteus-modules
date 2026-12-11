@@ -123,7 +123,6 @@ impl OpenAiResponsesClient {
         super::codex_metadata::get_or_refresh(
             &self.quota_cache,
             CACHE_TTL,
-            super::codex_metadata::ExpiredEntry::RetainUntilReplacement,
             "ChatGPT quota timed out",
             async {
                 let response =

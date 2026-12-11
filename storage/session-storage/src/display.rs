@@ -129,7 +129,31 @@ impl DisplayWriter {
         })
     }
 
-    pub fn push(&mut self, record: &JournalRecord) -> Result<()> {
+    pub fn push(&mut self, record: &JournalRecord, at_end: bool) -> Result<()> {
+        if let Some((owner, prefix, bytes)) = self.write_record(record, at_end)?
+            && let JournalEntry::HistoryMutated(change) = &record.entry
+        {
+            self.keep_checkpoint(owner, (&change.messages[..]).into(), prefix, bytes);
+        }
+        Ok(())
+    }
+
+    /// Indexed SQLite scans give the projection its own decoded row. Preserve
+    /// the eligible checkpoint directly instead of deep-cloning its messages.
+    pub fn push_owned(&mut self, record: JournalRecord, at_end: bool) -> Result<()> {
+        if let Some((owner, prefix, bytes)) = self.write_record(&record, at_end)?
+            && let JournalEntry::HistoryMutated(change) = record.entry
+        {
+            self.keep_checkpoint(owner, change.messages.into(), prefix, bytes);
+        }
+        Ok(())
+    }
+
+    fn write_record(
+        &mut self,
+        record: &JournalRecord,
+        at_end: bool,
+    ) -> Result<Option<((TurnId, ThreadId), usize, u64)>> {
         let checkpoint = match &record.entry {
             JournalEntry::HistoryMutated(mutation)
                 if mutation.mutation == HistoryMutationKind::Checkpoint
@@ -169,6 +193,11 @@ impl DisplayWriter {
                     })
             })
             .unwrap_or(0);
+        // The current suffix still needs the preceding checkpoint for its prefix.
+        // Once compared, a fixed end has no later row to compare against.
+        if at_end {
+            self.checkpoint = None;
+        }
         if let Some((_, mutation)) = checkpoint.filter(|_| prefix > 0) {
             // Both occurrences are in the same turn. The earlier record still
             // supplies display parts and first-occurrence dates for this prefix.
@@ -186,9 +215,6 @@ impl DisplayWriter {
         );
         self.write_all(b"\n")?;
         self.last_staged_seq = record.session_seq;
-        if let Some((owner, mutation)) = checkpoint {
-            self.keep_checkpoint(owner, &mutation.messages, prefix, record_bytes);
-        }
         if matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.mutation == HistoryMutationKind::Append)
         {
             self.append_records += 1;
@@ -198,13 +224,15 @@ impl DisplayWriter {
             self.large_lines
                 .push((self.budget - before, record_bytes as usize + 1));
         }
-        Ok(())
+        Ok(checkpoint
+            .filter(|_| !at_end)
+            .map(|(owner, _)| (owner, prefix, record_bytes)))
     }
 
     fn keep_checkpoint(
         &mut self,
         owner: (TurnId, ThreadId),
-        messages: &[CanonicalMessage],
+        messages: std::borrow::Cow<'_, [CanonicalMessage]>,
         prefix: usize,
         record_bytes: u64,
     ) {
@@ -213,7 +241,7 @@ impl DisplayWriter {
             if record_bytes <= MAX_CHECKPOINT_BASELINE_BYTES {
                 self.checkpoint = Some(CheckpointBaseline {
                     owner,
-                    messages: messages.to_vec(),
+                    messages: messages.into_owned().into_boxed_slice().into_vec(),
                     staged_bytes: record_bytes,
                 });
             }
@@ -229,12 +257,25 @@ impl DisplayWriter {
             let staged_bytes = baseline.staged_bytes + record_bytes;
             if staged_bytes <= MAX_CHECKPOINT_BASELINE_BYTES {
                 baseline.messages.truncate(prefix);
-                baseline.messages.extend_from_slice(&messages[prefix..]);
+                match messages {
+                    std::borrow::Cow::Borrowed(rows) => {
+                        baseline.messages.extend_from_slice(&rows[prefix..])
+                    }
+                    std::borrow::Cow::Owned(rows) => {
+                        baseline.messages.extend(rows.into_iter().skip(prefix))
+                    }
+                }
                 baseline.staged_bytes = staged_bytes;
             } else {
                 self.checkpoint = None;
             }
         }
+    }
+
+    /// The strict reader has reached EOF. No later row can reference this
+    /// baseline, but the staged file itself still has to be finalized normally.
+    pub fn finish_checkpoint_comparisons(&mut self) {
+        self.checkpoint = None;
     }
 
     pub fn finish_projection(self, revision: StorageRevision) -> Option<DisplayRecords> {
@@ -302,8 +343,13 @@ fn unchanged_checkpoint_can_stay_at_the_baseline_limit() {
     let owner = (new_turn_id(), new_thread_id());
     let messages = [CanonicalMessage::text(MessageRole::User, "same")];
     let mut writer = DisplayWriter::new(4096).unwrap();
-    writer.keep_checkpoint(owner, &messages, 0, MAX_CHECKPOINT_BASELINE_BYTES);
-    writer.keep_checkpoint(owner, &messages, 1, 1);
+    writer.keep_checkpoint(
+        owner,
+        (&messages[..]).into(),
+        0,
+        MAX_CHECKPOINT_BASELINE_BYTES,
+    );
+    writer.keep_checkpoint(owner, (&messages[..]).into(), 1, 1);
     let baseline = writer.checkpoint.as_ref().unwrap();
     assert_eq!(baseline.staged_bytes, MAX_CHECKPOINT_BASELINE_BYTES);
     assert_eq!(baseline.messages, messages);
@@ -328,6 +374,7 @@ fn display_checkpoint_staging_keeps_changed_messages_and_resets_at_barriers() {
     let original = CanonicalMessage::text(MessageRole::User, "original");
     let replacement = CanonicalMessage::text(MessageRole::User, "replacement");
     let mut expected = Vec::new();
+    let at_end = std::cell::Cell::new(false);
     let mut stage = |mutation, messages, compaction, turn_id, thread_id, prefix| {
         let session_seq = expected.len() as u64 + 1;
         let mut record = JournalRecord {
@@ -357,7 +404,7 @@ fn display_checkpoint_staging_keeps_changed_messages_and_resets_at_barriers() {
                     .collect(),
             }),
         };
-        writer.push(&record).unwrap();
+        writer.push(&record, at_end.get()).unwrap();
         if let JournalEntry::HistoryMutated(mutation) = &mut record.entry {
             mutation.messages.drain(..prefix);
         }
@@ -396,7 +443,13 @@ fn display_checkpoint_staging_keeps_changed_messages_and_resets_at_barriers() {
     stage(Checkpoint, small(), None, turn, thread, 0);
     let other_turn = new_turn_id();
     stage(Checkpoint, small(), None, other_turn, thread, 0);
-    stage(Checkpoint, small(), None, other_turn, new_thread_id(), 0);
+    let other_thread = new_thread_id();
+    stage(Checkpoint, small(), None, other_turn, other_thread, 0);
+    at_end.set(true);
+    let mut last = small();
+    last.push(CanonicalMessage::text(MessageRole::User, "terminal suffix"));
+    stage(Checkpoint, last, None, other_turn, other_thread, 1);
+    assert!(writer.checkpoint.is_none());
 
     let mut display = writer.finish().unwrap();
     display.reader.rewind().unwrap();
@@ -496,7 +549,7 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
         DisplayWriter::new(MAX_STAGING_BYTES).unwrap(),
         DisplayWriter::for_jsonl(MAX_STAGING_BYTES, LARGE_JSONL_STAGE_MIN_SOURCE_BYTES).unwrap(),
     ] {
-        writer.push(&record).unwrap();
+        writer.push(&record, false).unwrap();
         let mut stage = writer.finish().unwrap();
         stage.reader.rewind().unwrap();
         let mut bytes = Vec::new();
@@ -514,9 +567,9 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
         DisplayWriter::for_jsonl(budget, LARGE_JSONL_STAGE_MIN_SOURCE_BYTES).unwrap(),
     ] {
         for _ in 0..budget / expected_line.len() as u64 {
-            writer.push(&record).unwrap();
+            writer.push(&record, false).unwrap();
         }
-        assert!(writer.push(&record).is_err());
+        assert!(writer.push(&record, false).is_err());
     }
 
     // Controlled local I/O failure on an ordinary file opened read-only.
@@ -537,7 +590,10 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
             checkpoint: None,
             large_lines: Vec::new(),
         };
-        let projection = failing.push(&record).ok().and_then(|()| failing.finish());
+        let projection = failing
+            .push(&record, false)
+            .ok()
+            .and_then(|()| failing.finish());
         assert!(projection.is_none());
     }
 }
@@ -566,6 +622,18 @@ impl DisplayRecords {
         }
     }
 
+    // Only rows larger than an entire page are recorded here. Offsets come
+    // from this immutable private stage, never from the canonical journal.
+    fn large_line_at_cursor(&self) -> Option<(u64, usize)> {
+        let lines = self.large_lines.as_ref()?;
+        let start = lines.offset?;
+        let index = lines
+            .lengths
+            .binary_search_by_key(&start, |&(offset, _)| offset)
+            .ok()?;
+        Some(lines.lengths[index])
+    }
+
     fn next(&mut self, line: &mut Vec<u8>) -> Result<Option<(JournalRecord, usize)>> {
         fn decode(line: &[u8]) -> Result<(JournalRecord, usize)> {
             ensure!(line.ends_with(b"\n"), "incomplete display staging record");
@@ -591,13 +659,7 @@ impl DisplayRecords {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
             Err(error) => return Err(error.into()),
         };
-        if let Some(lines) = &self.large_lines
-            && let Some(start) = lines.offset
-            && let Ok(index) = lines
-                .lengths
-                .binary_search_by_key(&start, |(offset, _)| *offset)
-        {
-            let bytes = lines.lengths[index].1;
+        if let Some((start, bytes)) = self.large_line_at_cursor() {
             // Skip the hint if allocation fails or the staged file is now
             // shorter. Neither condition changes the ordinary read/error path.
             if self.reader.get_ref().metadata().is_ok_and(|meta| {
@@ -607,6 +669,11 @@ impl DisplayRecords {
             }) {
                 let _ = line.try_reserve_exact(bytes);
             }
+        } else if self.last_staged_seq == 1 && self.bytes <= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64
+        {
+            // Sequence numbers start at one. This stage contains just one row,
+            // so its total size already includes the delimiter we are about to read.
+            let _ = line.try_reserve_exact(self.bytes as usize);
         }
         // The prefix is still buffered (the size hint only inspected metadata).
         // Copy it once and search for the delimiter only in the remaining bytes.
@@ -659,6 +726,14 @@ impl DisplayRecords {
         let mut bytes = 0;
         let mut finished = false;
         while records.len() < limit as usize {
+            // This row must occupy a page on its own. Leave it on the stage
+            // instead of decoding and keeping it alive while the caller is idle.
+            if !records.is_empty()
+                && self.pending.is_none()
+                && self.large_line_at_cursor().is_some()
+            {
+                break;
+            }
             let next = match self.pending.take() {
                 Some(record) => Some(record),
                 None => self.next(&mut line)?,
@@ -709,24 +784,27 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
     let mut writer = DisplayWriter::new(MAX_STAGING_BYTES).unwrap();
     for (index, size) in [100, 200, 64 * 1024, 300].into_iter().enumerate() {
         writer
-            .push(&JournalRecord {
-                schema_version: JOURNAL_SCHEMA_VERSION,
-                record_id: new_record_id(),
-                session_id: id,
-                session_seq: index as u64 + 1,
-                timestamp_ms: 23,
-                execution_id: None,
-                thread_id: Some(new_thread_id()),
-                turn_id: None,
-                entry: JournalEntry::HistoryMutated(HistoryMutated {
-                    previous_revision: index as u64,
-                    new_revision: index as u64 + 1,
-                    mutation: HistoryMutationKind::Append,
-                    messages: vec![CanonicalMessage::text(MessageRole::User, "x".repeat(size))],
-                    compaction: None,
-                    tool_results: vec![],
-                }),
-            })
+            .push(
+                &JournalRecord {
+                    schema_version: JOURNAL_SCHEMA_VERSION,
+                    record_id: new_record_id(),
+                    session_id: id,
+                    session_seq: index as u64 + 1,
+                    timestamp_ms: 23,
+                    execution_id: None,
+                    thread_id: Some(new_thread_id()),
+                    turn_id: None,
+                    entry: JournalEntry::HistoryMutated(HistoryMutated {
+                        previous_revision: index as u64,
+                        new_revision: index as u64 + 1,
+                        mutation: HistoryMutationKind::Append,
+                        messages: vec![CanonicalMessage::text(MessageRole::User, "x".repeat(size))],
+                        compaction: None,
+                        tool_results: vec![],
+                    }),
+                },
+                false,
+            )
             .unwrap();
     }
     let mut reader = writer.finish().unwrap();

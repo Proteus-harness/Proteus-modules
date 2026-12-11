@@ -187,3 +187,48 @@ fn unexpected_sidecar_is_never_used_removed_or_overwritten() {
     assert!(verify_stage(&other, &id, &receipt.seal_sha256, |_, _, _| panic!()).is_err());
     assert_eq!(fs::read(&sidecar).unwrap(), b"retained");
 }
+
+#[test]
+fn large_pinned_stage_reads_original_rows_after_path_replacement() {
+    let dir = private_tempdir();
+    let live = dir.path().join("live.sqlite");
+    let old = dir.path().join("old.sqlite");
+    let id = identity();
+    let body = vec![0x51; 4 * 1024 * 1024];
+    let first = write_stage(
+        &live,
+        &id,
+        [StageRecord {
+            key: SCOPE,
+            body: &body,
+        }],
+    )
+    .unwrap();
+    let pin = PinnedStage::open(&live, &id, &first.seal_sha256, |_, _, _| Ok(())).unwrap();
+    pin.release_read_cache();
+    fs::rename(&live, old).unwrap();
+    let second = write_stage(
+        &live,
+        &id,
+        [StageRecord {
+            key: OTHER,
+            body: b"new",
+        }],
+    )
+    .unwrap();
+
+    let check = |key: &str, value: &[u8]| {
+        assert_eq!((key, value), (SCOPE, body.as_slice()));
+        Ok(())
+    };
+    pin.read(1, check).unwrap();
+    assert!(PinnedStage::open(&live, &id, &first.seal_sha256, |_, _, _| Ok(())).is_err());
+    let newer = PinnedStage::open(&live, &id, &second.seal_sha256, |_, _, _| Ok(())).unwrap();
+    newer
+        .read(1, |key, value| {
+            assert_eq!((key, value), (OTHER, &b"new"[..]));
+            Ok(())
+        })
+        .unwrap();
+    pin.read(1, check).unwrap();
+}

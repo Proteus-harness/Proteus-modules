@@ -214,8 +214,7 @@ mod tests {
                 "error",
                 &json!({"type": "error", "error": error}).to_string(),
             );
-            assert_eq!(events.len(), 1);
-            let crate::model_standard::ModelStreamEvent::Error { failure } = &events[0] else {
+            let Some(crate::model_standard::ModelStreamEvent::Error { failure }) = events else {
                 panic!("expected failure, not a completed partial message");
             };
             assert_eq!(failure.kind, expected_kind);
@@ -224,7 +223,7 @@ mod tests {
         }
         let mut state = super::super::stream::AnthropicStreamState::default();
         let events = state.translate("error", "not JSON");
-        let crate::model_standard::ModelStreamEvent::Error { failure } = &events[0] else {
+        let Some(crate::model_standard::ModelStreamEvent::Error { failure }) = events else {
             panic!("expected parse error");
         };
         assert_eq!(failure.kind, ModelFailureKind::Other);

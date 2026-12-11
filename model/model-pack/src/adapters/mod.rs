@@ -5,6 +5,7 @@ mod context_render;
 mod http_retry;
 pub mod openai;
 mod secrets;
+mod sse;
 #[cfg(test)]
 mod stream_fallback_tests;
 #[cfg(test)]

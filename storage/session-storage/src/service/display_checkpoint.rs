@@ -42,18 +42,18 @@ pub(super) fn save(
 
 impl State {
     /// Publish directly from the validated writer before releasing its history.
-    pub(super) fn checkpoint_writer_display(&self, session: &SessionLocator) {
-        if !cfg!(unix) || !matches!(self.kind, BackendKind::Jsonl) {
+    pub(super) fn checkpoint_writer_display(
+        &self,
+        session: &SessionLocator,
+        fold: Fold,
+        head: &catalog::WriterHead,
+    ) {
+        if !cfg!(unix)
+            || !matches!(self.kind, BackendKind::Jsonl)
+            || head.extent < MIN_JOURNAL_BYTES
+        {
             return;
         }
-        let Some((fold, head)) = self
-            .writers
-            .get(session)
-            .and_then(|writer| writer.fold.as_ref().zip(writer.head.as_ref()))
-            .filter(|(_, head)| head.extent >= MIN_JOURNAL_BYTES)
-        else {
-            return;
-        };
         let Ok(dir) = self.checked_path(session) else {
             return;
         };
@@ -77,7 +77,12 @@ impl State {
             .with_descriptor(descriptor);
         // The exact same durable catalog is used by the startup/cache readers.
         catalog::durable::save(self.kind, &dir, &summary, &prefix, &head.blobs);
-        save(&dir, session, &prefix, &fold.resume(session.session_id));
+        save(
+            &dir,
+            session,
+            &prefix,
+            &fold.into_resume(session.session_id),
+        );
     }
 }
 
@@ -129,11 +134,11 @@ impl<W: Write> Write for CheckpointWriter<W> {
     }
 }
 
-fn read_state(
+fn verified_payload(
     dir: &Path,
     expected: &str,
     cancelled: &dyn Fn() -> bool,
-) -> Option<(SessionLocator, StorageResumeState)> {
+) -> Option<Vec<u8>> {
     // Inspect the header on the same regular file that supplies the payload.
     // A checkpoint for an older journal is disposable without reading its body.
     let mut file = File::open(dir.join(FILE)).ok()?;
@@ -160,7 +165,7 @@ fn read_state(
     if hash.finish().as_ref() != checksum {
         return None;
     }
-    serde_json::from_slice(&payload).ok()
+    Some(payload)
 }
 
 pub(super) fn project(
@@ -180,13 +185,7 @@ pub(super) fn project(
         stamps,
         cancelled,
     )?;
-    let (saved_session, state) = read_state(dir, &prefix.hint.fingerprint, cancelled)?;
-    if &saved_session != session
-        || state.conversation.revision != prefix.revision
-        || state.usage.session_id != session.session_id
-    {
-        return None;
-    }
+    let payload = verified_payload(dir, &prefix.hint.fingerprint, cancelled)?;
 
     let mut display = DisplayWriter::for_jsonl(budget, prefix.hint.extent)?;
     let source = Jsonl::read_display_prefix(
@@ -194,11 +193,23 @@ pub(super) fn project(
         session.session_id,
         &prefix.hint,
         prefix.revision.session_seq,
-        |record| display.push(&record),
+        |record| display.push(&record, record.session_seq == prefix.revision.session_seq),
         cancelled,
     )
     .ok()?;
     let display = display.finish_projection(prefix.revision)?;
+    // Append-only and over-budget stages fall back to canonical history. Do
+    // not materialize another complete resume tree until the stage will serve.
+    let (saved_session, state): (SessionLocator, StorageResumeState) =
+        serde_json::from_slice(&payload).ok()?;
+    drop(payload);
+    if &saved_session != session
+        || state.conversation.revision != prefix.revision
+        || state.usage.session_id != session.session_id
+    {
+        return None;
+    }
+
     let identity =
         views::fresh_snapshot(session.clone(), prefix.revision, &prefix.hint.fingerprint);
     // This snapshot can serve the display stage. Its saved state is never an

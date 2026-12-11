@@ -182,6 +182,9 @@ fn fresh(payload: ContentPart) -> CanonicalPart {
 fn truncate_text_message(parts: &[CanonicalPart], mut remaining: usize) -> Vec<CanonicalPart> {
     let mut retained = Vec::new();
     for part in parts {
+        if remaining == 0 {
+            break;
+        }
         if let Some(payload) = truncate_text_part(&part.payload, &mut remaining) {
             retained.push(fresh(payload));
         }
@@ -190,9 +193,6 @@ fn truncate_text_message(parts: &[CanonicalPart], mut remaining: usize) -> Vec<C
 }
 
 fn truncate_text_part(payload: &ContentPart, remaining: &mut usize) -> Option<ContentPart> {
-    if *remaining == 0 {
-        return None;
-    }
     let text = part_text(payload)?;
     if text.is_empty() {
         return None;
@@ -210,8 +210,9 @@ fn truncate_text_part(payload: &ContentPart, remaining: &mut usize) -> Option<Co
 
 fn truncate_image_message(parts: &[CanonicalPart], mut remaining: usize) -> Vec<CanonicalPart> {
     let mut end = parts.len();
-    let mut reversed = Vec::with_capacity(parts.len());
-    while end > 0 {
+    // Every retained piece consumes at least one token, including image markers.
+    let mut reversed = Vec::with_capacity(parts.len().min(remaining));
+    while end > 0 && remaining > 0 {
         let last = end - 1;
         let image = match &parts[last].payload {
             ContentPart::Image { .. } => Some(last),

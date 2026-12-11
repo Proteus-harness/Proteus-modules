@@ -57,7 +57,7 @@ pub(super) fn context_text_block(kind: &str, chunk: Cow<'_, ContextChunk>) -> Va
 pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
     let mut nonblank = instructions
         .iter()
-        .filter(|instruction| !instruction.text.trim().is_empty());
+        .filter(|block| nonblank_instruction(block));
     let Some(first) = nonblank.next() else {
         return String::new();
     };
@@ -80,30 +80,58 @@ pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
     ordered_instruction_text(&mut many)
 }
 
-fn ordered_instruction_text(instructions: &mut [&InstructionBlock]) -> String {
-    const SEPARATOR: &str = "\n\n";
-    instructions.sort_by_key(|instruction| std::cmp::Reverse(instruction.priority));
+fn nonblank_instruction(block: &InstructionBlock) -> bool {
+    !block.text.trim().is_empty()
+}
 
-    let bytes = instructions
-        .len()
-        .saturating_sub(1)
+fn priority(block: &InstructionBlock) -> std::cmp::Reverse<u8> {
+    std::cmp::Reverse(block.priority)
+}
+
+fn ordered_instruction_text(instructions: &mut [&InstructionBlock]) -> String {
+    instructions.sort_by_key(|block| priority(block));
+    let mut text = String::new();
+    append_instructions(&mut text, instructions.iter().copied());
+    text
+}
+
+/// Consuming encoders can reuse the first visible block as the prefix buffer.
+pub(super) fn into_instruction_text(mut instructions: Vec<InstructionBlock>) -> String {
+    // A stable sort of large owned blocks needs more scratch space than
+    // sorting references. Let the borrowed encoder handle unordered input.
+    if !instructions.is_sorted_by_key(priority) {
+        return instruction_text(&instructions);
+    }
+    instructions.retain(nonblank_instruction);
+    let Some((first, rest)) = instructions.split_first_mut() else {
+        return String::new();
+    };
+    let mut text = std::mem::take(&mut first.text);
+    append_instructions(&mut text, rest.iter());
+    text.into_boxed_str().into_string()
+}
+
+fn append_instructions<'a>(
+    text: &mut String,
+    blocks: impl ExactSizeIterator<Item = &'a InstructionBlock> + Clone,
+) {
+    const SEPARATOR: &str = "\n\n";
+    let separators = blocks.len().saturating_sub(usize::from(text.is_empty()));
+    let bytes = separators
         .checked_mul(SEPARATOR.len())
-        .and_then(|separators| {
-            instructions
-                .iter()
-                .try_fold(separators, |len, instruction| {
-                    len.checked_add(instruction.text.len())
-                })
+        .and_then(|size| {
+            blocks
+                .clone()
+                .try_fold(size, |len, block| len.checked_add(block.text.len()))
         })
         .expect("instruction text capacity overflow");
-    let mut text = String::with_capacity(bytes);
-    for (index, instruction) in instructions.iter().enumerate() {
-        if index != 0 {
+    text.reserve_exact(bytes);
+    for block in blocks {
+        if !text.is_empty() {
             text.push_str(SEPARATOR);
         }
-        text.push_str(&instruction.text);
+        text.push_str(&block.text);
     }
-    text
 }
 
 #[test]

@@ -856,3 +856,74 @@ fn display_page_reuses_only_the_exact_live_request_snapshot() {
         assert_ne!(compact.snapshot.session.key.as_ptr(), spare);
     }
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn migrated_display_does_not_confuse_one_sealed_row_with_the_whole_snapshot() {
+    use SessionStorageRequest::*;
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    f.append_owned(vec![CanonicalMessage::text(
+        MessageRole::User,
+        "x".repeat(SESSION_STORAGE_PAGE_BYTE_BUDGET),
+    )]);
+    f.service
+        .execute(ReleaseWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    let path = f.descriptor.local_path.clone().unwrap();
+    activate_conversation(&path, f.descriptor.session.session_id).unwrap();
+    let SessionStorageResponse::Session { descriptor } = f.service.execute(Open { path }).unwrap()
+    else {
+        panic!("missing migrated locator")
+    };
+    f.descriptor = descriptor;
+    let display = || OpenDisplaySnapshot {
+        session: f.descriptor.session.clone(),
+    };
+    assert!(matches!(
+        f.service.execute(display()).unwrap(),
+        SessionStorageResponse::DisplaySnapshot { projection: None }
+    ));
+    let SessionStorageResponse::Writer { lease, .. } = f
+        .service
+        .execute(AcquireWriter {
+            session: f.descriptor.session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("missing lease")
+    };
+    f.lease = lease;
+    let latest = text("replacement in canonical tail");
+    let mut commit = f.append_record(vec![latest.clone()]);
+    let JournalEntry::HistoryMutated(mutation) = &mut commit.entry else {
+        unreachable!()
+    };
+    mutation.mutation = HistoryMutationKind::Replace;
+    f.submit_append(commit);
+    let SessionStorageResponse::DisplaySnapshot {
+        projection: Some(display),
+    } = f
+        .service
+        .execute(OpenDisplaySnapshot {
+            session: f.descriptor.session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("the tail must remain visible")
+    };
+    assert_eq!(display.state.conversation.messages, [latest]);
+    let SessionStorageResponse::Records { page } = f
+        .service
+        .execute(ReadDisplayRecords {
+            snapshot: display.snapshot,
+            after_seq: 0,
+            limit: 1,
+        })
+        .unwrap()
+    else {
+        panic!("missing staged base")
+    };
+    assert_eq!(page.records[0].session_seq, 1);
+}

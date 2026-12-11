@@ -4,7 +4,8 @@ use serde_json::json;
 
 fn block_trace(block: Value, deltas: &[Value], stop_reason: &str) -> Vec<ModelStreamEvent> {
     let mut state = AnthropicStreamState::default();
-    let mut events = state.translate("message_start", r#"{"message":{"usage":{}}}"#);
+    let mut events = Vec::new();
+    events.extend(state.translate("message_start", r#"{"message":{"usage":{}}}"#));
     events.extend(state.translate(
         "content_block_start",
         &json!({"index": 0, "content_block": block}).to_string(),

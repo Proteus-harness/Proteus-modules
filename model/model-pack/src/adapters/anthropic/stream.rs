@@ -63,11 +63,11 @@ impl AnthropicStreamState {
         }
     }
 
-    pub(super) fn translate(&mut self, event_type: &str, data: &str) -> Vec<ModelStreamEvent> {
+    pub(super) fn translate(&mut self, event_type: &str, data: &str) -> Option<ModelStreamEvent> {
         let Ok(mut parsed) = serde_json::from_str::<Value>(data) else {
-            return vec![ModelStreamEvent::Error {
+            return Some(ModelStreamEvent::Error {
                 failure: ModelFailure::other("malformed Anthropic SSE JSON"),
-            }];
+            });
         };
         match event_type {
             "message_start" => {
@@ -77,13 +77,11 @@ impl AnthropicStreamState {
                 {
                     self.usage.merge(usage);
                 }
-                Vec::new()
+                None
             }
             "content_block_start" => {
                 let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let Some(block) = parsed.get_mut("content_block") else {
-                    return Vec::new();
-                };
+                let block = parsed.get_mut("content_block")?;
                 let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
                 let is_text = block_type == "text";
                 let new_block = match block_type {
@@ -95,9 +93,9 @@ impl AnthropicStreamState {
                         match RedactedThinking::parse(std::borrow::Cow::Owned(block.take())) {
                             Ok(block) => Some(AnthropicBlock::Redacted(block)),
                             Err(message) => {
-                                return vec![ModelStreamEvent::Error {
+                                return Some(ModelStreamEvent::Error {
                                     failure: ModelFailure::other(message),
-                                }];
+                                });
                             }
                         }
                     }
@@ -138,7 +136,7 @@ impl AnthropicStreamState {
                 {
                     return self.append_text(index, text);
                 }
-                Vec::new()
+                None
             }
             "content_block_delta" => {
                 let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -153,21 +151,17 @@ impl AnthropicStreamState {
                         let Some(AnthropicBlock::Thinking { text: buf, .. }) =
                             self.blocks.get_mut(index)
                         else {
-                            return Vec::new();
+                            return None;
                         };
-                        let Some(text) = delta
-                            .and_then(|d| take_string(d, "thinking"))
-                            .filter(|text| !text.is_empty())
-                        else {
-                            return Vec::new();
-                        };
+                        let text =
+                            take_string(delta?, "thinking").filter(|text| !text.is_empty())?;
                         buf.push_str(&text);
-                        vec![ModelStreamEvent::ReasoningSummaryDelta { text }]
+                        Some(ModelStreamEvent::ReasoningSummaryDelta { text })
                     }
                     "signature_delta" => {
                         if let Some(AnthropicBlock::Thinking { signature, .. }) =
                             self.blocks.get_mut(index)
-                            && let Some(partial) = delta.and_then(|d| take_string(d, "signature"))
+                            && let Some(partial) = take_string(delta?, "signature")
                         {
                             match signature {
                                 Some(signature) => signature.push_str(&partial),
@@ -177,22 +171,15 @@ impl AnthropicStreamState {
                                 None => {}
                             }
                         }
-                        Vec::new()
+                        None
                     }
                     "text_delta" => {
-                        let text = delta
-                            .and_then(|d| take_string(d, "text"))
-                            .unwrap_or_default();
+                        let text = take_string(delta?, "text").unwrap_or_default();
                         self.append_text(index, text)
                     }
                     "input_json_delta" => {
-                        let Some(partial) = delta.and_then(|d| take_string(d, "partial_json"))
-                        else {
-                            return Vec::new();
-                        };
-                        if partial.is_empty() {
-                            return Vec::new();
-                        }
+                        let partial =
+                            take_string(delta?, "partial_json").filter(|part| !part.is_empty())?;
                         let Some(AnthropicBlock::ToolUse {
                             id,
                             initial_input,
@@ -200,24 +187,24 @@ impl AnthropicStreamState {
                             ..
                         }) = self.blocks.get_mut(index)
                         else {
-                            return Vec::new();
+                            return None;
                         };
                         // JSON-дельты заменяют input, а не дополняют его.
                         *initial_input = Value::Null;
                         input_json.push_str(&partial);
-                        vec![ModelStreamEvent::ToolCallDelta {
+                        Some(ModelStreamEvent::ToolCallDelta {
                             call_id: id.clone(),
                             name: None,
                             args_delta: partial,
-                        }]
+                        })
                     }
-                    _ => Vec::new(),
+                    _ => None,
                 }
             }
             "content_block_stop" => {
                 let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let Some(AnthropicBlock::Text { text, filter }) = self.blocks.get_mut(index) else {
-                    return Vec::new();
+                    return None;
                 };
                 let pending = filter.finish();
                 text.push_str(&pending);
@@ -234,43 +221,39 @@ impl AnthropicStreamState {
                 if let Some(usage) = parsed.get("usage") {
                     self.usage.merge(usage);
                 }
-                Vec::new()
+                None
             }
-            "message_stop" => {
-                vec![self.finalise()]
-            }
-            "error" => {
-                vec![ModelStreamEvent::Error {
-                    failure: super::errors::failure_from_error_value(
-                        parsed.get("error"),
-                        None,
-                        "unknown anthropic error",
-                    ),
-                }]
-            }
-            _ => Vec::new(),
+            "message_stop" => Some(self.finalise()),
+            "error" => Some(ModelStreamEvent::Error {
+                failure: super::errors::failure_from_error_value(
+                    parsed.get("error"),
+                    None,
+                    "unknown anthropic error",
+                ),
+            }),
+            _ => None,
         }
     }
 
     // Start/delta/stop share the same block-owned filter and text buffer.
-    fn append_text(&mut self, index: usize, text: String) -> Vec<ModelStreamEvent> {
+    fn append_text(&mut self, index: usize, text: String) -> Option<ModelStreamEvent> {
         let Some(AnthropicBlock::Text { text: buf, filter }) = self.blocks.get_mut(index) else {
-            return Vec::new();
+            return None;
         };
         let text = filter.filter(text);
         buf.push_str(&text);
         self.text_delta(text)
     }
 
-    fn text_delta(&self, text: String) -> Vec<ModelStreamEvent> {
+    fn text_delta(&self, text: String) -> Option<ModelStreamEvent> {
         if text.is_empty() {
-            Vec::new()
+            None
         } else {
-            vec![ModelStreamEvent::TextDelta {
+            Some(ModelStreamEvent::TextDelta {
                 message_id: self.message_id,
                 phase: None,
                 text,
-            }]
+            })
         }
     }
 
@@ -323,6 +306,9 @@ impl AnthropicStreamState {
                             }
                         }
                     };
+                    // Parsed arguments now own the data; do not keep their wire copy
+                    // while cloning the required canonical tool-call representation.
+                    drop(input_json);
                     let call = ToolCall::new(id, name, args);
                     parts.push(ContentPart::ToolCall { call: call.clone() });
                     tool_calls.push(call);

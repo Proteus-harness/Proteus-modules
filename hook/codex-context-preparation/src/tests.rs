@@ -472,11 +472,33 @@ fn local_summary_keeps_exact_joins_and_empty_selected_suffix() {
         let response = CanonicalModelResponse::from_messages(rows, vec![], FinishReason::Stop);
         let mut host = TestHost::with_model_response(response);
         assert_eq!(
-            try_model_summary(input.request.as_ref(), &[], &mut host).unwrap(),
+            try_model_summary(input.request.as_ref(), &mut Vec::new(), &mut host).unwrap(),
             expected
         );
         assert_eq!(host.requests.lock().unwrap().len(), 1);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_summary_encoding_failure_leaves_retry_history_intact() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let mut history = vec![CanonicalMessage::new(
+        MessageRole::User,
+        vec![ContentPart::FileRef {
+            path: OsString::from_vec(vec![0xff]).into(),
+            content: None,
+        }],
+    )];
+    let expected_error = serde_json::to_string(&history).unwrap_err().to_string();
+    let original = history.clone();
+    let mut host = TestHost::unavailable();
+    let error = crate::summary::try_model_summary(Some(&request(vec![])), &mut history, &mut host)
+        .unwrap_err();
+    assert_eq!(error.message, expected_error);
+    assert_eq!(history, original);
+    assert!(host.requests.lock().unwrap().is_empty());
 }
 
 #[test]

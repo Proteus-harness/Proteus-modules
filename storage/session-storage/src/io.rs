@@ -106,26 +106,39 @@ pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {
 }
 
 /// SHA-256 over the bytes written, in the storage format's lowercase hex.
-pub(crate) struct Sha256Writer(ring::digest::Context);
+pub(crate) struct Sha256Writer<W = std::io::Sink> {
+    out: W,
+    hash: ring::digest::Context,
+}
 
 impl Sha256Writer {
     pub(crate) fn new() -> Self {
-        Self(ring::digest::Context::new(&ring::digest::SHA256))
-    }
-
-    pub(crate) fn finish_hex(self) -> String {
-        digest_hex(self.0.finish())
+        Self::with_output(std::io::sink())
     }
 }
 
-impl std::io::Write for Sha256Writer {
+impl<W> Sha256Writer<W> {
+    pub(crate) fn with_output(out: W) -> Self {
+        Self {
+            out,
+            hash: ring::digest::Context::new(&ring::digest::SHA256),
+        }
+    }
+
+    pub(crate) fn finish_hex(self) -> String {
+        digest_hex(self.hash.finish())
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for Sha256Writer<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
+        let written = self.out.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.out.flush()
     }
 }
 

@@ -447,7 +447,7 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
     assert_eq!(state.prefixes.entries[&key(0)].revision.session_seq, 2);
 
     remember(&mut state, MAX_CATALOG_ENTRIES, 3);
-    let expected: VecDeque<_> = (2..MAX_CATALOG_ENTRIES)
+    let expected: Vec<_> = (2..MAX_CATALOG_ENTRIES)
         .chain([0, MAX_CATALOG_ENTRIES])
         .map(key)
         .collect();

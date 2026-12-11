@@ -12,7 +12,7 @@ use crate::domain::{
 #[derive(Debug, Clone, Default)]
 pub(super) struct OpenAiHostedToolsProfile {
     supported_kinds: Vec<HostedToolKind>,
-    specs: Vec<ToolSpec>,
+    enabled: Vec<HostedToolConfig>,
     max_tool_calls: Option<u32>,
 }
 
@@ -32,12 +32,12 @@ impl OpenAiHostedToolsProfile {
             bail!("openai hosted_tools.max_tool_calls must be greater than zero");
         }
 
-        let mut specs = Vec::new();
+        let mut enabled = Vec::new();
         if let Some(web_search) = raw.web_search {
             require_capability(&supported_kinds, HostedToolKind::WebSearch)?;
             validate_domains("allowed_domains", &web_search.allowed_domains)?;
             validate_domains("blocked_domains", &web_search.blocked_domains)?;
-            specs.push(hosted_spec(HostedToolConfig::WebSearch {
+            enabled.push(HostedToolConfig::WebSearch {
                 config: WebSearchHostedToolConfig::new(
                     web_search.search_context_size,
                     web_search.allowed_domains,
@@ -45,7 +45,7 @@ impl OpenAiHostedToolsProfile {
                     web_search.external_web_access,
                     web_search.include_sources,
                 ),
-            }));
+            });
         }
         if let Some(file_search) = raw.file_search {
             require_capability(&supported_kinds, HostedToolKind::FileSearch)?;
@@ -53,21 +53,21 @@ impl OpenAiHostedToolsProfile {
             if file_search.max_num_results == Some(0) {
                 bail!("openai hosted_tools.file_search.max_num_results must be greater than zero");
             }
-            specs.push(hosted_spec(HostedToolConfig::FileSearch {
+            enabled.push(HostedToolConfig::FileSearch {
                 config: FileSearchHostedToolConfig::new(
                     file_search.vector_store_ids,
                     file_search.max_num_results,
                     file_search.include_results,
                 ),
-            }));
+            });
         }
-        if raw.max_tool_calls.is_some() && specs.is_empty() {
+        if raw.max_tool_calls.is_some() && enabled.is_empty() {
             bail!("openai hosted_tools.max_tool_calls requires at least one enabled hosted tool");
         }
 
         Ok(Self {
             supported_kinds,
-            specs,
+            enabled,
             max_tool_calls: raw.max_tool_calls,
         })
     }
@@ -77,7 +77,8 @@ impl OpenAiHostedToolsProfile {
     }
 
     pub(super) fn specs(&self) -> Vec<ToolSpec> {
-        self.specs.clone()
+        // The worker keeps the configuration, not copies of the static schema and metadata.
+        self.enabled.iter().cloned().map(hosted_spec).collect()
     }
 
     pub(super) fn max_tool_calls(&self) -> Option<u32> {

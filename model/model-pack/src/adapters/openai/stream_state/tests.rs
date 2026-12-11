@@ -13,11 +13,11 @@ fn compact_drops_completed_noncheckpoints_after_projecting_them() {
         Completed::Compact(Checkpoint::Missing)
     ));
     let checkpoint = json!({"type":"compaction_summary","encrypted_content":"example"});
-    assert!(state.translate(&done(checkpoint.clone())).is_empty());
+    assert!(state.translate(&done(checkpoint.clone())).is_none());
     assert!(
         matches!(&state.completed, Completed::Compact(Checkpoint::One(item)) if item == &checkpoint)
     );
-    assert!(state.translate(&done(checkpoint)).is_empty());
+    assert!(state.translate(&done(checkpoint)).is_none());
     assert!(matches!(
         state.completed,
         Completed::Compact(Checkpoint::Multiple)
@@ -28,7 +28,7 @@ fn compact_drops_completed_noncheckpoints_after_projecting_them() {
 fn malformed_envelopes_and_multipart_deltas_preserve_terminal_text_and_identity() {
     let mut state = OpenAiStreamState::default();
     for malformed in ["{", "null", "{}", r#"{"type":"response.completed""#] {
-        assert!(state.translate(malformed).is_empty());
+        assert!(state.translate(malformed).is_none());
     }
     let mut id = None;
     for (part, delta, visible) in [
@@ -95,7 +95,7 @@ fn phase_updates_preserve_last_visible_part_and_empty_deltas_do_not_move_it() {
     ] {
         let events = state.translate(&input.to_string());
         let Some((expected_phase, expected_text)) = expected else {
-            assert!(events.is_empty(), "{events:?}");
+            assert!(events.is_none(), "{events:?}");
             continue;
         };
         let [
@@ -134,12 +134,12 @@ fn completed_tool_items_preserve_call_surface_and_terminal_message_identity() {
     ] {
         let mut state = OpenAiStreamState::default();
         assert!(
-            state.translate("{}").is_empty(),
+            state.translate("{}").is_none(),
             "missing JSON type is not a Responses envelope"
         );
         let mut payload =
             json!({"type": "response.output_item.added", "output_index": 2, "item": item});
-        assert!(state.translate(&payload.to_string()).is_empty());
+        assert!(state.translate(&payload.to_string()).is_none());
         payload["type"] = json!("response.output_item.done");
         let events = state.translate(&payload.to_string());
         let [ModelStreamEvent::MessageCompleted { message }] = events.as_slice() else {
@@ -178,8 +178,10 @@ fn refusal_delta_done_and_terminal_preserve_visible_text_and_metadata() {
         &json!({"type":"response.refusal.delta","item_id":"refusal","delta":"Cannot comply."})
             .to_string(),
     );
-    assert!(matches!(&delta[0], ModelStreamEvent::TextDelta {text,..} if text == "Cannot comply."));
-    assert!(state.translate(&json!({"type":"response.refusal.done","item_id":"refusal","refusal":"Cannot comply."}).to_string()).is_empty());
+    assert!(
+        matches!(delta.as_ref().unwrap(), ModelStreamEvent::TextDelta {text,..} if text == "Cannot comply.")
+    );
+    assert!(state.translate(&json!({"type":"response.refusal.done","item_id":"refusal","refusal":"Cannot comply."}).to_string()).is_none());
     let item = json!({"id":"refusal","type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Cannot comply."}]});
     let completed =
         state.translate(&json!({"type":"response.output_item.done","item":item}).to_string());
@@ -201,7 +203,7 @@ fn refusal_delta_done_and_terminal_preserve_visible_text_and_metadata() {
 #[test]
 fn refusal_deltas_repair_terminal_output_without_done_items() {
     let mut state = OpenAiStreamState::default();
-    state.translate(
+    let _ = state.translate(
         &json!({"type":"response.refusal.delta","item_id":"refusal","delta":"No."}).to_string(),
     );
     let terminal =
@@ -214,6 +216,38 @@ fn refusal_deltas_repair_terminal_output_without_done_items() {
         response.messages[0].metadata["refusal_part_indices"],
         json!([0])
     );
+}
+
+#[test]
+fn http_terminal_releases_streamed_items_with_or_without_authoritative_output() {
+    let item = json!({"id":"answer", "type":"message", "role":"assistant", "phase":null,
+        "content":[{"type":"output_text","text":"authoritative"}]});
+    for (output, expected) in [
+        (json!([]), "recent delta"),
+        (json!([item]), "authoritative"),
+    ] {
+        let mut state = OpenAiStreamState::for_http_stream(false);
+        let delta = state.translate(
+            &json!({"type":"response.output_text.delta","item_id":"answer","delta":"recent delta"})
+                .to_string(),
+        );
+        let Some(ModelStreamEvent::TextDelta { message_id, .. }) = delta else {
+            panic!("expected text delta");
+        };
+        assert!(!state.streamed_items.is_empty());
+        let terminal = state.translate(
+            &json!({"type":"response.completed","response":{"output":output}}).to_string(),
+        );
+        let Some(ModelStreamEvent::Response { response }) = terminal else {
+            panic!("expected terminal response");
+        };
+        let [message] = response.messages.as_slice() else {
+            panic!("expected one assistant message");
+        };
+        assert_eq!(message.id, message_id);
+        assert_eq!(message.display_text(), expected);
+        assert!(state.streamed_items.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -234,10 +268,13 @@ async fn empty_reasoning_does_not_create_a_phantom_completed_prefix_through_boun
             json!({"id":"reasoning","type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]}),
         ] {
             let mut state = OpenAiStreamState::default();
-            let mut events = state.translate(
-                &json!({"type":"response.output_item.done","output_index":0,"item":reasoning})
-                    .to_string(),
-            );
+            let mut events = state
+                .translate(
+                    &json!({"type":"response.output_item.done","output_index":0,"item":reasoning})
+                        .to_string(),
+                )
+                .into_iter()
+                .collect::<Vec<_>>();
             let represented = reasoning["encrypted_content"].is_string()
                 || !reasoning["summary"].as_array().unwrap().is_empty();
             assert_eq!(events.len(), usize::from(represented));
@@ -296,13 +333,13 @@ async fn empty_reasoning_does_not_create_a_phantom_completed_prefix_through_boun
 #[test]
 fn delta_uses_same_call_identity_as_completed_item() {
     let mut state = OpenAiStreamState::default();
-    state.translate(&json!({"type":"response.output_item.added", "item":{"type":"function_call", "id":"fc_1", "call_id":"call_1", "name":"shell", "arguments":""}}).to_string());
+    let _ = state.translate(&json!({"type":"response.output_item.added", "item":{"type":"function_call", "id":"fc_1", "call_id":"call_1", "name":"shell", "arguments":""}}).to_string());
     let events = state.translate(
         &json!({"type":"response.function_call_arguments.delta", "item_id":"fc_1", "delta":"{}"})
             .to_string(),
     );
     assert!(
-        matches!(&events[0], ModelStreamEvent::ToolCallDelta { call_id, .. } if call_id == "call_1")
+        matches!(events.as_ref().unwrap(), ModelStreamEvent::ToolCallDelta { call_id, .. } if call_id == "call_1")
     );
 }
 
@@ -318,7 +355,7 @@ fn terminal_fallback_retains_only_done_items_including_unknown_provider_fields()
         ("response.output_item.done", &unknown),
         ("response.output_item.done", &message),
     ] {
-        state.translate(&json!({"type":name, "item":item}).to_string());
+        let _ = state.translate(&json!({"type":name, "item":item}).to_string());
     }
     let events = state.translate(r#"{"type":"response.completed","response":{"output":[]}}"#);
     let [ModelStreamEvent::Response { response }] = events.as_slice() else {

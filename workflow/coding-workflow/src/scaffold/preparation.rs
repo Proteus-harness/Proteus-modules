@@ -2,13 +2,24 @@
 use super::*;
 
 pub(super) struct HistoryState {
-    pub(super) history: Option<WorkflowHistoryUpdate>,
+    history_split: usize,
     model_messages: Vec<CanonicalMessage>,
     persistent_messages: Vec<CanonicalMessage>,
     current_user_message_id: MessageId,
     current_turn_messages_start: usize,
     compactions: Vec<HistoryCompactionReport>,
     history_replacement_len: Option<usize>,
+}
+
+impl HistoryState {
+    pub(super) fn history(&self) -> Option<WorkflowHistoryUpdate> {
+        copy_history_update(
+            &self.persistent_messages,
+            self.history_split,
+            self.history_replacement_len.is_some(),
+            &self.compactions,
+        )
+    }
 }
 
 pub(super) struct PendingPreparation {
@@ -27,7 +38,8 @@ impl TurnScaffold {
                 "previous context preparation is still pending",
             ));
         }
-        let history = self.history_update()?;
+        // Validate before moving any owners. Only a pending failure needs an envelope.
+        let history_split = self.history_split_index()?;
         let (model_messages, persistent_messages) = match repair {
             // Rebuild replaces both vectors before inspecting their new contents.
             // Keep the previous owners for rejection instead of copying them.
@@ -43,7 +55,7 @@ impl TurnScaffold {
         self.pending_preparation = Some(PendingPreparation {
             target,
             previous: HistoryState {
-                history,
+                history_split,
                 model_messages,
                 persistent_messages,
                 current_user_message_id: self.current_user_message_id,
@@ -74,6 +86,8 @@ impl TurnScaffold {
     ) -> Result<(), ProcessModuleError> {
         let result = (|| {
             let ack = host.checkpoint_history(&checkpoint)?;
+            // The host has finished reading the outgoing history and tool bindings.
+            drop(checkpoint);
             if ack.revision.is_some() {
                 if current_user_index(&ack.messages, self.current_user_message_id).is_none() {
                     return Err(ProcessModuleError::new(
@@ -82,8 +96,9 @@ impl TurnScaffold {
                 }
                 self.retire_acknowledged_results(&ack.messages)?;
                 let model = std::mem::take(&mut self.model_messages);
-                self.model_messages = merge_request_context(model, &ack.messages);
+                // The old durable projection is no longer needed after ACK validation.
                 self.persistent_messages = ack.messages;
+                self.model_messages = merge_request_context(model, &self.persistent_messages);
                 self.compactions = ack.history.compactions;
                 self.history_replacement_len =
                     ack.history.history_replacement.as_ref().map(Vec::len);
@@ -118,8 +133,29 @@ fn merge_request_context(
                 .all(|part| part.scope == PartScope::Request)
     };
     let Some(first_context) = model.iter().position(ephemeral) else {
+        drop(model);
         return canonical.to_vec();
     };
+    // Ordinary turns inject request-only context ahead of the first canonical anchor.
+    // If that entire prefix is still anchored there, no history-wide ID index is needed.
+    if first_context == 0 {
+        let prefix = model
+            .iter()
+            .take_while(|message| ephemeral(message))
+            .count();
+        if let (Some(anchor), Some(first)) = (model.get(prefix), canonical.first())
+            && anchor.id == first.id
+            && !model[prefix + 1..].iter().any(ephemeral)
+        {
+            let mut merged = model;
+            merged.truncate(prefix);
+            // Keep the prefix storage, but not excess capacity after a large history reduction.
+            merged.shrink_to(prefix + canonical.len());
+            merged.reserve_exact(canonical.len());
+            merged.extend_from_slice(canonical);
+            return merged;
+        }
+    }
     // This index belongs to this ACK only: replacements can remove or reorder
     // anchors even when earlier message identities remain unchanged.
     let accepted = canonical

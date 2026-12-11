@@ -155,8 +155,8 @@ async fn existing_worker_can_encode_a_discovered_model_before_describe() {
 async fn new_workers_can_describe_a_discovered_model_without_network() {
     let dir = tempfile::tempdir().unwrap();
     let snapshot = dir.path().join("catalog.json");
-    let mut discovering = Go::with_snapshot(Some(snapshot.clone())).unwrap();
-    Arc::get_mut(&mut discovering).unwrap().http = Client::builder().no_proxy().build().unwrap();
+    let discovering = Go::with_snapshot(Some(snapshot.clone())).unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
     let older = Go::with_snapshot(Some(snapshot.clone())).unwrap();
     let id = "fixture-new-model";
     assert!(!older.contains(id));
@@ -164,7 +164,7 @@ async fn new_workers_can_describe_a_discovered_model_without_network() {
     let (url, server) =
         test_http::server(vec![(200, "application/json", fixture.to_string())]).await;
     assert_eq!(
-        discovering.catalog_from(&url).await.unwrap().models[0].id,
+        discovering.catalog_from(&http, &url).await.unwrap().models[0].id,
         id
     );
     assert_eq!(server.await.unwrap().len(), 1);
@@ -183,8 +183,8 @@ async fn new_workers_can_describe_a_discovered_model_without_network() {
 
 #[tokio::test]
 async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
-    let mut go = Go::new().unwrap();
-    Arc::get_mut(&mut go).unwrap().http = Client::builder().no_proxy().build().unwrap();
+    let go = Go::new().unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
     let seed = go.models.read().unwrap().catalog();
     assert!(
         seed.models
@@ -203,7 +203,7 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
         *go.refresh_after.lock().await = None;
         let (bad, bad_server) =
             test_http::server(vec![(200, "application/json", invalid.to_string())]).await;
-        assert_eq!(go.catalog_from(&bad).await.unwrap(), seed);
+        assert_eq!(go.catalog_from(&http, &bad).await.unwrap(), seed);
         assert_eq!(bad_server.await.unwrap().len(), 1);
     }
     *go.refresh_after.lock().await = None;
@@ -215,7 +215,7 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
     ]});
     let (url, server) =
         test_http::server(vec![(200, "application/json", fixture.to_string())]).await;
-    let (a, b) = tokio::join!(go.catalog_from(&url), go.catalog_from(&url));
+    let (a, b) = tokio::join!(go.catalog_from(&http, &url), go.catalog_from(&http, &url));
     let a = a.unwrap();
     assert_eq!(a, b.unwrap());
     assert_eq!(
@@ -240,7 +240,7 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
     ]});
     let (bad, bad_server) =
         test_http::server(vec![(200, "application/json", duplicate.to_string())]).await;
-    assert_eq!(go.catalog_from(&bad).await.unwrap(), a);
+    assert_eq!(go.catalog_from(&http, &bad).await.unwrap(), a);
     assert_eq!(
         go.capabilities("next-model").unwrap().max_input_tokens,
         Some(900)
@@ -250,15 +250,23 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
 
 #[tokio::test]
 async fn refresh_only_updates_models_and_warm_reads_need_no_refresh() {
-    let mut go = Go::new().unwrap();
-    Arc::get_mut(&mut go).unwrap().http = Client::builder().no_proxy().build().unwrap();
+    let go = Go::new().unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
     let fixture = json!({"data":[{"id":"refreshed","type":"chat","limit":{"input":1234}}]});
     let (url, server) =
         test_http::server(vec![(200, "application/json", fixture.to_string())]).await;
     {
         let mut refresh_after = go.refresh_after.lock().await;
-        assert!(go.refresh_if_due(&url, &mut refresh_after).await.is_some());
-        assert!(go.refresh_if_due(&url, &mut refresh_after).await.is_none());
+        assert!(
+            go.refresh_if_due(&http, &url, &mut refresh_after)
+                .await
+                .is_some()
+        );
+        assert!(
+            go.refresh_if_due(&http, &url, &mut refresh_after)
+                .await
+                .is_none()
+        );
     }
     let requests = server.await.unwrap();
     assert_eq!(requests.len(), 1);
@@ -266,15 +274,15 @@ async fn refresh_only_updates_models_and_warm_reads_need_no_refresh() {
         go.capabilities("refreshed").unwrap().max_input_tokens,
         Some(1234)
     );
-    let catalog = go.catalog_from(&url).await.unwrap();
+    let catalog = go.catalog_from(&http, &url).await.unwrap();
     assert_eq!(catalog.models.len(), 1);
     assert_eq!(catalog.models[0].id, "refreshed");
 }
 
 #[tokio::test]
 async fn denied_optional_budgets_preserve_usage_and_cache_is_key_scoped() {
-    let mut go = Go::new().unwrap();
-    Arc::get_mut(&mut go).unwrap().http = Client::builder().no_proxy().build().unwrap();
+    let go = Go::new().unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
     let m = json!({"status":"ok","percent":5,"resetsAt":"2026-11-25T12:00:00Z"});
     let usage = json!({"usage":{"rolling":m,"weekly":m,"monthly":m}}).to_string();
     let (u, us) = test_http::server(vec![
@@ -289,7 +297,7 @@ async fn denied_optional_budgets_preserve_usage_and_cache_is_key_scoped() {
     .await;
     for key in ["a", "a", "b"] {
         let snapshot = go
-            .quota_from(&json!({"api_key":key}), &u, &b)
+            .quota_from(&http, &json!({"api_key":key}), &u, &b)
             .await
             .unwrap();
         assert_eq!(snapshot.notices.is_empty(), key == "b");

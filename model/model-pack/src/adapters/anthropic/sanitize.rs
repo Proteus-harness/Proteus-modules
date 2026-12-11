@@ -54,7 +54,7 @@ pub(super) struct DsmlStreamFilter {
 }
 
 impl DsmlStreamFilter {
-    pub(super) fn filter(&mut self, text: String) -> String {
+    pub(super) fn filter(&mut self, mut text: String) -> String {
         if self.markup == Markup::LooseTag {
             let Some((_, rest)) = text.split_once('>') else {
                 return String::new();
@@ -66,10 +66,18 @@ impl DsmlStreamFilter {
         }
         // Markers need a fullwidth bar. Without one, only a trailing '<'
         // or '</' can join a marker in the next delta.
-        if self.pending.is_empty()
-            && (!text.contains('<')
-                || (!text.ends_with('<') && !text.ends_with("</") && !text.contains('｜')))
-        {
+        if self.pending.is_empty() && (!text.contains('<') || !text.contains('｜')) {
+            // Keep only the ambiguous suffix; the visible prefix is already owned.
+            let keep = if text.ends_with("</") {
+                2
+            } else {
+                usize::from(text.ends_with('<'))
+            };
+            if keep != 0 {
+                let split = text.len() - keep;
+                self.pending = text[split..].to_owned();
+                text.truncate(split);
+            }
             return if self.markup == Markup::ToolBlock {
                 String::new()
             } else {
