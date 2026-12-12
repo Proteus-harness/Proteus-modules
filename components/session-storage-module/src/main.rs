@@ -49,7 +49,24 @@ struct StorageExport {
 
 impl Export for StorageExport {
     fn manifest(&self) -> ProcessComponentExportManifest {
-        self.standard.manifest()
+        let manifest = self.standard.manifest();
+        #[cfg(all(unix, feature = "private-conversation"))]
+        {
+            use proteus_contracts::domain::{ConfigField, ConfigValueSchema, ModuleConfigSchema};
+            let mut manifest = manifest;
+            manifest.config_schema = Some(ModuleConfigSchema {
+                fields: vec![ConfigField::new(
+                    "new_conversations",
+                    "Новые чаты в Conversation",
+                    "Выбор действует со следующего запуска агента. Уже созданные чаты сохранят свой формат.",
+                    ConfigValueSchema::Boolean {},
+                )
+                .with_default(false)],
+            });
+            manifest
+        }
+        #[cfg(not(all(unix, feature = "private-conversation")))]
+        manifest
     }
 
     fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {

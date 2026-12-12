@@ -38,6 +38,11 @@ impl Client {
     }
 
     fn configured(module: &str, host_features: &[&str], config: Value) -> (Self, Value) {
+        let (client, manifest) = Self::initialize(module, host_features, config);
+        (client, manifest["module_features"].clone())
+    }
+
+    fn initialize(module: &str, host_features: &[&str], config: Value) -> (Self, Value) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_proteus-session-storage-module"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -59,10 +64,7 @@ impl Client {
         this.send_frame(&init);
         let response = this.receive();
         assert!(response.get("result").is_some(), "{response}");
-        (
-            this,
-            response["result"]["exports"][0]["module_features"].clone(),
-        )
+        (this, response["result"]["exports"][0].clone())
     }
     fn send_frame(&mut self, frame: &Value) {
         serde_json::to_writer(&mut self.input, frame).unwrap();
@@ -96,6 +98,27 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[test]
+fn storage_advertises_new_chat_format_only_when_available() {
+    for module in ["jsonl", "sqlite"] {
+        let (_client, manifest) = Client::initialize(module, &[], json!({}));
+        let schema = &manifest["config_schema"];
+        if cfg!(all(unix, feature = "private-conversation")) {
+            let fields = schema["fields"].as_array().unwrap();
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0]["key"], "new_conversations");
+            assert_eq!(fields[0]["value"], json!({"type": "boolean"}));
+            assert_eq!(fields[0]["default"], false);
+            assert_eq!(fields[0]["required"], false);
+            let (_configured, enabled) =
+                Client::initialize(module, &[], json!({"new_conversations": true}));
+            assert_eq!(*schema, enabled["config_schema"]);
+        } else {
+            assert!(schema.is_null());
+        }
     }
 }
 
