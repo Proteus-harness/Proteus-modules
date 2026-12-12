@@ -1,6 +1,6 @@
 //! Codex /models metadata stays inside the provider; no remote instructions
 //! or capabilities are imported into the configured Proteus assembly.
-use std::time::Duration;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, de::Visitor};
 use serde_json::Value;
 
 use super::{OpenAiResponsesClient, catalog_display_name};
-use crate::adapters::codex_auth::CODEX_CLIENT_VERSION;
+use crate::adapters::codex_auth::{CODEX_CLIENT_VERSION, CodexAuth};
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -30,21 +30,57 @@ struct ModelsResponse {
     models: Vec<RemoteModel>,
 }
 
+// The public catalog and the provider-only preferences expire atomically.
+// An inference request can borrow the shared snapshot without cloning every
+// model description or exposing subscription fields in the public contract.
+#[derive(Debug)]
+pub(super) struct Catalog {
+    pub(super) public: ModelCatalog,
+    pub(super) multi_agent_efforts: BTreeMap<String, String>,
+}
+
+impl Catalog {
+    pub(super) fn ultra_effort(&self, model: &str) -> &str {
+        let Some(entry) = self.public.models.iter().find(|entry| entry.id == model) else {
+            return "medium";
+        };
+        let levels = &entry.reasoning_efforts;
+        if let Some(preferred) = self.multi_agent_efforts.get(model)
+            && preferred != "ultra"
+            && levels.contains(preferred)
+        {
+            return preferred;
+        }
+        if levels.iter().any(|level| level == "max") {
+            return "max";
+        }
+        levels
+            .iter()
+            .rfind(|level| *level != "ultra")
+            .map_or("medium", String::as_str)
+    }
+}
+
 impl ModelsResponse {
-    fn into_catalog(mut self) -> Result<ModelCatalog> {
+    fn into_catalog(mut self) -> Result<Catalog> {
         // Stable sort still reserves a scratch buffer for a long, already ordered list.
         if !self.models.is_sorted_by_key(|model| model.priority) {
             self.models.sort_by_key(|model| model.priority);
         }
-        let catalog = ModelCatalog {
-            models: self
-                .models
-                .into_iter()
-                .map(RemoteModel::into_catalog_entry)
-                .collect(),
-        };
-        catalog.validate().map_err(anyhow::Error::msg)?;
-        Ok(catalog)
+        let mut models = Vec::with_capacity(self.models.len());
+        let mut multi_agent_efforts = BTreeMap::new();
+        for mut model in self.models {
+            if let Some(effort) = model.multi_agent_reasoning_effort.take() {
+                multi_agent_efforts.insert(model.slug.clone(), effort);
+            }
+            models.push(model.into_catalog_entry());
+        }
+        let public = ModelCatalog { models };
+        public.validate().map_err(anyhow::Error::msg)?;
+        Ok(Catalog {
+            public,
+            multi_agent_efforts,
+        })
     }
 }
 
@@ -58,6 +94,7 @@ struct RemoteModel {
     priority: i64,
     default_reasoning_level: Option<String>,
     supported_reasoning_levels: Vec<RemoteEffort>,
+    multi_agent_reasoning_effort: Option<String>,
 }
 
 // The provider's visibility text is needed only for the canonical flag.
@@ -112,6 +149,10 @@ impl OpenAiResponsesClient {
         let Some(auth) = &self.codex_auth else {
             return Ok(None);
         };
+        Ok(Some(self.subscription_catalog(auth).await?.public.clone()))
+    }
+
+    pub(super) async fn subscription_catalog(&self, auth: &CodexAuth) -> Result<Arc<Catalog>> {
         super::codex_metadata::get_or_refresh(
             &self.catalog_cache,
             CACHE_TTL,
@@ -128,11 +169,10 @@ impl OpenAiResponsesClient {
                     .json()
                     .await
                     .context("invalid ChatGPT model catalog response")?;
-                response.into_catalog()
+                response.into_catalog().map(Arc::new)
             },
         )
         .await
-        .map(Some)
     }
 }
 

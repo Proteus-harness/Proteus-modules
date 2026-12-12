@@ -244,11 +244,23 @@ impl OpenAiResponsesClient {
 
     pub(super) async fn send_response(
         &self,
-        body: Value,
+        mut body: Value,
         identity_headers: &HeaderMap,
     ) -> Result<reqwest::Response> {
         let url = format!("{}/responses", self.base_url);
         let (headers, refresh) = if let Some(auth) = &self.codex_auth {
+            // Resolve local selections only on the subscription wire. The
+            // canonical request, reasoning history and public catalog retain
+            // their original values. HTTP retries reuse the encoded bytes.
+            match body["reasoning"]["effort"].as_str() {
+                Some("persistent") => body["reasoning"]["effort"] = json!("disabled"),
+                Some("ultra") => {
+                    let model = body["model"].as_str().context("missing Codex model")?;
+                    let catalog = self.subscription_catalog(auth).await?;
+                    body["reasoning"]["effort"] = json!(catalog.ultra_effort(model));
+                }
+                _ => {}
+            }
             let access = auth.access(None).await?;
             (access.headers, Some((auth, access.token)))
         } else {

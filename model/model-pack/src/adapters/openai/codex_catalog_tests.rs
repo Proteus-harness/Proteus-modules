@@ -2,12 +2,19 @@ use super::*;
 use crate::adapters::codex_auth::CODEX_CLIENT_VERSION;
 use crate::adapters::test_http;
 
-fn remote_model(id: &str, priority: i64, hidden: bool, efforts: &[&str]) -> Value {
+pub(super) fn remote_model(id: &str, priority: i64, hidden: bool, efforts: &[&str]) -> Value {
     json!({"slug": id, "display_name": format!("Display {id}"), "description": "fixture",
         "visibility": if hidden { "hide" } else { "list" }, "priority": priority,
         "default_reasoning_level": efforts.first(),
         "supported_reasoning_levels": efforts.iter().map(|effort| json!({"effort": effort, "description": "level"})).collect::<Vec<_>>(),
         "base_instructions": "must not enter the canonical catalog"})
+}
+
+fn cached(catalog: ModelCatalog) -> Arc<codex_catalog::Catalog> {
+    Arc::new(codex_catalog::Catalog {
+        public: catalog,
+        multi_agent_efforts: Default::default(),
+    })
 }
 
 #[tokio::test(start_paused = true)]
@@ -48,7 +55,7 @@ async fn catalog_waiter_uses_the_leaders_cache_within_its_budget() {
     assert!(futures_util::poll!(&mut lookup).is_pending());
     tokio::time::advance(Duration::from_secs(29)).await;
     let catalog = ModelCatalog { models: vec![] };
-    *guard = Some((Instant::now(), catalog.clone()));
+    *guard = Some((Instant::now(), cached(catalog.clone())));
     drop(guard);
     assert_eq!(lookup.await.unwrap(), Some(catalog));
 }
@@ -69,7 +76,7 @@ async fn dropping_a_catalog_waiter_leaves_the_cache_usable() {
     assert!(futures_util::poll!(&mut lookup).is_pending());
     drop(lookup);
     let catalog = ModelCatalog { models: vec![] };
-    *guard = Some((Instant::now(), catalog.clone()));
+    *guard = Some((Instant::now(), cached(catalog.clone())));
     drop(guard);
     assert_eq!(client.catalog().await.unwrap(), Some(catalog));
 }

@@ -29,6 +29,8 @@ mod codex_catalog;
 #[cfg(test)]
 mod codex_catalog_tests;
 mod codex_config;
+#[cfg(test)]
+mod codex_effort_tests;
 mod codex_metadata;
 mod codex_quota;
 mod compaction;
@@ -118,7 +120,7 @@ pub struct OpenAiResponsesClient {
     secret_config: Value,
     codex_auth: Option<CodexAuth>,
     go: Option<Arc<go::Go>>,
-    catalog_cache: Arc<codex_metadata::Cache<ModelCatalog>>,
+    catalog_cache: Arc<codex_metadata::Cache<Arc<codex_catalog::Catalog>>>,
     quota_cache: Arc<codex_metadata::Cache<ModelQuotaSnapshot>>,
     quota_url: Option<String>,
     base_url: String,
