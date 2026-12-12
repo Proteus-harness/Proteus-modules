@@ -3,9 +3,9 @@
 //! publication must still recheck the donor and its generation under lease.
 
 use std::{
-    fs::{self, DirBuilder, File},
+    fs::{self, File, Permissions},
     io::{ErrorKind, Read},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -104,38 +104,80 @@ pub fn prepare(
         "staging inside the legacy session must use its managed Conversation root"
     );
 
+    let _ownership = SessionWriteOwnership::acquire_slot(&source)?;
     ensure!(
         crate::identity::resolve_session_identity(&source)?.session_id == expected_id,
         "legacy session UUID differs"
     );
-    let _ownership = SessionWriteOwnership::acquire_slot(&source)?;
     let control = control::load_persisted(&source)?;
-    check_legacy_control(control.as_ref())?;
-    let (backend, descriptor) = legacy_descriptor(&source, expected_id)?;
-    let mut snapshot = backend.backend().snapshot(&source, expected_id)?;
+    prepare_locked(&source, expected_id, &destination, control.as_ref())
+}
 
-    // The final receipt is written last; an interrupted preparation needs a
-    // fresh destination and can never look like a published owner.
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&destination)
-        .context("reserve fresh conversation staging directory")?;
-    sync_directory(&parent)?;
-    let images = inspect_images(&source, Some(&destination))?;
+// Do not treat dangling symlinks as missing receipts or available destinations.
+fn exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn prepare_locked(
+    source: &Path,
+    expected_id: SessionId,
+    destination: &Path,
+    control: Option<&Control>,
+) -> Result<PreparedConversation> {
+    check_legacy_control(control)?;
+    let (backend, descriptor) = legacy_descriptor(source, expected_id)?;
+    let snapshot = backend.backend().snapshot(source, expected_id)?;
+    if exists(destination)? {
+        // Older builds assembled the managed receiver in place. Only a
+        // confirmed legacy owner may set aside such an unfinished directory.
+        ensure!(
+            destination == managed_root(source)
+                && fs::symlink_metadata(destination)?.is_dir()
+                && !exists(&destination.join(PREPARED_RECEIPT))?,
+            "conversation staging directory is already occupied"
+        );
+        let saved = source.join(format!(".conversation-incomplete-{}", Uuid::new_v4()));
+        fs::rename(destination, saved)?;
+        sync_directory(source)?;
+    }
     let manifest = LegacySource {
         schema_version: SOURCE_SCHEMA,
         session_id: expected_id,
         parent_session_id: descriptor.parent_session_id,
         workspace: descriptor.workspace_path,
-        session_dir: source.clone(),
-        incarnation: control.as_ref().and_then(control::locator_incarnation),
-        generation: control.as_ref().map(|control| control.generation),
-        metadata_sha256: Some(source_metadata_sha256(&source)?),
+        session_dir: source.to_owned(),
+        incarnation: control.and_then(control::locator_incarnation),
+        generation: control.map(|control| control.generation),
+        metadata_sha256: Some(source_metadata_sha256(source)?),
         backend,
         extent: snapshot.extent(),
         fingerprint: Sha256::new(snapshot.fingerprint().to_owned())?,
-        images,
+        images: Vec::new(),
     };
+    write_receiver(destination, manifest, snapshot)
+}
+
+fn write_receiver(
+    destination: &Path,
+    mut manifest: LegacySource,
+    mut snapshot: Box<dyn crate::backend::RecordSnapshot>,
+) -> Result<PreparedConversation> {
+    // Only a complete, durable receiver gets the public name. A crash can
+    // leave an unrelated private sibling but cannot block a fresh attempt.
+    let parent = destination
+        .parent()
+        .context("staging directory needs a parent")?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".conversation-staging-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let staging = temporary.path();
+    let expected_id = manifest.session_id;
+    manifest.images = inspect_images(&manifest.session_dir, Some(staging))?;
     let source_manifest = serde_json::to_vec(&manifest)?;
     let binding = Binding {
         scope: Uuid::new_v4(),
@@ -145,7 +187,7 @@ pub fn prepare(
     };
     let mut revision = StorageRevision::default();
     let receipt = write_stage_from(
-        &stage_path(&destination),
+        &stage_path(staging),
         &StageIdentity {
             scope: &binding.scope.to_string(),
             log_id: &binding.log_id.into_uuid().to_string(),
@@ -196,14 +238,21 @@ pub fn prepare(
     };
     prepared.launch.validate()?;
     drop(SqliteConversationWriter::create(
-        &destination,
+        staging,
         &carrier(&prepared.launch),
     )?);
-    atomic_write(&destination.join(SOURCE_MANIFEST), &source_manifest)?;
+    atomic_write(&staging.join(SOURCE_MANIFEST), &source_manifest)?;
     atomic_write(
-        &destination.join(PREPARED_RECEIPT),
+        &staging.join(PREPARED_RECEIPT),
         &serde_json::to_vec(&prepared)?,
     )?;
+    sync_directory(staging)?;
+    ensure!(
+        !exists(destination)?,
+        "conversation staging directory is already occupied"
+    );
+    fs::rename(temporary.keep(), destination)?;
+    sync_directory(parent)?;
     Ok(prepared)
 }
 
@@ -376,9 +425,13 @@ pub(super) fn publish_owner(
     );
     let managed = managed_root(&source);
     ensure!(
-        destination == managed && fs::symlink_metadata(&managed)?.is_dir(),
+        destination == managed && (!exists(&managed)? || fs::symlink_metadata(&managed)?.is_dir()),
         "activation requires the original session's managed Conversation root"
     );
+    let mut persisted = control::load_persisted(&source)?;
+    if !exists(&managed.join(PREPARED_RECEIPT))? {
+        prepare_locked(&source, expected_id, &managed, persisted.as_ref())?;
+    }
     let artifact = load_prepared(&managed)?;
     let manifest = &artifact.manifest;
     ensure!(
@@ -394,7 +447,6 @@ pub(super) fn publish_owner(
         launch: prepared.launch.clone(),
         source_revision: prepared.source_revision,
     };
-    let mut persisted = control::load_persisted(&source)?;
     if let Some(control) = &persisted
         && let Some(existing) = &control.conversation
     {

@@ -270,3 +270,66 @@ fn conversation_serves_and_appends_images_without_a_donor_store() {
         );
     }
 }
+
+#[test]
+fn interrupted_preparation_is_retryable_but_never_moves_the_active_owner() {
+    for module in ["jsonl", "sqlite"] {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut client = Client::new(module);
+        let descriptor = create(&mut client, config.path(), workspace.path());
+        let path = descriptor.local_path.unwrap();
+        let id = descriptor.session.session_id;
+        let (lease, start) = acquire(&mut client, &descriptor.session);
+        let png = put_png(&mut client, &lease, BLACK);
+        let ack = commit(&mut client, append(lease.clone(), start, png));
+        let receiver = path.join(".conversation");
+        fs::create_dir(&receiver).unwrap();
+        let partial = receiver.join("legacy-history.sqlite");
+        fs::write(&partial, b"interrupted").unwrap();
+        let activate = |id| run("--activate-conversation", &path, id);
+        assert!(!activate(id).status.success(), "live writer was bypassed");
+        client.execute(SessionStorageRequest::ReleaseWriter { lease });
+        client.kill();
+        assert!(!activate(new_session_id()).status.success());
+        assert_eq!(fs::read(&partial).unwrap(), b"interrupted");
+
+        // Fail a real copy, restore the one broken donor object and retry.
+        let source = path.join("images").join(BLACK.0);
+        let bytes = fs::read(&source).unwrap();
+        fs::write(&source, b"bad digest").unwrap();
+        assert!(!activate(id).status.success());
+        assert!(!receiver.exists());
+        let saved = fs::read_dir(&path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".conversation-incomplete-")
+            })
+            .unwrap()
+            .path();
+        assert_eq!(
+            fs::read(saved.join("legacy-history.sqlite")).unwrap(),
+            b"interrupted"
+        );
+        fs::write(&source, bytes).unwrap();
+        assert_eq!(revision(activate(id)), ack.revision);
+
+        let receipt = receiver.join("prepared-conversation.json");
+        let backup = path.join("receipt.offline");
+        let stage = fs::read(&partial).unwrap();
+        fs::rename(&receipt, &backup).unwrap();
+        assert!(
+            !activate(id).status.success(),
+            "active receiver was replaced"
+        );
+        assert_eq!(fs::read(&partial).unwrap(), stage);
+        fs::rename(&backup, &receipt).unwrap();
+        assert_eq!(revision(activate(id)), ack.revision);
+        let mut cold = Client::new(module);
+        let live = open(&mut cold, &path).session;
+        assert_eq!(acquire(&mut cold, &live).1, ack.revision);
+    }
+}

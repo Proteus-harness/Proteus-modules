@@ -610,9 +610,6 @@ pub(crate) fn check_legacy_archive(path: &Path) -> Result<()> {
 pub fn activate_conversation(source: &Path, id: SessionId) -> Result<StorageRevision> {
     let source = source.canonicalize()?;
     let destination = conversation_migration::managed_root(&source);
-    if !destination.try_exists()? {
-        conversation_migration::prepare(&source, id, &destination)?;
-    }
     conversation_migration::publish_owner(&source, id, &destination)
         .map(|owner| owner.source_revision)
 }
