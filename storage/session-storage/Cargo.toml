@@ -23,3 +23,6 @@ sha2 = "0.11"
 rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled", "cache"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

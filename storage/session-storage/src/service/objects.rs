@@ -1,6 +1,8 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+mod staging;
+
 fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
     ensure!(
         sha256.len() == 64
@@ -206,7 +208,7 @@ impl State {
                 "content-addressed blob collision"
             );
         } else {
-            crate::io::atomic_write(&path, &bytes)?;
+            staging::publish(&path, &bytes)?;
         }
         // The receipt only needs the validated descriptor, not the blob body.
         drop(bytes);
