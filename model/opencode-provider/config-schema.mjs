@@ -1,31 +1,27 @@
-// Presentation of the adapter's existing configuration; no runtime defaults.
-const connection = {
-    id: 'connection', title: 'Подключение',
-    description: 'Если явный ключ пустой, используется сохранённый ключ выбранного провайдера в OpenCode, затем его переменные окружения. Здесь поддержаны API-ключи; OAuth не поддержан. Наличие записи не подтверждает авторизацию.',
+// Only the package knows which named routes are fixed. The custom template
+// starts on the same route as Zen but keeps its route picker after a rename.
+const key = {
+    key: 'api_key', title: 'Ключ API',
+    description: 'Необязательно. Без ключа из профиля используется авторизация OpenCode или переменная окружения. Введённый ключ сохранится в профиле.',
+    value: { type: 'string', multiline: false, secret: true },
+    default: null, required: false, advanced: false, unit: null,
 };
-const catalog = {
-    id: 'catalog', title: 'Каталог моделей',
-    description: 'Источник метаданных OpenCode. Модель и effort задаются отдельно от подключения.',
+const route = {
+    key: 'provider', title: 'Маршрут OpenCode',
+    description: 'ID провайдера из каталога OpenCode. Например, opencode-go для Go или opencode для Zen.',
+    value: { type: 'string', multiline: false, secret: false },
+    default: null, required: true, advanced: false, unit: null,
 };
-const textField = (key, title, description, section, { required = false, advanced = true, secret = false } = {}) => ({
-    key, title, description, section, value: { type: 'string', multiline: false, secret },
-    default: null, required, advanced, unit: null,
-});
 
-export const configSchema = { fields: [
-    textField('provider', 'Маршрут OpenCode',
-        'ID провайдера из каталога OpenCode, например opencode-go для Go или opencode для Zen. Используется для каталога, авторизации и запросов.',
-        connection, { required: true, advanced: false }),
-    textField('api_key', 'Ключ API',
-        'Необязательный явный ключ только для этого подключения. Если пусто — используется авторизация OpenCode или окружение. Значение хранится в конфиге Proteus; хранилище OpenCode не меняется.',
-        connection, { advanced: false, secret: true }),
-    textField('database_path', 'База авторизации OpenCode',
-        'Необязательный путь к OpenCode v2 DB. Без значения используется opencode/opencode.db в абсолютном XDG_DATA_HOME, иначе ~/.local/share/opencode/opencode.db. Поддержаны ~/, $HOME/ и ${HOME}/. База открывается только для чтения.',
-        connection),
-    textField('models_file', 'Локальный каталог моделей',
-        'Необязательный путь к native ModelsDev metadata файлу. При заданном файле HTTP-обновление каталога не выполняется.',
-        catalog),
-    textField('models_url', 'Адрес каталога моделей',
-        'Необязательный адрес native ModelsDev metadata endpoint. Не меняет адрес API модели; при заданном models_file HTTP-обновление не выполняется.',
-        catalog),
-] };
+export function configSchema({ module_id, module_config: config }) {
+    const id = config.provider;
+    const title = id === 'opencode-go' ? 'OpenCode Go' : id === 'opencode' ? 'OpenCode Zen' : null;
+    // The original custom template predates the persistent custom_route hint.
+    const custom = config.custom_route ?? /^opencode-custom(?:-\d+)?$/.test(module_id);
+    if (custom || !title) return { fields: [route, key] };
+    return { fields: [
+        { ...route, title: 'Тип подключения', description: '', advanced: true, default: id,
+            value: { type: 'enum', options: [{ value: id, title }] } },
+        key,
+    ] };
+}

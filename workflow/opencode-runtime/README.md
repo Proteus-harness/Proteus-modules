@@ -107,6 +107,13 @@ Optional config keys:
 | `database_path` | Другой путь к OpenCode v2 DB; поддерживает `~/`, `$HOME/`, `${HOME}/` |
 | `models_file` | Локальный native ModelsDev metadata файл; без HTTP refresh |
 | `models_url` | Другой native ModelsDev metadata endpoint |
+| `custom_route` | При `true` в форме можно выбрать другой маршрут OpenCode |
+
+Шаблоны Go и Zen закрепляют маршрут и показывают только необязательный
+ключ. Шаблон «Провайдер через OpenCode» сохраняет `custom_route = true`,
+поэтому поле маршрута доступно и при начальном выборе Zen. Произвольные
+маршруты сохраняют редактируемый ID. Файлы каталогов и путь к базе,
+указанные в профиле, продолжают использоваться.
 
 Installer создаёт `share/modules/opencode-runtime/module.json` с wildcard
 model capacity и module-owned `model_connections` для Go, Zen и другого native

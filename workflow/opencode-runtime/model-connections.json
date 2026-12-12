@@ -57,7 +57,8 @@
     "description": "Другой маршрут из каталога OpenCode. После создания задайте ID маршрута и, если необходимо, ключ этого подключения.",
     "module_id": "opencode-custom",
     "module_config": {
-      "provider": "opencode"
+      "provider": "opencode",
+      "custom_route": true
     },
     "env_allowlist": [
       "PATH",

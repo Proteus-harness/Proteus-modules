@@ -216,28 +216,49 @@ test('failure diagnostics omit native credential-bearing messages and validate c
     assert.throws(() => modelExport({ ...binding, module_config: { provider: 'opencode-go', unknown: true } }), /Invalid/);
 });
 
-test('configuration form exposes supported fields without inventing defaults or restricting provider IDs', () => {
-    const config = { provider: 'custom-provider', api_key: 'synthetic-explicit-key', database_path: '/synthetic/opencode.db',
-        models_file: '/synthetic/models.json', models_url: 'https://catalog.invalid/models.json' };
-    const adapter = modelExport({ ...binding, module_config: config }, { runtime: {} });
-    const fields = adapter.manifest.config_schema.fields;
-    assert.deepEqual(fields.map(field => field.key), Object.keys(config));
-    for (const field of fields) {
-        assert.equal(field.default, null, 'opening the form must not add runtime overrides');
-        assert.deepEqual(field.value, { type: 'string', multiline: false, secret: field.key === 'api_key' });
-        assert.equal(field.required, field.key === 'provider');
-        assert.equal(field.advanced, !['provider', 'api_key'].includes(field.key));
-        assert.ok(field.title && field.description && field.section.description);
-        assert.throws(() => modelExport({ ...binding, module_config: { ...config, [field.key]: false } },
-            { runtime: {} }), /Invalid/);
+test('named Go and Zen expose only a key and their fixed identity, including under aliases', () => {
+    for (const provider of ['opencode-go', 'opencode']) {
+        const config = { provider, api_key: 'private-fixture-key', models_url: 'https://private-fixture.invalid',
+            database_path: '/private-fixture.db', models_file: '/private-fixture.json' };
+        const original = structuredClone(config);
+        const { fields } = modelExport({ ...binding, module_id: 'personal-alias', module_config: config },
+            { runtime: {} }).manifest.config_schema;
+        assert.deepEqual(fields.map(field => field.key), ['provider', 'api_key']);
+        assert.equal(fields[0].value.options.length, 1);
+        assert.equal(fields[0].value.options[0].value, provider);
+        assert.equal(fields[0].default, provider);
+        assert.ok(fields[0].required && fields[0].advanced);
+        assert.ok(fields[1].value.secret && !fields[1].advanced);
+        assert.equal(fields[1].default, null);
+        assert.doesNotMatch(JSON.stringify(fields), /private-fixture/);
+        assert.deepEqual(config, original);
     }
-    assert.match(fields[0].section.description, /OpenCode.*OAuth/);
-    assert.deepEqual(config, { provider: 'custom-provider', api_key: 'synthetic-explicit-key', database_path: '/synthetic/opencode.db',
-        models_file: '/synthetic/models.json', models_url: 'https://catalog.invalid/models.json' });
-    assert.throws(() => modelExport({ ...binding, module_config: {} }, { runtime: {} }), /Invalid/);
-    assert.throws(() => modelExport({ ...binding, module_config: { provider: ' ' } }, { runtime: {} }), /Invalid/);
-    for (const key of ['auth_file', 'route']) assert.throws(() => modelExport({ ...binding,
-        module_config: { provider: 'custom-provider', [key]: 'unsupported' } }, { runtime: {} }), /Invalid/);
+});
+
+test('the custom OpenCode template can still choose another route when it starts on Zen', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const templates = JSON.parse(await readFile(new URL('../../../workflow/opencode-runtime/model-connections.json', import.meta.url)));
+    const custom = templates.find(t => t.id === 'opencode-provider');
+    const zen = templates.find(t => t.id === 'opencode-zen');
+    assert.equal(custom.module_config.provider, zen.module_config.provider);
+    for (const [module_id, module_config] of [['alias', custom.module_config],
+        ['opencode-custom', { provider: 'opencode' }], ['alias', { provider: 'my-route' }]]) {
+        const { fields } = modelExport({ ...binding, module_id, module_config }, { runtime: {} }).manifest.config_schema;
+        assert.deepEqual(fields.map(f => f.key), ['provider', 'api_key']);
+        assert.equal(fields[0].value.type, 'string');
+        assert.equal(fields[0].default, null);
+        assert.ok(fields[0].required && !fields[0].advanced && fields[1].value.secret);
+    }
+});
+
+test('the compact form leaves adapter validation intact', () => {
+    for (const key of ['api_key', 'database_path', 'models_file', 'models_url', 'provider']) {
+        assert.throws(() => modelExport({ ...binding, module_config: { provider: 'custom', [key]: false } }), /Invalid/);
+    }
+    for (const extra of [{ provider: ' ' }, { auth_file: 'bad' }, { route: 'bad' }, { custom_route: 'yes' }]) {
+        assert.throws(() => modelExport({ ...binding, module_config: { provider: 'opencode-go', ...extra } }), /Invalid/);
+    }
+    assert.throws(() => modelExport({ ...binding, module_config: {} }), /Invalid/);
 });
 
 test('concrete connection IDs and explicit keys stay export-local without native auth writes', async () => {

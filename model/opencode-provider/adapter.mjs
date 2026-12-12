@@ -57,8 +57,9 @@ export function modelExport(binding, dependencies = {}) {
     if (binding.slot !== 'model' || typeof binding.module_id !== 'string' || !binding.module_id.trim() ||
         binding.module_id !== binding.module_id.trim() || binding.module_id === '*' || /[\x00-\x1f\x7f]/.test(binding.module_id) || binding.contract_version !== 'v14' ||
         !config || typeof config.provider !== 'string' || !config.provider.trim() ||
-        Object.keys(config).some(key => !['provider', 'api_key', 'database_path', 'models_file', 'models_url'].includes(key)) ||
+        Object.keys(config).some(key => !['provider', 'api_key', 'database_path', 'models_file', 'models_url', 'custom_route'].includes(key)) ||
         ['api_key', 'database_path', 'models_file', 'models_url'].some(key => config[key] !== undefined && typeof config[key] !== 'string') ||
+        (config.custom_route !== undefined && typeof config.custom_route !== 'boolean') ||
         (config.api_key !== undefined && !config.api_key.trim()))
         throw new Error('Invalid OpenCode model configuration');
     const runtime = dependencies.runtime ?? createNativeRuntime(config);
@@ -84,7 +85,7 @@ export function modelExport(binding, dependencies = {}) {
     });
     return {
         manifest: { slot: 'model', module_id: binding.module_id, contract_version: 'v14', composition: 'select_one',
-            module_features: ['model.catalog.v1', ...(quota ? ['model.quota.v1'] : [])], config_schema: configSchema },
+            module_features: ['model.catalog.v1', ...(quota ? ['model.quota.v1'] : [])], config_schema: configSchema(binding) },
         async invoke(method, params, { signal, hostCall }) {
             if (method === 'catalog') return runtime.catalog(signal);
             if (method === 'quota') {
