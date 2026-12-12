@@ -59,9 +59,9 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
     .with_default(if codex {
         super::codex_auth::CODEX_BASE_URL
     } else if anthropic {
-        "https://api.anthropic.com"
+        super::anthropic::ANTHROPIC_BASE_URL
     } else {
-        "https://api.openai.com/v1"
+        super::openai::OPENAI_BASE_URL
     });
     fields.push(if implementation == "openai_compatible" {
         base_url

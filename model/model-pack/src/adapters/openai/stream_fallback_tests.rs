@@ -60,6 +60,7 @@ async fn exercise_transport_failure(fallback: bool, fallback_fails: bool) {
         "api_key": "local-fixture-only",
         "http1_only": true,
         "stream_error_fallback": fallback,
+        "supports_compaction": true,
         "request_max_retries": 0,
     }))
     .unwrap();
@@ -70,10 +71,22 @@ async fn exercise_transport_failure(fallback: bool, fallback_fails: bool) {
         .unwrap();
     let request = CanonicalModelRequest::new(
         ModelRef::new("openai", "fixture"),
-        vec![CanonicalMessage::text(
-            MessageRole::User,
-            "Юникод\n preserved",
-        )],
+        vec![
+            CanonicalMessage::text(MessageRole::User, "Юникод\n preserved"),
+            CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![
+                    ContentPart::ToolCall {
+                        call: ToolCall::new("call", "fixture", json!({}))
+                            .with_raw_arguments(" {bad "),
+                    },
+                    ContentPart::Opaque {
+                        format: compaction::FORMAT.into(),
+                        data: json!({"type":"compaction","encrypted_content":"opaque+/=","extra":[1,2]}),
+                    },
+                ],
+            ),
+        ],
     );
     let expected_first = client.request_body(&request, true).unwrap();
     let expected_fallback = client.request_body(&request, false).unwrap();
@@ -169,7 +182,7 @@ async fn completed_stream_moves_saved_items_only_when_terminal_output_is_empty()
         let (endpoint, requests) = server(vec![(200, "text/event-stream", sse)]).await;
         let mut client = OpenAiResponsesClient::from_provider_config(json!({
             "base_url":endpoint,"api_key":"local-fixture-only","http1_only":true,
-            "request_max_retries":0
+            "request_max_retries":0,"stream_error_fallback":true
         }))
         .unwrap();
         client.http = reqwest::Client::builder()
@@ -181,11 +194,20 @@ async fn completed_stream_moves_saved_items_only_when_terminal_output_is_empty()
             ModelRef::new("openai", "fixture"),
             vec![CanonicalMessage::text(MessageRole::User, "hello")],
         );
+        let owners = Arc::strong_count(&client.catalog_cache);
         let events = tokio::time::timeout(Duration::from_secs(5), async {
             client
                 .stream_response(request)
                 .await
                 .unwrap()
+                .inspect(|event| {
+                    if matches!(
+                        event,
+                        Ok(ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. })
+                    ) {
+                        assert_eq!(Arc::strong_count(&client.catalog_cache), owners);
+                    }
+                })
                 .collect::<Vec<_>>()
                 .await
         })
@@ -220,4 +242,34 @@ async fn completed_stream_moves_saved_items_only_when_terminal_output_is_empty()
             _ => panic!("unexpected terminal result"),
         }
     }
+}
+
+#[tokio::test]
+async fn truncated_stream_releases_diagnostic_request_before_error_delivery() {
+    let (endpoint, requests) = crate::adapters::test_http::server(vec![(
+        200,
+        "text/event-stream",
+        "data: {\"type\":\"response.created\"}\n\n".into(),
+    )])
+    .await;
+    let mut client = OpenAiResponsesClient::from_provider_config(json!({
+        "base_url": endpoint, "api_key": "local-fixture-only", "stream_error_fallback": true,
+        "request_max_retries": 0
+    }))
+    .unwrap();
+    client.http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = CanonicalModelRequest::new(
+        ModelRef::new("openai", "fixture"),
+        vec![CanonicalMessage::text(MessageRole::User, "hello")],
+    );
+    let owners = Arc::strong_count(&client.catalog_cache);
+    let mut stream = client.stream_response(request).await.unwrap();
+    assert_eq!(Arc::strong_count(&client.catalog_cache), owners + 1);
+    let ModelStreamEvent::Error { failure } = stream.next().await.unwrap().unwrap() else {
+        panic!("expected a terminal error");
+    };
+    assert_eq!(failure.kind, ModelFailureKind::StreamDisconnected);
+    assert_eq!(Arc::strong_count(&client.catalog_cache), owners);
+    assert!(stream.next().await.is_none());
+    assert_eq!(requests.await.unwrap().len(), 1);
 }

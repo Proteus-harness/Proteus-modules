@@ -105,13 +105,19 @@ fn tool_images_preserve_text_order_and_result_grouping_in_both_message_paths() {
 fn image_results_keep_error_precedence_and_content_only_fallback() {
     let mut error = ToolResult::error("image-call".into(), "Tool error");
     error.output = "Lower-priority output".into();
-    let cases = [error, ToolResult::ok("image-call".into(), "")];
-    for (result, expected) in cases
-        .into_iter()
-        .zip(["Tool error", "[image tool content: image/png]"])
-    {
+    let mut empty_error = ToolResult::error("image-call".into(), "");
+    empty_error.output = "Fallback output".into();
+    for (result, expected) in [
+        (error, "Tool error"),
+        (empty_error, "Fallback output"),
+        (
+            ToolResult::ok("image-call".into(), ""),
+            "[image tool content: image/png]",
+        ),
+    ] {
         let is_error = !result.ok;
         let result = result.with_content(vec![inline_image("image/png", TOOL_PNG)]);
+        assert_eq!(result.text_or_status(), expected);
         let body = to_anthropic_request(&tool_result_request(result, MessageRole::Tool)).unwrap();
         let block = &body["messages"][1]["content"][0];
         assert_eq!(block["is_error"], is_error);

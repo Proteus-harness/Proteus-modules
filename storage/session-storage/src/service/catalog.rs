@@ -246,9 +246,15 @@ impl State {
     }
 
     fn remember_summary(&mut self, stamps: Box<SourceStamp>, summary: StorageSessionSummary) {
-        let session = summary.descriptor.session.clone();
-        self.catalog
-            .remember(Cow::Owned(session), CachedSummary { stamps, summary });
+        let value = CachedSummary { stamps, summary };
+        // The descriptor already owns the lookup key. Only a new entry
+        // needs an independent key for the resident queue.
+        let session = &value.summary.descriptor.session;
+        if let Some(current) = self.catalog.entries.to_back(session) {
+            *current = value;
+        } else {
+            self.catalog.insert_new(session.clone(), value);
+        }
     }
 }
 
@@ -283,10 +289,14 @@ impl<V> CatalogCache<V> {
             *current = value;
             return;
         }
+        self.insert_new(session.into_owned(), value);
+    }
+
+    fn insert_new(&mut self, session: SessionLocator, value: V) {
         if self.entries.len() == MAX_CATALOG_ENTRIES {
             self.entries.pop_front();
         }
-        self.entries.insert(session.into_owned(), value);
+        self.entries.insert(session, value);
     }
 }
 

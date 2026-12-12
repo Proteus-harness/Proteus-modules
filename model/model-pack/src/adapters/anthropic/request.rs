@@ -381,17 +381,16 @@ fn image_block_moves_the_encoded_payload_and_keeps_the_wire_layout() {
     );
 }
 
-fn tool_result_block(result: crate::domain::ToolResult) -> Value {
-    // A plain successful result is already the complete wire text.
-    let text = if result.ok
-        && result.error.is_none()
-        && result.content.is_empty()
-        && !result.output.is_empty()
-    {
-        result.output.into_boxed_str().into_string()
-    } else {
-        result.text_or_status()
-    };
+fn tool_result_block(mut result: crate::domain::ToolResult) -> Value {
+    // Match ToolResult::text_or_status: a nonempty error outranks output,
+    // even alongside images. Only structured or empty results need rendering.
+    let text = match &mut result.error {
+        Some(error) if !error.is_empty() => std::mem::take(error),
+        _ if !result.output.is_empty() => result.output,
+        _ => result.text_or_status(),
+    }
+    .into_boxed_str()
+    .into_string();
     // This encoder owns the history. Keep inline image bytes instead of cloning them.
     let mut images = result
         .content

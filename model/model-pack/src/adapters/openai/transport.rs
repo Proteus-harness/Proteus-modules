@@ -8,7 +8,9 @@ use reqwest::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{OpenAiResponsesClient, errors::ensure_success, go::Go, to_openai_request_with_cache};
+use super::{
+    OpenAiResponsesClient, ResponseMode, errors::ensure_success, go::Go, request::encode_request,
+};
 use crate::{
     adapters::{
         codex_auth::{CODEX_BASE_URL, CodexAuth, validate_endpoint},
@@ -111,7 +113,7 @@ impl OpenAiResponsesClient {
 
     pub(crate) fn from_opencode_go_config(
         go: &Arc<Go>,
-        mut config: Value,
+        config: Value,
         stream: bool,
     ) -> Result<Self> {
         ensure!(
@@ -129,31 +131,62 @@ impl OpenAiResponsesClient {
                 .is_none_or(|provider| provider == "opencode-go"),
             "native OpenCode Go requires the opencode-go provider"
         );
-        config["base_url"] = json!(OPENCODE_GO_RESPONSES_BASE);
-        config["stream"] = json!(stream);
-        config["supports_compaction"] = json!(false);
-        config["session_header"] = json!("x-opencode-session");
-        config["user_agent"] = json!(concat!("Proteus/", env!("CARGO_PKG_VERSION")));
-        config["capabilities"] = json!({"supports_image_input":true,"supports_parallel_tool_calls":true,"supports_reasoning_config":true});
+        // Transport defaults belong to the typed client, not the saved Go profile.
+        let transport = json!({
+            "base_url": OPENCODE_GO_RESPONSES_BASE,
+            "stream": stream,
+            "supports_compaction": false,
+            "session_header": "x-opencode-session",
+            "user_agent": concat!("Proteus/", env!("CARGO_PKG_VERSION")),
+            "supports_image_input": true,
+            "supports_parallel_tool_calls": true,
+            "supports_reasoning_config": true
+        });
         let mut client = Self::from_provider_config_with_http(
-            config,
+            transport,
             reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
         )?;
+        client.secret_config = config;
         client.go = Some(Arc::clone(go));
+        // Go resolves these inputs per request. An explicit null is not absence.
+        if let Some(fields) = client.secret_config.as_object_mut() {
+            fields.retain(|key, _| matches!(key.as_str(), "api_key" | "database_path"));
+            if fields.is_empty() {
+                client.secret_config = Value::Null;
+            }
+        }
         Ok(client)
     }
 
+    #[cfg(test)]
     pub(super) fn request_body(
         &self,
         request: &CanonicalModelRequest,
         stream: bool,
     ) -> Result<Value> {
-        let mut body =
-            to_openai_request_with_cache(request, &self.prompt_cache, &self.model_profile)?;
+        let mode = if stream {
+            ResponseMode::Stream
+        } else {
+            ResponseMode::Complete
+        };
+        self.encode_body(&mut request.clone(), mode)
+    }
+
+    pub(super) fn encode_body(
+        &self,
+        request: &mut CanonicalModelRequest,
+        mode: ResponseMode,
+    ) -> Result<Value> {
+        let mut body = encode_request(
+            request,
+            &self.prompt_cache,
+            &self.model_profile,
+            mode == ResponseMode::StreamWithFallback,
+        )?;
         if let Some(go) = &self.go {
             go.filter_sampling(&request.model.model, &mut body)?;
         }
-        if stream {
+        if mode != ResponseMode::Complete {
             body["stream"] = json!(true);
         }
         if self.codex_auth.is_some() {

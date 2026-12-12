@@ -341,6 +341,67 @@ fn raw_tool_arguments_keep_exact_provider_bytes_without_retaining_spare_capacity
 }
 
 #[test]
+fn model_exchange_acks_move_messages_without_changing_wire() {
+    use proteus_contracts::{
+        contracts::{ModelCallOrigin, OperationOwner},
+        domain::{ModelRef, new_exchange_id},
+        model_standard::{CanonicalModelRequest, CanonicalModelResponse, FinishReason},
+        storage::journal::{ModelRequestRecorded, ModelResponseOutcome, ModelResponseRecorded},
+    };
+    for reply in [Reply::Ack, Reply::Status] {
+        for request in [true, false] {
+            let text = compact(8192);
+            let original = text.as_ptr();
+            let mut result = reply.wrap(vec![]);
+            let ack = match &mut result {
+                SessionStorageResponse::Committed { ack }
+                | SessionStorageResponse::CommitStatus { ack: Some(ack) } => ack,
+                _ => unreachable!(),
+            };
+            let exchange_id = new_exchange_id();
+            ack.record.entry = if request {
+                JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+                    exchange_id,
+                    origin: ModelCallOrigin::Direct,
+                    owner: OperationOwner::Workflow,
+                    request: CanonicalModelRequest::new(
+                        ModelRef::new("offline", "fixture"),
+                        vec![CanonicalMessage::text(MessageRole::User, text)],
+                    ),
+                })
+            } else {
+                JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                    exchange_id,
+                    outcome: ModelResponseOutcome::Response {
+                        response: CanonicalModelResponse::new(
+                            CanonicalMessage::text(MessageRole::Assistant, text),
+                            vec![],
+                            FinishReason::Stop,
+                        ),
+                    },
+                })
+            };
+            let expected = serde_json::to_vec(&serde_json::to_value(&result).unwrap()).unwrap();
+            let actual = if matches!(reply, Reply::Ack) {
+                display_reply::writer_into_value(result)
+            } else {
+                display_reply::into_value(result)
+            }
+            .unwrap();
+            assert_eq!(serde_json::to_vec(&actual).unwrap(), expected);
+            let payload = &actual["ack"]["record"]["entry"]["payload"];
+            let model = if request {
+                &payload["request"]
+            } else {
+                &payload["outcome"]["response"]
+            };
+            let stored = &model["messages"][0]["parts"][0]["payload"]["Text"]["text"];
+            assert_eq!(stored.as_str().unwrap().as_ptr(), original);
+        }
+    }
+}
+
+#[test]
 fn recorded_model_response_moves_messages_without_changing_wire() {
     use proteus_contracts::{
         domain::new_exchange_id,
@@ -700,5 +761,131 @@ fn metadata_ack_moves_text_without_retaining_array_slack() {
         } else {
             assert_eq!(value["text"].as_str().unwrap().as_ptr(), original);
         }
+    }
+}
+
+#[test]
+fn recorded_tool_call_keeps_original_spelling_and_moves_only_tight_large_strings() {
+    use proteus_contracts::{
+        domain::ToolCall,
+        storage::journal::{ToolCallRecordPhase, ToolCallRecorded},
+    };
+    for reply in [Reply::Records, Reply::Tail(false), Reply::Tail(true)] {
+        let mut response = reply.wrap(vec![]);
+        let records = match &mut response {
+            SessionStorageResponse::Records { page } => &mut page.records,
+            SessionStorageResponse::DisplayTail { records, .. } => records,
+            _ => unreachable!(),
+        };
+        let mut spare = compact(4096);
+        spare.reserve_exact(8192);
+        let original = compact(4096);
+        let ptr = original.as_ptr();
+        let template = records.pop().unwrap();
+        for raw in [
+            None,
+            Some(String::new()),
+            Some(compact(4095)),
+            Some(original),
+            Some(spare),
+        ] {
+            let mut call =
+                ToolCall::new("call", "offline", serde_json::json!({"input": ["Ж", null]}));
+            call.raw_arguments = raw;
+            let mut row = template.clone();
+            row.entry = JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                call,
+                phase: ToolCallRecordPhase::ApprovalRequested {
+                    reason: "test".into(),
+                },
+            });
+            records.push(row);
+        }
+        let expected = serde_json::to_value(&response).unwrap();
+        let actual = display_reply::into_value(response).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        let rows = if matches!(reply, Reply::Records) {
+            &actual["page"]["records"]
+        } else {
+            &actual["records"]
+        };
+        let raw = |n: usize| &rows[n]["entry"]["payload"]["call"]["raw_arguments"];
+        assert_eq!(raw(3).as_str().unwrap().as_ptr(), ptr);
+        let Value::String(saved) = raw(4) else {
+            panic!()
+        };
+        assert_eq!(saved.capacity(), saved.len());
+    }
+}
+
+#[test]
+fn parsed_tool_text_moves_independently_in_messages_and_journal_rows() {
+    use proteus_contracts::{
+        domain::ToolCall,
+        storage::journal::{ToolCallRecordPhase, ToolCallRecorded},
+    };
+    for reply in [Reply::Records, Reply::Tail(false), Reply::Tail(true)] {
+        let parsed = compact(4096);
+        let original = compact(8192);
+        let pointers = (parsed.as_ptr(), original.as_ptr());
+        let mut fields = Map::with_capacity(256);
+        fields.insert("patch/~🦀".into(), Value::String(parsed));
+        let part = ContentPart::ToolCall {
+            call: ToolCall::new("a", "offline", Value::Object(fields)).with_raw_arguments(original),
+        };
+        let mut response = reply.wrap(vec![CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![part],
+        )]);
+        let records = match &mut response {
+            SessionStorageResponse::Records { page } => &mut page.records,
+            SessionStorageResponse::DisplayTail { records, .. } => records,
+            _ => unreachable!(),
+        };
+        let bare = compact(4096);
+        let bare_ptr = bare.as_ptr();
+        let mut spare = compact(4096);
+        spare.reserve_exact(8192);
+        for args in [
+            Value::String(bare),
+            Value::String(spare),
+            serde_json::json!({"z": [compact(4096)], "a": null}),
+            serde_json::json!({"only": {"nested": true}}),
+        ] {
+            let mut row = records[0].clone();
+            row.entry = JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                call: ToolCall::new("b", "offline", args),
+                phase: ToolCallRecordPhase::ApprovalRequested {
+                    reason: "test".into(),
+                },
+            });
+            records.push(row);
+        }
+        let expected = serde_json::to_value(&response).unwrap();
+        let actual = display_reply::into_value(response).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        let part = &reply.messages(&actual)[0]["parts"][0]["payload"]["ToolCall"]["call"];
+        assert_eq!(
+            part["args"]["patch/~🦀"].as_str().unwrap().as_ptr(),
+            pointers.0
+        );
+        assert_eq!(part["raw_arguments"].as_str().unwrap().as_ptr(), pointers.1);
+        let rows = if matches!(reply, Reply::Records) {
+            &actual["page"]["records"]
+        } else {
+            &actual["records"]
+        };
+        let arg = |i: usize| &rows[i]["entry"]["payload"]["call"]["args"];
+        assert_eq!(arg(1).as_str().unwrap().as_ptr(), bare_ptr);
+        let Value::String(saved) = arg(2) else {
+            panic!()
+        };
+        assert_eq!(saved.len(), saved.capacity());
     }
 }

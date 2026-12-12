@@ -22,6 +22,24 @@ fn expand_user_path_with_home(path: &str, home: Option<&std::ffi::OsStr>) -> std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_inputs_keep_their_values_without_retaining_the_profile() {
+        let config = serde_json::json!({
+            "api_key": null, "api_key_file": "later.json", "api_key_json_key": "slot",
+            "api_key_env": "UNUSED_FIXTURE", "base_url": "https://example.invalid",
+            "capabilities": {"supports_image_input": true},
+        });
+        let inputs = request_config(config);
+        assert_eq!(
+            inputs,
+            serde_json::json!({
+                "api_key_file": "later.json", "api_key_json_key": "slot", "api_key_env": "UNUSED_FIXTURE",
+            })
+        );
+        assert!(request_config(serde_json::json!({"stream": true})).is_null());
+    }
+
     #[test]
     fn worker_secret_paths_preserve_all_supported_home_forms() {
         let home = std::ffi::OsStr::new("/fixture-home");
@@ -42,58 +60,82 @@ mod tests {
     }
 }
 
+const API_KEY: &str = "api_key";
+const API_KEY_FILE: &str = "api_key_file";
+const API_KEY_JSON_KEY: &str = "api_key_json_key";
+const API_KEY_ENV: &str = "api_key_env";
+
+// API-key clients own their parsed settings. Preserve only the string inputs
+// read below, without resolving a file or environment variable at startup.
+pub(super) fn request_config(mut config: Value) -> Value {
+    let Some(fields) = config.as_object_mut() else {
+        return Value::Null;
+    };
+    fields.retain(|name, value| {
+        value.is_string()
+            && matches!(
+                name.as_str(),
+                API_KEY | API_KEY_FILE | API_KEY_JSON_KEY | API_KEY_ENV
+            )
+    });
+    if fields.is_empty() {
+        Value::Null
+    } else {
+        config
+    }
+}
+
 pub fn read_secret_from_config(
     config: &Value,
     default_env: &str,
     json_key: &str,
 ) -> Result<String> {
-    if let Some(value) = config.get("api_key").and_then(Value::as_str) {
+    if let Some(value) = config.get(API_KEY).and_then(Value::as_str) {
         return Ok(value.to_owned());
     }
 
-    if let Some(path) = config.get("api_key_file").and_then(Value::as_str) {
+    if let Some(path) = config.get(API_KEY_FILE).and_then(Value::as_str) {
         let key = config
-            .get("api_key_json_key")
+            .get(API_KEY_JSON_KEY)
             .and_then(Value::as_str)
             .unwrap_or(json_key);
         return read_secret_from_json_file(path, key);
     }
 
     let api_key_env = config
-        .get("api_key_env")
+        .get(API_KEY_ENV)
         .and_then(Value::as_str)
         .unwrap_or(default_env);
     std::env::var(api_key_env)
         .with_context(|| format!("environment variable {api_key_env} is required"))
 }
 
-pub fn read_config_string_or_default(
-    config: &Value,
-    field: &str,
-    default_value: &str,
-    default_json_key: &str,
-) -> Result<String> {
-    if let Some(value) = config.get(field).and_then(Value::as_str) {
-        return Ok(value.to_owned());
-    }
+pub(super) fn read_base_url(config: &Value, default: &str) -> Result<String> {
+    use std::borrow::Cow;
 
-    let file_field = format!("{field}_file");
-    if let Some(path) = config.get(&file_field).and_then(Value::as_str) {
-        let json_key_field = format!("{field}_json_key");
+    let url = if let Some(value) = config.get("base_url").and_then(Value::as_str) {
+        Cow::Borrowed(value)
+    } else if let Some(path) = config.get("base_url_file").and_then(Value::as_str) {
         let key = config
-            .get(&json_key_field)
+            .get("base_url_json_key")
             .and_then(Value::as_str)
-            .unwrap_or(default_json_key);
-        return read_secret_from_json_file(path, key);
-    }
+            .unwrap_or("base_url");
+        Cow::Owned(read_secret_from_json_file(path, key)?)
+    } else if let Some(name) = config.get("base_url_env").and_then(Value::as_str) {
+        Cow::Owned(
+            std::env::var(name)
+                .with_context(|| format!("environment variable {name} is required"))?,
+        )
+    } else {
+        Cow::Borrowed(default)
+    };
 
-    let env_field = format!("{field}_env");
-    if let Some(env_name) = config.get(&env_field).and_then(Value::as_str) {
-        return std::env::var(env_name)
-            .with_context(|| format!("environment variable {env_name} is required"));
-    }
-
-    Ok(default_value.to_owned())
+    // Reuse owned values when possible; never retain a discarded slash suffix.
+    Ok(if url.ends_with('/') {
+        url.trim_end_matches('/').to_owned()
+    } else {
+        url.into_owned()
+    })
 }
 
 fn read_secret_from_json_file(path: &str, key: &str) -> Result<String> {

@@ -31,10 +31,20 @@ pub(super) fn to_openai_request(request: &CanonicalModelRequest) -> Result<Value
     to_openai_request_with_cache(request, &OpenAiPromptCacheConfig::default(), &profile)
 }
 
+#[cfg(test)]
 pub(super) fn to_openai_request_with_cache(
     request: &CanonicalModelRequest,
     prompt_cache: &OpenAiPromptCacheConfig,
     profile: &OpenAiModelProfile,
+) -> Result<Value> {
+    encode_request(&mut request.clone(), prompt_cache, profile, false)
+}
+
+pub(super) fn encode_request(
+    request: &mut CanonicalModelRequest,
+    prompt_cache: &OpenAiPromptCacheConfig,
+    profile: &OpenAiModelProfile,
+    keep_history: bool,
 ) -> Result<Value> {
     match request.operation {
         ModelOperation::Complete => {}
@@ -65,10 +75,15 @@ pub(super) fn to_openai_request_with_cache(
     // Replace the existing slot to preserve key order without reserializing
     // the already-built JSON array through json!.
     body["input"] = Value::Array(to_openai_input(
-        &request.messages,
+        &mut request.messages,
         profile.supports_image_input,
         profile.supports_compaction,
+        keep_history,
     )?);
+
+    if !keep_history {
+        request.messages = Vec::new();
+    }
 
     let instructions = instruction_text(&request.instructions);
     if !instructions.is_empty() {
@@ -357,10 +372,21 @@ fn to_openai_file_search_tool(config: &FileSearchHostedToolConfig) -> Value {
     value
 }
 
+// Only a diagnostic fallback re-encodes the same history. All other
+// requests can hand the owned payload directly to the wire representation.
+fn history_string(value: &mut String, keep_history: bool) -> String {
+    if keep_history {
+        value.clone()
+    } else {
+        std::mem::take(value).into_boxed_str().into_string()
+    }
+}
+
 fn to_openai_input(
-    messages: &[CanonicalMessage],
+    messages: &mut [CanonicalMessage],
     supports_image_input: bool,
     supports_compaction: bool,
+    keep_history: bool,
 ) -> Result<Vec<Value>> {
     let mut input: Vec<Value> = Vec::new();
     // Function results are the default, even when the call is absent from the
@@ -368,12 +394,13 @@ fn to_openai_input(
     let mut freeform_call_ids = HashSet::new();
     for message in messages {
         let mut blocks: Option<Vec<Value>> = None;
-        for part in &message.parts {
+        for part in &mut message.parts {
             // Citations have no model-facing item and do not split a content run.
-            let block = match &part.payload {
-                ContentPart::Text { text } => {
-                    Some(json!({ "type": content_text_type(&message.role), "text": text }))
-                }
+            let block = match &mut part.payload {
+                ContentPart::Text { text } => Some(text_block(
+                    content_text_type(&message.role),
+                    history_string(text, keep_history),
+                )),
                 ContentPart::Image { image } => {
                     Some(openai_image_block(super::super::images::data_url(image)?))
                 }
@@ -387,7 +414,7 @@ fn to_openai_input(
                 continue;
             }
             flush_message_blocks(&mut input, &mut blocks, &message.role, message.phase);
-            match &part.payload {
+            match &mut part.payload {
                 ContentPart::Context { chunk } => {
                     input.push(user_input_message(context_text_block(
                         "input_text",
@@ -405,8 +432,8 @@ fn to_openai_input(
                                 "name": call.name,
                                 "arguments": null,
                             });
-                            let arguments = match &call.raw_arguments {
-                                Some(raw) => raw.clone(),
+                            let arguments = match &mut call.raw_arguments {
+                                Some(raw) => history_string(raw, keep_history),
                                 None => serde_json::to_string(&call.args)?,
                             };
                             item["arguments"] = Value::String(arguments);
@@ -461,7 +488,18 @@ fn to_openai_input(
                         ));
                     }
                     super::compaction::validate_item(data)?;
-                    input.push(data.clone());
+                    // Move the validated ciphertext, not arbitrary spare
+                    // capacity from opaque, provider-defined metadata.
+                    if !keep_history
+                        && let Some(Value::String(ciphertext)) = data.get_mut("encrypted_content")
+                    {
+                        let ciphertext = history_string(ciphertext, false);
+                        let mut item = data.clone();
+                        item["encrypted_content"] = Value::String(ciphertext);
+                        input.push(item);
+                    } else {
+                        input.push(data.clone());
+                    }
                 }
                 ContentPart::FileRef { path, content } => {
                     input.push(user_input_message(file_reference_block(

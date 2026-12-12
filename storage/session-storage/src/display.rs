@@ -138,7 +138,7 @@ impl DisplayWriter {
         Ok(())
     }
 
-    /// Indexed SQLite scans give the projection its own decoded row. Preserve
+    /// Indexed SQLite and warm JSONL scans own their display rows. Preserve
     /// the eligible checkpoint directly instead of deep-cloning its messages.
     pub fn push_owned(&mut self, record: JournalRecord, at_end: bool) -> Result<()> {
         if let Some((owner, prefix, bytes)) = self.write_record(&record, at_end)?

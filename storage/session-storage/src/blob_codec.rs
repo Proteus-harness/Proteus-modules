@@ -234,17 +234,59 @@ pub(crate) fn verified_chunk_files(
     stored: &[u8],
     requested: &BlobIdentity<'_>,
 ) -> Result<Vec<PathBuf>> {
+    match matching_chunks(
+        session,
+        stored,
+        requested,
+        "content-addressed blob collision",
+    )? {
+        Some(chunks) => files_for_chunks(&chunks),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Return a smaller representation only after reading back its shared chunks.
+pub(crate) fn compact_archive_payload(
+    session: &Path,
+    stored: &[u8],
+    hash: String,
+    expected_bytes: u64,
+) -> Result<Option<Vec<u8>>> {
+    let format = verify_expected(session, stored, &hash, expected_bytes)?;
+    if matches!(format, BlobFormat::Chunked) || stored.len() < MIN_CHUNK {
+        return Ok(None);
+    }
+    // Plain authenticated this exact immutable slice, not an earlier file read.
+    let original = BlobIdentity {
+        bytes: stored,
+        sha256: hash,
+    };
+    let packed = original.pack(session)?.stored;
+    if packed.len() >= stored.len() {
+        return Ok(None);
+    }
+    matching_chunks(
+        session,
+        &packed,
+        &original,
+        "compacted payload differs from the original",
+    )?;
+    Ok(Some(packed))
+}
+
+fn matching_chunks<'a>(
+    session: &Path,
+    stored: &'a [u8],
+    requested: &BlobIdentity<'a>,
+    mismatch: &'static str,
+) -> Result<Option<Vec<Chunk<'a>>>> {
     let (content, chunks) = unpack_checked(session, stored, None, Some(requested))?;
     let requested = requested.bytes;
     ensure!(
         std::ptr::eq(content.as_ref(), requested) || content.as_ref() == requested,
-        "content-addressed blob collision"
+        mismatch
     );
-    drop(content);
-    match chunks {
-        Some(chunks) => files_for_chunks(&chunks),
-        None => Ok(Vec::new()),
-    }
+    Ok(chunks)
 }
 
 /// The caller has already packed or verified these bytes.
@@ -450,7 +492,7 @@ fn unpack_checked<'a>(
             &mut bytes[start..end]
         } else {
             if scratch.is_empty() {
-                scratch.resize(MAX_CHUNK, 0);
+                scratch.resize(MAX_CHUNK.min(manifest.bytes), 0);
             }
             &mut scratch[..chunk.bytes]
         };

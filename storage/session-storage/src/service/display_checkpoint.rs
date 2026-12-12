@@ -193,7 +193,10 @@ pub(super) fn project(
         session.session_id,
         &prefix.hint,
         prefix.revision.session_seq,
-        |record| display.push(&record, record.session_seq == prefix.revision.session_seq),
+        |record| {
+            let at_end = record.session_seq == prefix.revision.session_seq;
+            display.push_owned(record.into_record(), at_end)
+        },
         cancelled,
     )
     .ok()?;
@@ -210,8 +213,7 @@ pub(super) fn project(
         return None;
     }
 
-    let identity =
-        views::fresh_snapshot(session.clone(), prefix.revision, &prefix.hint.fingerprint);
+    let identity = views::fresh_snapshot(saved_session, prefix.revision, &prefix.hint.fingerprint);
     // This snapshot can serve the display stage. Its saved state is never an
     // in-process witness for writer admission or canonical snapshot reads.
     let mut snapshot = SnapshotState::new(identity.clone(), source, false, None).ok()?;

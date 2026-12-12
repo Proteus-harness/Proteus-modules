@@ -8,7 +8,7 @@ pub(crate) fn default_support(config: &Value) -> bool {
     let base = config
         .get("base_url")
         .and_then(Value::as_str)
-        .unwrap_or("https://api.openai.com/v1");
+        .unwrap_or(super::OPENAI_BASE_URL);
     reqwest::Url::parse(base).is_ok_and(|url| {
         url.scheme() == "https"
             && url.host_str() == Some("api.openai.com")

@@ -23,7 +23,12 @@ pub(super) struct OpenAiModelProfile {
 }
 
 impl OpenAiModelProfile {
-    pub fn from_provider_config(config: &Value) -> Result<Self> {
+    #[cfg(test)]
+    pub(super) fn from_provider_config(config: &Value) -> Result<Self> {
+        Self::take_from_config(&mut config.clone())
+    }
+
+    pub(super) fn take_from_config(config: &mut Value) -> Result<Self> {
         let capabilities = config.get("capabilities").unwrap_or(&Value::Null);
         if !capabilities.is_null() && !capabilities.is_object() {
             bail!("openai capabilities must be an object");
@@ -75,7 +80,7 @@ impl OpenAiModelProfile {
             max_input_tokens: config.get("max_input_tokens").and_then(input_token_limit),
             verbosity: verbosity.or(default_verbosity),
             service_tier: optional_non_empty_string(config, "service_tier")?.map(str::to_owned),
-            client_metadata: string_map(config, "client_metadata")?,
+            client_metadata: take_string_map(config, "client_metadata")?,
             hosted_tools,
         })
     }
@@ -160,20 +165,25 @@ fn verbosity_setting(config: &Value, key: &str) -> Result<Option<&'static str>> 
         .transpose()
 }
 
-fn string_map(config: &Value, key: &str) -> Result<BTreeMap<String, String>> {
-    let Some(value) = config.get(key) else {
+// Metadata is consumed only by the typed profile. Reuse the worker's owned
+// strings without keeping extra capacity from caller-provided buffers.
+fn take_string_map(config: &mut Value, key: &str) -> Result<BTreeMap<String, String>> {
+    let Some(value) = config.get_mut(key) else {
         return Ok(BTreeMap::new());
     };
-    let object = value
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("openai {key} must be an object"))?;
+    let Value::Object(object) = value.take() else {
+        bail!("openai {key} must be an object");
+    };
     object
-        .iter()
+        .into_iter()
         .map(|(name, value)| {
-            let value = value
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("openai {key}.{name} must be a string"))?;
-            Ok((name.clone(), value.to_owned()))
+            let Value::String(value) = value else {
+                bail!("openai {key}.{name} must be a string");
+            };
+            Ok((
+                name.into_boxed_str().into_string(),
+                value.into_boxed_str().into_string(),
+            ))
         })
         .collect()
 }

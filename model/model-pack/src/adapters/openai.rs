@@ -9,7 +9,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::{
-    adapters::{codex_auth::CodexAuth, secrets::read_config_string_or_default},
+    adapters::{codex_auth::CodexAuth, secrets::read_base_url},
     contracts::{Model, ModelEventStream},
     domain::ModelRef,
     model_standard::{
@@ -64,6 +64,8 @@ mod stream_state;
 mod tests;
 mod transport;
 
+pub(super) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+
 /// One source for the settings form and the adapter's absent-value defaults.
 pub(super) struct TransportCount {
     pub(super) key: &'static str,
@@ -93,8 +95,7 @@ impl TransportCount {
 use http_retry::RequestRetry;
 use model_profile::OpenAiModelProfile;
 #[cfg(test)]
-use request::to_openai_request;
-use request::to_openai_request_with_cache;
+use request::{to_openai_request, to_openai_request_with_cache};
 use response::from_openai_response;
 use sse_idle::SseIdleTimeout;
 #[cfg(test)]
@@ -145,34 +146,18 @@ struct OpenAiPromptCacheConfig {
 impl OpenAiResponsesClient {
     pub fn from_provider_config(config: Value) -> Result<Self> {
         let mut client = Self::from_provider_config_with_http(config, reqwest::Client::builder())?;
-        // The API-key adapter now owns the typed versions. Do not also pin
-        // these maps in the raw config kept for per-request secret resolution.
-        if let Some(raw) = client.secret_config.as_object_mut() {
-            raw.retain(|name, _| {
-                !matches!(
-                    name.as_str(),
-                    "capabilities" | "client_metadata" | "hosted_tools"
-                )
-            });
-        }
+        client.secret_config = super::secrets::request_config(client.secret_config);
         Ok(client)
     }
 
     fn from_provider_config_with_http(
-        config: Value,
+        mut config: Value,
         mut http: reqwest::ClientBuilder,
     ) -> Result<Self> {
         if config.get("prompt_caching").is_some() {
             anyhow::bail!("unknown openai setting prompt_caching; use prompt_cache");
         }
-        let base_url = read_config_string_or_default(
-            &config,
-            "base_url",
-            "https://api.openai.com/v1",
-            "base_url",
-        )?
-        .trim_end_matches('/')
-        .to_owned();
+        let base_url = read_base_url(&config, OPENAI_BASE_URL)?;
         let stream_enabled = config
             .get("stream")
             .and_then(Value::as_bool)
@@ -187,7 +172,7 @@ impl OpenAiResponsesClient {
             .transpose()?
             .unwrap_or(false);
         let prompt_cache = OpenAiPromptCacheConfig::from_provider_config(&config);
-        let model_profile = OpenAiModelProfile::from_provider_config(&config)?;
+        let model_profile = OpenAiModelProfile::take_from_config(&mut config)?;
         let request_retry = RequestRetry::from_config(&config)?;
         let stream_idle_timeout = SseIdleTimeout::from_config(&config)?;
         let http1_only = config
@@ -305,6 +290,13 @@ impl Model for OpenAiResponsesClient {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseMode {
+    Complete,
+    Stream,
+    StreamWithFallback,
+}
+
 impl OpenAiResponsesClient {
     pub(crate) async fn stream_with_mode(
         &self,
@@ -329,9 +321,9 @@ impl OpenAiResponsesClient {
 
     async fn complete_response(
         &self,
-        request: CanonicalModelRequest,
+        mut request: CanonicalModelRequest,
     ) -> Result<CanonicalModelResponse> {
-        let body = self.request_body(&request, false)?;
+        let body = self.encode_body(&mut request, ResponseMode::Complete)?;
         let identity_headers = self.request_identity_headers(&request.client_metadata)?;
         drop(request);
         let response = self.send_response(body, &identity_headers).await?;
@@ -340,13 +332,21 @@ impl OpenAiResponsesClient {
         from_openai_response(response)
     }
 
-    async fn stream_response(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
+    async fn stream_response(
+        &self,
+        mut request: CanonicalModelRequest,
+    ) -> Result<ModelEventStream> {
         let compact = request.operation == ModelOperation::Compact;
-        let body = self.request_body(&request, true)?;
+        let mode = if self.stream_error_fallback && !compact {
+            ResponseMode::StreamWithFallback
+        } else {
+            ResponseMode::Stream
+        };
+        let body = self.encode_body(&mut request, mode)?;
         let identity_headers = self.request_identity_headers(&request.client_metadata)?;
         // Only diagnostic fallback needs the canonical request after encoding.
         // Drop it before network waits when replay is disabled (including Codex).
-        let fallback_request = (self.stream_error_fallback && !compact).then_some(request);
+        let fallback_request = (mode == ResponseMode::StreamWithFallback).then_some(request);
         let response = self.send_response(body, &identity_headers).await?;
 
         // reqwest bytes_stream → eventsource-stream Event → наши ModelStreamEvent.
@@ -362,10 +362,15 @@ impl OpenAiResponsesClient {
             loop {
                 let chunk = match idle_timeout.next(&mut sse).await {
                     Ok(Some(chunk)) => chunk,
-                    Ok(None) => break,
-                    Err(failure) => {
-                        yield Ok(ModelStreamEvent::Error { failure });
-                        saw_terminal_event = true;
+                    end => {
+                        // Neither EOF nor an idle timeout can trigger a retry.
+                        drop(state);
+                        drop(fallback);
+                        drop(sse);
+                        if let Err(failure) = end {
+                            yield Ok(ModelStreamEvent::Error { failure });
+                            saw_terminal_event = true;
+                        }
                         break;
                     }
                 };
@@ -380,8 +385,10 @@ impl OpenAiResponsesClient {
                             mapped,
                             ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }
                         ) {
-                            // Nothing after this frame can use the accumulated repair data.
+                            // A mapped terminal event cannot need repair, another frame or a retry.
                             drop(state);
+                            drop(fallback);
+                            drop(sse);
                             saw_terminal_event = true;
                             yield Ok(mapped);
                             break;

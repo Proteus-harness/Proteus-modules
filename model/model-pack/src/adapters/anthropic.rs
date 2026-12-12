@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::{
     adapters::{
         http_retry::send_with_transport_retry,
-        secrets::{read_config_string_or_default, read_secret_from_config},
+        secrets::{read_base_url, read_secret_from_config},
     },
     contracts::{Model, ModelEventStream},
     domain::ModelRef,
@@ -40,6 +40,7 @@ mod thinking;
 mod transport_tests;
 mod usage;
 
+pub(super) const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 const REDACTED_THINKING_FORMAT: &str = "anthropic.messages.redacted_thinking";
 
 #[cfg(test)]
@@ -70,14 +71,7 @@ pub struct AnthropicMessagesClient {
 
 impl AnthropicMessagesClient {
     pub fn from_provider_config(config: Value) -> Result<Self> {
-        let base_url = read_config_string_or_default(
-            &config,
-            "base_url",
-            "https://api.anthropic.com",
-            "base_url",
-        )?
-        .trim_end_matches('/')
-        .to_owned();
+        let base_url = read_base_url(&config, ANTHROPIC_BASE_URL)?;
         let api_version = config
             .get("api_version")
             .and_then(Value::as_str)
@@ -97,7 +91,7 @@ impl AnthropicMessagesClient {
 
         Ok(Self {
             http: reqwest::Client::new(),
-            secret_config: config,
+            secret_config: super::secrets::request_config(config),
             base_url,
             api_version,
             auth,
