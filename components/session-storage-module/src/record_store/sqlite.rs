@@ -84,6 +84,29 @@ impl ExecutionSnapshot {
     }
 }
 
+/// Preserve literal Unix filenames, including URI delimiters and non-UTF8 bytes.
+/// The caller must keep out writers and check for WAL before entering this path.
+#[cfg(unix)]
+fn open_checkpointed(path: &Path) -> Result<Connection> {
+    use std::{fmt::Write as _, os::unix::ffi::OsStrExt as _};
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'/' | b'.' | b'_' | b'-' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => {
+                uri.push(char::from(byte));
+            }
+            _ => write!(&mut uri, "%{byte:02X}")?,
+        }
+    }
+    uri.push_str("?immutable=1");
+    let db = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    db.execute_batch("BEGIN DEFERRED;")?;
+    Ok(db)
+}
+
 fn uuid_text_matches(id: Uuid, text: &str) -> bool {
     id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == text
 }
@@ -141,7 +164,7 @@ impl RecordStore {
             RecordStoreMode::CreateNew => store.create(admission)?,
             RecordStoreMode::OpenExisting => {
                 if store.execution.is_some() {
-                    store.pin_execution()?.read_all(None)?;
+                    store.read_current_execution(None)?;
                 } else {
                     let db = encoded_rows::open_pinned(&store.existing_path()?)?;
                     store.check_identity(&db)?;
@@ -348,6 +371,25 @@ impl RecordStore {
         Ok(ExecutionSnapshot { rows, fold })
     }
 
+    /// SQLite may create WAL and SHM sidecars even for OPEN_READ_ONLY. For
+    /// a fully checkpointed log, hold the existing slot's shared lock for the
+    /// entire short read. A live writer or WAL must use a normal SQLite view.
+    fn read_current_execution(&self, expected: Option<&str>) -> Result<ExecutionProjection> {
+        #[cfg(unix)]
+        if let Ok(_reader) = ::record_store::ExistingSlotLock::take(self.slot.path(), false) {
+            let path = self.existing_path()?;
+            if !self.slot.path().join("records.sqlite-wal").try_exists()? {
+                let binding = self
+                    .execution
+                    .ok_or_else(|| anyhow::anyhow!("execution format required"))?;
+                let db = open_checkpointed(&path)?;
+                let (fold, head) = self.scan_execution(&db, binding, None)?;
+                return fold.finish_matching(head, expected);
+            }
+        }
+        self.pin_execution()?.read_all(expected)
+    }
+
     pub(super) fn read_execution(
         &self,
         request: &ExecutionLogReadRequest,
@@ -360,8 +402,7 @@ impl RecordStore {
             request.operation_id == binding.completion.operation_id,
             "wrong completion operation"
         );
-        self.pin_execution()?
-            .read_all(request.expected_input_sha256.as_deref())?
+        self.read_current_execution(request.expected_input_sha256.as_deref())?
             .into_read()
     }
 
@@ -534,7 +575,10 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
     };
     use std::os::unix::fs::PermissionsExt;
     let id = Uuid::from_u128;
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("storage %20 ?#")
+        .tempdir()
+        .unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let binding = ExecutionLogBinding {
         log_id: LogId::from_uuid(id(1)),
@@ -621,6 +665,29 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
         open().unwrap().read_execution(&changed).unwrap(),
         ExecutionLogRead::InputConflict {}
     );
+    // Initial cold reads leave the checkpointed log entirely untouched.
+    let slot = store.slot.path();
+    assert_eq!(fs::read_dir(slot).unwrap().count(), 1);
+    let original = fs::read(slot.join(DATABASE)).unwrap();
+    let _ = open().unwrap().read_execution(&read).unwrap();
+    assert_eq!(fs::read_dir(slot).unwrap().count(), 1);
+    assert_eq!(fs::read(slot.join(DATABASE)).unwrap(), original);
+
+    // The writer already holds the exclusive lease. Opening a shared reader
+    // must still work, using a pinned read rather than immutable SQLite.
+    {
+        let (_lease, mut writer) = store.writer().unwrap();
+        let txn = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        txn.execute("UPDATE record_store_identity SET head=2", [])
+            .unwrap();
+        assert!(matches!(
+            open().unwrap().read_execution(&read).unwrap(),
+            ExecutionLogRead::Unconfirmed {}
+        ));
+        txn.rollback().unwrap();
+    }
     let mut old = init(RecordStoreMode::OpenExisting, None).store_init();
     old.format = RecordStoreFormat::SqliteAggregateV1;
     assert!(RecordStore::bind(root.path(), old).is_err());
@@ -647,6 +714,11 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
     assert_eq!(active.rows.position(), (1, 1));
     let receipt = store.append_execution(append(10)).unwrap();
     assert_eq!(receipt.sequence, 2);
+    // The two old snapshots prevent checkpointing. New reads must see the
+    // completion in the WAL even while the main file still shows admission.
+    assert!(fs::metadata(slot.join("records.sqlite-wal")).unwrap().len() > 0);
+    assert!(matches!(open().unwrap().read_execution(&read).unwrap(),
+        ExecutionLogRead::VerifiedAccepted { receipt: confirmed } if confirmed == receipt));
     assert_eq!(
         dormant.page(1).unwrap().finish(None).unwrap(),
         ExecutionProjection::Admitted
