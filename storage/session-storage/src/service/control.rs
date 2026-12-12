@@ -145,7 +145,6 @@ pub(super) fn load(dir: &Path) -> Result<Control> {
     Ok(read(dir)?.unwrap_or_default())
 }
 
-#[cfg(all(unix, feature = "private-conversation"))]
 pub(super) fn load_persisted(dir: &Path) -> Result<Option<Control>> {
     read(dir)
 }

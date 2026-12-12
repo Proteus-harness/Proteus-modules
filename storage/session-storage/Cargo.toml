@@ -9,7 +9,7 @@ publish = false
 private-conversation = ["record-store/object-io", "record-store/sqlite-row-io"]
 
 [dependencies]
-record-store = { path = "../record-store", features = ["jsonl-frame-io", "object-io", "sqlite-row-io"] }
+record-store = { path = "../record-store", features = ["jsonl-frame-io", "object-io", "sqlite-row-io", "sealed-jsonl"] }
 proteus-contracts = { workspace = true }
 proteus-session-semantics = { workspace = true }
 anyhow = "1"

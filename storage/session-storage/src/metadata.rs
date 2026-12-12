@@ -128,6 +128,91 @@ fn hydrate(dir: &Path, stored: Option<StoredDocument>) -> Result<Option<StorageM
         })
         .transpose()
 }
+/// A successful PutBlob is a durable root before any chat message exists.
+/// Even a later metadata tombstone does not remove the original receipt.
+pub(crate) fn visit_blob_receipts(
+    dir: &Path,
+    cancelled: &dyn Fn() -> bool,
+    mut visit: impl FnMut(proteus_contracts::contracts::StorageBlobRef) -> Result<()>,
+) -> Result<()> {
+    let objects = dir.join(".metadata-objects");
+    match std::fs::symlink_metadata(dir.join(FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(!objects.try_exists()?, "missing metadata ledger");
+            return Ok(());
+        }
+        result => ensure!(
+            record_store::regular_unique(&result?),
+            "invalid metadata ledger"
+        ),
+    }
+    let ledger = load(dir)?;
+    let mut remaining = MAX_ENVELOPE;
+    for (key, current) in &ledger.documents {
+        let Some(raw) = key.strip_prefix(".blob-operation-") else {
+            continue;
+        };
+        let id = Uuid::parse_str(raw)?;
+        ensure!(
+            raw == id.to_string() && !id.is_nil(),
+            "invalid upload operation"
+        );
+        let stored = ledger
+            .receipts
+            .get(&id)
+            .and_then(|receipt| receipt.document.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("missing upload receipt"))?;
+        ensure!(
+            current
+                .as_ref()
+                .is_none_or(|document| document.etag == stored.etag
+                    && document.object_sha256 == stored.object_sha256),
+            "upload descriptor differs from receipt"
+        );
+    }
+    // A receipt can outlive its current metadata pointer. Validate the raw UUID
+    // and value digest, then recognize the original PutBlob CAS independently.
+    for (id, receipt) in &ledger.receipts {
+        ensure!(!cancelled(), "attachment inspection cancelled");
+        let Some(stored) = &receipt.document else {
+            continue;
+        };
+        ensure!(
+            crate::io::is_sha256_hex(&stored.object_sha256),
+            "invalid metadata object name"
+        );
+        let path = metadata_object_path(dir, &stored.object_sha256);
+        let metadata = std::fs::symlink_metadata(&path)?;
+        ensure!(
+            record_store::regular_unique(&metadata) && objects.canonicalize()? == objects,
+            "invalid metadata file"
+        );
+        remaining = remaining
+            .checked_sub(usize::try_from(metadata.len())?)
+            .ok_or_else(|| anyhow::anyhow!("metadata receipt budget exceeded"))?;
+        let bytes = bounded_read(&path, SESSION_STORAGE_MAX_METADATA_BYTES)?;
+        let mut tag = Context::new(&SHA256);
+        tag.update(id.as_bytes());
+        tag.update(&bytes);
+        ensure!(
+            crate::io::sha256_matches(&bytes, &stored.object_sha256)
+                && digest_hex(tag.finish()) == stored.etag,
+            "metadata receipt content changed"
+        );
+        let key = format!(".blob-operation-{id}");
+        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let is_upload = hash_request(&(&key, None::<String>, &value))? == receipt.request_sha256;
+        ensure!(
+            ledger.documents.contains_key(&key) == is_upload,
+            "inconsistent upload receipt"
+        );
+        if is_upload {
+            visit(serde_json::from_value(value)?)?;
+        }
+    }
+    Ok(())
+}
+
 struct PreparedMetadata {
     document: StorageMetadataDocument,
     object_to_write: Option<(PathBuf, Vec<u8>)>,

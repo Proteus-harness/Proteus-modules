@@ -20,7 +20,7 @@ use proteus_contracts::{
         LogId,
         conversation::{Binding, ExpectedHead, Launch, LaunchMode, Sha256},
     },
-    storage::journal::{JournalEntry, JournalRecord, ModelResponseOutcome},
+    storage::journal::{JournalEntry, JournalRecord},
 };
 use record_store::{
     sqlite_conversation::{
@@ -624,25 +624,17 @@ fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 fn check_images(images: &[StorageBlobRef], entry: &JournalEntry) -> Result<()> {
-    let messages = match entry {
-        JournalEntry::HistoryMutated(delta) => &delta.messages[..],
-        JournalEntry::ModelRequestRecorded(call) => &call.request.messages[..],
-        JournalEntry::ModelMessageRecorded(item) => std::slice::from_ref(&item.message),
-        JournalEntry::ModelResponseRecorded(call) => match &call.outcome {
-            ModelResponseOutcome::Response { response } => &response.messages[..],
-            ModelResponseOutcome::Error { failure } => &failure.completed_messages[..],
-        },
-        _ => &[],
-    };
-    for image in messages.iter().flat_map(CanonicalMessage::image_refs) {
-        ensure!(
-            images
-                .binary_search_by(|copied| copied.sha256.cmp(&image.id))
-                .is_ok(),
-            "legacy attachment is missing from its session object store"
-        );
-    }
-    Ok(())
+    super::attachments::visit_messages(entry, |_, messages| {
+        for image in messages.iter().flat_map(CanonicalMessage::image_refs) {
+            ensure!(
+                images
+                    .binary_search_by(|copied| copied.sha256.cmp(&image.id))
+                    .is_ok(),
+                "legacy attachment is missing from its session object store"
+            );
+        }
+        Ok(())
+    })
 }
 
 // Verification needs only the digest and actual byte count. Consume the
@@ -737,6 +729,7 @@ mod tests {
     use proteus_contracts::{
         contracts::{SessionStorageRequest, SessionStorageResponse},
         model_standard::MessageRole,
+        storage::journal::ModelResponseOutcome,
     };
 
     fn prepared_fixture(kind: BackendKind) -> (Fixture, PathBuf, PathBuf, PreparedConversation) {

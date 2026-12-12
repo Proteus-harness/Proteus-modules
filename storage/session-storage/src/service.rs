@@ -27,6 +27,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod attachments;
 mod cache;
 mod catalog;
 mod commits;
@@ -40,6 +41,7 @@ mod display_checkpoint;
 mod display_tail;
 mod locator;
 mod objects;
+mod retention;
 mod sessions;
 mod suspended;
 mod views;
@@ -53,6 +55,7 @@ pub struct StorageService {
     // Bound cold catalog work independently of foreground writers.
     catalog_scan: Mutex<()>,
     display_scan: Mutex<()>,
+    retention_scan: Mutex<()>,
 }
 // Lookup and FIFO eviction must release the same resident snapshot.
 type Snapshots = hashlink::LinkedHashMap<Box<str>, SnapshotState, std::hash::RandomState>;
@@ -95,6 +98,7 @@ impl StorageService {
             kind,
             catalog_scan: Mutex::new(()),
             display_scan: Mutex::new(()),
+            retention_scan: Mutex::new(()),
             state: Mutex::new(State {
                 kind,
                 new_conversations,
@@ -126,6 +130,11 @@ impl StorageService {
         use SessionStorageRequest::*;
         request.validate()?;
         match request {
+            InspectAttachmentRetention { session } => {
+                Ok(SessionStorageResponse::AttachmentRetention {
+                    report: self.inspect_attachment_retention(session, cancelled),
+                })
+            }
             Open { path } => Ok(SessionStorageResponse::Session {
                 descriptor: sessions::open(self.kind, &path)?,
             }),
@@ -334,6 +343,7 @@ impl State {
                 Ok(SessionStorageResponse::ModelContext { observations })
             }
             Open { .. }
+            | InspectAttachmentRetention { .. }
             | OpenDisplaySnapshot { .. }
             | ReadDisplayTail { .. }
             | CommitStatus { .. }

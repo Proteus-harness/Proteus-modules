@@ -54,24 +54,15 @@ fn visit_images(
     entry: &mut JournalEntry,
     mut visit: impl FnMut(&mut proteus_contracts::domain::ImageRef) -> Result<()>,
 ) -> Result<()> {
-    use proteus_contracts::{model_standard::ContentPart, storage::journal::ModelResponseOutcome};
-
-    let messages = match entry {
-        JournalEntry::HistoryMutated(delta) => &mut delta.messages[..],
-        JournalEntry::ModelRequestRecorded(call) => &mut call.request.messages[..],
-        JournalEntry::ModelMessageRecorded(item) => std::slice::from_mut(&mut item.message),
-        JournalEntry::ModelResponseRecorded(call) => match &mut call.outcome {
-            ModelResponseOutcome::Response { response } => &mut response.messages[..],
-            ModelResponseOutcome::Error { failure } => &mut failure.completed_messages[..],
-        },
-        _ => return Ok(()),
-    };
-    for part in messages.iter_mut().flat_map(|message| &mut message.parts) {
-        if let ContentPart::Image { image } = &mut part.payload {
-            visit(image)?;
+    use proteus_contracts::model_standard::ContentPart;
+    attachments::visit_messages_mut(entry, |_, messages| {
+        for part in messages.iter_mut().flat_map(|message| &mut message.parts) {
+            if let ContentPart::Image { image } = &mut part.payload {
+                visit(image)?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 // Size ordinary attachments from the opened file, not the requested limit.

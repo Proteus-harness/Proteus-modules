@@ -427,3 +427,57 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
         client.execute(SessionStorageRequest::ReleaseWriter { lease });
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn attachment_retention_requires_mutual_negotiation_and_never_creates_a_draft() {
+    for module in ["jsonl", "sqlite"] {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (mut old, features) = Client::with_features(module, &[]);
+        assert_eq!(features, json!([]));
+        let SessionStorageResponse::Session { descriptor } =
+            old.execute(SessionStorageRequest::Create {
+                config_root: config.path().into(),
+                workspace_path: workspace.path().into(),
+                session_id: new_session_id(),
+                parent_session_id: None,
+            })
+        else {
+            panic!()
+        };
+        let request = SessionStorageRequest::InspectAttachmentRetention {
+            session: descriptor.session.clone(),
+        };
+        old.send(&request);
+        assert!(old.receive().get("error").is_some());
+        let offered = [SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE];
+        let (mut current, features) = Client::with_features(module, &offered);
+        assert_eq!(features, json!(offered));
+        assert_eq!(
+            current.execute(request.clone()),
+            SessionStorageResponse::AttachmentRetention {
+                report: AttachmentRetention::RetainAll {
+                    reason: RetentionHold::Unverified
+                },
+            }
+        );
+        assert!(!descriptor.local_path.unwrap().exists());
+        let SessionStorageResponse::Writer { lease, .. } =
+            old.execute(SessionStorageRequest::AcquireWriter {
+                session: descriptor.session,
+            })
+        else {
+            panic!()
+        };
+        assert_eq!(
+            current.execute(request),
+            SessionStorageResponse::AttachmentRetention {
+                report: AttachmentRetention::RetainAll {
+                    reason: RetentionHold::Active
+                },
+            }
+        );
+        old.execute(SessionStorageRequest::ReleaseWriter { lease });
+    }
+}

@@ -5,8 +5,9 @@ use proteus_module_sdk::{
     Export,
     contracts::contracts::{
         PROCESS_SESSION_STORAGE_EXECUTE_METHOD, ProcessComponentExportInitialize,
-        ProcessComponentExportManifest, SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
-        SESSION_STORAGE_DISPLAY_TAIL_FEATURE, SessionStorageRequest, SessionStorageResponse,
+        ProcessComponentExportManifest, SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
+        SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+        SessionStorageRequest, SessionStorageResponse,
     },
     hosts::HostBridge,
     session_storage::{SessionStorageExport, SessionStorageModule},
@@ -32,6 +33,10 @@ impl SessionStorageModule for Backend {
         self.0.supports_display_tail()
     }
 
+    fn supports_attachment_retention(&self) -> bool {
+        cfg!(unix)
+    }
+
     fn supports_delete_closed(&self) -> bool {
         true
     }
@@ -45,6 +50,7 @@ struct StorageExport {
     backend: Backend,
     projection_negotiated: bool,
     tail_negotiated: bool,
+    retention_negotiated: bool,
 }
 
 impl Export for StorageExport {
@@ -96,6 +102,7 @@ impl Export for StorageExport {
             Some("open_display_snapshot" | "read_display_records")
                 if self.projection_negotiated => {}
             Some("read_display_tail") if self.tail_negotiated => {}
+            Some("inspect_attachment_retention") if self.retention_negotiated => {}
             // Leave the SDK in charge of all other operations and errors,
             // including unnegotiated display requests.
             _ => return self.standard.invoke(method, params, host),
@@ -157,6 +164,9 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         backend,
         projection_negotiated,
         tail_negotiated,
+        retention_negotiated: features
+            .iter()
+            .any(|feature| feature == SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE),
     }))
 }
 fn main() {
