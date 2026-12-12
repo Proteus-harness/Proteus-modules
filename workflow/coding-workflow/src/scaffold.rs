@@ -19,9 +19,7 @@ mod preparation;
 mod results;
 use preparation::PendingPreparation;
 
-use crate::history::{
-    current_user_index, persistent_messages_from_model_messages, replace_after_compaction,
-};
+use crate::history::{current_user_index, persistent_messages_from_model_messages};
 use crate::host::{build_context, emit_event};
 
 pub(crate) enum PersistentRepair {
@@ -260,7 +258,7 @@ impl TurnScaffold {
             self.compactions.push(report.clone());
             return Ok(false);
         }
-        self.stage_preparation(target.cloned(), &repair)?;
+        self.stage_preparation(target.cloned())?;
         self.compactions.push(report.clone());
 
         if let Some(replacement) = report
@@ -271,31 +269,31 @@ impl TurnScaffold {
             self.current_user_message_id = replacement.replacement_message_id;
         }
 
-        match repair {
-            PersistentRepair::Rebuild => {
-                self.model_messages = std::mem::take(compacted_messages);
-                self.persistent_messages =
-                    persistent_messages_from_model_messages(&self.model_messages);
-            }
-            PersistentRepair::ReplaceAfter => {
-                replace_after_compaction(
-                    compacted_messages,
-                    &mut self.model_messages,
-                    &mut self.persistent_messages,
-                    self.current_user_message_id,
-                    &[],
-                )?;
-            }
+        let require_persistent_anchor = match repair {
+            PersistentRepair::Rebuild => false,
+            PersistentRepair::ReplaceAfter => true,
+        };
+        let position = current_user_index(compacted_messages, self.current_user_message_id);
+        // Rebuild always consumes the candidate. ReplaceAfter leaves it with the
+        // caller if the user is missing and also requires a durable user anchor.
+        if position.is_some() || !require_persistent_anchor {
+            self.model_messages = std::mem::take(compacted_messages);
+            self.persistent_messages =
+                persistent_messages_from_model_messages(&self.model_messages);
         }
-        let current_user_index =
-            current_user_index(&self.model_messages, self.current_user_message_id).ok_or_else(
-                || {
-                    ProcessModuleError::new(
-                        "compaction changed history but dropped the current user message",
-                    )
-                },
-            )?;
-        self.current_turn_messages_start = current_user_index + 1;
+        let position = position.ok_or_else(|| {
+            ProcessModuleError::new(
+                "compaction changed history but dropped the current user message",
+            )
+        })?;
+        if require_persistent_anchor
+            && current_user_index(&self.persistent_messages, self.current_user_message_id).is_none()
+        {
+            return Err(ProcessModuleError::new(
+                "compaction changed persistent history but dropped the current user message",
+            ));
+        }
+        self.current_turn_messages_start = position + 1;
         self.history_replacement_len = Some(self.persistent_messages.len());
         Ok(true)
     }

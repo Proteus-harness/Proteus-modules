@@ -76,7 +76,9 @@ fn only_nonempty_all_request_messages_are_retained_as_context() {
     let empty = CanonicalMessage::new(MessageRole::Assistant, Vec::new());
     let mut trace = message("trace");
     trace.parts[0].scope = PartScope::Trace;
-    let named = message("named but not request scope").with_name("context");
+    let named = message("named but not request scope")
+        .with_name("context")
+        .with_metadata(json!({"workflow_phase":"plan"}));
     let mut multi = context("multi first");
     multi.parts.extend(context("multi second").parts);
     let model = vec![
@@ -91,6 +93,10 @@ fn only_nonempty_all_request_messages_are_retained_as_context() {
         multi.clone(),
     ];
     let canonical = vec![mixed, empty, trace, named];
+    assert_eq!(
+        crate::history::persistent_messages_from_model_messages(&model),
+        canonical
+    );
     assert_eq!(merge_request_context(model.clone(), &canonical), model);
     assert_eq!(
         merge_request_context(model, &[]),

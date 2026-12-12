@@ -402,6 +402,68 @@ fn model_exchange_acks_move_messages_without_changing_wire() {
 }
 
 #[test]
+fn ack_and_status_move_the_same_record_payloads_as_pages() {
+    use proteus_contracts::{
+        domain::{ToolCall, ToolResult, new_exchange_id},
+        storage::journal::{
+            ModelMessageRecorded, ToolCallRecordPhase, ToolCallRecorded, ToolResultRecorded,
+        },
+    };
+    for reply in [Reply::Ack, Reply::Status] {
+        for case in 0..4 {
+            let mut response = reply.wrap(vec![]);
+            let ack = match &mut response {
+                SessionStorageResponse::Committed { ack }
+                | SessionStorageResponse::CommitStatus { ack: Some(ack) } => ack,
+                _ => unreachable!(),
+            };
+            let text = compact(4096);
+            let ptr = text.as_ptr();
+            ack.record.entry = match case {
+                0 => JournalEntry::ModelMessageRecorded(ModelMessageRecorded {
+                    exchange_id: new_exchange_id(),
+                    message: CanonicalMessage::text(MessageRole::Assistant, text),
+                }),
+                1 => JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                    call: ToolCall::new("test", "offline", Value::String(text)),
+                    phase: ToolCallRecordPhase::ApprovalRequested {
+                        reason: "test".into(),
+                    },
+                }),
+                _ => {
+                    let row = ToolResultRecorded {
+                        result: ToolResult::ok("test".into(), text),
+                    };
+                    if case == 2 {
+                        JournalEntry::ToolResultRecorded(row)
+                    } else {
+                        JournalEntry::ToolEffectRecorded(row)
+                    }
+                }
+            };
+            let expected = serde_json::to_value(&response).unwrap();
+            let wire = if matches!(reply, Reply::Ack) {
+                display_reply::writer_into_value(response)
+            } else {
+                display_reply::into_value(response)
+            }
+            .unwrap();
+            assert_eq!(
+                serde_json::to_vec(&wire).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            let payload = &wire["ack"]["record"]["entry"]["payload"];
+            let moved = match case {
+                0 => &payload["message"]["parts"][0]["payload"]["Text"]["text"],
+                1 => &payload["call"]["args"],
+                _ => &payload["result"]["output"],
+            };
+            assert_eq!(moved.as_str().unwrap().as_ptr(), ptr);
+        }
+    }
+}
+
+#[test]
 fn recorded_model_response_moves_messages_without_changing_wire() {
     use proteus_contracts::{
         domain::new_exchange_id,
@@ -479,6 +541,15 @@ fn recorded_model_response_moves_messages_without_changing_wire() {
     let outcome = &actual["page"]["records"][0]["entry"]["payload"]["outcome"];
     assert_eq!(outcome["status"], "error");
     assert!(outcome.get("response").is_none());
+    let text = compact(8192);
+    let ptr = text.as_ptr();
+    let actual = check_wire(wrap(ModelResponseOutcome::Error {
+        failure: ModelFailure::new(ModelFailureKind::StreamDisconnected, "after progress")
+            .with_completed_messages(vec![CanonicalMessage::text(MessageRole::Assistant, text)]),
+    }));
+    let failure = &actual["page"]["records"][0]["entry"]["payload"]["outcome"]["failure"];
+    let moved = &failure["completed_messages"][0]["parts"][0]["payload"]["Text"]["text"];
+    assert_eq!(moved.as_str().unwrap().as_ptr(), ptr);
     #[cfg(unix)]
     {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};

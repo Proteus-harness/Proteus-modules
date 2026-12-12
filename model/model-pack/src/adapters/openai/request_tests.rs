@@ -151,6 +151,17 @@ fn request_preserves_instruction_order_and_file_content_without_mutating_source(
     );
     assert_eq!(serde_json::to_value(&request).unwrap(), source);
 
+    // A diagnostic fallback must see exactly the same instruction prefix.
+    let profile = OpenAiModelProfile::from_provider_config(&json!({})).unwrap();
+    let mut retried = request.clone();
+    let encode = |req: &mut CanonicalModelRequest, keep| {
+        request::encode_request(req, &OpenAiPromptCacheConfig::default(), &profile, keep).unwrap()
+    };
+    let first = encode(&mut retried, true);
+    assert_eq!(serde_json::to_value(&retried).unwrap(), source);
+    assert_eq!(first["instructions"], body["instructions"]);
+    assert_eq!(encode(&mut retried, false).to_string(), first.to_string());
+
     let blank = request.with_instructions(vec![InstructionBlock::new(
         InstructionKind::System,
         " \n\t",

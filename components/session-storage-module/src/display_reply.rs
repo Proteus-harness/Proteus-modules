@@ -118,10 +118,16 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
         // A commit and its later reconciliation carry the same canonical ACK.
         SessionStorageResponse::Committed { ack }
         | SessionStorageResponse::CommitStatus { ack: Some(ack) } => {
-            let Some(slot) = take_record_messages(&mut ack.record.entry) else {
-                return Ok(serde_json::to_value(response)?);
-            };
-            return restore_messages(serde_json::to_value(response)?, &["ack", "record"], slot);
+            let payload = RecordPayload::take(&mut ack.record.entry);
+            let mut value = serde_json::to_value(response)?;
+            if let Some(payload) = payload {
+                let record = value
+                    .get_mut("ack")
+                    .and_then(|ack| ack.get_mut("record"))
+                    .context("serialized acknowledgement omitted its record")?;
+                payload.restore(record)?;
+            }
+            return Ok(value);
         }
         SessionStorageResponse::Records { page } => {
             let records = mem::take(&mut page.records);
@@ -133,32 +139,82 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
         }
         _ => return Ok(serde_json::to_value(response)?),
     };
-    restore_messages(serde_json::to_value(response)?, &[], slot)
+    let mut value = serde_json::to_value(response)?;
+    restore_messages(&mut value, slot)?;
+    Ok(value)
 }
 
-// The same record can be returned alone in an ACK or inside a page.
-// Keep message selection and wire paths relative to the record in one place.
-fn take_record_messages(entry: &mut JournalEntry) -> Option<MessageSlot> {
-    match entry {
-        JournalEntry::HistoryMutated(mutation) => Some((
-            mem::take(&mut mutation.messages),
-            &["entry", "payload", "messages"],
-            "serialized display history mutation omitted its messages array",
-        )),
-        JournalEntry::ModelRequestRecorded(recorded) => Some((
-            mem::take(&mut recorded.request.messages),
-            &["entry", "payload", "request", "messages"],
-            "serialized recorded model request omitted its messages array",
-        )),
-        JournalEntry::ModelResponseRecorded(recorded) => match &mut recorded.outcome {
-            ModelResponseOutcome::Response { response } => Some((
-                mem::take(&mut response.messages),
-                &["entry", "payload", "outcome", "response", "messages"],
-                "serialized recorded model response omitted its messages array",
+// A journal record has the same shape in a page, a tail and a commit ACK.
+// Only the caller needs to know which envelope contains it.
+enum RecordPayload {
+    Messages(MessageSlot),
+    Parts(Vec<CanonicalPart>),
+    Call(ToolCallPayload),
+    Result(ToolResultPayload),
+}
+
+impl RecordPayload {
+    fn take(entry: &mut JournalEntry) -> Option<Self> {
+        Some(match entry {
+            JournalEntry::HistoryMutated(mutation) => Self::Messages((
+                mem::take(&mut mutation.messages),
+                &["messages"],
+                "serialized display history mutation omitted its messages array",
             )),
-            ModelResponseOutcome::Error { .. } => None,
-        },
-        _ => None,
+            JournalEntry::ModelRequestRecorded(recorded) => Self::Messages((
+                mem::take(&mut recorded.request.messages),
+                &["request", "messages"],
+                "serialized recorded model request omitted its messages array",
+            )),
+            JournalEntry::ModelResponseRecorded(recorded) => {
+                Self::Messages(match &mut recorded.outcome {
+                    ModelResponseOutcome::Response { response } => (
+                        mem::take(&mut response.messages),
+                        &["outcome", "response", "messages"],
+                        "serialized recorded model response omitted its messages array",
+                    ),
+                    ModelResponseOutcome::Error { failure } => {
+                        if failure.completed_messages.is_empty() {
+                            return None;
+                        }
+                        (
+                            mem::take(&mut failure.completed_messages),
+                            &["outcome", "failure", "completed_messages"],
+                            "serialized model failure omitted its completed messages array",
+                        )
+                    }
+                })
+            }
+            JournalEntry::ModelMessageRecorded(recorded) => {
+                Self::Parts(mem::take(&mut recorded.message.parts))
+            }
+            JournalEntry::ToolCallRecorded(recorded) => {
+                Self::Call(ToolCallPayload::take(&mut recorded.call)?)
+            }
+            JournalEntry::ToolResultRecorded(recorded)
+            | JournalEntry::ToolEffectRecorded(recorded) => {
+                Self::Result(ToolResultPayload::take(&mut recorded.result))
+            }
+            _ => return None,
+        })
+    }
+
+    fn restore(self, record: &mut Value) -> Result<()> {
+        let payload = record
+            .get_mut("entry")
+            .and_then(|entry| entry.get_mut("payload"))
+            .context("serialized journal record omitted its payload")?;
+        match self {
+            Self::Messages(slot) => restore_messages(payload, slot),
+            Self::Parts(parts) => {
+                let message = payload
+                    .get_mut("message")
+                    .context("serialized recorded model message is missing")?;
+                restore_parts(message, parts)
+            }
+            Self::Call(call) => call.restore(payload.get_mut("call")),
+            Self::Result(result) => result.restore(payload, &["result"]),
+        }
     }
 }
 
@@ -175,39 +231,12 @@ fn records_into_value(
         .context("serialized storage reply omitted its records array")?;
     output.reserve_exact(records.len());
     for mut record in records {
-        if let Some(slot) = take_record_messages(&mut record.entry) {
-            output.push(restore_messages(serde_json::to_value(record)?, &[], slot)?);
-        } else if let JournalEntry::ModelMessageRecorded(recorded) = &mut record.entry {
-            let parts = mem::take(&mut recorded.message.parts);
-            let mut value = serde_json::to_value(record)?;
-            let message = value
-                .get_mut("entry")
-                .and_then(|entry| entry.get_mut("payload"))
-                .and_then(|payload| payload.get_mut("message"))
-                .context("serialized recorded model message is missing")?;
-            restore_parts(message, parts)?;
-            output.push(value);
-        } else if let JournalEntry::ToolCallRecorded(recorded) = &mut record.entry
-            && let Some(payload) = ToolCallPayload::take(&mut recorded.call)
-        {
-            let mut value = serde_json::to_value(record)?;
-            payload.restore(
-                value
-                    .get_mut("entry")
-                    .and_then(|v| v.get_mut("payload"))
-                    .and_then(|v| v.get_mut("call")),
-            )?;
-            output.push(value);
-        } else if let JournalEntry::ToolResultRecorded(recorded)
-        | JournalEntry::ToolEffectRecorded(recorded) = &mut record.entry
-        {
-            let strings = ToolResultPayload::take(&mut recorded.result);
-            let mut value = serde_json::to_value(record)?;
-            strings.restore(&mut value, &["entry", "payload", "result"])?;
-            output.push(value);
-        } else {
-            output.push(serde_json::to_value(record)?);
+        let payload = RecordPayload::take(&mut record.entry);
+        let mut value = serde_json::to_value(record)?;
+        if let Some(payload) = payload {
+            payload.restore(&mut value)?;
         }
+        output.push(value);
     }
     Ok(result)
 }
@@ -388,15 +417,10 @@ impl ToolResultPayload {
 
 // The caller selects the DTO slot; lookup, order and owned-leaf restoration
 // are shared by ordinary conversation, display snapshot and journal replies.
-fn restore_messages(
-    mut envelope: Value,
-    prefix: &[&str],
-    (messages, path, missing): MessageSlot,
-) -> Result<Value> {
-    let serialized_messages = prefix
+fn restore_messages(envelope: &mut Value, (messages, path, missing): MessageSlot) -> Result<()> {
+    let serialized_messages = path
         .iter()
-        .chain(path)
-        .try_fold(&mut envelope, |node, field| node.get_mut(*field))
+        .try_fold(envelope, |node, field| node.get_mut(*field))
         .and_then(Value::as_array_mut)
         .context(missing)?;
     // Map directly from the owned vector so the collector can reuse its
@@ -411,7 +435,7 @@ fn restore_messages(
         })
         .collect::<Result<Box<[_]>>>()?
         .into_vec();
-    Ok(envelope)
+    Ok(())
 }
 
 fn restore_parts(value: &mut Value, parts: Vec<CanonicalPart>) -> Result<()> {

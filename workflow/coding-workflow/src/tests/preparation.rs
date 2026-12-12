@@ -29,6 +29,12 @@ fn candidate(
 
 #[test]
 fn rejected_preparation_never_escapes_through_failure_or_terminal_output() {
+    for repair in [PersistentRepair::Rebuild, PersistentRepair::ReplaceAfter] {
+        assert_rejected_preparation_restores_history(repair);
+    }
+}
+
+fn assert_rejected_preparation_restores_history(repair: PersistentRepair) {
     let mut input = workflow_input("continue");
     let (mut messages, report) = candidate(&input);
     let mut host = FakeHost {
@@ -46,13 +52,8 @@ fn rejected_preparation_never_escapes_through_failure_or_terminal_output() {
         execution_id: input.runtime.execution_id,
         revision: 1,
     };
-    turn.apply_compaction_report(
-        Some(&report),
-        Some(&target),
-        &mut messages,
-        PersistentRepair::Rebuild,
-    )
-    .unwrap();
+    turn.apply_compaction_report(Some(&report), Some(&target), &mut messages, repair)
+        .unwrap();
     assert!(turn.finish(&mut host, "done".into(), json!({})).is_err());
     let pending_failure = turn.failure(ProcessModuleError::new("cancelled before checkpoint"));
     assert_eq!(
@@ -118,10 +119,13 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
     turn.checkpoint(&host, &[]).unwrap();
     assert_eq!(turn.persistent_messages, accepted);
     assert_eq!(turn.model_messages, expected_model);
+    let progress = turn.history_update().unwrap().unwrap();
     assert_eq!(
-        turn.history_update().unwrap().unwrap().history_replacement,
-        Some(accepted[..2].to_vec())
+        progress.history_replacement.as_deref(),
+        Some(&accepted[..2])
     );
+    assert_eq!(progress.new_messages, accepted[2..]);
+    assert_eq!(progress.compactions, [report]);
     // A tool can settle while a streaming checkpoint is acknowledged. The
     // accepted result must retire its reserved binding before the later join.
     let call = ToolCall::new("ack-race", "read", json!({}));

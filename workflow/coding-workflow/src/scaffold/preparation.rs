@@ -31,7 +31,6 @@ impl TurnScaffold {
     pub(super) fn stage_preparation(
         &mut self,
         target: Option<ContextPreparationTarget>,
-        repair: &PersistentRepair,
     ) -> Result<(), ProcessModuleError> {
         if self.pending_preparation.is_some() {
             return Err(ProcessModuleError::new(
@@ -40,24 +39,14 @@ impl TurnScaffold {
         }
         // Validate before moving any owners. Only a pending failure needs an envelope.
         let history_split = self.history_split_index()?;
-        let (model_messages, persistent_messages) = match repair {
-            // Rebuild replaces both vectors before inspecting their new contents.
-            // Keep the previous owners for rejection instead of copying them.
-            PersistentRepair::Rebuild => (
-                std::mem::take(&mut self.model_messages),
-                std::mem::take(&mut self.persistent_messages),
-            ),
-            PersistentRepair::ReplaceAfter => (
-                self.model_messages.clone(),
-                self.persistent_messages.clone(),
-            ),
-        };
+        // Both repair modes read the candidate, not the old vectors. Keep
+        // the accepted owners here for rollback and pre-ACK failures.
         self.pending_preparation = Some(PendingPreparation {
             target,
             previous: HistoryState {
                 history_split,
-                model_messages,
-                persistent_messages,
+                model_messages: std::mem::take(&mut self.model_messages),
+                persistent_messages: std::mem::take(&mut self.persistent_messages),
                 current_user_message_id: self.current_user_message_id,
                 current_turn_messages_start: self.current_turn_messages_start,
                 compactions: self.compactions.clone(),
@@ -95,13 +84,15 @@ impl TurnScaffold {
                     ));
                 }
                 self.retire_acknowledged_results(&ack.messages)?;
-                let model = std::mem::take(&mut self.model_messages);
-                // The old durable projection is no longer needed after ACK validation.
-                self.persistent_messages = ack.messages;
-                self.model_messages = merge_request_context(model, &self.persistent_messages);
+                // The validated ACK already contains the full canonical history.
+                // Keep the reports and split, not a second payload during projection.
                 self.compactions = ack.history.compactions;
                 self.history_replacement_len =
-                    ack.history.history_replacement.as_ref().map(Vec::len);
+                    ack.history.history_replacement.map(|prefix| prefix.len());
+                drop(ack.history.new_messages);
+                let model = std::mem::take(&mut self.model_messages);
+                self.persistent_messages = ack.messages;
+                self.model_messages = merge_request_context(model, &self.persistent_messages);
                 self.current_turn_messages_start =
                     current_user_index(&self.model_messages, self.current_user_message_id).unwrap()
                         + 1;
@@ -124,15 +115,9 @@ fn merge_request_context(
     model: Vec<CanonicalMessage>,
     canonical: &[CanonicalMessage],
 ) -> Vec<CanonicalMessage> {
-    use proteus_contracts::model_standard::PartScope;
-    let ephemeral = |message: &CanonicalMessage| {
-        !message.parts.is_empty()
-            && message
-                .parts
-                .iter()
-                .all(|part| part.scope == PartScope::Request)
-    };
-    let Some(first_context) = model.iter().position(ephemeral) else {
+    use crate::history::is_request_only;
+
+    let Some(first_context) = model.iter().position(is_request_only) else {
         drop(model);
         return canonical.to_vec();
     };
@@ -141,11 +126,11 @@ fn merge_request_context(
     if first_context == 0 {
         let prefix = model
             .iter()
-            .take_while(|message| ephemeral(message))
+            .take_while(|message| is_request_only(message))
             .count();
         if let (Some(anchor), Some(first)) = (model.get(prefix), canonical.first())
             && anchor.id == first.id
-            && !model[prefix + 1..].iter().any(ephemeral)
+            && !model[prefix + 1..].iter().any(is_request_only)
         {
             let mut merged = model;
             merged.truncate(prefix);
@@ -169,7 +154,7 @@ fn merge_request_context(
     // Walking backwards finds each context's first retained non-request
     // message without rescanning its suffix or the full canonical history.
     for message in model.into_iter().skip(first_context).rev() {
-        if ephemeral(&message) {
+        if is_request_only(&message) {
             // These are the only messages added alongside the canonical ACK.
             capacity += 1;
             match next_anchor {

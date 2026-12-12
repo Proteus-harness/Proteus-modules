@@ -19,6 +19,7 @@ use std::{
 
 const GROUP_SIZE: usize = 16;
 const MIN_SEQUENCE_BYTES: usize = 4096;
+const MAX_REUSABLE_NODE_CAPACITY: usize = 64 * 1024;
 const MAX_CACHED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CACHED_NODES: usize = 256;
 const MAX_VERIFIED_WRITE_NODES: usize = 4096;
@@ -100,26 +101,39 @@ pub(super) fn pack(
         if !(MIN_SEQUENCE_BYTES..=MAX_PAYLOAD_BYTES - 1024).contains(&json_bytes) {
             continue;
         }
+        let mut shared = None;
         let mut previous = None;
         // No caller observes the temporary encoding tree on failure. Consume
         // encoded groups before hashing/writing them, rather than retaining
         // the entire expanded array alongside each subsequent encoded node.
         let mut messages = std::mem::take(messages).into_iter();
+        let mut spare = None;
         while !messages.as_slice().is_empty() {
             let n = messages.len().min(GROUP_SIZE);
             let group = &messages.as_slice()[..n];
-            let bytes = serde_json::to_vec(&Node {
-                previous,
-                messages: group,
-            })?;
+            let mut bytes = spare.take().unwrap_or_else(|| Vec::with_capacity(128));
+            serde_json::to_writer(
+                &mut bytes,
+                &Node {
+                    previous,
+                    messages: group,
+                },
+            )?;
             drop(messages.nth(n - 1));
             let hash = sha256_hex(&bytes);
-            let relative = node_path(&hash)?;
-            let absolute = session.join("blobs").join(&relative);
-            if verified.ensure_node(&absolute, &hash, &bytes)? {
-                files.push(relative);
+            let path = shared.get_or_insert_with(|| session.join("blobs").join("shared"));
+            push_node_file(path, &hash)?;
+            if verified.ensure_node(path, &hash, &bytes)? {
+                files.push(node_path(&hash)?);
             }
+            path.pop();
             previous = Some(hash);
+            // Reuse ordinary node storage within this sequence only. A large
+            // outlier must not pin its allocation across subsequent writes.
+            if bytes.capacity() <= MAX_REUSABLE_NODE_CAPACITY && !messages.as_slice().is_empty() {
+                bytes.clear();
+                spare = Some(bytes);
+            }
         }
         let reference = serde_json::to_value(Sequence {
             count,

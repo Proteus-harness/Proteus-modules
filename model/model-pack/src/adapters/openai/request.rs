@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 use super::{OpenAiPromptCacheConfig, model_profile::OpenAiModelProfile};
 use crate::{
     adapters::{
-        context_render::{context_text_block, file_reference_block, instruction_text, text_block},
+        context_render::{
+            context_text_block, file_reference_block, instruction_text, into_instruction_text,
+            text_block,
+        },
         tool_view::ModelTool,
     },
     domain::{
@@ -81,11 +84,12 @@ pub(super) fn encode_request(
         keep_history,
     )?);
 
-    if !keep_history {
+    let instructions = if keep_history {
+        instruction_text(&request.instructions)
+    } else {
         request.messages = Vec::new();
-    }
-
-    let instructions = instruction_text(&request.instructions);
+        into_instruction_text(std::mem::take(&mut request.instructions))
+    };
     if !instructions.is_empty() {
         body["instructions"] = Value::String(instructions);
     }
