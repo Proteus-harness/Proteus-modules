@@ -79,12 +79,12 @@ default-members = [
 ]
 
 [workspace.dependencies]
-proteus-session-semantics = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d4783815053a317a678614167eb8ad1d60f321eb" }
-proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d4783815053a317a678614167eb8ad1d60f321eb", default-features = false }
-proteus-contracts = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d4783815053a317a678614167eb8ad1d60f321eb" }
-proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d4783815053a317a678614167eb8ad1d60f321eb" }
-proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d4783815053a317a678614167eb8ad1d60f321eb" }
-proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d4783815053a317a678614167eb8ad1d60f321eb" }
+proteus-session-semantics = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "8d16e295ac833903479d82f6179427851e826dd8" }
+proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "8d16e295ac833903479d82f6179427851e826dd8", default-features = false }
+proteus-contracts = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "8d16e295ac833903479d82f6179427851e826dd8" }
+proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "8d16e295ac833903479d82f6179427851e826dd8" }
+proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "8d16e295ac833903479d82f6179427851e826dd8" }
+proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "8d16e295ac833903479d82f6179427851e826dd8" }
 
 [profile.dev]
 debug = "line-tables-only"
