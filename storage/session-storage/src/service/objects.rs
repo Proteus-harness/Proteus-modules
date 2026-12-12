@@ -21,6 +21,36 @@ fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn read_path(session: &SessionLocator, sha256: &str, bytes: u64) -> Result<PathBuf> {
+    let (dir, owner) = checked_storage_paths(session)?;
+    object_path(owner.as_deref().unwrap_or(&dir), sha256, bytes)
+}
+
+/// The storage path is local to the current owner. Rebind typed image parts
+/// before validating a sequence: the same part ID may occur again in a model
+/// request, a response, or a full checkpoint. Opaque payloads are untouched.
+#[cfg(all(unix, feature = "private-conversation"))]
+pub(super) fn bind_image_paths(root: &Path, entry: &mut JournalEntry) -> Result<()> {
+    use proteus_contracts::{model_standard::ContentPart, storage::journal::ModelResponseOutcome};
+
+    let messages = match entry {
+        JournalEntry::HistoryMutated(delta) => &mut delta.messages[..],
+        JournalEntry::ModelRequestRecorded(call) => &mut call.request.messages[..],
+        JournalEntry::ModelMessageRecorded(item) => std::slice::from_mut(&mut item.message),
+        JournalEntry::ModelResponseRecorded(call) => match &mut call.outcome {
+            ModelResponseOutcome::Response { response } => &mut response.messages[..],
+            ModelResponseOutcome::Error { failure } => &mut failure.completed_messages[..],
+        },
+        _ => return Ok(()),
+    };
+    for part in messages.iter_mut().flat_map(|message| &mut message.parts) {
+        if let ContentPart::Image { image } = &mut part.payload {
+            image.path = object_path(root, &image.id, 0)?;
+        }
+    }
+    Ok(())
+}
+
 // Size ordinary attachments from the opened file, not the requested limit.
 // Larger generic objects still grow on demand; this is not an admission cap.
 const BLOB_READ_HINT_MAX_BYTES: usize = 5 * 1024 * 1024;
@@ -143,8 +173,13 @@ impl State {
         data: String,
         expected: StorageBlobRef,
     ) -> Result<SessionStorageResponse> {
-        let dir = self.writer_path(&lease)?;
-        let path = object_path(&dir, &expected.sha256, expected.bytes)?;
+        self.writer(&lease)?;
+        let (dir, owner) = checked_storage_paths(&lease.session)?;
+        let path = object_path(
+            owner.as_deref().unwrap_or(&dir),
+            &expected.sha256,
+            expected.bytes,
+        )?;
         let bytes = decode_blob(data)?;
         ensure!(
             bytes.len() as u64 == expected.bytes
@@ -178,9 +213,8 @@ impl State {
         session: SessionLocator,
         blob: StorageBlobRef,
     ) -> Result<SessionStorageResponse> {
-        let dir = self.checked_path(&session)?;
         let bytes = crate::io::bounded_read_with_size_hint(
-            &object_path(&dir, &blob.sha256, blob.bytes)?,
+            &read_path(&session, &blob.sha256, blob.bytes)?,
             SESSION_STORAGE_MAX_BLOB_BYTES as usize,
             BLOB_READ_HINT_MAX_BYTES,
         )?;
@@ -203,8 +237,7 @@ impl State {
             max_bytes <= SESSION_STORAGE_MAX_BLOB_BYTES,
             "blob read exceeds maximum"
         );
-        let dir = self.checked_path(&session)?;
-        let path = object_path(&dir, &sha256, 0)?;
+        let path = read_path(&session, &sha256, 0)?;
         let bytes = crate::io::bounded_read_with_size_hint(
             &path,
             max_bytes as usize,

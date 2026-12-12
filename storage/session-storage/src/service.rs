@@ -69,6 +69,8 @@ struct State {
 struct Writer {
     // State::writers owns the full locator. No single handle owns this writer.
     generation: Uuid,
+    #[cfg(all(unix, feature = "private-conversation"))]
+    conversation_root: Option<PathBuf>,
     tokens: HashSet<Uuid>,
     backend: Box<dyn JournalBackend>,
     fold: Option<Fold>,
@@ -547,9 +549,28 @@ impl Writer {
 }
 
 fn checked_path(session: &SessionLocator) -> Result<PathBuf> {
+    checked_storage_paths(session).map(|(dir, _)| dir)
+}
+
+// Resolve the locator and the attachment owner from one generation-fenced
+// ledger read. A second read could silently select a different incarnation.
+fn checked_storage_paths(session: &SessionLocator) -> Result<(PathBuf, Option<PathBuf>)> {
     let key = locator::parse(session)?;
     let control = control::load_locator_state(&key.path)?;
-    checked_locator_path(session, key, control.incarnation)
+    let dir = checked_locator_path(session, key, control.incarnation)?;
+    #[cfg(all(unix, feature = "private-conversation"))]
+    let root = if let Some(owner) = control.conversation.filter(|_| !control.deleted) {
+        ensure!(
+            owner.launch.binding.session_id == session.session_id,
+            "Conversation owner session mismatch"
+        );
+        Some(owner.root)
+    } else {
+        None
+    };
+    #[cfg(not(all(unix, feature = "private-conversation")))]
+    let root = None;
+    Ok((dir, root))
 }
 
 fn checked_locator_path(

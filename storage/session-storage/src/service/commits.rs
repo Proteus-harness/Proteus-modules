@@ -36,6 +36,10 @@ impl State {
             proteus_session_semantics::journal::hooks::validate_raw_trace(&record, trace)?;
         }
         record.entry = canonicalize_entry(record.entry)?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if let Some(root) = &self.writer(&commit.lease)?.conversation_root {
+            objects::bind_image_paths(root, &mut record.entry)?;
+        }
         let fold = self.writer_fold(&commit.lease)?;
         let actual = fold.revision();
         if actual != commit.expected || fold.validation.contains_record_id(&record.record_id) {

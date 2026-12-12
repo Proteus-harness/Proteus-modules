@@ -12,6 +12,9 @@ use std::{
 };
 
 #[cfg(all(unix, feature = "private-conversation"))]
+#[path = "process/conversation_lifecycle.rs"]
+mod conversation_lifecycle;
+#[cfg(all(unix, feature = "private-conversation"))]
 #[path = "process/migrated_owner.rs"]
 mod migrated_owner;
 #[cfg(all(unix, feature = "private-conversation"))]

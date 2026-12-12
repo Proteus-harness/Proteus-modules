@@ -34,9 +34,15 @@ fn position(value: StorageRevision) -> CanonicalRevision {
     }
 }
 
-fn decode(id: SessionId, sequence: u64, key: Uuid, body: &[u8]) -> Result<JournalRecord> {
+fn decode(
+    root: &Path,
+    id: SessionId,
+    sequence: u64,
+    key: Uuid,
+    body: &[u8],
+) -> Result<JournalRecord> {
     crate::diagnostics::decoded();
-    let record: JournalRecord = serde_json::from_slice(body)?;
+    let mut record: JournalRecord = serde_json::from_slice(body)?;
     ensure!(
         record.schema_version == JOURNAL_SCHEMA_VERSION
             && record.session_id == id
@@ -44,6 +50,7 @@ fn decode(id: SessionId, sequence: u64, key: Uuid, body: &[u8]) -> Result<Journa
             && record.record_id == key,
         "Conversation journal row identity mismatch"
     );
+    objects::bind_image_paths(root, &mut record.entry)?;
     Ok(record)
 }
 
@@ -86,6 +93,7 @@ pub(super) fn replay_with_head(
     let source = ConversationSnapshot::new(
         VerifiedPrefix {
             stage: Arc::new(StageMutex::new(stage)),
+            root: Arc::from(owner.root.as_path()),
             rows: owner.source_revision.session_seq,
             hash,
         },
@@ -126,7 +134,7 @@ fn replay_rows(
                 ensure!(!cancelled(), "Conversation read canceled");
                 apply(
                     &mut fold,
-                    decode(id, sequence, Uuid::parse_str(key)?, body)?,
+                    decode(&owner.root, id, sequence, Uuid::parse_str(key)?, body)?,
                     head,
                 )?;
                 observe(body);
@@ -147,7 +155,13 @@ fn replay_rows(
         );
         apply(
             &mut fold,
-            decode(id, receipt.current.session_seq, receipt.record_id, row.body)?,
+            decode(
+                &owner.root,
+                id,
+                receipt.current.session_seq,
+                receipt.record_id,
+                row.body,
+            )?,
             head,
         )?;
         ensure!(
@@ -167,6 +181,7 @@ fn replay_rows(
 #[derive(Clone)]
 struct VerifiedPrefix {
     stage: Arc<StageMutex<PinnedStage>>,
+    root: Arc<Path>,
     rows: u64,
     hash: HashContext,
 }
@@ -266,7 +281,7 @@ impl RecordSnapshot for ConversationSnapshot {
         let mut hash = self.hash.clone();
         let record = self.visit_row(sequence, |key, body| {
             hash.update(body);
-            decode(self.id, sequence, key, body)
+            decode(&self.prefix.root, self.id, sequence, key, body)
         })?;
         self.hash = hash;
         self.position = sequence;

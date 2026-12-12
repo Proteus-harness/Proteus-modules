@@ -381,6 +381,11 @@ impl State {
             generation: control.generation,
         };
         #[cfg(all(unix, feature = "private-conversation"))]
+        let conversation_root = control
+            .conversation
+            .as_ref()
+            .map(|owner| owner.root.clone());
+        #[cfg(all(unix, feature = "private-conversation"))]
         let backend = match control.conversation {
             Some(owner) => conversation::WriterBackend::open(owner)?,
             None => self.kind.backend(),
@@ -391,6 +396,8 @@ impl State {
             lease.session.clone(),
             Writer {
                 generation: lease.generation,
+                #[cfg(all(unix, feature = "private-conversation"))]
+                conversation_root,
                 tokens: HashSet::from([lease.token]),
                 _ownership: ownership,
                 backend,

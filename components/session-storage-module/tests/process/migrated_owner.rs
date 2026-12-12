@@ -2,7 +2,7 @@ use std::{fs, path::Path};
 
 use super::*;
 
-fn append(
+pub(super) fn append(
     lease: StorageWriterLease,
     expected: StorageRevision,
     message: CanonicalMessage,
