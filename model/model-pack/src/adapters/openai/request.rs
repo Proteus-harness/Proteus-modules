@@ -104,8 +104,8 @@ pub(super) fn encode_request(
     if !request.tools.is_empty() {
         let mut has_hosted_tools = false;
         let mut tools = Vec::with_capacity(request.tools.len());
-        for tool in request.tools.iter().map(ModelTool::from) {
-            let declaration = to_openai_tool(tool)?;
+        for mut tool in request.tools.iter_mut().map(ModelTool::from) {
+            let declaration = to_openai_tool(&mut tool, keep_history)?;
             if selected_tool.is_none()
                 && matches!(&request.tool_choice, ToolChoice::Tool(name) if name == tool.name)
             {
@@ -148,7 +148,8 @@ pub(super) fn encode_request(
 
     if let Some(text) = openai_text_controls(
         request.operation,
-        &request.response_format,
+        &mut request.response_format,
+        keep_history,
         profile.effective_verbosity(),
     ) {
         body["text"] = text;
@@ -208,7 +209,8 @@ pub(super) fn encode_request(
 
 fn openai_text_controls(
     operation: ModelOperation,
-    response_format: &ResponseFormat,
+    response_format: &mut ResponseFormat,
+    keep_history: bool,
     verbosity: Option<&str>,
 ) -> Option<Value> {
     let mut controls = serde_json::Map::new();
@@ -228,12 +230,19 @@ fn openai_text_controls(
             name,
             schema,
             strict,
-        } => Some(json!({
-            "type": "json_schema",
-            "name": name,
-            "schema": schema,
-            "strict": strict,
-        })),
+        } => {
+            // Keep wire order while moving the tree directly into its slot.
+            let mut format = json!({
+                "type": "json_schema", "name": null, "schema": null, "strict": *strict,
+            });
+            format["name"] = Value::String(history_string(name, keep_history));
+            format["schema"] = if keep_history {
+                schema.clone()
+            } else {
+                schema.take()
+            };
+            Some(format)
+        }
         _ => None,
     };
     if let Some(format) = format {
@@ -292,7 +301,7 @@ fn apply_openai_prompt_cache(
     }
 }
 
-fn to_openai_tool(tool: ModelTool<'_>) -> Result<Value> {
+fn to_openai_tool(tool: &mut ModelTool<'_>, keep_history: bool) -> Result<Value> {
     match tool.surface {
         ToolSurface::Function {
             strict,
@@ -302,17 +311,25 @@ fn to_openai_tool(tool: ModelTool<'_>) -> Result<Value> {
             strict,
             output_schema,
         } => {
-            let mut value = json!({
-                "type": "function",
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.input_schema,
-                "strict": strict,
-            });
+            let parameters = if keep_history {
+                tool.input_schema.clone()
+            } else {
+                tool.input_schema.take()
+            };
+            let mut value =
+                serde_json::Map::with_capacity(5 + usize::from(output_schema.is_some()));
+            value.insert("type".into(), Value::String("function".into()));
+            value.insert("name".into(), Value::String(tool.name.into()));
+            value.insert(
+                "description".into(),
+                Value::String(history_string(tool.description, keep_history)),
+            );
+            value.insert("parameters".into(), parameters);
+            value.insert("strict".into(), Value::Bool(*strict));
             if let Some(output_schema) = output_schema {
-                value["output_schema"] = output_schema.clone();
+                value.insert("output_schema".into(), output_schema.clone());
             }
-            Ok(value)
+            Ok(Value::Object(value))
         }
         ToolSurface::Freeform { format } => Ok(json!({
             "type": "custom",
@@ -451,12 +468,21 @@ fn to_openai_input(
                                 Some(raw) => history_string(raw, keep_history),
                                 None => serde_json::to_string(&call.args)?,
                             };
+                            if !keep_history {
+                                // Only the wire string is needed while encoding later calls.
+                                call.args = Value::Null;
+                            }
                             item["arguments"] = Value::String(arguments);
                             input.push(item);
                         }
                         ToolCallSurface::Freeform => {
                             input.push(openai_freeform_call(call, keep_history)?);
-                            freeform_call_ids.insert(call.id.as_str());
+                            // The index outlives the rendered message, but only needs its ID.
+                            freeform_call_ids.insert(if keep_history {
+                                Box::<str>::from(call.id.as_str())
+                            } else {
+                                std::mem::take(&mut call.id).into_boxed_str()
+                            });
                         }
                         _ => {
                             return Err(anyhow!(
@@ -479,6 +505,13 @@ fn to_openai_input(
                     });
                     item["output"] =
                         openai_tool_output(result, supports_image_input, keep_history)?;
+                    if !keep_history {
+                        // Later outputs only need their own source. Retire rendered media,
+                        // private metadata and any output shadowed by an error now.
+                        result.content = Vec::new();
+                        result.metadata = Value::Null;
+                        result.output = String::new();
+                    }
                     input.push(item);
                 }
                 ContentPart::ReasoningSummary { text } => {
@@ -530,6 +563,11 @@ fn to_openai_input(
             }
         }
         flush_message_blocks(&mut input, &mut blocks, &message.role, message.phase);
+        if !keep_history {
+            // Retire each canonical part buffer as its wire items become authoritative.
+            message.parts = Vec::new();
+            message.metadata = Value::Null;
+        }
     }
     Ok(input)
 }

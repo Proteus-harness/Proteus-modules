@@ -195,39 +195,68 @@ impl Sqlite {
             let at_end = record.session_seq == end;
             apply(fold, record, boundary, at_end)
         };
-        if let Some(tx) = &conn
-            && end > 0
-            && !tx.is_autocommit()
-            && is_writer_journal(tx)
+        let mut hash = HashContext::new(&SHA256);
+        if let Some(folded) =
+            try_pinned_fold(conn.as_ref(), end, &initialize, |fold, sequence, bytes| {
+                hash.update(bytes);
+                let record = record::decode_for_session(id, sequence, bytes)?;
+                let boundary =
+                    (cut == Some(sequence)).then(|| crate::io::digest_hex(hash.clone().finish()));
+                visit(fold, record, boundary)
+            })
         {
-            let mut folded = initialize();
-            // Use the complete stock fingerprint range. Any failure discards
-            // this attempt and lets the legacy path preserve error precedence.
-            let scanned = scan_display_rows(
-                tx,
-                end,
-                cut,
-                true,
-                |sequence, bytes| record::decode_for_session(id, sequence, bytes),
-                |record, boundary| visit(&mut folded, record, boundary),
-            );
-            if let Ok((hash, after)) = scanned {
-                let fingerprint = crate::io::digest_hex(hash.clone().finish());
-                return Ok((
-                    Box::new(SqliteSnapshot {
-                        conn,
-                        end,
-                        id,
-                        after,
-                        fingerprint,
-                        projection: None,
-                        current_hash: hash,
-                    }),
-                    folded,
-                ));
-            }
+            let fingerprint = crate::io::digest_hex(hash.clone().finish());
+            return Ok((
+                Box::new(SqliteSnapshot {
+                    conn,
+                    end,
+                    id,
+                    after: end,
+                    fingerprint,
+                    projection: None,
+                    current_hash: hash,
+                }),
+                folded,
+            ));
         }
+        Self::replay_compat(conn, id, end, cut, initialize, visit)
+    }
 
+    // Commit lookup consumes the validated fold only. Never issue a snapshot
+    // with a missing digest, or skip rows after finding the requested ACK.
+    pub(crate) fn replay_commit<T: Default>(
+        dir: &Path,
+        id: SessionId,
+        // True only for the terminal row of a writer-owned, pinned journal.
+        apply: impl Fn(&mut T, JournalRecord, bool) -> Result<()>,
+    ) -> Result<T> {
+        let (conn, end) = open_source(dir, id)?;
+        if let Some(folded) =
+            try_pinned_fold(conn.as_ref(), end, T::default, |fold, sequence, bytes| {
+                apply(
+                    fold,
+                    record::decode_for_session(id, sequence, bytes)?,
+                    sequence == end,
+                )
+            })
+        {
+            return Ok(folded);
+        }
+        let (_, folded) =
+            Self::replay_compat(conn, id, end, None, T::default, |fold, record, _| {
+                apply(fold, record, false)
+            })?;
+        Ok(folded)
+    }
+
+    fn replay_compat<T>(
+        conn: Option<Connection>,
+        id: SessionId,
+        end: u64,
+        cut: Option<u64>,
+        initialize: impl Fn() -> T,
+        visit: impl Fn(&mut T, JournalRecord, Option<String>) -> Result<()>,
+    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
         let mut source = snapshot_source(conn, id, end, None)?;
         let mut folded = initialize();
         if !source.try_visit_rows(cut, &mut |record, boundary| {
@@ -550,7 +579,6 @@ impl RecordSnapshot for SqliteSnapshot {
             conn,
             self.end,
             cut,
-            false,
             |sequence, bytes| record::decode_for_session(id, sequence, bytes),
             visit,
         )?;
@@ -604,11 +632,33 @@ impl RecordSnapshot for SqliteSnapshot {
     }
 }
 
+// A failed speculative pass discards its fold. The caller restarts on
+// the same pinned transaction to preserve compatibility error precedence.
+fn try_pinned_fold<T>(
+    conn: Option<&Connection>,
+    end: u64,
+    initialize: impl FnOnce() -> T,
+    mut apply: impl FnMut(&mut T, u64, &[u8]) -> Result<()>,
+) -> Option<T> {
+    let tx = conn?;
+    if end == 0 || tx.is_autocommit() || !is_writer_journal(tx) {
+        return None;
+    }
+    let mut fold = initialize();
+    let status = encoded_rows::visit_strict_prefix(
+        tx,
+        end,
+        PrefixRows::PayloadThroughHead,
+        |sequence, row| apply(&mut fold, sequence, payload_bytes(row, 1)?),
+    )
+    .ok()?;
+    (status == PrefixStatus::Complete).then_some(fold)
+}
+
 fn scan_display_rows(
     conn: &Connection,
     end: u64,
     cut: Option<u64>,
-    full_range: bool,
     decode: impl Fn(u64, &[u8]) -> Result<JournalRecord>,
     mut visit: impl FnMut(JournalRecord, Option<String>) -> Result<()>,
 ) -> Result<(HashContext, u64)> {
@@ -623,15 +673,6 @@ fn scan_display_rows(
             (cut == Some(sequence)).then(|| crate::io::digest_hex(hash.clone().finish()));
         visit(record, boundary)
     };
-    if full_range {
-        ensure!(
-            encoded_rows::visit_strict_prefix(conn, end, PrefixRows::PayloadThroughHead, apply)?
-                == PrefixStatus::Complete,
-            "unexpected SQLite sequence"
-        );
-        return Ok((hash, end));
-    }
-
     // Preserve the compatibility cursor's bounds and error precedence.
     let mut stmt = conn.prepare(
         "SELECT sequence,payload FROM journal WHERE sequence>0 AND sequence<=?1 ORDER BY sequence",

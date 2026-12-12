@@ -209,7 +209,8 @@ fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>,
     let mut system_parts = Vec::new();
     let mut pending_tool_results = Vec::new();
 
-    for message in messages {
+    let mut messages = messages.into_iter();
+    while let Some(message) = messages.next() {
         if message.role == MessageRole::System {
             system_parts.extend(
                 message
@@ -242,10 +243,20 @@ fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>,
 
         let role = anthropic_role(&message);
         let mut blocks = Vec::new();
-        append_content_blocks(
-            message,
-            last_role_content(&mut out, role).unwrap_or(&mut blocks),
-        )?;
+        let target = last_role_content(&mut out, role).unwrap_or(&mut blocks);
+        // A single text block between alternating turns cannot grow into a
+        // same-role run. Leave merged, skipped and tool batches on their usual path.
+        if target.is_empty()
+            && single_text(&message)
+            && messages.as_slice().first().is_none_or(|next| {
+                matches!(next.role, MessageRole::User | MessageRole::Assistant)
+                    && single_text(next)
+                    && anthropic_role(next) != role
+            })
+        {
+            target.reserve_exact(1);
+        }
+        append_content_blocks(message, target)?;
         if !blocks.is_empty() {
             push_new_message(&mut out, role, blocks);
         }
@@ -256,6 +267,10 @@ fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>,
     }
 
     Ok((out, system_parts))
+}
+
+fn single_text(message: &CanonicalMessage) -> bool {
+    matches!(message.parts.as_slice(), [part] if matches!(part.payload, ContentPart::Text { .. }))
 }
 
 fn anthropic_role(message: &CanonicalMessage) -> &'static str {

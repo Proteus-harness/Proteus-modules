@@ -56,12 +56,52 @@ pub(super) fn replay(
     replay_with_head(owner, id, cancelled, |fold, record, _| apply(fold, record))
 }
 
+// Catalog and commit lookup consume the validated fold, not a readable
+// snapshot. The stage seal and tail row digests are checked by the stores
+// in both paths; only the snapshot needs the aggregate content fingerprint.
+pub(super) fn replay_fold(
+    owner: &ConversationOwner,
+    id: SessionId,
+    cancelled: &dyn Fn() -> bool,
+    mut apply: impl FnMut(&mut Fold, JournalRecord) -> Result<()>,
+) -> Result<Fold> {
+    let (_, _, fold) = replay_rows(
+        owner,
+        id,
+        cancelled,
+        |fold, record, _| apply(fold, record),
+        |_| {},
+    )?;
+    Ok(fold)
+}
+
 pub(super) fn replay_with_head(
     owner: &ConversationOwner,
     id: SessionId,
     cancelled: &dyn Fn() -> bool,
-    mut apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
+    apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
 ) -> Result<(ConversationSnapshot, Fold)> {
+    let mut hash = HashContext::new(&SHA256);
+    let (stage, tail, fold) = replay_rows(owner, id, cancelled, apply, |body| hash.update(body))?;
+    let source = ConversationSnapshot::new(
+        VerifiedPrefix {
+            stage: Arc::new(StageMutex::new(stage)),
+            rows: owner.source_revision.session_seq,
+            hash,
+        },
+        tail,
+        id,
+    );
+    Ok((source, fold))
+}
+
+fn replay_rows(
+    owner: &ConversationOwner,
+    id: SessionId,
+    cancelled: &dyn Fn() -> bool,
+    mut apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
+    mut observe: impl FnMut(&[u8]),
+) -> Result<(PinnedStage, CanonicalSnapshot, Fold)> {
     ensure!(
         owner.launch.binding.session_id == id,
         "Conversation owner session mismatch"
@@ -75,7 +115,6 @@ pub(super) fn replay_with_head(
     let binding = conversation_migration::carrier(&owner.launch);
     let base = owner.source_revision;
     let tail = CanonicalSnapshot::open(&owner.root, &binding, base.session_seq)?;
-    let mut hash = HashContext::new(&SHA256);
     let head = revision(tail.head());
     let mut fold = Fold::default();
     let stage = artifact.with_stage_identity(|identity| {
@@ -90,7 +129,7 @@ pub(super) fn replay_with_head(
                     decode(id, sequence, Uuid::parse_str(key)?, body)?,
                     head,
                 )?;
-                hash.update(body);
+                observe(body);
                 Ok(())
             },
         )
@@ -115,23 +154,14 @@ pub(super) fn replay_with_head(
             revision(receipt.current) == fold.revision(),
             "Conversation row resulting revision differs from the journal"
         );
-        hash.update(row.body);
+        observe(row.body);
         Ok(())
     })?;
     ensure!(
         head == fold.revision() && !cancelled(),
         "Conversation head changed or read was canceled"
     );
-    let source = ConversationSnapshot::new(
-        VerifiedPrefix {
-            stage: Arc::new(StageMutex::new(stage)),
-            rows: base.session_seq,
-            hash,
-        },
-        tail,
-        id,
-    );
-    Ok((source, fold))
+    Ok((stage, tail, fold))
 }
 
 #[derive(Clone)]

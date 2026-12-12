@@ -428,7 +428,7 @@ impl StorageService {
             drop(state);
             let id = descriptor.session.session_id;
             let facts = {
-                let (_, fold) = conversation::replay(&owner, id, cancelled, |fold, record| {
+                let fold = conversation::replay_fold(&owner, id, cancelled, |fold, record| {
                     fold.apply_validated_owned(id, record)
                 })?;
                 SessionListFacts::from_history(fold.validation.history())

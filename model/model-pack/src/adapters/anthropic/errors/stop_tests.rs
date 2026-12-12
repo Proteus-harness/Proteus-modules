@@ -153,6 +153,14 @@ fn nonstream_decoder_keeps_error_precedence_and_stop_metadata() {
     for body in [
         json!({"error": {"message": "provider error"}, "stop_reason": "model_context_window_exceeded", "content": []}),
         json!({"stop_reason": "model_context_window_exceeded"}),
+        json!({
+            "stop_reason": "model_context_window_exceeded",
+            "content": [
+                {"type": "text", "text": "partial"},
+                {"type": "redacted_thinking", "data": "valid"},
+                {"type": "redacted_thinking", "data": false}
+            ]
+        }),
     ] {
         let error = decode_response(reqwest::StatusCode::OK, body).unwrap_err();
         assert_eq!(
@@ -165,7 +173,11 @@ fn nonstream_decoder_keeps_error_precedence_and_stop_metadata() {
             let result = decode_response(
                 reqwest::StatusCode::from_u16(status).unwrap(),
                 json!({
-                    "content": [{"type": "text", "text": "partial"}],
+                    "content": [
+                        {"type": "text", "text": "partial"},
+                        {"type": "thinking", "thinking": "thought", "signature": "sig"},
+                        {"type": "redacted_thinking", "data": "valid"}
+                    ],
                     "stop_reason": stop,
                     "usage": {"input_tokens": 3, "output_tokens": 4}
                 }),
@@ -177,6 +189,7 @@ fn nonstream_decoder_keeps_error_precedence_and_stop_metadata() {
                 );
             } else {
                 let response = result.unwrap();
+                assert_eq!(response.messages[0].parts.len(), 3);
                 assert_eq!(response.provider_metadata["stop_reason"], stop);
                 assert_eq!(response.usage.as_ref().unwrap().output_tokens, 4);
             }

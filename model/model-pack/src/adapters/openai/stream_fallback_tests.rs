@@ -91,7 +91,12 @@ async fn exercise_transport_failure(fallback: bool, fallback_fails: bool) {
                 ],
             ),
         ],
-    );
+    ).with_tools(vec![ToolSpec::new(
+        "fixture",
+        "Read a line: π",
+        json!({"type":"object","properties":{"line":{"type":"integer"}}}),
+        crate::domain::ToolSafety::ReadOnly,
+    )]);
     let expected_first = client.request_body(&request, true).unwrap();
     let expected_fallback = client.request_body(&request, false).unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
@@ -102,7 +107,16 @@ async fn exercise_transport_failure(fallback: bool, fallback_fails: bool) {
             prior_owners + usize::from(fallback),
             "only diagnostic replay needs to retain the adapter"
         );
-        let events = stream.collect::<Vec<_>>().await;
+        let events = stream
+            .inspect(|_| {
+                assert_eq!(
+                    Arc::strong_count(&client.catalog_cache),
+                    prior_owners,
+                    "the terminal event must not retain the diagnostic client"
+                );
+            })
+            .collect::<Vec<_>>()
+            .await;
         let bodies = (&mut server).await.unwrap();
         (events, bodies)
     })
@@ -128,6 +142,7 @@ async fn exercise_transport_failure(fallback: bool, fallback_fails: bool) {
             assert!(!fallback || fallback_fails);
             assert!(failure.message.starts_with("sse transport error:"));
             if fallback {
+                assert_eq!(failure.kind, ModelFailureKind::Other);
                 assert!(failure.message.contains("non-stream fallback failed:"));
                 assert!(failure.message.contains("fixture fallback rejected"));
             } else {
@@ -179,10 +194,11 @@ async fn completed_stream_moves_saved_items_only_when_terminal_output_is_empty()
             json!({"type":"response.completed","response":terminal}),
             json!({"type":"response.error","error":{"message":"unreachable sentinel"}}),
         ];
-        let sse = events
-            .iter()
-            .map(|event| format!("data: {event}\n\n"))
-            .collect::<String>();
+        // Only the JSON envelope controls dispatch, not the SSE event name.
+        let mut sse = String::from("data: malformed\n\n");
+        for event in events {
+            sse.push_str(&format!("event: ignored\nid: 7\ndata: {event}\n\n"));
+        }
         let (endpoint, requests) = server(vec![(200, "text/event-stream", sse)]).await;
         let mut client = OpenAiResponsesClient::from_provider_config(json!({
             "base_url":endpoint,"api_key":"local-fixture-only","http1_only":true,

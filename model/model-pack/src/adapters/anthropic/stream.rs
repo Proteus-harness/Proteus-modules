@@ -63,12 +63,24 @@ impl AnthropicStreamState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn translate(&mut self, event_type: &str, data: &str) -> Option<ModelStreamEvent> {
-        let Ok(mut parsed) = serde_json::from_str::<Value>(data) else {
+        self.translate_frame(event_type, data.to_owned())
+    }
+
+    pub(super) fn translate_frame(
+        &mut self,
+        event_type: &str,
+        data: String,
+    ) -> Option<ModelStreamEvent> {
+        let Ok(mut parsed) = serde_json::from_str::<Value>(&data) else {
             return Some(ModelStreamEvent::Error {
                 failure: ModelFailure::other("malformed Anthropic SSE JSON"),
             });
         };
+        // Parsed strings are owned. Release the frame before growing text,
+        // thinking or tool buffers; routing still uses the SSE event name.
+        drop(data);
         match event_type {
             "message_start" => {
                 if let Some(usage) = parsed
@@ -225,11 +237,7 @@ impl AnthropicStreamState {
             }
             "message_stop" => Some(self.finalise()),
             "error" => Some(ModelStreamEvent::Error {
-                failure: super::errors::failure_from_error_value(
-                    parsed.get("error"),
-                    None,
-                    "unknown anthropic error",
-                ),
+                failure: super::errors::stream_failure(parsed.get("error")),
             }),
             _ => None,
         }
@@ -332,7 +340,7 @@ impl AnthropicStreamState {
     }
 }
 
-// The parsed event is local to translate(); these fields have no second owner.
+// The parsed event is local to translate_frame(); these fields have no second owner.
 fn take_string(value: &mut Value, key: &str) -> Option<String> {
     match value.get_mut(key)?.take() {
         Value::String(text) => Some(text),

@@ -1,6 +1,7 @@
 use super::*;
 use crate::io::{MAX_PAYLOAD_BYTES, compact_json_len};
 use proteus_contracts::domain::RecordId;
+use proteus_contracts::storage::journal::{HistoryMutated, HistoryMutationKind};
 
 fn canonicalize_entry(entry: JournalEntry) -> Result<JournalEntry> {
     let kind = entry.kind();
@@ -132,19 +133,82 @@ impl State {
         #[cfg(all(unix, feature = "private-conversation"))]
         if let Some(owner) = conversation::owner(&dir)? {
             let mut found = None;
-            conversation::replay(&owner, session.session_id, cancelled, |fold, record| {
+            conversation::replay_fold(&owner, session.session_id, cancelled, |fold, record| {
                 apply(fold, &mut found, record.into())
             })?;
             self.checked_path(session)?;
             return Ok(found);
         }
-        let (_, (_, found)) = self.kind.replay_with_boundary(
-            &dir,
-            session.session_id,
-            None,
-            |(fold, found), record, _| apply(fold, found, record),
-        )?;
+        let (fold, mut found, recover_history) = match self.kind {
+            BackendKind::Sqlite => {
+                Sqlite::replay_commit(
+                    &dir,
+                    session.session_id,
+                    |(fold, found, recover): &mut (Fold, _, bool), record, at_end| {
+                        if at_end
+                            && record.record_id == id
+                            && let JournalEntry::HistoryMutated(row) = &record.entry
+                            && (row.mutation == HistoryMutationKind::Replace
+                                || (row.mutation == HistoryMutationKind::Append
+                                    && fold.validation.history().is_empty()))
+                            && row.compaction.is_none()
+                            && row.tool_results.is_empty()
+                            && crate::snapshot::history_text_at_least(
+                                &row.messages,
+                                SESSION_STORAGE_PAGE_BYTE_BUDGET,
+                            )
+                        {
+                            ensure!(!cancelled(), "storage read canceled");
+                            // The validated history at EOF is exactly this row for
+                            // Replace or Append to an empty conversation. Earlier
+                            // rows may be non-history facts or a clear.
+                            let envelope = JournalRecord {
+                                entry: JournalEntry::HistoryMutated(HistoryMutated {
+                                    messages: Vec::new(),
+                                    compaction: None,
+                                    tool_results: Vec::new(),
+                                    ..*row
+                                }),
+                                ..record
+                            };
+                            let before = fold.revision();
+                            fold.apply_validated_owned(session.session_id, record)?;
+                            *recover = true;
+                            *found = Some((
+                                before,
+                                StorageCommitAck {
+                                    operation_id: id,
+                                    revision: fold.revision(),
+                                    record: envelope,
+                                },
+                            ));
+                            Ok(())
+                        } else {
+                            apply(fold, found, record.into())
+                        }
+                    },
+                )?
+            }
+            BackendKind::Jsonl => {
+                self.kind
+                    .replay_with_boundary(
+                        &dir,
+                        session.session_id,
+                        None,
+                        |(fold, found, _), record, _| apply(fold, found, record),
+                    )?
+                    .1
+            }
+        };
         ensure!(!cancelled(), "storage read canceled");
+        // Empty Replace is legal, even before a nonempty suffix. Only
+        // recover explicitly staged messages from a successful pinned fold.
+        if recover_history
+            && let Some((_, ack)) = &mut found
+            && let JournalEntry::HistoryMutated(row) = &mut ack.record.entry
+        {
+            row.messages = fold.validation.into_history();
+        }
         Ok(found)
     }
 }

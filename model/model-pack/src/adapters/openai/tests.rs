@@ -672,8 +672,20 @@ fn request_uses_model_profile_responses_controls() {
     assert_eq!(body["text"]["format"]["type"], "json_schema");
     assert_eq!(body["text"]["format"]["name"], "codex_output_schema");
     assert_eq!(body["text"]["format"]["strict"], true);
+    assert_eq!(
+        body["text"]["format"]["schema"]["required"],
+        json!(["answer"])
+    );
     assert_eq!(body["client_metadata"]["session_id"], "session-1");
     assert_eq!(body["client_metadata"]["turn_id"], "turn-1");
+
+    let cache = OpenAiPromptCacheConfig::default();
+    let mut retry = request.clone();
+    let first = request::encode_request(&mut retry, &cache, &profile, true).unwrap();
+    assert_eq!(retry, request);
+    let second = request::encode_request(&mut retry, &cache, &profile, false).unwrap();
+    assert_eq!(first.to_string(), second.to_string());
+    assert_eq!(second, body);
 }
 
 #[test]

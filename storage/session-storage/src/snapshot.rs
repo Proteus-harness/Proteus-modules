@@ -36,10 +36,34 @@ pub(crate) struct Fold {
 }
 struct Terminal {
     record: JournalRecord,
+    moved_history_start: Option<usize>,
     external: Option<ExternalWitness>,
 }
 
 impl Fold {
+    // The current compact JSON has at least 124 bytes per message (UUID,
+    // shortest role, null phase, empty parts/name/call ID, one-byte metadata)
+    // and 117 more per Text part (UUID, User, Trace, empty string). UTF-8
+    // escaping only adds bytes. Ignore all other parts and fold fields.
+    // This bound selects a writer only; the serializer still decides what fits.
+    pub(crate) fn history_json_exceeds_limit(&self, limit: usize) -> bool {
+        const MESSAGE_MIN: usize = 124;
+        const TEXT_PART_MIN: usize = 117;
+        let history = self.validation.history();
+        let mut size = history.len().saturating_mul(MESSAGE_MIN);
+        for part in history.iter().flat_map(|message| &message.parts) {
+            if let ContentPart::Text { text } = &part.payload {
+                size = size
+                    .saturating_add(TEXT_PART_MIN)
+                    .saturating_add(text.len());
+                if size > limit {
+                    return true;
+                }
+            }
+        }
+        size > limit
+    }
+
     pub fn apply(&mut self, id: SessionId, record: &JournalRecord) -> Result<()> {
         self.apply_projected::<true, true>(id, record)
     }
@@ -392,15 +416,21 @@ impl SnapshotState {
 
     fn fold_canonical_read(&mut self, capture: bool) -> Result<Option<Terminal>> {
         let (fold, mut terminal) = self.fold_snapshot(capture, Fold::apply_read::<false, false>)?;
-        // An accepted append cannot be empty. Restore a moved singleton
-        // only after its complete prefix has passed validation.
-        if let Some(Terminal { record, .. }) = &mut terminal
-            && record.session_seq == 1
+        // Return only the final mutation, never the preceding conversation.
+        // No row can be exposed until the complete pinned fold has succeeded.
+        if let Some(Terminal {
+            record,
+            moved_history_start: Some(start),
+            ..
+        }) = &mut terminal
             && let JournalEntry::HistoryMutated(row) = &mut record.entry
-            && row.mutation == HistoryMutationKind::Append
-            && row.messages.is_empty()
         {
-            row.messages = fold.validation.into_history();
+            let mut messages = fold.validation.into_history();
+            row.messages = if *start == 0 {
+                messages
+            } else {
+                messages.split_off(*start)
+            };
         }
         Ok(terminal)
     }
@@ -438,14 +468,24 @@ impl SnapshotState {
         let mut visit = |record: JournalRecord, external| -> Result<()> {
             ensure!(!cancelled(), "storage read canceled");
             if capture && record.session_seq == boundary {
-                let record = if singleton
-                    && let JournalEntry::HistoryMutated(row) = &record.entry
-                    && row.mutation == HistoryMutationKind::Append
+                let mut moved_history_start = None;
+                let record = if let JournalEntry::HistoryMutated(row) = &record.entry
+                    && matches!(
+                        row.mutation,
+                        HistoryMutationKind::Append | HistoryMutationKind::Replace
+                    )
+                    && row.compaction.is_none()
+                    && row.tool_results.is_empty()
                     && history_text_at_least(&row.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET)
                 {
                     use proteus_contracts::storage::journal::HistoryMutated;
-                    // Validate the original unchanged. An accepted append cannot
-                    // carry a compaction report or tool bindings.
+                    // The owned validator appends the original messages intact
+                    // or replaces the whole history. Keep just the boundary.
+                    moved_history_start = Some(if row.mutation == HistoryMutationKind::Append {
+                        state.validation.history().len()
+                    } else {
+                        0
+                    });
                     let envelope = JournalRecord {
                         entry: JournalEntry::HistoryMutated(HistoryMutated {
                             messages: Vec::new(),
@@ -461,7 +501,11 @@ impl SnapshotState {
                     apply(&mut state, id, Cow::Borrowed(&record))?;
                     record
                 };
-                terminal = Some(Terminal { record, external });
+                terminal = Some(Terminal {
+                    record,
+                    moved_history_start,
+                    external,
+                });
             } else {
                 apply(&mut state, id, Cow::Owned(record))?;
             }
@@ -546,6 +590,7 @@ impl SnapshotState {
             if let Some(Terminal {
                 record,
                 external: Some(external),
+                ..
             }) = terminal.take()
                 && before == page_version
             {
@@ -695,9 +740,9 @@ impl SnapshotState {
             }
         )
         .then(|| Fold::default().conversation());
-        // An append never changes a preceding message. For older revisions
-        // remember only the cut until the first other record: e.g. a tool
-        // result or settlement can insert a message inside the prefix.
+        // A new turn clears capture; only a checkpoint can install it again.
+        // After selection a checkpoint already forces the prefix copy below.
+        let mut opened_after_cut = false;
         let mut prefix_len: Option<usize> = None;
         // Revision zero already has its empty answer. A reset can discard it
         // but cannot return to it; validated revisions never decrease.
@@ -731,7 +776,26 @@ impl SnapshotState {
             }
             if let Some(len) = prefix_len
                 && !move_final_history
-                && !matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.mutation == HistoryMutationKind::Append)
+                && match &record.entry {
+                    JournalEntry::HistoryMutated(m) => m.mutation != HistoryMutationKind::Append,
+                    JournalEntry::TurnOpened(_) => {
+                        opened_after_cut = true;
+                        false
+                    }
+                    // Both can insert a captured result into the old prefix.
+                    JournalEntry::ToolResultRecorded(_) | JournalEntry::TurnSettled(_) => {
+                        !opened_after_cut
+                    }
+                    JournalEntry::HookInvoked(_)
+                    | JournalEntry::ContextRequestRecorded(_)
+                    | JournalEntry::ContextResponseRecorded(_)
+                    | JournalEntry::ModelRequestRecorded(_)
+                    | JournalEntry::ModelMessageRecorded(_)
+                    | JournalEntry::ModelResponseRecorded(_)
+                    | JournalEntry::ToolCallRecorded(_)
+                    | JournalEntry::ToolEffectRecorded(_)
+                    | JournalEntry::SubagentSessionBoundRecorded(_) => false,
+                }
                 && let Some(selected) = &mut selected
             {
                 selected.messages = state.validation.history()[..len].to_vec();
@@ -746,6 +810,7 @@ impl SnapshotState {
                 && selected.is_none()
                 && state.validation.history_revision() == history_revision
             {
+                opened_after_cut = false;
                 prefix_len = Some(state.validation.history().len());
                 selected = Some(StorageConversation {
                     revision: state.revision(),

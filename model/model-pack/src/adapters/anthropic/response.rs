@@ -36,6 +36,9 @@ pub(super) fn decode_response(
     );
     let finish_reason = stop.finish_reason();
     let accept_tool_calls = finish_reason == FinishReason::ToolCalls;
+    // On a context stop we never emit a partial message. Still validate the
+    // envelope and opaque blocks so malformed responses win over recovery.
+    let context_failure = stop.context_window_failure(status);
 
     for item in response
         .get("content")
@@ -43,18 +46,21 @@ pub(super) fn decode_response(
         .ok_or_else(|| anyhow!("Anthropic response did not contain content array"))?
     {
         match item.get("type").and_then(Value::as_str) {
-            Some("thinking") => {
+            Some("thinking") if context_failure.is_none() => {
                 if let Some(text) = item.get("thinking").and_then(Value::as_str) {
                     let signature = item.get("signature").and_then(Value::as_str);
                     parts.extend(thinking_part(text, signature));
                 }
+            }
+            Some("redacted_thinking") if context_failure.is_some() => {
+                RedactedThinking::validate(item).map_err(anyhow::Error::msg)?;
             }
             Some("redacted_thinking") => {
                 let block = RedactedThinking::parse(std::borrow::Cow::Borrowed(item))
                     .map_err(anyhow::Error::msg)?;
                 parts.push(block.into_part());
             }
-            Some("text") => {
+            Some("text") if context_failure.is_none() => {
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
                     let text = sanitize_provider_text(text);
                     if !text.is_empty() {
@@ -83,8 +89,7 @@ pub(super) fn decode_response(
         }
     }
 
-    // A malformed block remains a decode error even on a context-window stop.
-    if let Some(failure) = stop.context_window_failure(status) {
+    if let Some(failure) = context_failure {
         return Err(failure.into());
     }
 

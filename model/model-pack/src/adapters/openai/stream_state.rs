@@ -63,8 +63,16 @@ impl OpenAiStreamState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn translate(&mut self, data: &str) -> Option<ModelStreamEvent> {
-        let mut parsed = serde_json::from_str::<Value>(data).ok()?;
+        self.translate_frame(data.to_owned())
+    }
+
+    pub(super) fn translate_frame(&mut self, data: String) -> Option<ModelStreamEvent> {
+        let mut parsed = serde_json::from_str::<Value>(&data).ok()?;
+        // The JSON tree owns its strings. Don't keep the wire copy while
+        // building canonical messages or repairing the terminal response.
+        drop(data);
         // Responses dispatches on the JSON envelope. The SSE event-name field
         // may be absent or unrelated; it is never a second protocol reader.
         let event_type = parsed.get("type")?.as_str()?;

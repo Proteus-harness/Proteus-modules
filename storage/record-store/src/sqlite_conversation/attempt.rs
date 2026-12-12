@@ -204,7 +204,6 @@ impl SqliteConversationWriter {
         let head = read_head(&tx, &self.binding)?;
         let (open, fact_bytes) = select_owner(&tx, &self.binding, owner)?;
         let ordinal = expected_fact_count + 1;
-        let bytes = pack(&self.binding, owner, open.previous, ordinal, fact_id, body);
         let mut buf = Uuid::encode_buffer();
         let fact_key: &str = fact_id.hyphenated().encode_lower(&mut buf);
         {
@@ -213,14 +212,18 @@ impl SqliteConversationWriter {
             )?;
             let mut rows = query.query([fact_key])?;
             if let Some(row) = rows.next()? {
+                const CONFLICT: &str = "conflicting Conversation fact retry";
                 ensure!(
                     number(row, 0)? == open.previous.sequence
                         && number(row, 1)? == ordinal
-                        && ordinal <= open.fact_count
-                        && row.get_ref(2)?.as_blob()? == bytes.as_slice(),
-                    "conflicting Conversation fact retry"
+                        && ordinal <= open.fact_count,
+                    CONFLICT
                 );
-                return Ok(fact_receipt(owner, fact_id, ordinal, &bytes));
+                let stored = row.get_ref(2)?.as_blob()?;
+                let hash =
+                    owned_digest(&self.binding, owner, open.previous, ordinal, fact_id, body);
+                ensure!(stored.strip_prefix(hash.as_ref()) == Some(body), CONFLICT);
+                return Ok(fact_receipt(owner, fact_id, ordinal, stored));
             }
         }
         ensure!(
@@ -232,9 +235,10 @@ impl SqliteConversationWriter {
             "Conversation fact identity already reserved"
         );
         let total = fact_bytes
-            .checked_add(bytes.len() as u64)
+            .checked_add(32 + body.len() as u64)
             .filter(|&n| n <= MAX_FACT_BYTES)
             .context("Conversation attempt fact byte budget")?;
+        let bytes = pack(&self.binding, owner, open.previous, ordinal, fact_id, body);
         tx.execute(
             "INSERT INTO conversation_fact VALUES (?1,?2,?3,?4)",
             params![

@@ -24,10 +24,15 @@ pub(super) fn thinking_part<S: AsRef<str> + Into<String>>(
 pub(super) struct RedactedThinking(Value);
 
 impl RedactedThinking {
-    pub(super) fn parse(block: Cow<'_, Value>) -> Result<Self, &'static str> {
+    pub(super) fn validate(block: &Value) -> Result<(), &'static str> {
         if block.get("data").and_then(Value::as_str).is_none() {
             return Err("redacted_thinking missing opaque data");
         }
+        Ok(())
+    }
+
+    pub(super) fn parse(block: Cow<'_, Value>) -> Result<Self, &'static str> {
+        Self::validate(&block)?;
         Ok(Self(block.into_owned()))
     }
 

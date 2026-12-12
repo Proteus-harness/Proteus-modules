@@ -97,24 +97,30 @@ pub(super) struct StagedFold(File);
 
 impl StagedFold {
     pub(super) fn capture(dir: &Path, fold: &Fold) -> Option<Self> {
-        // This optional JSON snapshot includes the entire history plus its
-        // envelope. Skip a doomed temporary file; keep the exact writer limit
-        // for escaping, non-text parts and validation state.
-        if crate::snapshot::history_text_at_least(fold.validation.history(), MAX_BYTES) {
+        // Raw text alone can rule out capture without serializing. For a
+        // larger estimate that also counts JSON fields, confirm the refusal
+        // with the actual bounded writer before skipping the temporary file.
+        if fold.history_json_exceeds_limit(MAX_BYTES)
+            && (crate::snapshot::history_text_at_least(fold.validation.history(), MAX_BYTES)
+                || Self::write_snapshot(std::io::sink(), fold).is_none())
+        {
             return None;
         }
         let mut file = tempfile::tempfile_in(dir).ok()?;
+        Self::write_snapshot(&mut file, fold)?;
+        file.rewind().ok()?;
+        Some(Self(file))
+    }
+
+    fn write_snapshot(writer: impl Write, fold: &Fold) -> Option<()> {
         let stream = crate::io::limited_writer(
-            &mut file,
+            writer,
             MAX_BYTES,
             "suspended writer exceeds its byte budget",
         );
         let mut stream = BufWriter::new(stream);
         serde_json::to_writer(&mut stream, fold).ok()?;
-        stream.flush().ok()?;
-        drop(stream);
-        file.rewind().ok()?;
-        Some(Self(file))
+        stream.flush().ok()
     }
 
     pub(super) fn bind(

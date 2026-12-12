@@ -353,8 +353,8 @@ impl OpenAiResponsesClient {
         // State-parser хранит накопленные text parts / tool_calls / usage и
         // выплёвывает финальный `Response` на event `response.completed`.
         let idle_timeout = self.stream_idle_timeout;
-        // Only the optional replay needs the adapter after opening the stream.
-        let fallback = fallback_request.map(|request| (self.clone(), request));
+        // Don't reserve space for the diagnostic client and request in ordinary streams.
+        let fallback = fallback_request.map(|request| Box::new((self.clone(), request)));
         let mut sse = super::sse::events(response);
         let events = async_stream::stream! {
             let mut state = OpenAiStreamState::for_http_stream(compact);
@@ -374,13 +374,11 @@ impl OpenAiResponsesClient {
                         break;
                     }
                 };
-                match chunk {
-                    Ok(event) => {
-                        let Some(mapped) = state.translate(&event.data) else {
+                match chunk.map(|event| event.data) {
+                    Ok(data) => {
+                        let Some(mapped) = state.translate_frame(data) else {
                             continue;
                         };
-                        // The mapped event is owned; release the raw SSE frame before yielding.
-                        drop(event);
                         if matches!(
                             mapped,
                             ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }
@@ -398,25 +396,37 @@ impl OpenAiResponsesClient {
                         }
                     }
                     Err(error) => {
-                        // The broken stream will never repair or complete this response.
-                        // A diagnostic retry builds its result from a separate HTTP response.
+                        // A diagnostic retry reads a new response. Keep only the
+                        // diagnostic text, not the decoder or invalid input bytes.
                         drop(state);
-                        if let Some((client, request)) = fallback {
-                            match client.complete_response(request).await {
-                                Ok(response) => yield Ok(ModelStreamEvent::Response { response }),
+                        drop(sse);
+                        let message = format!("sse transport error: {error}");
+                        drop(error);
+                        if let Some(fallback) = fallback {
+                            let result = Box::pin(async move {
+                                let (client, request) = *fallback;
+                                client.complete_response(request).await
+                            }).await;
+                            match result {
+                                Ok(response) => {
+                                    drop(message);
+                                    yield Ok(ModelStreamEvent::Response { response });
+                                }
                                 Err(fallback_error) => {
-                                    let failure = ModelFailure::from_error(&fallback_error);
-                                    let message = format!(
-                                        "sse transport error: {error}; non-stream fallback failed: {fallback_error}"
+                                    let kind = ModelFailure::from_error(&fallback_error).kind;
+                                    let diagnostic = format!(
+                                        "{message}; non-stream fallback failed: {fallback_error}"
                                     );
+                                    drop(message);
+                                    drop(fallback_error);
                                     yield Ok(ModelStreamEvent::Error {
-                                        failure: ModelFailure::new(failure.kind, message),
+                                        failure: ModelFailure::new(kind, diagnostic),
                                     });
                                 }
                             }
                         } else {
                             yield Ok(ModelStreamEvent::Error {
-                                failure: ModelFailure::new(ModelFailureKind::StreamDisconnected, format!("sse transport error: {error}")),
+                                failure: ModelFailure::new(ModelFailureKind::StreamDisconnected, message),
                             });
                         }
                         saw_terminal_event = true;

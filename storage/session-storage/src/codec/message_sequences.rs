@@ -411,11 +411,12 @@ fn read_page(path: &Path, cursor: &mut String) -> Result<Group<Vec<CanonicalMess
     // Measure the original JSON shape before moving its strings into the page.
     // As with shared blocks, a message decode error takes precedence.
     let json_bytes = compact_json_len(&node.messages);
-    let value = node
-        .messages
-        .into_iter()
-        .map(CanonicalMessage::deserialize)
-        .collect::<serde_json::Result<Vec<_>>>()?;
+    // A fallible collect loses the exact length of the decoded array.
+    // Never reserve more than one group before verifying the chain count.
+    let mut value = Vec::with_capacity(node.messages.len().min(GROUP_SIZE));
+    for message in node.messages {
+        value.push(CanonicalMessage::deserialize(message)?);
+    }
     let json_bytes = json_bytes?;
     cache_stamp(path, before, encoded_bytes)?;
     let has_previous = follow_owned(cursor, node.previous);

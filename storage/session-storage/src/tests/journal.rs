@@ -74,6 +74,7 @@ fn idempotent_tool_result_and_settlement_use_the_revision_before_the_record() {
                     .collect(),
             }),
         );
+        let checkpoint = f.conversation(f.snapshot(), StorageHistoryPoint::Current);
         for call in &calls {
             submit(
                 &mut f,
@@ -101,6 +102,7 @@ fn idempotent_tool_result_and_settlement_use_the_revision_before_the_record() {
             }),
         );
         assert_eq!(recorded_revision.history_revision, 2);
+        let delivered = f.conversation(f.snapshot(), StorageHistoryPoint::Current);
         for call in &calls[1..] {
             submit(
                 &mut f,
@@ -118,6 +120,16 @@ fn idempotent_tool_result_and_settlement_use_the_revision_before_the_record() {
             }),
         );
         assert_eq!(settled_revision.history_revision, 4);
+
+        // Captured results may be inserted inside the checkpoint. Later
+        // delivery and settlement must not change either earlier revision.
+        let snapshot = f.snapshot();
+        for prior in [checkpoint, delivered] {
+            let point = StorageHistoryPoint::Revision {
+                history_revision: prior.revision.history_revision,
+            };
+            assert_eq!(f.conversation(snapshot.clone(), point), prior);
+        }
 
         for (commit, revision) in [
             (recorded, recorded_revision),

@@ -2,22 +2,21 @@ use serde_json::Value;
 
 use crate::domain::{ToolSpec, ToolSurface};
 
-/// Fields used by the OpenAI Responses and Anthropic Messages tool renderers.
-/// The canonical spec stays intact for all other consumers.
-#[derive(Clone, Copy)]
+/// Responses may move the request-local description and input schema.
+/// The selector name and surface stay borrowed; policy is not exposed.
 pub(super) struct ModelTool<'a> {
     pub(super) name: &'a str,
-    pub(super) description: &'a str,
-    pub(super) input_schema: &'a Value,
+    pub(super) description: &'a mut String,
+    pub(super) input_schema: &'a mut Value,
     pub(super) surface: &'a ToolSurface,
 }
 
-impl<'a> From<&'a ToolSpec> for ModelTool<'a> {
-    fn from(spec: &'a ToolSpec) -> Self {
+impl<'a> From<&'a mut ToolSpec> for ModelTool<'a> {
+    fn from(spec: &'a mut ToolSpec) -> Self {
         Self {
             name: &spec.name,
-            description: &spec.description,
-            input_schema: &spec.input_schema,
+            description: &mut spec.description,
+            input_schema: &mut spec.input_schema,
             surface: &spec.surface,
         }
     }

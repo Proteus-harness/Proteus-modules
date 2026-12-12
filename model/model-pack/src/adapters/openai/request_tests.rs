@@ -247,7 +247,7 @@ fn rendered_tool_calls_keep_argument_bytes_and_wire_key_order() {
     let large = json!({"text": format!(" {}\n🦀\t", "x".repeat(512 * 1024))});
     let encoded_large = large.to_string();
     let request = req(vec![
-        ToolCall::new("call_raw", "fixture_fn", json!({})).with_raw_arguments(raw),
+        ToolCall::new("call_raw", "fixture_fn", json!({"ignored":true})).with_raw_arguments(raw),
         ToolCall::new("call_json", "fixture_fn", args),
         ToolCall::new("call_large", "fixture_fn", large),
         ToolCall::new("call_note", "fixture_note", json!({"input":freeform}))
@@ -259,9 +259,15 @@ fn rendered_tool_calls_keep_argument_bytes_and_wire_key_order() {
         {"type":"function_call","call_id":"call_large","name":"fixture_fn","arguments":encoded_large},
         {"type":"custom_tool_call","call_id":"call_note","name":"fixture_note","input":freeform},
     ]);
-    let body = OpenAiResponsesClient::from_provider_config(json!({}))
-        .unwrap()
-        .request_body(&request, false)
+    let client = OpenAiResponsesClient::from_provider_config(json!({})).unwrap();
+    let mut retry = request.clone();
+    let streamed = client
+        .encode_body(&mut retry, ResponseMode::StreamWithFallback)
+        .unwrap();
+    assert_eq!(retry, request);
+    assert_eq!(streamed["input"], expected);
+    let body = client
+        .encode_body(&mut retry, ResponseMode::Complete)
         .unwrap();
     assert!(
         body["input"].to_string() == expected.to_string(),
@@ -308,8 +314,10 @@ fn tool_result_type_uses_the_latest_preceding_call_or_function_default() {
             call("reused", ToolCallSurface::Function),
             result("reused"),
             result("stays-freeform"),
-            call("reused", ToolCallSurface::Freeform),
+            call("reused", ToolCallSurface::Freeform)
+                .with_metadata(json!({"private":"not on the wire"})),
             result("reused"),
+            result("stays-freeform"),
         ],
     );
     let profile = OpenAiModelProfile::from_provider_config(&json!({})).unwrap();
@@ -322,7 +330,9 @@ fn tool_result_type_uses_the_latest_preceding_call_or_function_default() {
         serde_json::to_vec(&retry).unwrap(),
         serde_json::to_vec(&request).unwrap()
     );
-    assert_eq!(encode(&mut retry, false), body);
+    let owned = encode(&mut retry, false);
+    assert_eq!(owned.to_string(), body.to_string());
+    assert!(!owned.to_string().contains("not on the wire"));
     let projected = body["input"].as_array().unwrap();
     assert_eq!(projected.len(), request.messages.len());
     for (index, kind, id) in [
@@ -332,6 +342,7 @@ fn tool_result_type_uses_the_latest_preceding_call_or_function_default() {
         (6, "function_call_output", "reused"),
         (7, "custom_tool_call_output", "stays-freeform"),
         (9, "custom_tool_call_output", "reused"),
+        (10, "custom_tool_call_output", "stays-freeform"),
     ] {
         assert_eq!(
             projected[index].to_string(),

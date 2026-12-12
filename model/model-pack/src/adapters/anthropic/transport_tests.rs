@@ -80,7 +80,8 @@ async fn sse_preserves_initial_content_and_inline_tool_images_on_the_wire() {
         ),
         (
             "content_block_delta",
-            json!({"index":0,"delta":{"type":"text_delta","text":"text"}}),
+            // The outer SSE event, not a conflicting JSON type, routes this delta.
+            json!({"type":"message_stop","index":0,"delta":{"type":"text_delta","text":"text"}}),
         ),
         ("content_block_stop", json!({"index":0})),
         (
@@ -170,10 +171,17 @@ async fn sse_error_and_clean_eof_never_complete_a_partial_response() {
     for (tail, expected) in [
         (String::new(), ModelFailureKind::StreamDisconnected),
         (
-            sse(&[(
-                "error",
-                json!({"error":{"type":"overloaded_error","message":"Overloaded"}}),
-            )]),
+            sse(&[
+                (
+                    "error",
+                    json!({"error":{"type":"overloaded_error","message":"Overloaded"}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"index":0,"delta":{"type":"text_delta","text":"late"}}),
+                ),
+                ("message_stop", json!({})),
+            ]),
             ModelFailureKind::Retryable {
                 retry_delay_ms: None,
             },
@@ -191,21 +199,16 @@ async fn sse_error_and_clean_eof_never_complete_a_partial_response() {
             .unwrap()
             .collect::<Vec<_>>()
             .await;
-        let failures: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                Ok(ModelStreamEvent::Error { failure }) => Some(failure),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, expected);
-        assert!(failures[0].completed_messages.is_empty());
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, Ok(ModelStreamEvent::Response { .. })))
-        );
+        let [
+            Ok(ModelStreamEvent::TextDelta { text, .. }),
+            Ok(ModelStreamEvent::Error { failure }),
+        ] = events.as_slice()
+        else {
+            panic!("expected only the initial delta and terminal error");
+        };
+        assert_eq!(text, "partial");
+        assert_eq!(failure.kind, expected);
+        assert!(failure.completed_messages.is_empty());
         assert_eq!(server.await.unwrap().len(), 1);
     }
 }

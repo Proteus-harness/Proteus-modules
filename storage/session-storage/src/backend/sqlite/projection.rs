@@ -223,12 +223,29 @@ fn bounded_json(fold: &Fold) -> Result<Option<Vec<u8>>> {
     // A fold that cannot possibly fit still goes through the same serializer
     // and limit. Preserve prior field errors without buffering doomed bytes.
     // A shorter future encoding can still fall through and store its real bytes.
-    if crate::snapshot::history_text_at_least(fold.validation.history(), FOLD_LIMIT)
-        && !write_bounded_fold(std::io::sink(), fold)?
-    {
+    if fold.history_json_exceeds_limit(FOLD_LIMIT) && !write_bounded_fold(std::io::sink(), fold)? {
         return Ok(None);
     }
-    Ok(write_bounded_fold(&mut bytes, fold)?.then_some(bytes))
+    Ok(write_bounded_fold(CheckpointBuffer(&mut bytes), fold)?.then_some(bytes))
+}
+
+// A large string can set a non-power-of-two capacity just below the
+// checkpoint limit. A closing quote must not double that buffer. The
+// outer limited_writer has already checked the entire incoming chunk.
+struct CheckpointBuffer<'a>(&'a mut Vec<u8>);
+
+impl std::io::Write for CheckpointBuffer<'_> {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        let capacity = self.0.capacity();
+        if chunk.len() > capacity - self.0.len() && capacity > FOLD_LIMIT / 2 {
+            self.0.reserve_exact(FOLD_LIMIT - self.0.len());
+        }
+        self.0.write(chunk)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
 }
 
 fn write_bounded_fold(writer: impl std::io::Write, fold: &Fold) -> Result<bool> {
@@ -341,7 +358,9 @@ pub(super) fn stage_display(
          WHERE display.seq<=?1 ORDER BY display.seq",
     )?;
     let mut rows = statement.query([i64::try_from(revision.session_seq)?])?;
-    while let Some(row) = rows.next()? {
+    let mut expected = Some(1_u64);
+    let mut next_row = rows.next()?;
+    while let Some(row) = next_row {
         ensure!(!cancelled(), "display snapshot capture canceled");
         let bytes = payload_bytes(row, 1)?;
         let record = record::decode_for_session(id, u64::try_from(row.get::<_, i64>(0)?)?, bytes)?;
@@ -350,6 +369,9 @@ pub(super) fn stage_display(
             "SQLite display index does not match its record"
         );
         let at_end = record.session_seq == revision.session_seq;
+        let contiguous = expected == Some(record.session_seq);
+        expected = contiguous.then(|| record.session_seq + 1);
+        let mut lookahead = None;
         // finish_projection drops a one-record history once the staged
         // page is full. Text alone is a lower bound (no earlier checkpoint
         // to elide). Still drain and validate the query through EOF.
@@ -362,12 +384,30 @@ pub(super) fn stage_display(
             )
         {
             stage = None;
-        } else if let Some(writer) = &mut stage
-            && writer.push_owned(record, at_end).is_err()
-        {
-            return Ok(None);
+        } else if let Some(writer) = &mut stage {
+            if at_end
+                && contiguous
+                && revision.session_seq > 1
+                && revision.history_revision == revision.session_seq
+                && writer.can_discard_indexed_append(&record)
+            {
+                // Only EOF proves this is the final row. On an extra row
+                // or a cursor error, preserve the original write precedence.
+                let next = rows.next();
+                if matches!(next, Ok(None)) {
+                    return Ok(None);
+                }
+                lookahead = Some(next);
+            }
+            if writer.push_owned(record, at_end).is_err() {
+                return Ok(None);
+            }
         }
         sole_candidate = false;
+        next_row = match lookahead {
+            Some(next) => next?,
+            None => rows.next()?,
+        };
     }
     Ok(stage.and_then(|writer| writer.finish_projection(revision)))
 }

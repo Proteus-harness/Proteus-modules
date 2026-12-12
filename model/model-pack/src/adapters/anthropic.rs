@@ -215,7 +215,7 @@ impl AnthropicMessagesClient {
         let request = self.prepare_request(request, true)?;
         let response = send_with_transport_retry(request).await?;
         let status = response.status();
-        if matches!(status.as_u16(), 400 | 529) {
+        if errors::may_recover_http(status) {
             let response_text = response.text().await?;
             return Err(anyhow::Error::new(errors::http_failure(
                 status,
@@ -233,8 +233,8 @@ impl AnthropicMessagesClient {
         let mut sse = super::sse::events(response);
         let events = async_stream::stream! {
             let terminal = loop {
-                let event = match sse.next().await {
-                    Some(Ok(event)) => event,
+                let mapped = match sse.next().await {
+                    Some(Ok(event)) => state.translate_frame(&event.event, event.data),
                     Some(Err(error)) => break ModelStreamEvent::Error {
                         failure: ModelFailure::other(format!("sse transport error: {error}")),
                     },
@@ -245,10 +245,9 @@ impl AnthropicMessagesClient {
                         ),
                     },
                 };
-                let Some(mapped) = state.translate(&event.event, &event.data) else {
+                let Some(mapped) = mapped else {
                     continue;
                 };
-                drop(event);
                 match mapped {
                     ModelStreamEvent::Error { mut failure } => {
                         failure.kind = errors::stream_failure_kind(status, failure.kind);
@@ -258,8 +257,10 @@ impl AnthropicMessagesClient {
                     delta => yield Ok(delta),
                 }
             };
-            // A terminal event owns its payload, including on partial-stream failure.
+            // The consumer may hold the terminal event without polling again.
+            // Neither response nor failure needs the decoder or unread HTTP body.
             drop(state);
+            drop(sse);
             yield Ok(terminal);
         };
         Ok(Box::pin(events))

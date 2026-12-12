@@ -103,6 +103,9 @@ fn moved_message_arrays_preserve_provider_json_bytes_and_merged_roles() {
             CanonicalMessage::text(MessageRole::User, "second"),
             CanonicalMessage::text(MessageRole::Assistant, "reply"),
             CanonicalMessage::text(MessageRole::User, "last"),
+            CanonicalMessage::new(MessageRole::Assistant, vec![]),
+            CanonicalMessage::text(MessageRole::User, "same role"),
+            CanonicalMessage::text(MessageRole::Assistant, "done"),
         ],
     );
     request.limits.max_output_tokens = None;
@@ -117,7 +120,11 @@ fn moved_message_arrays_preserve_provider_json_bytes_and_merged_roles() {
                 {"type": "text", "text": "second"},
             ]},
             {"role": "assistant", "content": [{"type": "text", "text": "reply"}]},
-            {"role": "user", "content": [{"type": "text", "text": "last"}]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "last"},
+                {"type": "text", "text": "same role"},
+            ]},
+            {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
         ],
     });
     let body = to_anthropic_request(&request).unwrap();

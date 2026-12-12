@@ -41,14 +41,6 @@ pub(super) fn lock_for_read<'a, T>(
     }
 }
 
-fn text_reaches_page_budget(record: &JournalRecord) -> bool {
-    let JournalEntry::HistoryMutated(change) = &record.entry else {
-        return false;
-    };
-    change.new_revision == 1
-        && history_text_at_least(&change.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET)
-}
-
 impl StorageService {
     pub(super) fn open_display_snapshot(
         &self,
@@ -155,7 +147,7 @@ impl StorageService {
                     if record.entry.kind().is_display_record()
                         && let Some(writer) = display
                     {
-                        if (record.session_seq == 1 && at_end && text_reaches_page_budget(record))
+                        if (at_end && writer.discards_terminal_history(record))
                             || writer.push(record, at_end).is_err()
                         {
                             *display = None;
@@ -306,16 +298,11 @@ impl StorageService {
         let (mut source, fold) =
             conversation::replay_with_head(owner, id, cancelled, |fold, record, head| {
                 fold.apply_display_read(id, record.into(), |record| {
-                    // finish_projection discards this singleton. Only the full
-                    // pinned head, including the canonical tail, can establish it.
+                    let at_end = record.session_seq == head.session_seq;
                     if record.entry.kind().is_display_record()
                         && let Some(writer) = &mut display
-                        && ((head.session_seq == 1
-                            && record.session_seq == 1
-                            && text_reaches_page_budget(record))
-                            || writer
-                                .push(record, record.session_seq == head.session_seq)
-                                .is_err())
+                        && ((at_end && writer.discards_terminal_history(record))
+                            || writer.push(record, at_end).is_err())
                     {
                         display = None;
                     }

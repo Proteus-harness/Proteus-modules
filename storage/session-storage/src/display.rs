@@ -129,6 +129,26 @@ impl DisplayWriter {
         })
     }
 
+    /// The strict fold has reached the pinned end. Every physical row,
+    /// including hidden facts, occupies a sequence number. Only a run of
+    /// Appends (or a singleton) can be discarded by finish_projection.
+    pub fn discards_terminal_history(&self, record: &JournalRecord) -> bool {
+        let JournalEntry::HistoryMutated(change) = &record.entry else {
+            return false;
+        };
+        let singleton = record.session_seq == 1 && change.new_revision == 1;
+        let append_only = change.mutation == HistoryMutationKind::Append
+            && record.session_seq.checked_sub(1) == Some(self.append_records);
+        if !singleton && !append_only {
+            return false;
+        }
+        // Appends never elide a checkpoint prefix. Text alone is a lower
+        // bound for the last line; earlier bytes include the line endings.
+        let staged = self.budget - self.remaining;
+        let missing = (SESSION_STORAGE_PAGE_BYTE_BUDGET as u64).saturating_sub(staged);
+        missing == 0 || crate::snapshot::history_text_at_least(&change.messages, missing as usize)
+    }
+
     pub fn push(&mut self, record: &JournalRecord, at_end: bool) -> Result<()> {
         if let Some((owner, prefix, bytes)) = self.write_record(record, at_end)?
             && let JournalEntry::HistoryMutated(change) = &record.entry
@@ -136,6 +156,21 @@ impl DisplayWriter {
             self.keep_checkpoint(owner, (&change.messages[..]).into(), prefix, bytes);
         }
         Ok(())
+    }
+
+    /// The caller must establish an exact, contiguous SQLite index and EOF.
+    /// Reserve the full record plus newline so tight budgets still fail early.
+    pub fn can_discard_indexed_append(&self, record: &JournalRecord) -> bool {
+        let JournalEntry::HistoryMutated(change) = &record.entry else {
+            return false;
+        };
+        self.remaining > SESSION_STORAGE_MAX_RECORD_BYTES as u64
+            && record.session_seq.checked_sub(1) == Some(self.append_records)
+            && change.mutation == HistoryMutationKind::Append
+            && crate::snapshot::history_text_at_least(
+                &change.messages,
+                SESSION_STORAGE_PAGE_BYTE_BUDGET,
+            )
     }
 
     /// Indexed SQLite and warm JSONL scans own their display rows. Preserve

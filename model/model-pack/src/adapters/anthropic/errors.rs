@@ -2,13 +2,26 @@ use serde_json::Value;
 
 use crate::model_standard::{ModelFailure, ModelFailureKind};
 
+pub(super) fn may_recover_http(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 400 | 529)
+}
+
 pub(super) fn http_failure(status: reqwest::StatusCode, body: &str) -> ModelFailure {
-    let parsed = serde_json::from_str::<Value>(body).ok();
-    failure_from_error_value(
-        parsed.as_ref().and_then(|value| value.get("error")),
-        Some(status.as_u16()),
-        format!("Anthropic API error {status}: {body}"),
-    )
+    // Only the recovery kind can depend on parsed JSON. Release the tree
+    // before formatting the HTTP diagnostic, which preserves the raw body.
+    let kind = if may_recover_http(status) {
+        let parsed = serde_json::from_str::<Value>(body).ok();
+        let error = parsed.as_ref().and_then(|value| value.get("error"));
+        classify_error(error, Some(status.as_u16())).0
+    } else {
+        ModelFailureKind::Other
+    };
+    ModelFailure::new(kind, format!("Anthropic API error {status}: {body}"))
+}
+
+pub(super) fn stream_failure(error: Option<&Value>) -> ModelFailure {
+    let (kind, message) = classify_error(error, None);
+    ModelFailure::new(kind, message.unwrap_or("unknown anthropic error"))
 }
 
 /// Only HTTP 200 establishes the documented Messages SSE recovery semantics.
@@ -26,11 +39,10 @@ pub(super) fn stream_failure_kind(
 
 /// HTTP status plus provider error type identify the narrow recovery cases.
 /// None is an error event in an established SSE stream, not an unknown HTTP status.
-pub(super) fn failure_from_error_value(
+fn classify_error(
     error: Option<&Value>,
     http_status: Option<u16>,
-    fallback_message: impl Into<String>,
-) -> ModelFailure {
+) -> (ModelFailureKind, Option<&str>) {
     let provider_type = error
         .and_then(|error| error.get("type"))
         .and_then(Value::as_str);
@@ -48,13 +60,7 @@ pub(super) fn failure_from_error_value(
         },
         _ => ModelFailureKind::Other,
     };
-    // Keep the existing non-stream HTTP diagnostic, including status and raw body.
-    // SSE keeps the provider's message or its existing fallback.
-    let message = match (http_status, provider_message) {
-        (None, Some(message)) => message.to_owned(),
-        _ => fallback_message.into(),
-    };
-    ModelFailure::new(kind, message)
+    (kind, provider_message)
 }
 
 #[cfg(test)]
@@ -150,11 +156,11 @@ mod tests {
             json!({"message": "prompt is too long"}),
             Value::Null,
         ] {
-            for status in [None, Some(400), Some(529)] {
-                assert_eq!(
-                    failure_from_error_value(Some(&error), status, "fallback").kind,
-                    ModelFailureKind::Other
-                );
+            assert_eq!(stream_failure(Some(&error)).kind, ModelFailureKind::Other);
+            let body = json!({"error": error}).to_string();
+            for status in [400, 529] {
+                let failure = http_failure(reqwest::StatusCode::from_u16(status).unwrap(), &body);
+                assert_eq!(failure.kind, ModelFailureKind::Other);
             }
         }
         for body in ["not JSON", "null", "{}"] {
@@ -165,13 +171,14 @@ mod tests {
         }
         let exact = json!({"type": "invalid_request_error", "message": "prompt is too long"});
         assert_eq!(
-            failure_from_error_value(Some(&exact), Some(400), "fallback").kind,
+            http_failure(
+                reqwest::StatusCode::BAD_REQUEST,
+                &json!({"error": exact}).to_string()
+            )
+            .kind,
             ModelFailureKind::ContextWindowExceeded
         );
-        assert_eq!(
-            failure_from_error_value(Some(&exact), None, "fallback").kind,
-            ModelFailureKind::Other
-        );
+        assert_eq!(stream_failure(Some(&exact)).kind, ModelFailureKind::Other);
     }
 
     #[test]

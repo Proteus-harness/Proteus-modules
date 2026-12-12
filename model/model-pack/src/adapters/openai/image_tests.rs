@@ -1,7 +1,7 @@
 use super::{
     OpenAiPromptCacheConfig,
     model_profile::OpenAiModelProfile,
-    request::{to_openai_request, to_openai_request_with_cache},
+    request::{encode_request, to_openai_request},
 };
 use crate::{
     domain::{ImageRef, ModelRef, ToolCall, ToolCallSurface, ToolContent, ToolResult},
@@ -90,7 +90,19 @@ fn tool_result_body(
             CanonicalMessage::new(MessageRole::Tool, vec![ContentPart::ToolResult { result }]),
         ],
     );
-    to_openai_request_with_cache(&request, &OpenAiPromptCacheConfig::default(), &profile)
+    let cache = OpenAiPromptCacheConfig::default();
+    let mut replayable = request.clone();
+    let first = encode_request(&mut replayable, &cache, &profile, true);
+    assert_eq!(replayable, request);
+    let owned = encode_request(&mut replayable, &cache, &profile, false);
+    let wire = |result: &anyhow::Result<serde_json::Value>| {
+        result
+            .as_ref()
+            .map(ToString::to_string)
+            .map_err(ToString::to_string)
+    };
+    assert_eq!(wire(&first), wire(&owned));
+    owned
 }
 
 #[test]
@@ -107,6 +119,7 @@ fn function_and_custom_outputs_keep_text_and_image_order() {
             },
             inline_image("image/gif", TOOL_GIF),
         ]);
+        let result = result.with_metadata(serde_json::json!({"private": "not for the model"}));
         let body = tool_result_body(result, surface, true).unwrap();
         assert_eq!(body["input"].as_array().unwrap().len(), 2);
         assert_eq!(
