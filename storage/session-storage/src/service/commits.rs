@@ -50,6 +50,13 @@ impl State {
                     before == commit.expected,
                     "operation retry changed its original expected revision"
                 );
+                #[cfg(all(unix, feature = "private-conversation"))]
+                if ack.record.entry != record.entry
+                    && self.writer(&commit.lease)?.conversation_root.is_none()
+                {
+                    let dir = self.writer_path(&commit.lease)?;
+                    objects::legacy_retry_paths(&dir, &mut record.entry)?;
+                }
                 ensure!(
                     ack.record.entry == record.entry
                         && ack.record.timestamp_ms == commit.timestamp_ms

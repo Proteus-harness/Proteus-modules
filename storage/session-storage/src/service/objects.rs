@@ -31,6 +31,29 @@ fn read_path(session: &SessionLocator, sha256: &str, bytes: u64) -> Result<PathB
 /// request, a response, or a full checkpoint. Opaque payloads are untouched.
 #[cfg(all(unix, feature = "private-conversation"))]
 pub(super) fn bind_image_paths(root: &Path, entry: &mut JournalEntry) -> Result<()> {
+    visit_images(entry, |image| {
+        image.path = object_path(root, &image.id, 0)?;
+        Ok(())
+    })
+}
+
+// A lost acknowledgement can be reconciled after another offline handback.
+// Only the prior managed path for this exact object is equivalent.
+#[cfg(all(unix, feature = "private-conversation"))]
+pub(super) fn legacy_retry_paths(dir: &Path, entry: &mut JournalEntry) -> Result<()> {
+    visit_images(entry, |image| {
+        if image.path == object_path(&conversation_migration::managed_root(dir), &image.id, 0)? {
+            image.path = object_path(dir, &image.id, 0)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+fn visit_images(
+    entry: &mut JournalEntry,
+    mut visit: impl FnMut(&mut proteus_contracts::domain::ImageRef) -> Result<()>,
+) -> Result<()> {
     use proteus_contracts::{model_standard::ContentPart, storage::journal::ModelResponseOutcome};
 
     let messages = match entry {
@@ -45,7 +68,7 @@ pub(super) fn bind_image_paths(root: &Path, entry: &mut JournalEntry) -> Result<
     };
     for part in messages.iter_mut().flat_map(|message| &mut message.parts) {
         if let ContentPart::Image { image } = &mut part.payload {
-            image.path = object_path(root, &image.id, 0)?;
+            visit(image)?;
         }
     }
     Ok(())

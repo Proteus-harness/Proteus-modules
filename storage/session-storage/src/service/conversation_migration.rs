@@ -47,6 +47,9 @@ const MAX_MANIFEST_BYTES: usize = 1 << 20;
 const MANAGED_ROOT: &str = ".conversation";
 const SOURCE_SCHEMA: u32 = 2;
 
+mod rollback;
+pub use rollback::rollback_conversation;
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacySource {
@@ -429,6 +432,12 @@ pub(super) fn publish_owner(
         "activation requires the original session's managed Conversation root"
     );
     let mut persisted = control::load_persisted(&source)?;
+    if let Some(control) = &persisted
+        && control.conversation.is_none()
+        && exists(&managed)?
+    {
+        rollback::archive_retired(&source, expected_id, control)?;
+    }
     if !exists(&managed.join(PREPARED_RECEIPT))? {
         prepare_locked(&source, expected_id, &managed, persisted.as_ref())?;
     }
@@ -627,7 +636,14 @@ fn inspect_images(source: &Path, destination: Option<&Path>) -> Result<Vec<Stora
                 "legacy attachment hash differs"
             );
             let target = destination.join("images").join(name);
-            atomic_write(&target, &bytes)?;
+            if exists(&target)? {
+                ensure!(
+                    verify_image(&target, name)? == bytes.len() as u64,
+                    "attachment collision at rollback destination"
+                );
+            } else {
+                atomic_write(&target, &bytes)?;
+            }
             bytes.len() as u64
         } else {
             verify_image(&path, name)?
@@ -780,6 +796,32 @@ mod tests {
             let published = control_bytes(&source);
             assert_eq!(publish_owner(&source, id, &destination).unwrap(), owner);
             assert_eq!(control_bytes(&source), published);
+        }
+    }
+
+    #[test]
+    fn rollback_requires_both_the_slot_and_the_canonical_writer() {
+        use record_store::sqlite_conversation::CanonicalWriter;
+        for kind in [BackendKind::Jsonl, BackendKind::Sqlite] {
+            let (fixture, source, destination, prepared) = prepared_fixture(kind);
+            let id = fixture.descriptor.session.session_id;
+            let owner = publish_owner(&source, id, &destination).unwrap();
+            let before = control_bytes(&source);
+            let receiver = CanonicalWriter::open(
+                &destination,
+                &carrier(&owner.launch),
+                prepared.source_revision.session_seq,
+            )
+            .unwrap();
+            let error = rollback_conversation(&source, id).unwrap_err();
+            assert!(format!("{error:#}").contains("active writer"), "{error:#}");
+            assert_eq!(control_bytes(&source), before);
+            drop(receiver);
+            assert_eq!(
+                rollback_conversation(&source, id).unwrap(),
+                prepared.source_revision
+            );
+            assert!(control::load(&source).unwrap().conversation.is_none());
         }
     }
 

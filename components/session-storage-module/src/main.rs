@@ -171,20 +171,23 @@ fn run() -> Result<()> {
         return Ok(());
     }
     #[cfg(all(unix, feature = "private-conversation"))]
-    if arguments
-        .get(1)
-        .is_some_and(|arg| arg == "--activate-conversation")
+    if let Some(command @ ("--activate-conversation" | "--rollback-conversation")) =
+        arguments.get(1).and_then(|argument| argument.to_str())
     {
         anyhow::ensure!(
             arguments.len() == 4,
-            "usage: --activate-conversation SESSION_DIRECTORY SESSION_UUID"
+            "usage: {command} SESSION_DIRECTORY SESSION_UUID"
         );
         let id = arguments[3]
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("session UUID is not UTF-8"))?
             .parse::<proteus_contracts::domain::SessionId>()?;
-        let revision =
-            session_storage::activate_conversation(std::path::Path::new(&arguments[2]), id)?;
+        let dir = std::path::Path::new(&arguments[2]);
+        let revision = if command == "--activate-conversation" {
+            session_storage::activate_conversation(dir, id)?
+        } else {
+            session_storage::rollback_conversation(dir, id)?
+        };
         println!("{}", serde_json::to_string(&revision)?);
         return Ok(());
     }

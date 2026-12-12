@@ -333,3 +333,225 @@ fn interrupted_preparation_is_retryable_but_never_moves_the_active_owner() {
         assert_eq!(acquire(&mut cold, &live).1, ack.revision);
     }
 }
+
+fn rollback(f: &Migrated) -> Output {
+    run("--rollback-conversation", &f.dir, f.old.session_id)
+}
+
+fn assert_retired(client: &mut Client, session: SessionLocator) {
+    client.send(&SessionStorageRequest::AcquireWriter { session });
+    assert!(
+        client.receive().get("error").is_some(),
+        "retired locator admitted"
+    );
+}
+
+fn ledger(dir: &Path) -> PathBuf {
+    dir.parent().unwrap().join(format!(
+        ".{}.storage-control.json",
+        dir.file_name().unwrap().to_str().unwrap()
+    ))
+}
+
+#[test]
+fn rollback_preserves_both_image_generations_and_all_confirmed_operations() {
+    for module in ["jsonl", "sqlite"] {
+        let f = Migrated::new(module);
+        let mut active = Client::new(module);
+        let descriptor = open(&mut active, &f.dir);
+        let current = descriptor.session;
+        let (lease, start) = acquire(&mut active, &current);
+        let prior = resume(&mut active, &lease);
+        let white = put_png(&mut active, &lease, WHITE);
+        let mut second = append(lease.clone(), start, white);
+        let JournalEntry::HistoryMutated(row) = &mut second.entry else {
+            unreachable!()
+        };
+        row.mutation = HistoryMutationKind::Replace;
+        row.messages.insert(0, prior.messages[0].clone());
+        let ack = commit(&mut active, second.clone());
+        let previous_owner = fs::read(ledger(&f.dir)).unwrap();
+        active.execute(SessionStorageRequest::HibernateWriter {
+            lease: lease.clone(),
+        });
+        assert!(
+            !rollback(&f).status.success(),
+            "hibernating writer still owns its slot"
+        );
+        active.kill();
+        assert!(
+            !run("--rollback-conversation", &f.dir, new_session_id())
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(ledger(&f.dir)).unwrap(), previous_owner);
+        assert!(!f.dir.join("images").exists());
+
+        assert_eq!(revision(rollback(&f)), ack.revision);
+        let receipt = fs::read(ledger(&f.dir)).unwrap();
+        assert_eq!(revision(rollback(&f)), ack.revision);
+        assert_eq!(fs::read(ledger(&f.dir)).unwrap(), receipt);
+        let mut cold = Client::new(module);
+        let restored = open(&mut cold, &f.dir);
+        assert_eq!(restored.session.session_id, current.session_id);
+        assert_eq!(restored.record_location.as_ref().unwrap(), &f.journal);
+        assert_eq!(restored.parent_session_id, descriptor.parent_session_id);
+        assert_retired(&mut cold, current);
+        assert_retired(&mut cold, f.old.clone());
+        let (new_lease, head) = acquire(&mut cold, &restored.session);
+        assert_ne!(new_lease.generation, lease.generation);
+        assert_eq!(head, ack.revision);
+        let state = resume(&mut cold, &new_lease);
+        assert_eq!(state.messages.len(), 2);
+        for (msg, png) in state.messages.iter().zip([BLACK, WHITE]) {
+            assert_png(
+                &mut cold,
+                &restored.session,
+                &f.dir,
+                msg.image_refs().next().unwrap(),
+                png,
+            );
+        }
+        second.lease = new_lease.clone();
+        let recovered = commit(&mut cold, second.clone());
+        assert_eq!(recovered.operation_id, ack.operation_id);
+        assert_eq!(recovered.revision, head);
+        assert_eq!(recovered.record.timestamp_ms, ack.record.timestamp_ms);
+        assert_eq!(recovered.record.thread_id, ack.record.thread_id);
+        assert_eq!(
+            cold.execute(SessionStorageRequest::CommitStatus {
+                session: restored.session.clone(),
+                operation_id: second.operation_id,
+            }),
+            SessionStorageResponse::CommitStatus {
+                ack: Some(recovered)
+            }
+        );
+        let third = commit(
+            &mut cold,
+            append(
+                new_lease.clone(),
+                head,
+                CanonicalMessage::text(MessageRole::User, "after rollback"),
+            ),
+        );
+        cold.execute(SessionStorageRequest::ReleaseWriter { lease: new_lease });
+        cold.kill();
+        assert_eq!(
+            revision(rollback(&f)),
+            head,
+            "retry must not roll back newer writes"
+        );
+        assert_eq!(
+            revision(run("--activate-conversation", &f.dir, f.old.session_id)),
+            third.revision
+        );
+        assert!(
+            fs::read_dir(&f.dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".conversation-retired-")
+                })
+        );
+        let mut again = Client::new(module);
+        let second_owner = open(&mut again, &f.dir).session;
+        assert_retired(&mut again, restored.session);
+        let (lease, revision) = acquire(&mut again, &second_owner);
+        assert_eq!(revision, third.revision);
+        assert_eq!(resume(&mut again, &lease).messages.len(), 3);
+    }
+}
+
+#[test]
+fn rollback_after_lost_publication_reuses_only_an_exact_prefix() {
+    for module in ["jsonl", "sqlite"] {
+        let f = Migrated::new(module);
+        let mut current = Client::new(module);
+        let session = open(&mut current, &f.dir).session;
+        let (lease, start) = acquire(&mut current, &session);
+        let first = commit(
+            &mut current,
+            append(lease, start, CanonicalMessage::text(MessageRole::User, "a")),
+        );
+        current.kill();
+        let before = fs::read(ledger(&f.dir)).unwrap();
+        assert_eq!(revision(rollback(&f)), first.revision);
+
+        // Restore only the synthetic pre-publication ledger. This is exactly
+        // the durable state after writing the receipt but before Control rename.
+        fs::write(ledger(&f.dir), before).unwrap();
+        let mut continued = Client::new(module);
+        let (lease, head) = acquire(&mut continued, &session);
+        assert_eq!(head, first.revision);
+        let latest = commit(
+            &mut continued,
+            append(lease, head, CanonicalMessage::text(MessageRole::User, "b")),
+        );
+        continued.kill();
+        assert_eq!(revision(rollback(&f)), latest.revision);
+        let mut cold = Client::new(module);
+        let restored = open(&mut cold, &f.dir).session;
+        let (lease, head) = acquire(&mut cold, &restored);
+        assert_eq!(head, latest.revision);
+        let state = resume(&mut cold, &lease);
+        assert_eq!(state.messages.len(), 3);
+        assert_eq!(state.messages[1].display_text(), "a");
+        assert_eq!(state.messages[2].display_text(), "b");
+    }
+}
+
+#[test]
+fn corrupted_or_conflicting_rollback_targets_do_not_replace_the_owner() {
+    for module in ["jsonl", "sqlite"] {
+        let f = Migrated::new(module);
+        let mut client = Client::new(module);
+        let current = open(&mut client, &f.dir).session;
+        let (lease, start) = acquire(&mut client, &current);
+        let latest = commit(
+            &mut client,
+            append(
+                lease,
+                start,
+                CanonicalMessage::text(MessageRole::User, "active"),
+            ),
+        );
+        client.kill();
+        let before = fs::read(ledger(&f.dir)).unwrap();
+        let journal = fs::read(&f.journal).unwrap();
+        let image = f.dir.join(".conversation").join("images").join(BLACK.0);
+        let bytes = fs::read(&image).unwrap();
+        fs::write(&image, b"corrupt").unwrap();
+        assert!(!rollback(&f).status.success());
+        assert_eq!(fs::read(ledger(&f.dir)).unwrap(), before);
+        assert_eq!(fs::read(&f.journal).unwrap(), journal);
+        fs::write(&image, &bytes).unwrap();
+        fs::create_dir(f.dir.join("images")).unwrap();
+        let conflicting = f.dir.join("images").join(BLACK.0);
+        fs::write(&conflicting, b"collision").unwrap();
+        assert!(!rollback(&f).status.success());
+        assert_eq!(fs::read(&conflicting).unwrap(), b"collision");
+        assert_eq!(fs::read(ledger(&f.dir)).unwrap(), before);
+        fs::remove_file(&conflicting).unwrap();
+        fs::write(
+            &f.journal,
+            b"damaged donor
+",
+        )
+        .unwrap();
+        assert!(!rollback(&f).status.success());
+        assert_eq!(fs::read(ledger(&f.dir)).unwrap(), before);
+        assert_eq!(
+            fs::read(&f.journal).unwrap(),
+            b"damaged donor
+"
+        );
+        let mut current_client = Client::new(module);
+        let (lease, head) = acquire(&mut current_client, &current);
+        assert_eq!(head, latest.revision);
+        assert_eq!(resume(&mut current_client, &lease).messages.len(), 2);
+    }
+}
