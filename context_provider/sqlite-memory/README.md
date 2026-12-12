@@ -50,3 +50,15 @@ schema_version = 2
 ```sh
 python3 scripts/test.py -p sqlite-memory compare_prefix_index -- --ignored --nocapture
 ```
+
+[Сквозная проверка](../../tests/test_sqlite_memory_versions.py) запускает
+отдельный процесс Core на каждом шаге. Для неё укажите пути
+`PROTEUS_TEST_CORE`, `PROTEUS_TEST_HARNESS_ROOT` (исходники Core),
+`PROTEUS_TEST_REFERENCE_MODULE`, `PROTEUS_TEST_SESSION_STORAGE_MODULE`,
+`PROTEUS_TEST_SQLITE_MEMORY_V1` (пакет `0.1.0-alpha.3`) и
+`PROTEUS_TEST_SQLITE_MEMORY_MODULE` (текущий пакет). Проверка создаёт
+свою базу во временной рабочей папке.
+
+```sh
+python3 -B -m unittest discover -s tests -p test_sqlite_memory_versions.py -v
+```
