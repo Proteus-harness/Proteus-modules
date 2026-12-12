@@ -16,8 +16,7 @@ use proteus_contracts::record_store::{
     RecordStoreMode, RecordStoreReceipt,
     execution_log::{
         AggregateExecutionFact, ExecutionLogAppend, ExecutionLogBinding, ExecutionLogFold,
-        ExecutionLogInit, ExecutionLogRead, ExecutionLogReadRequest, ExecutionProjection,
-        ExecutionRow,
+        ExecutionLogInit, ExecutionLogRead, ExecutionLogReadRequest, ExecutionRow,
     },
 };
 use uuid::Uuid;
@@ -56,13 +55,8 @@ fn verified_projection(
     head: u64,
     expected_input_sha256: Option<&str>,
 ) -> Result<ExecutionLogRead> {
-    match fold.finish_matching(head, expected_input_sha256)? {
-        ExecutionProjection::Empty => anyhow::bail!("ExecutionLog admission not confirmed"),
-        ExecutionProjection::Admitted => Ok(ExecutionLogRead::Unconfirmed {}),
-        ExecutionProjection::Accepted(receipt) => {
-            Ok(ExecutionLogRead::VerifiedAccepted { receipt })
-        }
-    }
+    fold.finish_matching(head, expected_input_sha256)?
+        .into_read()
 }
 
 fn decode_body(frame: FrameView<'_>) -> Result<StoredAccepted> {
@@ -483,7 +477,7 @@ impl JsonlRecordStore {
         }
         match verified_projection(fold, file.head(), None)? {
             ExecutionLogRead::VerifiedAccepted { receipt } => Ok(receipt),
-            ExecutionLogRead::Unconfirmed {} => {
+            ExecutionLogRead::Unconfirmed {} | ExecutionLogRead::InputConflict {} => {
                 anyhow::bail!("ExecutionLog completion not confirmed")
             }
         }

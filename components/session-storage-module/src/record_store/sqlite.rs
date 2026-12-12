@@ -360,16 +360,9 @@ impl RecordStore {
             request.operation_id == binding.completion.operation_id,
             "wrong completion operation"
         );
-        match self
-            .pin_execution()?
+        self.pin_execution()?
             .read_all(request.expected_input_sha256.as_deref())?
-        {
-            ExecutionProjection::Admitted => Ok(ExecutionLogRead::Unconfirmed {}),
-            ExecutionProjection::Accepted(receipt) => {
-                Ok(ExecutionLogRead::VerifiedAccepted { receipt })
-            }
-            ExecutionProjection::Empty => anyhow::bail!("missing execution admission"),
-        }
+            .into_read()
     }
 
     pub(super) fn accepted(&self, request: ReadAccepted) -> Result<AcceptedRead> {
@@ -609,6 +602,10 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
         operation_id: binding.completion.operation_id,
         expected_input_sha256: None,
     };
+    let changed = ExecutionLogReadRequest {
+        operation_id: read.operation_id,
+        expected_input_sha256: Some("b".repeat(64)),
+    };
     let open =
         || RecordStore::bind_execution(root.path(), init(RecordStoreMode::OpenExisting, None));
     let store = RecordStore::bind_execution(
@@ -620,6 +617,10 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
         open().unwrap().read_execution(&read).unwrap(),
         ExecutionLogRead::Unconfirmed {}
     ));
+    assert_eq!(
+        open().unwrap().read_execution(&changed).unwrap(),
+        ExecutionLogRead::InputConflict {}
+    );
     let mut old = init(RecordStoreMode::OpenExisting, None).store_init();
     old.format = RecordStoreFormat::SqliteAggregateV1;
     assert!(RecordStore::bind(root.path(), old).is_err());
@@ -677,6 +678,11 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
     assert!(matches!(open().unwrap().read_execution(&read).unwrap(),
         ExecutionLogRead::VerifiedAccepted { receipt: confirmed } if confirmed == receipt));
 
+    assert_eq!(
+        open().unwrap().read_execution(&changed).unwrap(),
+        ExecutionLogRead::InputConflict {}
+    );
+
     // Logical changes in a different transaction are not changes to the
     // old SQLite view. Newly opened readers must still fail closed.
     let original: Vec<u8> = db
@@ -693,6 +699,8 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
     )
     .unwrap();
     assert!(store.read_execution(&read).is_err());
+    // Never let the changed input hide a corrupt committed prefix.
+    assert!(store.read_execution(&changed).is_err());
     assert!(open().is_err());
     assert_eq!(
         historical
