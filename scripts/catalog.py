@@ -16,6 +16,7 @@ _manifest_spec.loader.exec_module(_package_manifest)
 CATEGORIES = {
     "model": "Модели",
     "workflow": "Workflow",
+    "agent_coordination": "Координация задач",
     "context": "Контекст",
     "policy": "Разрешения",
     "hook": "Hooks",

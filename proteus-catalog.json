@@ -3,6 +3,10 @@
   "title": "Proteus Modules",
   "categories": [
     {
+      "id": "agent-coordination",
+      "title": "Координация задач"
+    },
+    {
       "id": "context",
       "title": "Контекст"
     },
@@ -479,6 +483,31 @@
           "skill-pack"
         ],
         "artifact": "dist/skill-pack.zip",
+        "requirements": [
+          "Rust",
+          "Git",
+          "Python 3.11+",
+          "LLD (Linux x86_64)"
+        ]
+      }
+    },
+    {
+      "id": "small-batches",
+      "kind": "process_module",
+      "title": "small-batches",
+      "description": "Последовательный запуск больших групп дочерних задач. Exports: agent_coordination/small_batches.",
+      "category": "agent-coordination",
+      "version": "0.1.0-alpha.3",
+      "path": "components/small-batches-module",
+      "source": {
+        "path": ".",
+        "build": [
+          "python3",
+          "package.py",
+          "--package",
+          "small-batches"
+        ],
+        "artifact": "dist/small-batches.zip",
         "requirements": [
           "Rust",
           "Git",

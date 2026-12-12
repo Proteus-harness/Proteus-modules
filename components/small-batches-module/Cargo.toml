@@ -1,0 +1,21 @@
+[package]
+name = "proteus-small-batches-module"
+version = "0.1.0-alpha.3"
+description = "Последовательный запуск больших групп дочерних задач."
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata.proteus]
+id = "small-batches"
+implementation = "agent_coordination/small-batches"
+
+[[bin]]
+name = "proteus-small-batches-module"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+proteus-module-runtime = { path = "../module-runtime" }
+small-batches = { path = "../../agent_coordination/small-batches" }

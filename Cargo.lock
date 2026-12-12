@@ -2512,6 +2512,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "proteus-small-batches-module"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "proteus-module-runtime",
+ "small-batches",
+]
+
+[[package]]
 name = "proteus-sqlite-memory-module"
 version = "0.1.0-alpha.3"
 dependencies = [
@@ -3362,6 +3370,16 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "small-batches"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "anyhow",
+ "proteus-module-sdk",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "smallvec"
