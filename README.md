@@ -25,7 +25,7 @@ Git pin в manifest остаётся прежним; отдельное прим
 | `context/` | Построение контекста |
 | `policy/` | Разрешения и подтверждения |
 | `hook/` | Обработка истории, отбор инструментов |
-| `tool/` | Файлы, shell, git, patch, plan, skills, Rust LSP, CodeMode |
+| `tool/` | Файлы, shell, git, patch, plan, skills, Rust LSP, CodeMode, [чтение веб-страницы](tool/web-fetch/README.md) |
 | `storage/` | [Хранение истории сессий: JSONL и SQLite](storage/session-storage/README.md) |
 | `context_provider/` | Поиск и память; некоторые также экспортируют tool |
 | `components/` | Исполняемые сборки с несколькими exports |

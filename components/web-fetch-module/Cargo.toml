@@ -1,0 +1,28 @@
+[package]
+name = "proteus-web-fetch-module"
+version = "0.1.0-alpha.3"
+description = "Чтение одной публичной веб-страницы в Markdown, текстовом формате или HTML."
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata.proteus]
+id = "web-fetch"
+implementation = "tool/web-fetch"
+
+[[bin]]
+name = "proteus-web-fetch-module"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+proteus-module-runtime = { path = "../module-runtime" }
+web-fetch = { path = "../../tool/web-fetch" }
+
+[dev-dependencies]
+proteus-contracts = { workspace = true }
+serde_json = "1"
+proteus-module-protocol = { workspace = true }
+proteus-process-host = { workspace = true }
+tempfile = "3"

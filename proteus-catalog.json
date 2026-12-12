@@ -565,6 +565,31 @@
           "LLD (Linux x86_64)"
         ]
       }
+    },
+    {
+      "id": "web-fetch",
+      "kind": "process_module",
+      "title": "web-fetch",
+      "description": "Чтение одной публичной веб-страницы в Markdown, текстовом формате или HTML. Exports: tool/web_fetch.",
+      "category": "tool",
+      "version": "0.1.0-alpha.3",
+      "path": "components/web-fetch-module",
+      "source": {
+        "path": ".",
+        "build": [
+          "python3",
+          "package.py",
+          "--package",
+          "web-fetch"
+        ],
+        "artifact": "dist/web-fetch.zip",
+        "requirements": [
+          "Rust",
+          "Git",
+          "Python 3.11+",
+          "LLD (Linux x86_64)"
+        ]
+      }
     }
   ]
 }
