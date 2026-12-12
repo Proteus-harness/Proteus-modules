@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-sqlite-memory-module"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "proteus-module-runtime",
  "sqlite-memory",

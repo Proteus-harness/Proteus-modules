@@ -2,7 +2,24 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"PMEM");
-const VERSION: i32 = 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "u8")]
+pub(super) enum Version {
+    Original = 1,
+    Prefix = 2,
+}
+
+impl TryFrom<u8> for Version {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Original),
+            2 => Ok(Self::Prefix),
+            _ => Err("sqlite-memory schema_version must be 1 or 2"),
+        }
+    }
+}
 
 // The DDL emitted by the unmarked worker. Keep this immutable after shipping.
 const LEGACY_DDL: &str = "
@@ -34,35 +51,92 @@ CREATE TRIGGER memory_items_au AFTER UPDATE OF id, content, kind ON memory_items
 END;
 ";
 
+const PREFIX_DDL: &str = "
+CREATE VIRTUAL TABLE memory_fts
+    USING fts5(content, kind, content='memory_items', content_rowid='id', prefix='3');
+";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     Unmarked,
-    VersionOne,
+    Marked(Version),
 }
 
-pub(super) fn prepare(conn: &mut Connection) -> Result<()> {
+impl Format {
+    fn needs_change(self, requested: Option<Version>) -> bool {
+        match self {
+            Self::Unmarked => true,
+            Self::Marked(current) => requested.is_some_and(|target| target != current),
+        }
+    }
+}
+
+pub(super) fn prepare(conn: &mut Connection, requested: Option<Version>) -> Result<()> {
     let preflight = conn.transaction()?;
-    if matches!(format(&preflight)?, Format::VersionOne) {
+    let initial = format(&preflight)?;
+    if !initial.needs_change(requested) {
         preflight.commit()?;
         return Ok(());
     }
-    let reference = Connection::open_in_memory()?;
-    reference.execute_batch(LEGACY_DDL)?;
-    let legacy = stored_schema(&reference)?;
-    check_unmarked_schema(&preflight, &legacy)?;
+    let expected = reference_schema(initial)?;
+    check_source(&preflight, initial, &expected)?;
     preflight.commit()?;
 
-    // Another worker can migrate while the preflight read releases its lock.
-    // Resolve the actual format again under the writer lock before changing it.
+    // Both the format and the schema can change before we obtain the lock.
     let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if matches!(format(&migration)?, Format::Unmarked) {
-        if check_unmarked_schema(&migration, &legacy)? {
-            migration.execute_batch(LEGACY_DDL)?;
+    let current = format(&migration)?;
+    if current.needs_change(requested) {
+        let expected = if current == initial {
+            expected
+        } else {
+            reference_schema(current)?
+        };
+        let empty = check_source(&migration, current, &expected)?;
+        let target = requested.unwrap_or(Version::Original);
+        let previous = match current {
+            Format::Unmarked => {
+                if empty {
+                    migration.execute_batch(LEGACY_DDL)?;
+                }
+                migration.execute_batch(VERSION_ONE_DDL)?;
+                Version::Original
+            }
+            Format::Marked(version) => version,
+        };
+        if previous != target {
+            rebuild_index(&migration, target)?;
         }
-        migration.execute_batch(VERSION_ONE_DDL)?;
         migration.pragma_update(None, "application_id", APPLICATION_ID)?;
-        migration.pragma_update(None, "user_version", VERSION)?;
+        migration.pragma_update(None, "user_version", target as i32)?;
     }
     migration.commit().context("commit sqlite-memory schema")
+}
+
+/// Change only the derived index. The content table, its row IDs, the
+/// AUTOINCREMENT sequence and the three maintenance triggers are untouched.
+fn rebuild_index(conn: &Connection, target: Version) -> Result<()> {
+    conn.execute_batch("DROP TABLE memory_fts;")?;
+    conn.execute_batch(match target {
+        Version::Original => LEGACY_DDL,
+        Version::Prefix => PREFIX_DDL,
+    })?;
+    conn.execute_batch(
+        "INSERT INTO memory_fts(memory_fts) VALUES ('rebuild');
+         INSERT INTO memory_fts(memory_fts, rank) VALUES ('integrity-check', 1);",
+    )
+    .context("rebuild sqlite-memory search index")
+}
+
+fn reference_schema(format: Format) -> Result<Vec<SchemaObject>> {
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch(LEGACY_DDL)?;
+    if let Format::Marked(version) = format {
+        reference.execute_batch(VERSION_ONE_DDL)?;
+        if version == Version::Prefix {
+            rebuild_index(&reference, version)?;
+        }
+    }
+    stored_schema(&reference)
 }
 
 fn format(conn: &Connection) -> Result<Format> {
@@ -71,7 +145,8 @@ fn format(conn: &Connection) -> Result<Format> {
     let user_version = conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?;
     match (application_id, user_version) {
         (0, 0) => Ok(Format::Unmarked),
-        (APPLICATION_ID, VERSION) => Ok(Format::VersionOne),
+        (APPLICATION_ID, 1) => Ok(Format::Marked(Version::Original)),
+        (APPLICATION_ID, 2) => Ok(Format::Marked(Version::Prefix)),
         _ => bail!(
             "unsupported sqlite-memory database: application_id={application_id}, user_version={user_version}"
         ),
@@ -94,11 +169,16 @@ fn stored_schema(conn: &Connection) -> Result<Vec<SchemaObject>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn check_unmarked_schema(conn: &Connection, legacy: &[SchemaObject]) -> Result<bool> {
+fn check_source(conn: &Connection, format: Format, expected: &[SchemaObject]) -> Result<bool> {
     let actual = stored_schema(conn)?;
     ensure!(
-        actual.is_empty() || actual == legacy,
-        "unsupported unmarked sqlite-memory database schema"
+        (format == Format::Unmarked && actual.is_empty()) || actual == expected,
+        "unsupported {}sqlite-memory database schema",
+        if format == Format::Unmarked {
+            "unmarked "
+        } else {
+            ""
+        }
     );
     Ok(actual.is_empty())
 }

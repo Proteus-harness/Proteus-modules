@@ -29,6 +29,8 @@ mod schema;
 struct SqliteMemoryConfig {
     #[serde(default = "default_memory_db_path")]
     path: PathBuf,
+    #[serde(default)]
+    schema_version: Option<schema::Version>,
 }
 
 fn default_memory_db_path() -> PathBuf {
@@ -46,6 +48,12 @@ pub fn config_schema() -> proteus_contracts::domain::ModuleConfigSchema {
                 ConfigValueSchema::text(),
             )
             .with_default(default_memory_db_path().to_string_lossy().into_owned()),
+            ConfigField::new(
+                "schema_version",
+                "Версия индекса SQLite",
+                "При выборе 2 перестраивает поиск по префиксам, при выборе 1 возвращает прежний индекс. Без выбора сохраняет текущую версию, для новой базы использует 1.",
+                ConfigValueSchema::Integer { minimum: Some(1), maximum: Some(2) },
+            ),
         ],
     }
 }
@@ -55,7 +63,7 @@ struct SqliteMemoryStore {
 }
 
 impl SqliteMemoryStore {
-    fn open(path: PathBuf) -> Result<Self> {
+    fn open(path: PathBuf, schema_version: Option<schema::Version>) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -68,7 +76,7 @@ impl SqliteMemoryStore {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("failed to open {}", path.display()))?;
-        schema::prepare(&mut conn)
+        schema::prepare(&mut conn, schema_version)
             .with_context(|| format!("failed to prepare {}", path.display()))?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -243,7 +251,7 @@ pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), Process
     let config = SqliteMemoryConfig::deserialize(registry.module_config()).map_err(|error| {
         ProcessModuleError::new(format!("invalid sqlite memory config: {error}"))
     })?;
-    let store = match SqliteMemoryStore::open(config.path) {
+    let store = match SqliteMemoryStore::open(config.path, config.schema_version) {
         Ok(store) => store,
         Err(error) => {
             return Err(ProcessModuleError::new(format!(
@@ -263,7 +271,7 @@ mod tests {
 
     fn fresh_conn() -> Mutex<Connection> {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite");
-        schema::prepare(&mut conn).expect("schema");
+        schema::prepare(&mut conn, None).expect("schema");
         Mutex::new(conn)
     }
 

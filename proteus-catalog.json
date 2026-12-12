@@ -522,7 +522,7 @@
       "title": "sqlite-memory",
       "description": "Память в SQLite с инструментами и поставщиком контекста. Exports: context_provider/sqlite_memory, tool/sqlite_memory.",
       "category": "context-provider",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "path": "components/sqlite-memory-module",
       "source": {
         "path": ".",

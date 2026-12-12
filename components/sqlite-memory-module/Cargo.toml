@@ -1,6 +1,6 @@
 [package]
 name = "proteus-sqlite-memory-module"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 description = "Память в SQLite с инструментами и поставщиком контекста."
 edition = "2024"
 license = "MIT"
