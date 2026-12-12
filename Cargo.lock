@@ -2041,7 +2041,7 @@ dependencies = [
 [[package]]
 name = "proteus-content-types"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bf88b8cba9164dfc545f44cbcc297f1b5e30112f#bf88b8cba9164dfc545f44cbcc297f1b5e30112f"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=98838d476ace06e71c811e0b7190161ccac9db16#98838d476ace06e71c811e0b7190161ccac9db16"
 dependencies = [
  "proteus-kernel-contracts",
  "serde",
@@ -2059,7 +2059,7 @@ dependencies = [
 [[package]]
 name = "proteus-contracts"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bf88b8cba9164dfc545f44cbcc297f1b5e30112f#bf88b8cba9164dfc545f44cbcc297f1b5e30112f"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=98838d476ace06e71c811e0b7190161ccac9db16#98838d476ace06e71c811e0b7190161ccac9db16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2082,7 +2082,7 @@ dependencies = [
 [[package]]
 name = "proteus-core"
 version = "0.1.0-alpha.3"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bf88b8cba9164dfc545f44cbcc297f1b5e30112f#bf88b8cba9164dfc545f44cbcc297f1b5e30112f"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=98838d476ace06e71c811e0b7190161ccac9db16#98838d476ace06e71c811e0b7190161ccac9db16"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2150,7 +2150,7 @@ dependencies = [
 [[package]]
 name = "proteus-kernel"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bf88b8cba9164dfc545f44cbcc297f1b5e30112f#bf88b8cba9164dfc545f44cbcc297f1b5e30112f"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=98838d476ace06e71c811e0b7190161ccac9db16#98838d476ace06e71c811e0b7190161ccac9db16"
 dependencies = [
  "proteus-kernel-contracts",
  "tokio",
@@ -2159,7 +2159,7 @@ dependencies = [
 [[package]]
 name = "proteus-kernel-contracts"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bf88b8cba9164dfc545f44cbcc297f1b5e30112f#bf88b8cba9164dfc545f44cbcc297f1b5e30112f"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=98838d476ace06e71c811e0b7190161ccac9db16#98838d476ace06e71c811e0b7190161ccac9db16"
 dependencies = [
  "serde",
  "serde_json",
@@ -2187,7 +2187,7 @@ dependencies = [
 [[package]]
 name = "proteus-module-protocol"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bf88b8cba9164dfc545f44cbcc297f1b5e30112f#bf88b8cba9164dfc545f44cbcc297f1b5e30112f"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=98838d476ace06e71c811e0b7190161ccac9db16#98838d476ace06e71c811e0b7190161ccac9db16"
 dependencies = [
  "anyhow",
  "proteus-kernel-contracts",
@@ -2211,7 +2211,7 @@ dependencies = [
 [[package]]
 name = "proteus-module-sdk"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bf88b8cba9164dfc545f44cbcc297f1b5e30112f#bf88b8cba9164dfc545f44cbcc297f1b5e30112f"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=98838d476ace06e71c811e0b7190161ccac9db16#98838d476ace06e71c811e0b7190161ccac9db16"
 dependencies = [
  "anyhow",
  "proteus-contracts",
@@ -2242,7 +2242,7 @@ dependencies = [
 [[package]]
 name = "proteus-process-host"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bf88b8cba9164dfc545f44cbcc297f1b5e30112f#bf88b8cba9164dfc545f44cbcc297f1b5e30112f"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=98838d476ace06e71c811e0b7190161ccac9db16#98838d476ace06e71c811e0b7190161ccac9db16"
 dependencies = [
  "anyhow",
  "libc",
@@ -2305,7 +2305,7 @@ dependencies = [
 [[package]]
 name = "proteus-session-semantics"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bf88b8cba9164dfc545f44cbcc297f1b5e30112f#bf88b8cba9164dfc545f44cbcc297f1b5e30112f"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=98838d476ace06e71c811e0b7190161ccac9db16#98838d476ace06e71c811e0b7190161ccac9db16"
 dependencies = [
  "anyhow",
  "im",
