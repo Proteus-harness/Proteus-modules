@@ -339,6 +339,7 @@ impl JournalBackend for WriterBackend {
         // restore_fold validates the complete source on wake. Outstanding read
         // handles retain their own Arc to the original, verified stage.
         self.verified = None;
+        self.writer.release_idle_memory();
     }
 
     fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {

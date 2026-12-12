@@ -52,7 +52,7 @@ fn assert_rejected_preparation_restores_history(repair: PersistentRepair) {
         execution_id: input.runtime.execution_id,
         revision: 1,
     };
-    turn.apply_compaction_report(Some(&report), Some(&target), &mut messages, repair)
+    turn.apply_compaction_report(Some(report), Some(target.clone()), &mut messages, repair)
         .unwrap();
     assert!(turn.finish(&mut host, "done".into(), json!({})).is_err());
     let pending_failure = turn.failure(ProcessModuleError::new("cancelled before checkpoint"));
@@ -75,6 +75,13 @@ fn assert_rejected_preparation_restores_history(repair: PersistentRepair) {
     assert_eq!(history.new_messages, vec![accepted_progress]);
     assert!(history.history_replacement.is_none());
     assert!(!history.compactions.iter().any(|report| report.changed));
+    // Only the rejected candidate carried the attempted summary.
+    assert_eq!(
+        host.checkpoints.lock().unwrap()[0].history.compactions[0]
+            .summary
+            .as_deref(),
+        Some("summary")
+    );
     assert_eq!(
         host.checkpoints.lock().unwrap()[0].preparation_target,
         Some(target)
@@ -110,8 +117,8 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
         accepted[2].clone(),
     ];
     turn.apply_compaction_report(
-        Some(&report),
-        Some(&target),
+        Some(report.clone()),
+        Some(target),
         &mut messages,
         PersistentRepair::Rebuild,
     )
@@ -179,6 +186,7 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
         "completed ACK binding cannot be declared again"
     );
     turn.finish(&mut host, "done".into(), json!({})).unwrap();
+    assert!(turn.model_messages.is_empty());
 }
 
 #[test]
@@ -211,7 +219,7 @@ fn continuation_adopts_candidate_and_keeps_boundary_after_releasing_duplicate_pa
         assert_eq!(continuation.reason, "continue candidate");
         assert_eq!(continuation.history.new_messages.capacity(), 0);
         assert!(continuation.history.history_replacement.is_none());
-        assert_eq!(continuation.history.compactions, [report.clone()]);
+        assert_eq!(continuation.history.compactions.capacity(), 0);
         assert_eq!(turn.persistent_messages, original);
         assert_eq!(turn.model_messages, original);
 
@@ -273,6 +281,70 @@ fn detached_acknowledgement_does_not_replace_full_initial_history_with_partial_p
     );
     assert!(checkpoints[0].tool_results.is_empty());
     assert!(checkpoints[0].preparation_target.is_none());
+}
+
+#[test]
+fn rejected_checkpoint_keeps_reports_for_retry_and_detached_ack() {
+    let mut input = workflow_input("continue");
+    let (_, report) = candidate(&input);
+    let progress = CanonicalMessage::text(MessageRole::Assistant, "progress");
+    let history = WorkflowHistoryUpdate::new(vec![progress.clone()]).with_compactions(vec![report]);
+    input.runtime.continuation = Some(WorkflowContinuation {
+        attempt: 2,
+        reason: "resume".into(),
+        current_user_message_id: input.history[0].id,
+        history: history.clone(),
+    });
+    input.history.push(progress);
+    let mut host = FakeHost {
+        checkpoint_failure: Some(ProcessModuleError::new("cancelled")),
+        ..FakeHost::default()
+    };
+    let mut turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
+    let error = turn.checkpoint(&host, &[]).unwrap_err();
+    assert_eq!(turn.failure(error).history.as_ref(), Some(&history));
+    host.checkpoint_failure = None;
+    turn.checkpoint(&host, &[]).unwrap();
+    assert_eq!(turn.history_update().unwrap().as_ref(), Some(&history));
+    let checkpoints = host.checkpoints.lock().unwrap();
+    assert_eq!(checkpoints.len(), 2);
+    assert!(checkpoints.iter().all(|sent| sent.history == history));
+}
+
+#[test]
+fn checkpoint_restores_a_full_replacement_before_retry_and_append() {
+    let mut input = workflow_input("continue");
+    let history =
+        WorkflowHistoryUpdate::new(Vec::new()).with_history_replacement(input.history.clone());
+    input.runtime.continuation = Some(WorkflowContinuation {
+        attempt: 2,
+        reason: "resume".into(),
+        current_user_message_id: input.history[0].id,
+        history: history.clone(),
+    });
+    let mut host = FakeHost {
+        checkpoint_failure: Some(ProcessModuleError::new("cancelled")),
+        ..FakeHost::default()
+    };
+    let mut turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
+    let original = turn.persistent_messages.as_ptr();
+    let error = turn.checkpoint(&host, &[]).unwrap_err();
+    assert_eq!(turn.failure(error).history.as_ref(), Some(&history));
+    assert_eq!(turn.persistent_messages.as_ptr(), original);
+    host.checkpoint_failure = None;
+    turn.checkpoint(&host, &[]).unwrap();
+    assert_eq!(turn.persistent_messages.as_ptr(), original);
+    let next = CanonicalMessage::text(MessageRole::Assistant, "progress");
+    turn.persistent_messages.push(next.clone());
+    turn.checkpoint(&host, &[]).unwrap();
+    let checkpoints = host.checkpoints.lock().unwrap();
+    assert_eq!(checkpoints[0].history, history);
+    assert_eq!(checkpoints[1].history, history);
+    assert_eq!(
+        checkpoints[2].history.history_replacement,
+        history.history_replacement
+    );
+    assert_eq!(checkpoints[2].history.new_messages, [next]);
 }
 
 #[test]

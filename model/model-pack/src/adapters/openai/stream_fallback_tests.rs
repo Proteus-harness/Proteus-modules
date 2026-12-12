@@ -80,6 +80,10 @@ async fn exercise_transport_failure(fallback: bool, fallback_fails: bool) {
                         call: ToolCall::new("call", "fixture", json!({}))
                             .with_raw_arguments(" {bad "),
                     },
+                    ContentPart::ToolCall {
+                        call: ToolCall::new("note", "fixture_note", json!({"input":"  π\n🦀\t"}))
+                            .with_surface(ToolCallSurface::Freeform),
+                    },
                     ContentPart::Opaque {
                         format: compaction::FORMAT.into(),
                         data: json!({"type":"compaction","encrypted_content":"opaque+/=","extra":[1,2]}),

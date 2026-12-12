@@ -28,7 +28,7 @@ fn set_blob_stamp(stamps: &mut BlobStamps, path: &Path, stamp: FileStamp) -> boo
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Index<S = StorageSessionSummary, T = Box<SourceStamp>, F = String, B = BlobStamps> {
+struct Index<S = StorageSessionSummary, T = SourceStamp, F = String, B = BlobStamps> {
     summary: S,
     stamps: T,
     blobs: B,
@@ -178,10 +178,23 @@ fn matches_with_cancellation(
     Some(seen.matches())
 }
 
+// Keep a thin reference to the owned path already in the inventory. Lookups
+// still borrow Path, with exactly the same Hash and Eq as the source PathBuf.
+#[derive(PartialEq, Eq, Hash)]
+struct InventoryKey<'a>(&'a PathBuf);
+
+impl std::borrow::Borrow<Path> for InventoryKey<'_> {
+    fn borrow(&self) -> &Path {
+        self.0.as_path()
+    }
+}
+
 /// A second observation borrows all unchanged keys and stores only differences.
 struct BlobRefresh<'a> {
-    // Only track whether an old path was visited. The delta itself records differences.
-    known: HashMap<&'a Path, (&'a FileStamp, bool)>,
+    previous: &'a BlobStamps,
+    // Take the old stamp on first sight. An empty slot marks a repeat,
+    // so a separate per-entry flag is unnecessary.
+    known: HashMap<InventoryKey<'a>, Option<&'a FileStamp>>,
     changed: BlobStamps,
     seen: usize,
     extra: usize,
@@ -190,9 +203,10 @@ struct BlobRefresh<'a> {
 impl<'a> BlobRefresh<'a> {
     fn new(previous: &'a BlobStamps) -> Self {
         Self {
+            previous,
             known: previous
                 .iter()
-                .map(|(p, s)| (p.as_path(), (s, false)))
+                .map(|(p, s)| (InventoryKey(p), Some(s)))
                 .collect(),
             changed: BlobStamps::new(),
             seen: 0,
@@ -201,15 +215,16 @@ impl<'a> BlobRefresh<'a> {
     }
 
     fn observe(&mut self, path: &Path, stamp: FileStamp) -> usize {
-        if let Some((expected, seen)) = self.known.get_mut(path) {
-            self.seen += usize::from(!*seen);
-            if **expected != stamp {
+        if let Some(slot) = self.known.get_mut(path) {
+            let first = slot.take();
+            self.seen += usize::from(first.is_some());
+            // Only a repeat needs a lookup in the immutable source map.
+            if *first.unwrap_or_else(|| &self.previous[path]) != stamp {
                 set_blob_stamp(&mut self.changed, path, stamp);
-            } else if *seen {
+            } else if first.is_none() {
                 // A repeated observation may restore the original stamp.
                 self.changed.remove(path);
             }
-            *seen = true;
         } else if set_blob_stamp(&mut self.changed, path, stamp) {
             self.extra += 1;
         }
@@ -225,8 +240,8 @@ impl<'a> BlobRefresh<'a> {
         } else {
             self.known
                 .into_iter()
-                .filter(|(_, (_, seen))| !seen)
-                .map(|(path, _)| path.to_owned())
+                .filter(|(_, slot)| slot.is_some())
+                .map(|(InventoryKey(path), _)| path.clone())
                 .collect()
         };
         Some((missing, self.changed))
@@ -355,7 +370,7 @@ pub(in crate::service) fn load_facts_with_cancellation(
 ) -> Option<(SessionListFacts, super::super::views::PrefixCache)> {
     let index = verified_index(kind, dir, session, stamps, cancelled)?;
     let prefix = super::super::views::PrefixCache {
-        stamps: index.stamps,
+        stamps: Arc::new(index.stamps),
         revision: index.revision,
         hint: crate::backend::PrefixHint {
             extent: index.extent,
@@ -399,7 +414,7 @@ fn verified_index(
     // Never re-encode an index that already disagrees with the live identity
     // or source stamp. A usable index must still pass the same checksum first.
     if &index.summary.descriptor.session != session
-        || index.stamps.as_ref() != stamps
+        || &index.stamps != stamps
         || cancelled()
         || expected != checksum(bytes, &index)?
         || !matches_with_cancellation(dir, &index.blobs, cancelled)?
@@ -472,7 +487,7 @@ pub(in crate::service) fn save(
         );
         let data = Index {
             summary,
-            stamps: &prefix.stamps,
+            stamps: prefix.stamps.as_ref(),
             blobs,
             revision: prefix.revision,
             extent: prefix.hint.extent,

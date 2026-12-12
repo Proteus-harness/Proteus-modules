@@ -18,13 +18,21 @@ pub fn lower_hex_matches(bytes: &[u8], expected: &str) -> bool {
 }
 
 pub fn digest_hex(digest: ring::digest::Digest) -> String {
-    let mut encoded = String::with_capacity(digest.as_ref().len() * 2);
-    append_digest_hex(&mut encoded, digest);
+    lower_hex(digest.as_ref())
+}
+
+pub(crate) fn lower_hex(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    append_lower_hex(&mut encoded, bytes);
     encoded
 }
 
 pub fn append_digest_hex(encoded: &mut String, digest: ring::digest::Digest) {
-    for &byte in digest.as_ref() {
+    append_lower_hex(encoded, digest.as_ref());
+}
+
+fn append_lower_hex(encoded: &mut String, bytes: &[u8]) {
+    for &byte in bytes {
         encoded.push(char::from(HEX[(byte >> 4) as usize]));
         encoded.push(char::from(HEX[(byte & 0x0f) as usize]));
     }

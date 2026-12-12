@@ -122,8 +122,10 @@ impl SessionListFacts {
     }
 }
 
+// A summary and prefix published together share one immutable observation.
+// Either queue may refresh or evict independently; compare stamp values as before.
 pub(super) struct CachedSummary {
-    stamps: Box<SourceStamp>,
+    stamps: Arc<SourceStamp>,
     summary: StorageSessionSummary,
 }
 
@@ -191,9 +193,10 @@ impl State {
         stamps: &SourceStamp,
     ) -> Option<&super::views::PrefixCache> {
         let (summary, prefix) = durable::load(self.kind, dir, descriptor, stamps)?;
+        let observed = Arc::clone(&prefix.stamps);
         self.prefixes
             .remember(Cow::Borrowed(&descriptor.session), prefix);
-        self.remember_summary(Box::new(stamps.clone()), summary);
+        self.remember_summary(observed, summary);
         self.prefixes.get(&descriptor.session)
     }
 
@@ -245,7 +248,7 @@ impl State {
         Some(SessionListFacts::from_cached(&cached.summary))
     }
 
-    fn remember_summary(&mut self, stamps: Box<SourceStamp>, summary: StorageSessionSummary) {
+    fn remember_summary(&mut self, stamps: Arc<SourceStamp>, summary: StorageSessionSummary) {
         let value = CachedSummary { stamps, summary };
         // The descriptor already owns the lookup key. Only a new entry
         // needs an independent key for the resident queue.
@@ -367,7 +370,7 @@ impl CatalogRead {
     ) -> StorageSessionSummary {
         let summary = result.facts.with_descriptor(self.descriptor);
         let prefix = super::views::PrefixCache {
-            stamps: Box::new(self.stamps),
+            stamps: Arc::new(self.stamps),
             revision: result.revision,
             hint: result.hint,
             blob_digest: result.blob_digest,
@@ -439,7 +442,7 @@ impl StorageService {
             );
             let summary = facts.with_descriptor(observed);
             if stamps == current_stamps()? {
-                state.remember_summary(Box::new(stamps), summary.clone());
+                state.remember_summary(Arc::new(stamps), summary.clone());
             }
             return Ok(summary);
         }
@@ -458,11 +461,12 @@ impl StorageService {
                 &stamps,
                 cancelled,
             ) {
+                let observed = Arc::clone(&prefix.stamps);
                 state
                     .prefixes
                     .remember(Cow::Borrowed(&descriptor.session), prefix);
                 let summary = facts.with_descriptor(descriptor);
-                state.remember_summary(Box::new(stamps.clone()), summary.clone());
+                state.remember_summary(observed, summary.clone());
                 return Ok(summary);
             }
         }

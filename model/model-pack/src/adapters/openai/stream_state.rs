@@ -105,16 +105,18 @@ impl OpenAiStreamState {
                 ) {
                     self.call_ids.insert(id.to_owned(), call_id.to_owned());
                 }
-                let key = item_key(item, index).into_owned();
-                let message_id = *self.ids.entry(key.clone()).or_insert_with(new_message_id);
+                let key = item_key(item, index);
+                let message_id = stream_message_id(&mut self.ids, &key);
                 match parse_message_phase(item) {
                     Ok(phase) => {
-                        // A phase can arrive after the first visible delta.
-                        if phase.is_some() {
-                            self.text_positions.entry(key).or_default().phase = phase;
-                        } else if let Some(position) = self.text_positions.get_mut(&key) {
-                            // Reset an earlier phase without forgetting visible part boundaries.
-                            position.phase = None;
+                        // An update or reset must preserve visible part boundaries.
+                        if let Some(position) = self.text_positions.get_mut(key.as_ref()) {
+                            position.phase = phase;
+                        } else if phase.is_some() {
+                            self.text_positions
+                                .entry(key.into_owned())
+                                .or_default()
+                                .phase = phase;
                         }
                     }
                     Err(error) => {
@@ -155,11 +157,7 @@ impl OpenAiStreamState {
                     self.ids.entry(key).or_insert_with(new_message_id);
                     return None;
                 }
-                let message_id = self.ids.get(key.as_str()).copied().unwrap_or_else(|| {
-                    let id = new_message_id();
-                    self.ids.insert(key.clone(), id);
-                    id
-                });
+                let message_id = stream_message_id(&mut self.ids, &key);
                 let part = parsed
                     .get("content_index")
                     .and_then(Value::as_u64)
@@ -221,17 +219,21 @@ impl OpenAiStreamState {
                         return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
                     }
                 };
-                let positions = &self.text_positions;
                 if self.take_terminal_items {
+                    // No more tool deltas. Text positions belong only to repair,
+                    // not to the subsequent canonical response parse.
+                    self.call_ids = HashMap::new();
+                    let positions = std::mem::take(&mut self.text_positions);
                     let rows = std::mem::take(&mut self.streamed_items);
                     let streamed_items = || {
-                        rows.into_values().map(|(key, parts)| {
+                        rows.into_values().map(move |(key, parts)| {
                             let phase = positions.get(&key).and_then(|position| position.phase);
                             reconstruct_item(key, phase, parts.into_values())
                         })
                     };
                     finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
                 } else {
+                    let positions = &self.text_positions;
                     let streamed_items = || {
                         self.streamed_items.values().map(|(key, parts)| {
                             let phase = positions.get(key).and_then(|position| position.phase);
@@ -247,6 +249,14 @@ impl OpenAiStreamState {
             _ => translate_non_message_event(event_type, &parsed),
         }
     }
+}
+
+fn stream_message_id(ids: &mut HashMap<String, MessageId>, key: &str) -> MessageId {
+    ids.get(key).copied().unwrap_or_else(|| {
+        let id = new_message_id();
+        ids.insert(key.to_owned(), id);
+        id
+    })
 }
 
 fn reconstruct_item(

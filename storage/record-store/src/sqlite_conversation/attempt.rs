@@ -147,11 +147,14 @@ impl SqliteConversationWriter {
             )?,
             "Conversation predecessor already has an unconfirmed attempt"
         );
-        for key in [
-            owner.opened_id,
-            owner.execution_id,
-            owner.terminal_operation_id,
-        ] {
+        let [opened, execution, terminal] = &mut [Uuid::encode_buffer(); 3];
+        let opened: &str = owner.opened_id.hyphenated().encode_lower(opened);
+        let execution: &str = owner.execution_id.hyphenated().encode_lower(execution);
+        let terminal: &str = owner
+            .terminal_operation_id
+            .hyphenated()
+            .encode_lower(terminal);
+        for key in [opened, execution, terminal] {
             ensure!(
                 unused(&tx, key)?,
                 "Conversation admission identity already reserved"
@@ -162,9 +165,9 @@ impl SqliteConversationWriter {
             "INSERT INTO conversation_open VALUES (?1,?2,?3,?4,?5,?6,0,0)",
             params![
                 i64::try_from(head.sequence)?,
-                owner.opened_id.to_string(),
-                owner.execution_id.to_string(),
-                owner.terminal_operation_id.to_string(),
+                opened,
+                execution,
+                terminal,
                 i64::try_from(head.history_revision)?,
                 bytes
             ],
@@ -202,11 +205,13 @@ impl SqliteConversationWriter {
         let (open, fact_bytes) = select_owner(&tx, &self.binding, owner)?;
         let ordinal = expected_fact_count + 1;
         let bytes = pack(&self.binding, owner, open.previous, ordinal, fact_id, body);
+        let mut buf = Uuid::encode_buffer();
+        let fact_key: &str = fact_id.hyphenated().encode_lower(&mut buf);
         {
             let mut query = tx.prepare(
                 "SELECT open_seq,ordinal,payload FROM conversation_fact WHERE fact_id=?1",
             )?;
-            let mut rows = query.query([fact_id.to_string()])?;
+            let mut rows = query.query([fact_key])?;
             if let Some(row) = rows.next()? {
                 ensure!(
                     number(row, 0)? == open.previous.sequence
@@ -223,7 +228,7 @@ impl SqliteConversationWriter {
             "stale or terminal Conversation fact owner"
         );
         ensure!(
-            unused(&tx, fact_id)?,
+            unused(&tx, fact_key)?,
             "Conversation fact identity already reserved"
         );
         let total = fact_bytes
@@ -233,7 +238,7 @@ impl SqliteConversationWriter {
         tx.execute(
             "INSERT INTO conversation_fact VALUES (?1,?2,?3,?4)",
             params![
-                fact_id.to_string(),
+                fact_key,
                 i64::try_from(head.sequence)?,
                 i64::try_from(ordinal)?,
                 bytes
@@ -278,7 +283,13 @@ impl SqliteConversationWriter {
             open.previous == request.expected && open.fact_count == expected_fact_count,
             "stale Conversation terminal owner or fact boundary"
         );
-        verify_facts(&tx, &self.binding, &open, fact_bytes, |_| Ok(()))?;
+        verify_facts(
+            &mut tx.prepare(FACTS_BY_OPEN)?,
+            &self.binding,
+            &open,
+            fact_bytes,
+            None,
+        )?;
         let receipt = commit_terminal(&tx, &self.binding, request)?;
         tx.commit()?;
         Ok(receipt)
@@ -297,17 +308,11 @@ pub fn read_conversation_attempt(
     with_open(&db, binding, opened_id, |open| {
         let mut facts = Vec::new();
         verify_facts(
-            &db,
+            &mut db.prepare(FACTS_BY_OPEN)?,
             binding,
             &open.receipt,
             open.fact_bytes,
-            |(receipt, body)| {
-                facts.push(RecoveredFact {
-                    receipt,
-                    body: body.to_vec(),
-                });
-                Ok(())
-            },
+            Some(&mut facts),
         )?;
         Ok(RecoveredAttempt {
             status: status(&db, binding, &open.receipt, head)?,
@@ -356,7 +361,7 @@ fn owned_terminal_status(
             owner.execution_id,
             owner.terminal_operation_id,
         ] {
-            if !unused(db, id)? {
+            if !unused(db, id.hyphenated().encode_lower(&mut Uuid::encode_buffer()))? {
                 return Err(ConversationVerificationError::ForeignOwner.into());
             }
         }
@@ -411,6 +416,10 @@ pub(super) fn verify_attempt_prefix(
     let mut seq = 0;
     let mut rev = binding.base_history_revision;
     let mut all_facts = 0_i64;
+    // Reuse SQL within this scan only. Prepare at first use so a bad
+    // opening or fact still fails before the next query is considered.
+    let mut facts = None;
+    let mut header = None;
     while let Some(row) = rows.next()? {
         let item = opening(row, binding)?;
         let open = &item.receipt;
@@ -423,21 +432,40 @@ pub(super) fn verify_attempt_prefix(
                 && seq <= head.sequence,
             "noncontiguous Conversation admission prefix"
         );
-        verify_facts(db, binding, open, item.fact_bytes, |_| Ok(()))?;
+        let facts = match &mut facts {
+            Some(stmt) => stmt,
+            None => facts.insert(db.prepare(FACTS_BY_OPEN)?),
+        };
+        verify_facts(facts, binding, open, item.fact_bytes, None)?;
         all_facts = all_facts
             .checked_add(i64::try_from(open.fact_count)?)
             .context("fact count overflow")?;
         if seq < head.sequence {
             // The caller's terminal row pass verifies the full body/seal. Here
             // bind the one reserved ID and revision header to this admission.
-            rev = db
-                .query_row(
-                    "SELECT record_id,substr(payload,1,16) FROM journal WHERE sequence=?1",
-                    [i64::try_from(seq + 1)?],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                )
-                .and_then(|(id, header)| {
-                    if id == open.owner.terminal_operation_id.to_string()
+            const MISSING: &str = "Conversation terminal lacks its reserved admission";
+            let header = match &mut header {
+                Some(stmt) => stmt,
+                None => header.insert(
+                    db.prepare(
+                        "SELECT record_id,substr(payload,1,16) FROM journal WHERE sequence=?1",
+                    )
+                    .context(MISSING)?,
+                ),
+            };
+            rev = header
+                .query_row([i64::try_from(seq + 1)?], |r| {
+                    // Borrow valid columns. Let rusqlite report the original
+                    // column name, type and UTF-8 offset on conversion errors.
+                    let id: &str = match r.get_ref(0)?.as_str() {
+                        Ok(id) => id,
+                        Err(_) => &r.get::<_, String>(0)?,
+                    };
+                    let header: &[u8] = match r.get_ref(1)?.as_blob() {
+                        Ok(bytes) => bytes,
+                        Err(_) => &r.get::<_, Vec<u8>>(1)?,
+                    };
+                    if matches_uuid_text(id, open.owner.terminal_operation_id)
                         && header.len() == 16
                         && header[..8] == rev.to_be_bytes()
                     {
@@ -448,7 +476,7 @@ pub(super) fn verify_attempt_prefix(
                         Err(rusqlite::Error::InvalidQuery)
                     }
                 })
-                .context("Conversation terminal lacks its reserved admission")?;
+                .context(MISSING)?;
         }
         seq += 1;
     }
@@ -472,7 +500,9 @@ fn with_open<T>(
     let mut stmt = db.prepare(&format!(
         "SELECT {OPEN_COLUMNS} FROM conversation_open WHERE opened_id=?1"
     ))?;
-    let mut rows = stmt.query([id.to_string()])?;
+    let mut buf = Uuid::encode_buffer();
+    let key: &str = id.hyphenated().encode_lower(&mut buf);
+    let mut rows = stmt.query([key])?;
     rows.next()?
         .map(|r| project(opening(r, binding)?))
         .transpose()
@@ -532,16 +562,16 @@ fn opening<'a>(row: &'a rusqlite::Row<'_>, binding: &ConversationBinding) -> Res
     })
 }
 
+const FACTS_BY_OPEN: &str =
+    "SELECT fact_id,ordinal,payload FROM conversation_fact WHERE open_seq=?1 ORDER BY ordinal";
+
 fn verify_facts(
-    db: &Connection,
+    stmt: &mut rusqlite::Statement<'_>,
     binding: &ConversationBinding,
     open: &AttemptReceipt,
     expected_bytes: u64,
-    mut visit: impl FnMut((FactReceipt, &[u8])) -> Result<()>,
+    mut recovered: Option<&mut Vec<RecoveredFact>>,
 ) -> Result<()> {
-    let mut stmt = db.prepare(
-        "SELECT fact_id,ordinal,payload FROM conversation_fact WHERE open_seq=?1 ORDER BY ordinal",
-    )?;
     let mut rows = stmt.query([i64::try_from(open.previous.sequence)?])?;
     let mut ordinal = 0;
     let mut bytes = 0;
@@ -559,7 +589,14 @@ fn verify_facts(
             "Conversation fact prefix exceeds declared byte count"
         );
         let body = unpack(binding, open.owner, open.previous, ordinal, id, packed)?;
-        visit((fact_receipt(open.owner, id, ordinal, packed), body))?;
+        // Prefix checks and terminal commits verify every fact, but only
+        // recovery needs its owned body and printable receipt.
+        if let Some(facts) = &mut recovered {
+            facts.push(RecoveredFact {
+                receipt: fact_receipt(open.owner, id, ordinal, packed),
+                body: body.to_vec(),
+            });
+        }
     }
     ensure!(
         ordinal == open.fact_count && bytes == expected_bytes,
@@ -597,7 +634,7 @@ fn status(
     );
     Ok(AttemptStatus::Terminal {
         open: open.clone(),
-        receipt,
+        receipt: receipt.into_receipt(),
     })
 }
 
@@ -617,7 +654,7 @@ pub(super) fn validate_owner(owner: AttemptOwner) -> Result<()> {
 fn uuid_key(raw: &str) -> Result<Uuid> {
     let id = Uuid::parse_str(raw)?;
     ensure!(
-        !id.is_nil() && id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == raw,
+        !id.is_nil() && matches_uuid_text(raw, id),
         "invalid Conversation UUID key"
     );
     Ok(id)
@@ -627,11 +664,11 @@ fn number(row: &rusqlite::Row<'_>, col: usize) -> Result<u64> {
     Ok(u64::try_from(row.get::<_, i64>(col)?)?)
 }
 
-fn unused(db: &Connection, id: Uuid) -> Result<bool> {
+fn unused(db: &Connection, id: &str) -> Result<bool> {
     Ok(!db.query_row(
         "SELECT EXISTS(SELECT 1 FROM conversation_open WHERE opened_id=?1 OR execution_id=?1 OR terminal_id=?1
          UNION ALL SELECT 1 FROM conversation_fact WHERE fact_id=?1)",
-        [id.to_string()], |r| r.get::<_, bool>(0),
+        [id], |r| r.get::<_, bool>(0),
     )?)
 }
 
@@ -640,10 +677,7 @@ fn fact_receipt(owner: AttemptOwner, fact_id: Uuid, ordinal: u64, packed: &[u8])
         owner,
         fact_id,
         fact_count: ordinal,
-        record_sha256: packed[..32]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        record_sha256: crate::digest_hex::lower_hex(&packed[..32]),
     }
 }
 

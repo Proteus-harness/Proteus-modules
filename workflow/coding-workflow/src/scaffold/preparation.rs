@@ -1,33 +1,34 @@
 //! Preparation candidates are separate from acknowledged working history.
 use super::*;
 
-pub(super) struct HistoryState {
+pub(super) struct PendingPreparation {
+    pub(super) target: Option<ContextPreparationTarget>,
+    // Accepted state to restore if the candidate is rejected.
     history_split: usize,
     model_messages: Vec<CanonicalMessage>,
     persistent_messages: Vec<CanonicalMessage>,
     current_user_message_id: MessageId,
     current_turn_messages_start: usize,
-    compactions: Vec<HistoryCompactionReport>,
+    // Reports are append-only until all fallible ACK checks pass.
+    accepted_reports: usize,
     history_replacement_len: Option<usize>,
 }
 
-impl HistoryState {
-    pub(super) fn history(&self) -> Option<WorkflowHistoryUpdate> {
-        copy_history_update(
-            &self.persistent_messages,
-            self.history_split,
-            self.history_replacement_len.is_some(),
-            &self.compactions,
-        )
-    }
-}
-
-pub(super) struct PendingPreparation {
-    pub(super) previous: HistoryState,
-    pub(super) target: Option<ContextPreparationTarget>,
-}
-
 impl TurnScaffold {
+    pub(super) fn failure_history(
+        &self,
+    ) -> Result<Option<WorkflowHistoryUpdate>, ProcessModuleError> {
+        let Some(previous) = &self.pending_preparation else {
+            return self.history_update();
+        };
+        Ok(copy_history_update(
+            &previous.persistent_messages,
+            previous.history_split,
+            previous.history_replacement_len.is_some(),
+            &self.compactions[..previous.accepted_reports],
+        ))
+    }
+
     pub(super) fn stage_preparation(
         &mut self,
         target: Option<ContextPreparationTarget>,
@@ -43,27 +44,24 @@ impl TurnScaffold {
         // the accepted owners here for rollback and pre-ACK failures.
         self.pending_preparation = Some(PendingPreparation {
             target,
-            previous: HistoryState {
-                history_split,
-                model_messages: std::mem::take(&mut self.model_messages),
-                persistent_messages: std::mem::take(&mut self.persistent_messages),
-                current_user_message_id: self.current_user_message_id,
-                current_turn_messages_start: self.current_turn_messages_start,
-                compactions: self.compactions.clone(),
-                history_replacement_len: self.history_replacement_len,
-            },
+            history_split,
+            model_messages: std::mem::take(&mut self.model_messages),
+            persistent_messages: std::mem::take(&mut self.persistent_messages),
+            current_user_message_id: self.current_user_message_id,
+            current_turn_messages_start: self.current_turn_messages_start,
+            accepted_reports: self.compactions.len(),
+            history_replacement_len: self.history_replacement_len,
         });
         Ok(())
     }
 
     fn reject_preparation(&mut self) {
-        if let Some(pending) = self.pending_preparation.take() {
-            let previous = pending.previous;
+        if let Some(previous) = self.pending_preparation.take() {
             self.model_messages = previous.model_messages;
             self.persistent_messages = previous.persistent_messages;
             self.current_user_message_id = previous.current_user_message_id;
             self.current_turn_messages_start = previous.current_turn_messages_start;
-            self.compactions = previous.compactions;
+            self.compactions.truncate(previous.accepted_reports);
             self.history_replacement_len = previous.history_replacement_len;
         }
     }
@@ -74,9 +72,16 @@ impl TurnScaffold {
         checkpoint: WorkflowHistoryCheckpoint,
     ) -> Result<(), ProcessModuleError> {
         let result = (|| {
-            let ack = host.checkpoint_history(&checkpoint)?;
-            // The host has finished reading the outgoing history and tool bindings.
-            drop(checkpoint);
+            // Restore before propagating errors or validating a canonical ACK.
+            let ack = {
+                let mut loan = CheckpointLoan {
+                    checkpoint,
+                    reports: &mut self.compactions,
+                    messages: &mut self.persistent_messages,
+                };
+                loan.swap_owners();
+                host.checkpoint_history(&loan.checkpoint)
+            }?;
             if ack.revision.is_some() {
                 if current_user_index(&ack.messages, self.current_user_message_id).is_none() {
                     return Err(ProcessModuleError::new(
@@ -106,6 +111,33 @@ impl TurnScaffold {
             self.reject_preparation();
         }
         result
+    }
+}
+
+// The host borrows synchronously. Return the same buffers even on unwind.
+struct CheckpointLoan<'a> {
+    checkpoint: WorkflowHistoryCheckpoint,
+    reports: &'a mut Vec<HistoryCompactionReport>,
+    messages: &'a mut Vec<CanonicalMessage>,
+}
+
+impl CheckpointLoan<'_> {
+    fn swap_owners(&mut self) {
+        let history = &mut self.checkpoint.history;
+        std::mem::swap(self.reports, &mut history.compactions);
+        // A replacement with no appended messages covers the entire vector.
+        // Split projections already own their two slices and must stay separate.
+        if history.new_messages.is_empty()
+            && let Some(replacement) = &mut history.history_replacement
+        {
+            std::mem::swap(self.messages, replacement);
+        }
+    }
+}
+
+impl Drop for CheckpointLoan<'_> {
+    fn drop(&mut self) {
+        self.swap_owners();
     }
 }
 
@@ -141,12 +173,17 @@ fn merge_request_context(
             return merged;
         }
     }
-    // This index belongs to this ACK only: replacements can remove or reorder
-    // anchors even when earlier message identities remain unchanged.
-    let accepted = canonical
-        .iter()
-        .map(|message| message.id)
-        .collect::<std::collections::HashSet<_>>();
+    // Most ACKs keep the anchors in order, possibly adding steering between
+    // them. A single reverse cursor proves membership without indexing the
+    // history. Once exhausted, use the full ACK for removed or reordered IDs.
+    let mut remaining = canonical.iter().rev();
+    let mut index: Option<std::collections::HashSet<_>> = None;
+    let mut accepted = |id| {
+        remaining.any(|anchor| anchor.id == id)
+            || index
+                .get_or_insert_with(|| canonical.iter().map(|anchor| anchor.id).collect())
+                .contains(&id)
+    };
     let mut groups = std::collections::HashMap::<MessageId, Vec<CanonicalMessage>>::new();
     let mut trailing = Vec::new();
     let mut next_anchor = None;
@@ -161,19 +198,18 @@ fn merge_request_context(
                 Some(id) => groups.entry(id).or_default().push(message),
                 None => trailing.push(message),
             }
-        } else if accepted.contains(&message.id) {
+        } else if accepted(message.id) {
             next_anchor = Some(message.id);
         }
     }
+    drop(index);
     let mut merged = Vec::with_capacity(capacity);
     for message in canonical {
-        merged.extend(
-            groups
-                .remove(&message.id)
-                .unwrap_or_default()
-                .into_iter()
-                .rev(),
-        );
+        if !groups.is_empty()
+            && let Some(group) = groups.remove(&message.id)
+        {
+            merged.extend(group.into_iter().rev());
+        }
         merged.push(message.clone());
     }
     merged.extend(trailing.into_iter().rev());

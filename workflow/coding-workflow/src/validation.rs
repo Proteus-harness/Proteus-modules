@@ -21,16 +21,30 @@ pub(crate) fn response_output_message<'a>(
     workflow: &str,
     response: &'a CanonicalModelResponse,
 ) -> Result<&'a CanonicalMessage, ProcessModuleError> {
+    Ok(&response.messages[response_output_index(workflow, response)?])
+}
+
+pub(crate) fn into_response_output_message(
+    workflow: &str,
+    mut response: CanonicalModelResponse,
+) -> Result<CanonicalMessage, ProcessModuleError> {
+    let index = response_output_index(workflow, &response)?;
+    Ok(response.messages.swap_remove(index))
+}
+
+fn response_output_index(
+    workflow: &str,
+    response: &CanonicalModelResponse,
+) -> Result<usize, ProcessModuleError> {
     response
         .messages
         .iter()
-        .rev()
-        .find(|message| {
+        .rposition(|message| {
             message.parts.iter().any(|part| {
                 matches!(&part.payload, ContentPart::Text { text } if !text.trim().is_empty())
             })
         })
-        .or_else(|| response.messages.last())
+        .or_else(|| response.messages.len().checked_sub(1))
         .ok_or_else(|| ProcessModuleError::new(format!("{workflow} returned no model messages")))
 }
 

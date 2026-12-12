@@ -150,6 +150,26 @@ fn normalization_keeps_completed_calls_when_the_result_precedes_the_first_call()
 }
 
 #[test]
+fn one_unproven_call_still_finds_a_reused_id_in_the_consumed_prefix() {
+    let call = || {
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: ToolCall::new("reused", "fixture_tool", json!({})),
+            }],
+        )
+    };
+    let mut messages = vec![
+        call(),
+        crate::history::tool_result_message(ToolResult::ok("reused".into(), "real")),
+        call(),
+    ];
+    let original = messages.clone();
+    normalize_missing_tool_outputs(&mut messages);
+    assert_eq!(messages, original);
+}
+
+#[test]
 fn codex_interruption_marker_follows_the_synthetic_result() {
     let mut input = resumed_input(None);
     let boundary = input.history[1].id;
@@ -187,7 +207,15 @@ fn canonical_ack_retains_request_result_without_persisting_it() {
     let original = input.history.clone();
     let mut host = FakeHost::default();
     let mut turn = crate::scaffold::TurnScaffold::begin(&mut host, &mut input).unwrap();
-    assert_eq!(results_for(&turn.model_messages, "old-call").len(), 1);
+    assert_eq!(turn.persistent_messages, original);
+    assert_eq!(turn.current_turn_messages_start, turn.model_messages.len());
+    assert!(matches!(
+        turn.model_messages[0].parts[0].payload,
+        ContentPart::Context { .. }
+    ));
+    assert_eq!(turn.model_messages[1..3], original[..2]);
+    assert_eq!(results_for(&turn.model_messages[3..4], "old-call").len(), 1);
+    assert_eq!(turn.model_messages[4..], original[2..]);
     let mut candidate = turn.model_messages.clone();
     let material = ContextPreparationInput::new(candidate.clone(), None);
     let compacted = proteus_contracts::contracts::ContextPreparationOutput::changed(
@@ -199,7 +227,7 @@ fn canonical_ack_retains_request_result_without_persisting_it() {
             &material, &compacted,
         );
     turn.apply_compaction_report(
-        Some(&report),
+        Some(report.clone()),
         None,
         &mut candidate,
         crate::scaffold::PersistentRepair::Rebuild,

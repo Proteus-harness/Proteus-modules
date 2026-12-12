@@ -248,11 +248,14 @@ pub(crate) fn compare_exchange(
             document: stored,
         },
     );
-    let bytes = serde_json::to_vec(&envelope)?;
-    ensure!(
-        bytes.len() <= MAX_ENVELOPE,
-        "metadata document/operation ledger exceeds maximum"
+    // Reject overflow before a final receipt can double the ledger buffer.
+    let mut bytes = Vec::with_capacity(128);
+    let writer = crate::io::limited_writer(
+        &mut bytes,
+        MAX_ENVELOPE,
+        "metadata document/operation ledger exceeds maximum",
     );
+    serde_json::to_writer(writer, &envelope)?;
     // The encoded bytes now own the ledger. Do not retain its decoded tree
     // through the object and ledger writes and their durability barriers.
     drop(envelope);

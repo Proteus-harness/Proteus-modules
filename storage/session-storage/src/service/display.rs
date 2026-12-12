@@ -1,5 +1,6 @@
 //! Capture display state in the same strict pass that validates its source.
 use super::*;
+#[cfg(all(unix, feature = "private-conversation"))]
 use crate::backend::RecordSnapshot;
 use crate::display::{DisplayWriter, MAX_STAGING_BYTES, state_fits};
 use crate::snapshot::history_text_at_least;
@@ -147,14 +148,13 @@ impl StorageService {
             |(state, previous_boundary, display): &mut (Fold, Option<_>, Option<DisplayWriter>),
              record: JournalReadRecord,
              boundary,
-             replay_source: Option<&dyn RecordSnapshot>|
+             at_end: bool|
              -> Result<()> {
                 check_cancelled(cancelled)?;
                 state.apply_display_read(session.session_id, record, |record| {
                     if record.entry.kind().is_display_record()
                         && let Some(writer) = display
                     {
-                        let at_end = replay_source.is_some_and(|source| source.at_pinned_end());
                         if (record.session_seq == 1 && at_end && text_reaches_page_budget(record))
                             || writer.push(record, at_end).is_err()
                         {
@@ -173,14 +173,14 @@ impl StorageService {
                 session.session_id,
                 cut,
                 |extent| initialize(DisplayWriter::for_jsonl(budget, extent)),
-                |fold, record, hash, source| apply(fold, record, hash, Some(source)),
+                |fold, record, hash, source| apply(fold, record, hash, source.at_pinned_end()),
             )?,
             BackendKind::Sqlite => Sqlite::replay_snapshot_owned(
                 &dir,
                 session.session_id,
                 cut,
                 || initialize(DisplayWriter::new(budget)),
-                |fold, record, hash| apply(fold, record.into(), hash, None),
+                |fold, record, hash, at_end| apply(fold, record.into(), hash, at_end),
             )?,
             BackendKind::Jsonl => {
                 let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
@@ -188,7 +188,7 @@ impl StorageService {
                 let writer = DisplayWriter::for_jsonl(budget, source.extent());
                 let mut staged = initialize(writer);
                 if !source.try_visit_rows(cut, &mut |record, hash| {
-                    apply(&mut staged, record.into(), hash, None)
+                    apply(&mut staged, record.into(), hash, false)
                 })? {
                     let mut line = Vec::new();
                     let mut cache = crate::codec::ReplayReadCache::default();
@@ -197,7 +197,7 @@ impl StorageService {
                             source.remember_page_boundary(record.session_seq);
                             source.consumed_fingerprint()
                         });
-                        apply(&mut staged, record, boundary, None)?;
+                        apply(&mut staged, record, boundary, false)?;
                     }
                 }
                 if source.source_version()? != version {
@@ -217,7 +217,7 @@ impl StorageService {
             views::fresh_snapshot(session.clone(), state.revision(), source.fingerprint());
         let head = blobs.map(|blobs| {
             let prefix = views::PrefixCache {
-                stamps: Box::new(stamps),
+                stamps: Arc::new(stamps),
                 revision: identity.revision,
                 hint: crate::backend::PrefixHint {
                     extent: source.extent(),
@@ -277,7 +277,7 @@ impl StorageService {
             }
             if let Some((fold, hash)) = suspended {
                 let verified = catalog::WriterHead {
-                    stamps: prefix.stamps,
+                    stamps: Box::new((*prefix.stamps).clone()),
                     blobs,
                     extent: prefix.hint.extent,
                     hash,

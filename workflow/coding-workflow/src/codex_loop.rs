@@ -1,7 +1,6 @@
 use proteus_contracts::{
     contracts::WorkflowFailure,
     domain::Event,
-    model_standard::FinishReason,
     process_module::{
         ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput, WorkflowModuleOutput,
     },
@@ -10,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     codex_sampling::complete_sampling_request,
+    codex_stream::Sample,
     codex_tools::CodexToolRun,
     config::StreamRetryConfig,
     host::{
@@ -18,10 +18,10 @@ use crate::{
     },
     metadata::output_metadata_with_extra,
     model_context::preflight_estimate_hint,
-    output_text::message_text,
+    output_text::into_message_text,
     scaffold::{PersistentRepair, TurnScaffold},
     token_accounting::LastModelUsage,
-    validation::{response_output_message, validate_codex_model_response},
+    validation::into_response_output_message,
 };
 
 pub(crate) fn run_codex_loop(
@@ -71,7 +71,7 @@ fn run_loop(
         let mut prepared = pre_turn_request(
             input,
             host,
-            &turn.model_messages[..current_user_position],
+            crate::host::RequestHistory::fresh(&turn.model_messages[..current_user_position]),
             context_hint,
         )?;
         let mut compacted = std::mem::take(&mut prepared.request.messages);
@@ -83,8 +83,8 @@ fn run_loop(
             compacted.push(turn.model_messages[current_user_position].clone());
         }
         let changed = turn.apply_compaction_report(
-            prepared.compaction.as_ref(),
-            prepared.preparation_target.as_ref(),
+            prepared.compaction,
+            prepared.preparation_target,
             &mut compacted,
             PersistentRepair::ReplaceAfter,
         )?;
@@ -117,13 +117,13 @@ fn run_loop(
                     preparation_target: None,
                 }
             } else {
-                first_sampling_request(input, host, &turn.model_messages, None)?
+                first_sampling_request(input, host, turn.request_history(), None)?
             }
         } else {
             request_from_state_with_instruction_blocks(
                 input,
                 host,
-                &turn.model_messages,
+                turn.request_history(),
                 input.runtime.instructions.clone(),
                 None,
                 "codex_loop",
@@ -132,8 +132,8 @@ fn run_loop(
             )?
         };
         if turn.apply_compaction_report(
-            prepared.compaction.as_ref(),
-            prepared.preparation_target.as_ref(),
+            prepared.compaction,
+            prepared.preparation_target,
             &mut prepared.request.messages,
             PersistentRepair::ReplaceAfter,
         )? {
@@ -145,41 +145,37 @@ fn run_loop(
         let mut request = prepared.request;
         let response =
             complete_sampling_request(host, input, turn, &mut request, stream_retry, &mut tools)?;
+        // The stream validated the terminal response before accepting it;
+        // usage accounting was the last consumer of the request.
+        drop(request);
         emit_event(
             host,
             &Event::ModelResponseReceived {
-                finish_reason: response.finish_reason.clone(),
+                finish_reason: response.finish_reason(),
             },
         )?;
-        validate_codex_model_response("codex_loop", &request, &response)?;
-        // Streaming, usage accounting, and response validation have finished.
-        drop(request);
 
-        let should_run_tools =
-            response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
-        let model_requests_follow_up = response.end_turn == Some(false);
-        let assistant_message = response_output_message("codex_loop", &response)?;
-        if let Some(usage) = response.usage.clone() {
-            context_hint = None;
-            last_usage = Some(LastModelUsage {
-                usage,
-                message_count: turn
-                    .model_messages
-                    .len()
-                    .saturating_sub(response.tool_calls.len()),
-            });
-        }
-
-        if should_run_tools {
-            turn.checkpoint(host, &[])?;
-            continue;
-        }
+        let text = match response {
+            Sample::FollowUp {
+                usage, tool_count, ..
+            } => {
+                if let Some(usage) = usage {
+                    context_hint = None;
+                    last_usage = Some(LastModelUsage {
+                        usage,
+                        message_count: turn.model_messages.len().saturating_sub(tool_count),
+                    });
+                }
+                None
+            }
+            Sample::Final(response) => {
+                // Never publish the display text if the checkpoint fails.
+                let message = into_response_output_message("codex_loop", response)?;
+                Some(into_message_text(message))
+            }
+        };
         turn.checkpoint(host, &[])?;
-        if model_requests_follow_up {
-            continue;
-        }
-
-        let text = message_text(assistant_message);
+        let Some(text) = text else { continue };
         let metadata = output_metadata_with_extra(
             module_id,
             input,

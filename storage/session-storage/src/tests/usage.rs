@@ -475,3 +475,21 @@ fn historical_conversation_keeps_its_boundary_with_trailing_model_records() {
         );
     }
 }
+
+#[test]
+fn earlier_revision_stops_at_its_own_append_and_keeps_its_model_context() {
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        add_turn(&mut f, false);
+        f.append_owned(vec![text("first"), text("second")]);
+        let prior = f.conversation(f.snapshot(), StorageHistoryPoint::Current);
+        let point = StorageHistoryPoint::Revision {
+            history_revision: prior.revision.history_revision,
+        };
+        f.append_owned(vec![text("later")]);
+        assert_eq!(f.conversation(f.snapshot(), point.clone()), prior);
+        add_turn(&mut f, false);
+        f.append_owned(vec![text("last")]);
+        assert_eq!(f.conversation(f.snapshot(), point), prior);
+    }
+}

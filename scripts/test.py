@@ -73,6 +73,17 @@ def reference_own_fixture_target(cargo_args):
     return None if need_package else target
 
 
+def pinned_harness_root(env, *, plain_full):
+    """Keep the root path, not Cargo's dependency graph, while running fixtures and tests."""
+    command = ["cargo", "metadata", "--locked", "--format-version=1"]
+    # The pinned Core dependency is unconditional. Limit only a plain host run.
+    if plain_full and "CARGO_BUILD_TARGET" not in env:
+        command += ["--filter-platform", "host-tuple"]
+    metadata = json.loads(subprocess.check_output(command, cwd=ROOT, env=env, text=True))
+    core = next(package for package in metadata["packages"] if package["name"] == "proteus-core")
+    return Path(core["manifest_path"]).parents[2]
+
+
 def main(args):
     if not args or args == ["--help"]:
         print("Usage: scripts/test.py full [Cargo options]\n       scripts/test.py -p PACKAGE [Cargo options]")
@@ -117,18 +128,7 @@ def main(args):
     reference = (full or REFERENCE_MODULE in packages) and not core_example
     needs_storage = MODEL_PACK in packages or (core_example and reference_target == "project_check_workflow")
     if broad or not packages or packages & CORE_SOURCE_FIXTURES:
-        metadata_command = ["cargo", "metadata", "--locked", "--format-version=1"]
-        # This invocation only locates the unconditional pinned Core checkout.
-        # Don't materialize dependencies for other platforms in a plain host run.
-        if (full and args == ["--workspace", "--no-fail-fast"]
-                and "CARGO_BUILD_TARGET" not in env):
-            metadata_command += ["--filter-platform", "host-tuple"]
-        metadata = json.loads(subprocess.check_output(
-            metadata_command,
-            cwd=ROOT, env=env, text=True,
-        ))
-        core = next(package for package in metadata["packages"] if package["name"] == "proteus-core")
-        harness = Path(core["manifest_path"]).parents[2]
+        harness = pinned_harness_root(env, plain_full=full and args == ["--workspace", "--no-fail-fast"])
         env["PROTEUS_TEST_HARNESS_ROOT"] = str(harness)
     if reference:
         binaries = json.loads(subprocess.check_output(

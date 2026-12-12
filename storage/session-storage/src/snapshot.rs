@@ -695,6 +695,13 @@ impl SnapshotState {
             }
         )
         .then(|| Fold::default().conversation());
+        // An append never changes a preceding message. For older revisions
+        // remember only the cut until the first other record: e.g. a tool
+        // result or settlement can insert a message inside the prefix.
+        let mut prefix_len: Option<usize> = None;
+        // Revision zero already has its empty answer. A reset can discard it
+        // but cannot return to it; validated revisions never decrease.
+        let mut context_finalized = selected.is_some();
         let (state, _) = self.fold_snapshot(false, |state, id, record| {
             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
                 let compacted = mutation
@@ -704,6 +711,7 @@ impl SnapshotState {
                 if mutation.mutation == HistoryMutationKind::Replace && !compacted {
                     // A deliberate reset must not resurrect the discarded branch.
                     selected = None;
+                    prefix_len = None;
                 }
                 if let StorageHistoryPoint::BeforeReplacement { part_id } = point {
                     if compacted
@@ -721,25 +729,46 @@ impl SnapshotState {
                     }
                 }
             }
+            if let Some(len) = prefix_len
+                && !move_final_history
+                && !matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.mutation == HistoryMutationKind::Append)
+                && let Some(selected) = &mut selected
+            {
+                selected.messages = state.validation.history()[..len].to_vec();
+                prefix_len = None;
+            }
+            if context_finalized {
+                // Still validate every row and apply the prefix/reset rules above.
+                return state.apply_read::<false, false>(id, record);
+            }
             state.apply_read::<true, false>(id, record)?;
-            if let StorageHistoryPoint::Revision { history_revision } = point {
-                if selected.is_none() && state.validation.history_revision() == history_revision {
-                    selected = Some(if move_final_history {
-                        StorageConversation {
-                            revision: state.revision(),
-                            model_context: state.model_context.snapshot(),
-                            messages: Vec::new(),
-                        }
+            if let StorageHistoryPoint::Revision { history_revision } = point
+                && selected.is_none()
+                && state.validation.history_revision() == history_revision
+            {
+                prefix_len = Some(state.validation.history().len());
+                selected = Some(StorageConversation {
+                    revision: state.revision(),
+                    model_context: if history_revision == u64::MAX {
+                        // At saturation a reset can select the same number again.
+                        state.model_context.snapshot()
                     } else {
-                        state.conversation()
-                    });
-                }
+                        context_finalized = true;
+                        std::mem::take(&mut state.model_context).into_snapshot()
+                    },
+                    messages: Vec::new(),
+                });
             }
             Ok(())
         })?;
         // Finish the immutable prefix verification before exposing a prior state.
-        if move_final_history && let Some(selected) = &mut selected {
-            selected.messages = state.validation.into_history();
+        if let (Some(len), Some(selected)) = (prefix_len, &mut selected) {
+            let mut messages = state.validation.into_history();
+            if len < messages.len() {
+                messages.truncate(len);
+                messages.shrink_to_fit();
+            }
+            selected.messages = messages;
         }
         selected.ok_or_else(|| {
             anyhow::anyhow!(

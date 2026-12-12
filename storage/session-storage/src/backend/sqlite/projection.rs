@@ -2,7 +2,7 @@
 use super::*;
 use crate::snapshot::Fold;
 use proteus_contracts::{
-    contracts::StorageRevision,
+    contracts::{StorageRevision, session_storage::SESSION_STORAGE_MAX_RECORD_BYTES},
     domain::SessionUsageSnapshot,
     storage::journal::{HistoryMutationKind, JournalEntry, JournalKind},
 };
@@ -327,9 +327,14 @@ pub(super) fn stage_display(
     budget: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<crate::display::DisplayRecords>> {
-    let Some(mut stage) = crate::display::DisplayWriter::new(budget) else {
+    let mut stage = crate::display::DisplayWriter::new(budget);
+    if stage.is_none() {
         return Ok(None);
-    };
+    }
+    // With a constrained budget keep the normal early write-failure path.
+    let mut sole_candidate = revision.session_seq == 1
+        && revision.history_revision == 1
+        && budget > SESSION_STORAGE_MAX_RECORD_BYTES as u64;
     let mut statement = conn.prepare_cached(
         "SELECT display.seq, journal.payload
          FROM storage_display AS display JOIN journal ON journal.sequence=display.seq
@@ -345,11 +350,26 @@ pub(super) fn stage_display(
             "SQLite display index does not match its record"
         );
         let at_end = record.session_seq == revision.session_seq;
-        if stage.push_owned(record, at_end).is_err() {
+        // finish_projection drops a one-record history once the staged
+        // page is full. Text alone is a lower bound (no earlier checkpoint
+        // to elide). Still drain and validate the query through EOF.
+        if sole_candidate
+            && at_end
+            && let JournalEntry::HistoryMutated(change) = &record.entry
+            && crate::snapshot::history_text_at_least(
+                &change.messages,
+                SESSION_STORAGE_PAGE_BYTE_BUDGET,
+            )
+        {
+            stage = None;
+        } else if let Some(writer) = &mut stage
+            && writer.push_owned(record, at_end).is_err()
+        {
             return Ok(None);
         }
+        sole_candidate = false;
     }
-    Ok(stage.finish_projection(revision))
+    Ok(stage.and_then(|writer| writer.finish_projection(revision)))
 }
 
 pub(super) fn display_tail(

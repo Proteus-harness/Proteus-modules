@@ -105,7 +105,7 @@ pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {
     Ok(count.0)
 }
 
-/// SHA-256 over the bytes written, in the storage format's lowercase hex.
+/// SHA-256 over an optional prefix and the bytes successfully written.
 pub(crate) struct Sha256Writer<W = std::io::Sink> {
     out: W,
     hash: ring::digest::Context,
@@ -125,8 +125,18 @@ impl<W> Sha256Writer<W> {
         }
     }
 
+    pub(crate) fn with_prefix(out: W, prefix: &[u8]) -> Self {
+        let mut writer = Self::with_output(out);
+        writer.hash.update(prefix);
+        writer
+    }
+
+    pub(crate) fn finish(self) -> ring::digest::Digest {
+        self.hash.finish()
+    }
+
     pub(crate) fn finish_hex(self) -> String {
-        digest_hex(self.hash.finish())
+        digest_hex(self.finish())
     }
 }
 
@@ -161,20 +171,27 @@ fn encoded_bytes_matches_compact_json_after_deserialization() {
 
 #[cfg(test)]
 #[test]
-fn bounded_read_small_hint_preserves_empty_limits_and_object_checks() {
+fn bounded_read_default_and_zero_hint_preserve_limits_and_object_checks() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record");
-    for data in [b"".as_slice(), b"small value", &[b'x'; 512]] {
+    let edge = vec![b'x'; 64 * 1024 + 1];
+    for data in [
+        b"".as_slice(),
+        b"small value",
+        &edge[..512],
+        &edge[..64 * 1024],
+        &edge[..],
+    ] {
         std::fs::write(&path, data).unwrap();
         assert_eq!(bounded_read(&path, data.len()).unwrap(), data);
         assert_eq!(
-            bounded_read_with_size_hint(&path, data.len(), 64 * 1024).unwrap(),
+            bounded_read_with_size_hint(&path, data.len(), 0).unwrap(),
             data
         );
         if !data.is_empty() {
             let maximum = data.len() - 1;
             assert_eq!(
-                bounded_read_with_size_hint(&path, maximum, 64 * 1024)
+                bounded_read_with_size_hint(&path, maximum, 0)
                     .unwrap_err()
                     .to_string(),
                 bounded_read(&path, maximum).unwrap_err().to_string()
@@ -183,7 +200,7 @@ fn bounded_read_small_hint_preserves_empty_limits_and_object_checks() {
     }
     for other in [dir.path().join("absent"), dir.path().to_path_buf()] {
         assert!(bounded_read(&other, 128).is_err());
-        assert!(bounded_read_with_size_hint(&other, 128, 64 * 1024).is_err());
+        assert!(bounded_read_with_size_hint(&other, 128, 0).is_err());
     }
 }
 

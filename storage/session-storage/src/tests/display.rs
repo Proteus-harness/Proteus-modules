@@ -201,6 +201,14 @@ fn display_checkpoint_survives_worker_restart_and_does_not_authorize_writes() {
 
     // Damaging the checkpoint makes it a miss. The canonical read restores it.
     let original_checkpoint = std::fs::read(&checkpoint).unwrap();
+    // The digest covers the fingerprint followed by the JSON payload.
+    let payload = serde_json::to_vec(&(&session, &fresh.state)).unwrap();
+    let mut expected = ring::digest::Context::new(&ring::digest::SHA256);
+    expected.update(fingerprint.as_bytes());
+    expected.update(&payload);
+    assert_eq!(&original_checkpoint[..64], fingerprint.as_bytes());
+    assert_eq!(&original_checkpoint[64..96], expected.finish().as_ref());
+    assert_eq!(&original_checkpoint[96..], payload);
     let mut corrupt_checkpoint = original_checkpoint.clone();
     *corrupt_checkpoint.last_mut().unwrap() ^= 1;
     std::fs::write(&checkpoint, corrupt_checkpoint).unwrap();

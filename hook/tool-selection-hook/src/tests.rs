@@ -537,6 +537,18 @@ fn scoring_preserves_weights_and_reason_precedence() {
     let actual = score_tool(&tool, &tokenize("Needle needle"));
     assert_eq!(actual.score, 2.5);
     assert_eq!(actual.reason, "lexical_match");
+
+    let tool = ToolSpec::new(
+        "needle",
+        "Needle needle 中",
+        json!({"NEEDLE": ["needle", "中"]}),
+        ToolSafety::ReadOnly,
+    )
+    .with_metadata(json!({"needle": ["NEEDLE", {"中": ["中", "needle"]}]}));
+    let actual = score_tool(&tool, &tokenize("Needle NEEDLE 中"));
+    // Name 6, description 4, schema 2, metadata 4, read-only 0.5.
+    assert_eq!(actual.score, 16.5);
+    assert_eq!(actual.reason, "lexical_match");
 }
 
 #[test]

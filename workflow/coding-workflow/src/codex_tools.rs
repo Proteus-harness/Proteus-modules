@@ -91,20 +91,20 @@ impl CodexToolBatch {
         phase: &str,
     ) -> Result<Vec<ToolResult>, ProcessModuleError> {
         if self.rejected.is_empty() {
-            return execute_tools(host, input, &self.calls, phase);
+            return execute_tools(host, input, self.calls, phase);
         }
         // Mixed batches stay serial. Insert each local rejection at its
         // original position without sending it to the host or cloning it.
         let mut results = Vec::with_capacity(self.calls.len() + self.rejected.len());
-        let mut accepted = self.calls.iter();
+        let mut accepted = self.calls.into_iter();
         for (index, rejection) in self.rejected {
             for call in accepted.by_ref().take(index - results.len()) {
-                results.push(execute_or_handle_tool(host, input, call, phase)?);
+                results.push(execute_or_handle_tool(host, input, &call, phase)?);
             }
             results.push(rejection);
         }
         for call in accepted {
-            results.push(execute_or_handle_tool(host, input, call, phase)?);
+            results.push(execute_or_handle_tool(host, input, &call, phase)?);
         }
         Ok(results)
     }
@@ -139,7 +139,7 @@ fn intercept_apply_patch_call(call: &ToolCall) -> Option<ToolCall> {
     Some(ToolCall::new(call.id.clone(), "apply_patch", patch_args))
 }
 
-fn extract_apply_patch_body(command: &str) -> Option<String> {
+fn extract_apply_patch_body(command: &str) -> Option<&str> {
     let rest = command.trim().strip_prefix("apply_patch")?.trim();
     if let Some(heredoc) = rest.strip_prefix("<<") {
         let (delimiter_line, body) = heredoc.split_once('\n')?;
@@ -164,9 +164,9 @@ fn extract_apply_patch_body(command: &str) -> Option<String> {
     normalized_patch(rest)
 }
 
-fn normalized_patch(text: &str) -> Option<String> {
+fn normalized_patch(text: &str) -> Option<&str> {
     let text = text.trim();
-    text.starts_with("*** Begin Patch").then(|| text.to_owned())
+    text.starts_with("*** Begin Patch").then_some(text)
 }
 
 #[cfg(test)]
@@ -200,16 +200,13 @@ mod tests {
     fn extract_apply_patch_body_supports_heredoc_quotes_and_bare() {
         let patch = "*** Begin Patch\n*** Add File: hi.txt\n+hi\n*** End Patch";
         let heredoc = format!("apply_patch <<'EOF'\n{patch}\nEOF");
-        assert_eq!(extract_apply_patch_body(&heredoc).as_deref(), Some(patch));
+        assert_eq!(extract_apply_patch_body(&heredoc), Some(patch));
         let heredoc_plain = format!("apply_patch <<EOF\n{patch}\nEOF\n");
-        assert_eq!(
-            extract_apply_patch_body(&heredoc_plain).as_deref(),
-            Some(patch)
-        );
+        assert_eq!(extract_apply_patch_body(&heredoc_plain), Some(patch));
         let quoted = format!("apply_patch '{patch}'");
-        assert_eq!(extract_apply_patch_body(&quoted).as_deref(), Some(patch));
+        assert_eq!(extract_apply_patch_body(&quoted), Some(patch));
         let bare = format!("apply_patch {patch}");
-        assert_eq!(extract_apply_patch_body(&bare).as_deref(), Some(patch));
+        assert_eq!(extract_apply_patch_body(&bare), Some(patch));
     }
 
     #[test]

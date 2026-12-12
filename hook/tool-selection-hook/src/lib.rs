@@ -4,6 +4,7 @@
 //! Codex parity. It only narrows the preceding policy-visible tools.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io::{self, Write},
 };
@@ -13,7 +14,9 @@ use proteus_contracts::{
     domain::{ToolSafety, ToolSpec, ToolSurface},
     process_module::{HookModule, HookModuleHost, ModuleRegistry, ProcessModuleError},
 };
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 
 mod config;
 mod config_schema;
@@ -67,8 +70,12 @@ impl HookModule for DynamicToolSelectionHook {
         input_json: String,
         _host: &mut dyn HookModuleHost,
     ) -> Result<String, ProcessModuleError> {
-        let hook: HookInput = serde_json::from_str(&input_json).map_err(error)?;
-        let response = match hook.event {
+        // Validate the whole envelope, then retain only the event during selection.
+        let event = serde_json::from_str::<HookInput>(&input_json)
+            .map_err(error)?
+            .event;
+        drop(input_json);
+        let response = match event {
             HookEvent::BeforeToolSelection { mut input, output } => {
                 // Narrow only the validated preceding candidate, never restore tools.
                 input.candidates = output.tools;
@@ -84,52 +91,22 @@ impl HookModule for DynamicToolSelectionHook {
 
 fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> ToolSelectionOutput {
     let candidate_count = input.candidates.len();
-    let configured_max_tools = input
-        .request
-        .max_tools
-        .unwrap_or(config.max_hot_tools)
-        .max(1);
-    let query = tool_query(&input);
-    let phase = input.request.phase.clone();
+    // Release the task and request context before inspecting the tool catalog.
+    let (query, phase, configured_max_tools) = {
+        let request = input.request;
+        let limit = request.max_tools.unwrap_or(config.max_hot_tools).max(1);
+        (request.query, request.phase, limit)
+    };
+    let query = query
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_default();
     let before = estimate_tool_schema_tokens(&input.candidates);
     let candidates = input
         .candidates
         .into_iter()
         .filter(|tool| phase_allows(tool, phase.as_deref()))
         .collect::<Vec<_>>();
-    // Root-owned collaboration tools form one protocol: exposing spawn but
-    // hiding wait/follow-up (or vice versa) leaves the model with a broken
-    // control surface. Keep the group atomic and grow the stable hot-set floor
-    // only while those candidates are actually registered. Switching
-    // agent_control.surface back to task removes the group without config edits.
-    let control_names = candidates
-        .iter()
-        .filter(|tool| metadata_category(&tool.metadata) == Some("proteus_agent_control"))
-        .map(|tool| tool.name.as_str())
-        .collect::<HashSet<_>>();
-    // Provider-hosted tools cannot be invoked through the workflow's deferred
-    // meta-call. If policy allowed one, it must stay on the direct surface.
-    let hosted_names = candidates
-        .iter()
-        .filter(|tool| matches!(tool.surface, ToolSurface::ProviderHosted { .. }))
-        .map(|tool| tool.name.as_str())
-        .collect::<HashSet<_>>();
-    let required_names = config
-        .always_include
-        .iter()
-        .filter(|name| candidates.iter().any(|tool| tool.name == name.as_str()))
-        .map(String::as_str)
-        .chain(control_names.iter().copied())
-        .chain(hosted_names.iter().copied())
-        .collect::<HashSet<_>>();
-    // Collaboration controls are an auxiliary protocol surface, not part of
-    // the model's ordinary hot-tool budget. Adding the group must therefore
-    // preserve the same number of direct read/search/edit tools that the
-    // profile selected before collaboration was enabled.
-    let max_tools = configured_max_tools
-        .saturating_add(control_names.len())
-        .saturating_add(hosted_names.len())
-        .max(required_names.len());
+    let max_tools = selection_limit(&candidates, configured_max_tools, &config.always_include);
 
     if candidates.len() <= max_tools {
         let reasons = candidates
@@ -147,7 +124,6 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
         );
     }
 
-    let query_terms = tokenize(&query);
     let mut selected_indices = Vec::new();
     let mut selected_names = HashSet::new();
     let mut selected_reasons = HashMap::new();
@@ -189,30 +165,31 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
         }
     }
 
-    let mut ranked = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, tool)| !selected_names.contains(&tool.name))
-        .map(|(index, tool)| {
-            let scored = score_tool(tool, &query_terms);
-            (scored.score, scored.reason, index)
-        })
-        .filter(|(score, _, _)| *score > 0.0)
-        .collect::<Vec<_>>();
+    let remaining = max_tools.saturating_sub(selected_indices.len());
+    if remaining > 0 {
+        let query_terms = tokenize(&query);
+        let mut ranked = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, tool)| !selected_names.contains(&tool.name))
+            .map(|(index, tool)| {
+                let scored = score_tool(tool, &query_terms);
+                (scored.score, scored.reason, index)
+            })
+            .filter(|(score, _, _)| *score > 0.0)
+            .collect::<Vec<_>>();
 
-    ranked.sort_by(|(left_score, _, left), (right_score, _, right)| {
-        right_score
-            .partial_cmp(left_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| candidates[*left].name.cmp(&candidates[*right].name))
-    });
+        ranked.sort_by(|(left_score, _, left), (right_score, _, right)| {
+            right_score
+                .partial_cmp(left_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| candidates[*left].name.cmp(&candidates[*right].name))
+        });
 
-    for (_, reason, index) in ranked {
-        if selected_indices.len() >= max_tools {
-            break;
+        for (_, reason, index) in ranked.into_iter().take(remaining) {
+            selected_reasons.insert(candidates[index].name.clone(), reason.to_owned());
+            selected_indices.push(index);
         }
-        selected_reasons.insert(candidates[index].name.clone(), reason.to_owned());
-        selected_indices.push(index);
     }
 
     // Keep the ranking read-only, then move the chosen schemas in rank order.
@@ -232,6 +209,50 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
         before,
         selected_reasons,
     )
+}
+
+fn selection_limit(
+    candidates: &[ToolSpec],
+    configured_max_tools: usize,
+    always_include: &[String],
+) -> usize {
+    // Root-owned collaboration tools form one protocol: exposing spawn but
+    // hiding wait/follow-up (or vice versa) leaves the model with a broken
+    // control surface. Keep the group atomic and grow the stable hot-set floor
+    // only while those candidates are actually registered. Switching
+    // agent_control.surface back to task removes the group without config edits.
+    let control_names = candidates
+        .iter()
+        .filter(|tool| metadata_category(&tool.metadata) == Some("proteus_agent_control"))
+        .map(|tool| tool.name.as_str())
+        .collect::<HashSet<_>>();
+    // Provider-hosted tools cannot be invoked through the workflow's deferred
+    // meta-call. If policy allowed one, it must stay on the direct surface.
+    let hosted_names = candidates
+        .iter()
+        .filter(|tool| matches!(tool.surface, ToolSurface::ProviderHosted { .. }))
+        .map(|tool| tool.name.as_str())
+        .collect::<HashSet<_>>();
+    // Collaboration controls are an auxiliary protocol surface, not part of
+    // the model's ordinary hot-tool budget. Adding the group must therefore
+    // preserve the same number of direct read/search/edit tools that the
+    // profile selected before collaboration was enabled.
+    let max_tools = configured_max_tools
+        .saturating_add(control_names.len())
+        .saturating_add(hosted_names.len());
+    // The union cannot exceed either the catalog size or the sum of the
+    // three group sizes. Only a tighter budget needs an exact union.
+    if max_tools >= candidates.len() || configured_max_tools >= always_include.len() {
+        return max_tools;
+    }
+    let required_names = always_include
+        .iter()
+        .filter(|name| candidates.iter().any(|tool| tool.name == name.as_str()))
+        .map(String::as_str)
+        .chain(control_names.iter().copied())
+        .chain(hosted_names.iter().copied())
+        .collect::<HashSet<_>>();
+    max_tools.max(required_names.len())
 }
 
 struct ScoredTool {
@@ -298,12 +319,19 @@ fn lexical_score(tool: &ToolSpec, query_terms: &HashSet<String>) -> f32 {
     if query_terms.is_empty() {
         return 0.0;
     }
-    let mut score = 0.0;
-    score += overlap(query_terms, &tokenize(&tool.name)) as f32 * 6.0;
-    score += overlap(query_terms, &tokenize(&tool.description)) as f32 * 2.0;
-    score += overlap(query_terms, &tokenize(&tool.input_schema.to_string())) as f32;
-    score += overlap(query_terms, &metadata_terms(&tool.metadata)) as f32 * 2.0;
-    score
+    // Each query word counts once per field, even across nested metadata.
+    let overlap = |text: &str| {
+        let mut matched = HashSet::new();
+        collect_matches(text, query_terms, &mut matched);
+        matched.len() as f32
+    };
+    let mut score = overlap(&tool.name) * 6.0;
+    score += overlap(&tool.description) * 2.0;
+    score += overlap(&tool.input_schema.to_string());
+
+    let mut matched = HashSet::new();
+    collect_metadata_matches(&tool.metadata, query_terms, &mut matched);
+    score + matched.len() as f32 * 2.0
 }
 
 fn safety_adjustment(safety: &ToolSafety) -> f32 {
@@ -323,54 +351,56 @@ fn output(
     query: String,
     phase: Option<String>,
     before: usize,
-    selected_reasons: HashMap<String, String>,
+    mut selected_reasons: HashMap<String, String>,
 ) -> ToolSelectionOutput {
-    let selected_tools = tools
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect::<Vec<_>>();
+    let selected_count = tools.len();
     // Selection only removes candidates; if none were removed, the total is unchanged.
-    let after = if tools.len() == candidate_count {
+    let after = if selected_count == candidate_count {
         before
     } else {
         estimate_tool_schema_tokens(&tools)
     };
+    let mut selected_tools = Vec::with_capacity(selected_count);
     let mut reason_map = Map::new();
-    for name in &selected_tools {
-        let reason = selected_reasons
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| "selected".to_owned());
-        reason_map.insert(name.clone(), Value::String(reason));
+    for tool in &tools {
+        selected_tools.push(Value::String(tool.name.clone()));
+        // Keep list order and duplicates, but only one reason per name.
+        let (name, reason) = selected_reasons
+            .remove_entry(&tool.name)
+            .unwrap_or_else(|| (tool.name.clone(), "selected".to_owned()));
+        reason_map.entry(name).or_insert(Value::String(reason));
     }
 
-    let mut output = ToolSelectionOutput::new(tools);
-    output.metadata = json!({
-        "selector": MODULE_ID,
-        "query": query,
-        "query_source": if query.is_empty() { "stable_hot_set" } else { "explicit" },
-        "phase": phase,
-        "candidate_count": candidate_count,
-        "selected_count": selected_tools.len(),
-        "hidden_count": candidate_count.saturating_sub(selected_tools.len()),
-        "max_tools": max_tools,
-        "selected_tools": selected_tools,
-        "selected_tool_reasons": reason_map,
-        "estimated_schema_tokens_before": before,
-        "estimated_schema_tokens_after": after,
-        "estimated_schema_tokens_saved": before.saturating_sub(after),
-    });
-    output
-}
+    let query_source = if query.is_empty() {
+        "stable_hot_set"
+    } else {
+        "explicit"
+    };
+    // Move strings, names and reasons into the result instead of serializing them again.
+    let mut metadata = Map::new();
+    metadata.insert("selector".into(), MODULE_ID.into());
+    metadata.insert("query".into(), query.into());
+    metadata.insert("query_source".into(), query_source.into());
+    metadata.insert("phase".into(), phase.into());
+    metadata.insert("candidate_count".into(), candidate_count.into());
+    metadata.insert("selected_count".into(), selected_count.into());
+    metadata.insert(
+        "hidden_count".into(),
+        candidate_count.saturating_sub(selected_count).into(),
+    );
+    metadata.insert("max_tools".into(), max_tools.into());
+    metadata.insert("selected_tools".into(), Value::Array(selected_tools));
+    metadata.insert("selected_tool_reasons".into(), Value::Object(reason_map));
+    metadata.insert("estimated_schema_tokens_before".into(), before.into());
+    metadata.insert("estimated_schema_tokens_after".into(), after.into());
+    metadata.insert(
+        "estimated_schema_tokens_saved".into(),
+        before.saturating_sub(after).into(),
+    );
 
-fn tool_query(input: &ToolSelectionInput) -> String {
-    input
-        .request
-        .query
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_default()
-        .to_owned()
+    let mut output = ToolSelectionOutput::new(tools);
+    output.metadata = Value::Object(metadata);
+    output
 }
 
 fn estimate_tool_schema_tokens(tools: &[ToolSpec]) -> usize {
@@ -406,41 +436,58 @@ impl Write for JsonByteCounter {
     }
 }
 
-fn tokenize(value: &str) -> HashSet<String> {
-    value
-        .to_lowercase()
-        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-        .filter(|term| term.len() > 2)
-        .map(str::to_owned)
-        .collect()
-}
-
 fn has_any(terms: &HashSet<String>, needles: &[&str]) -> bool {
     needles.iter().any(|needle| terms.contains(*needle))
 }
 
-fn overlap(left: &HashSet<String>, right: &HashSet<String>) -> usize {
-    left.intersection(right).count()
+fn tokenize(value: &str) -> HashSet<String> {
+    words(&value.to_lowercase()).map(str::to_owned).collect()
 }
 
-fn metadata_terms(metadata: &Value) -> HashSet<String> {
-    let mut terms = HashSet::new();
-    collect_metadata_terms(metadata, &mut terms);
-    terms
+fn words(lowercase: &str) -> impl Iterator<Item = &str> {
+    lowercase
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|term| term.len() > 2)
 }
 
-fn collect_metadata_terms(value: &Value, terms: &mut HashSet<String>) {
+fn collect_matches<'q>(value: &str, query: &'q HashSet<String>, matched: &mut HashSet<&'q str>) {
+    if matched.len() == query.len() {
+        return;
+    }
+    let lowercase = if value
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(value.to_lowercase())
+    };
+    for word in words(&lowercase) {
+        if let Some(term) = query.get(word) {
+            matched.insert(term.as_str());
+            if matched.len() == query.len() {
+                break;
+            }
+        }
+    }
+}
+
+fn collect_metadata_matches<'q>(
+    value: &Value,
+    query: &'q HashSet<String>,
+    matched: &mut HashSet<&'q str>,
+) {
     match value {
-        Value::String(text) => terms.extend(tokenize(text)),
+        Value::String(text) => collect_matches(text, query, matched),
         Value::Array(items) => {
             for item in items {
-                collect_metadata_terms(item, terms);
+                collect_metadata_matches(item, query, matched);
             }
         }
         Value::Object(map) => {
             for (key, value) in map {
-                terms.extend(tokenize(key));
-                collect_metadata_terms(value, terms);
+                collect_matches(key, query, matched);
+                collect_metadata_matches(value, query, matched);
             }
         }
         _ => {}

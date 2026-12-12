@@ -1,14 +1,16 @@
 //! Content-addressed conversation prefixes shared by JSONL records.
 use crate::io::{
-    MAX_PAYLOAD_BYTES, atomic_write, bounded_file_eq, bounded_read, compact_json_len, sha256_hex,
-    sha256_matches,
+    MAX_PAYLOAD_BYTES, atomic_write, bounded_file_eq, bounded_read_with_size_hint,
+    compact_json_len, digest_hex, sha256_matches,
 };
 use anyhow::{Context, Result, ensure};
 use hashlink::LinkedHashMap;
+use proteus_contracts::model_standard::CanonicalMessage;
 use proteus_contracts::storage::journal::{
     JournalEntry, JournalKind, JournalReadRecord, JournalRecordHeader, SharedJournalBlock,
     SharedJournalSequence,
 };
+use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -19,6 +21,9 @@ use std::{
 
 const GROUP_SIZE: usize = 16;
 const MIN_SEQUENCE_BYTES: usize = 4096;
+// A group of 16 × 256 KiB plus JSON just crosses 4 MiB. Reserve its actual
+// file size instead of growing to 8 MiB; keep larger reads incremental.
+const MAX_NODE_READ_HINT: usize = 5 * 1024 * 1024;
 const MAX_REUSABLE_NODE_CAPACITY: usize = 64 * 1024;
 const MAX_CACHED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CACHED_NODES: usize = 256;
@@ -46,7 +51,7 @@ pub(super) struct NodeCache {
 }
 
 #[derive(Default)]
-pub(crate) struct VerifiedNodes(HashMap<String, NodeStamp>);
+pub(crate) struct VerifiedNodes(HashMap<[u8; 32], NodeStamp>);
 
 struct CachedNode {
     stamp: NodeStamp,
@@ -120,10 +125,16 @@ pub(super) fn pack(
                 },
             )?;
             drop(messages.nth(n - 1));
-            let hash = sha256_hex(&bytes);
+            // Only the journal and filename need the hexadecimal spelling.
+            let digest = digest(&SHA256, &bytes);
+            let hash = digest_hex(digest);
             let path = shared.get_or_insert_with(|| session.join("blobs").join("shared"));
             push_node_file(path, &hash)?;
-            if verified.ensure_node(path, &hash, &bytes)? {
+            if verified.ensure_node(
+                path,
+                digest.as_ref().try_into().expect("SHA-256 length"),
+                &bytes,
+            )? {
                 files.push(node_path(&hash)?);
             }
             path.pop();
@@ -149,7 +160,7 @@ pub(super) fn pack(
 impl VerifiedNodes {
     /// Only a previously checked inode with unchanged metadata can skip the
     /// byte comparison. Files observed after a restart are checked as usual.
-    fn ensure_node(&mut self, path: &Path, hash: &str, bytes: &[u8]) -> Result<bool> {
+    fn ensure_node(&mut self, path: &Path, hash: &[u8; 32], bytes: &[u8]) -> Result<bool> {
         let created = match std::fs::metadata(path) {
             Ok(metadata) => {
                 let stamp = NodeStamp::of(&metadata);
@@ -174,7 +185,7 @@ impl VerifiedNodes {
                         None
                     };
                     if after.as_ref().and_then(NodeStamp::of).as_ref() == Some(&stamp) {
-                        self.0.insert(hash.to_owned(), stamp);
+                        self.0.insert(*hash, stamp);
                     }
                 }
                 false
@@ -184,7 +195,7 @@ impl VerifiedNodes {
                 if self.0.len() < MAX_VERIFIED_WRITE_NODES
                     && let Some(stamp) = NodeStamp::of(&std::fs::metadata(path)?)
                 {
-                    self.0.insert(hash.to_owned(), stamp);
+                    self.0.insert(*hash, stamp);
                 }
                 true
             }
@@ -243,20 +254,33 @@ pub(super) fn unpack(
             // no other record can reuse nodes from this one-shot chain walk.
             let count = sequence.count;
             let mut messages = Vec::new();
-            visit_reverse::<false>(session, sequence, cache, |block| {
+            visit_reverse(session, sequence, read_page, |block| {
                 // On the last growth, avoid reserving beyond the declared total.
                 // Never let an unverified count trigger or increase a reservation.
                 let cap = messages.capacity();
-                if cap - messages.len() < block.messages().len() && count < cap.saturating_mul(2) {
+                if cap - messages.len() < block.len() && count < cap.saturating_mul(2) {
                     messages.reserve_exact(count - messages.len());
                 }
-                messages.extend(block.messages().iter().rev().cloned());
+                messages.extend(block.into_iter().rev());
             })?;
             messages.reverse();
             plain_messages = Some(messages);
         } else {
             let mut groups = Vec::new();
-            visit_reverse::<true>(session, sequence, cache, |block| groups.push(block))?;
+            visit_reverse(
+                session,
+                sequence,
+                |path, cursor| {
+                    let (value, has_previous) = cache.read(path, cursor)?;
+                    Ok(Group {
+                        count: value.messages().len(),
+                        json_bytes: value.json_bytes(),
+                        value,
+                        has_previous,
+                    })
+                },
+                |block| groups.push(block),
+            )?;
             groups.reverse();
             sequences.insert(location, SharedJournalSequence::new(groups));
         }
@@ -280,11 +304,20 @@ pub(super) fn unpack(
     )?)
 }
 
-fn visit_reverse<const KEEP_NODES: bool>(
+// Both readers authenticate the same linked nodes and use identical chain
+// checks. Only replay and hook pools need immutable shared origins.
+struct Group<T> {
+    value: T,
+    count: usize,
+    json_bytes: usize,
+    has_previous: bool,
+}
+
+fn visit_reverse<T>(
     session: &Path,
     sequence: Sequence,
-    cache: &mut NodeCache,
-    mut visit: impl FnMut(SharedJournalBlock),
+    mut read: impl FnMut(&Path, &mut String) -> Result<Group<T>>,
+    mut visit: impl FnMut(T),
 ) -> Result<()> {
     ensure!(
         sequence.count >= GROUP_SIZE && sequence.count <= sequence.json_bytes / 2,
@@ -300,23 +333,23 @@ fn visit_reverse<const KEEP_NODES: bool>(
             "shared journal message prefix has too many nodes"
         );
         push_node_file(&mut path, &next)?;
-        let (messages, has_previous) = cache.read::<KEEP_NODES>(&path, &mut next)?;
+        let group = read(&path, &mut next)?;
         path.pop();
         let count = (remaining - 1) % GROUP_SIZE + 1;
         ensure!(
-            messages.messages().len() == count,
+            group.count == count,
             "shared journal node has an invalid message count"
         );
         total_bytes = total_bytes
-            .checked_add(messages.json_bytes() - 2 + usize::from(remaining != sequence.count))
+            .checked_add(group.json_bytes - 2 + usize::from(remaining != sequence.count))
             .context("shared journal message size overflow")?;
         ensure!(
             total_bytes <= sequence.json_bytes,
             "shared journal messages expanded beyond their size"
         );
-        visit(messages);
+        visit(group.value);
         remaining -= count;
-        if !has_previous {
+        if !group.has_previous {
             break;
         }
     }
@@ -337,12 +370,65 @@ fn follow_previous(cursor: &mut String, previous: Option<&str>) -> bool {
     true
 }
 
+fn follow_owned(cursor: &mut String, previous: Option<String>) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    *cursor = previous;
+    true
+}
+
+// The second stat is fallible even for one-shot reads that discard the stamp.
+fn cache_stamp(
+    path: &Path,
+    before: Option<NodeStamp>,
+    encoded_bytes: usize,
+) -> Result<Option<NodeStamp>> {
+    if encoded_bytes <= MAX_CACHED_BYTES
+        && let Some(stamp) = before
+        && NodeStamp::of(&std::fs::metadata(path)?).as_ref() == Some(&stamp)
+    {
+        return Ok(Some(stamp));
+    }
+    Ok(None)
+}
+
+fn read_node(path: &Path, hash: &str) -> Result<(Node<Vec<Value>>, usize)> {
+    let bytes = bounded_read_with_size_hint(path, MAX_PAYLOAD_BYTES, MAX_NODE_READ_HINT)?;
+    ensure!(
+        sha256_matches(&bytes, hash),
+        "shared journal message node hash mismatch"
+    );
+    let node: Node<Vec<Value>> = serde_json::from_slice(&bytes)?;
+    let encoded_bytes = bytes.len();
+    drop(bytes);
+    Ok((node, encoded_bytes))
+}
+
+fn read_page(path: &Path, cursor: &mut String) -> Result<Group<Vec<CanonicalMessage>>> {
+    let before = NodeStamp::of(&std::fs::metadata(path)?);
+    let (node, encoded_bytes) = read_node(path, cursor)?;
+    // Measure the original JSON shape before moving its strings into the page.
+    // As with shared blocks, a message decode error takes precedence.
+    let json_bytes = compact_json_len(&node.messages);
+    let value = node
+        .messages
+        .into_iter()
+        .map(CanonicalMessage::deserialize)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let json_bytes = json_bytes?;
+    cache_stamp(path, before, encoded_bytes)?;
+    let has_previous = follow_owned(cursor, node.previous);
+    Ok(Group {
+        count: value.len(),
+        value,
+        json_bytes,
+        has_previous,
+    })
+}
+
 impl NodeCache {
-    fn read<const KEEP_NODES: bool>(
-        &mut self,
-        path: &Path,
-        cursor: &mut String,
-    ) -> Result<(SharedJournalBlock, bool)> {
+    fn read(&mut self, path: &Path, cursor: &mut String) -> Result<(SharedJournalBlock, bool)> {
         let hash = cursor.as_str();
         let before = NodeStamp::of(&std::fs::metadata(path)?);
         if let Some(cached) = self.nodes.to_back(hash)
@@ -356,23 +442,12 @@ impl NodeCache {
         if let Some(stale) = self.nodes.remove(hash) {
             self.bytes -= stale.bytes;
         }
-        let bytes = bounded_read(path, MAX_PAYLOAD_BYTES)?;
-        ensure!(
-            sha256_matches(&bytes, hash),
-            "shared journal message node hash mismatch"
-        );
-        let node: Node<Vec<Value>> = serde_json::from_slice(&bytes)?;
-        let encoded_bytes = bytes.len();
-        drop(bytes);
+        let (node, encoded_bytes) = read_node(path, hash)?;
         let node = Node {
             previous: node.previous,
             messages: SharedJournalBlock::decode(node.messages)?,
         };
-        if encoded_bytes <= MAX_CACHED_BYTES
-            && let Some(stamp) = before
-            && NodeStamp::of(&std::fs::metadata(path)?).as_ref() == Some(&stamp)
-            && KEEP_NODES
-        {
+        if let Some(stamp) = cache_stamp(path, before, encoded_bytes)? {
             // Repeated snapshots keep reading the working prefix near the
             // current turn. Let it displace blocks from older turns.
             while self.nodes.len() >= MAX_CACHED_NODES
@@ -395,18 +470,15 @@ impl NodeCache {
             self.bytes += encoded_bytes;
             return Ok((messages, has_previous));
         }
-        let has_previous = if let Some(previous) = node.previous {
-            *cursor = previous;
-            true
-        } else {
-            false
-        };
+        let has_previous = follow_owned(cursor, node.previous);
         Ok((node.messages, has_previous))
     }
 }
 
 fn node_path(hash: &str) -> Result<PathBuf> {
-    let mut path = PathBuf::from("shared");
+    // Each newly written node keeps its relative name in the append inventory.
+    let mut path = PathBuf::with_capacity("shared/".len() + 64 + ".bin".len());
+    path.push("shared");
     push_node_file(&mut path, hash)?;
     Ok(path)
 }
@@ -427,6 +499,7 @@ fn push_node_file(path: &mut PathBuf, hash: &str) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::io::sha256_hex;
     use proteus_contracts::model_standard::{CanonicalMessage, MessageRole};
 
     #[test]
@@ -434,11 +507,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node");
         let bytes = b"same node contents";
-        let hash = sha256_hex(bytes);
+        let hash: [u8; 32] = digest(&SHA256, bytes).as_ref().try_into().unwrap();
         let mut verified = VerifiedNodes::default();
         assert!(verified.ensure_node(&path, &hash, bytes).unwrap());
         for i in 1..MAX_VERIFIED_WRITE_NODES {
-            verified.0.insert(i.to_string(), NodeStamp(0, 0, 0, 0, 0));
+            let key = digest(&SHA256, &i.to_le_bytes());
+            verified
+                .0
+                .insert(key.as_ref().try_into().unwrap(), NodeStamp(0, 0, 0, 0, 0));
         }
 
         let replacement = dir.path().join("replacement");
@@ -463,7 +539,7 @@ mod tests {
             let next = dir.path().join("replacement");
             std::fs::write(&next, bytes).unwrap();
             std::fs::rename(&next, &path).unwrap();
-            cache.read::<true>(&path, &mut hash.clone()).unwrap();
+            cache.read(&path, &mut hash.clone()).unwrap();
             assert_eq!(cache.nodes.len(), 1);
             assert_eq!(cache.bytes, bytes.len());
         }
@@ -494,7 +570,7 @@ mod tests {
         let read = |index: usize, cache: &mut NodeCache| {
             let hash = &nodes[index];
             cache
-                .read::<true>(&blobs.join(node_path(hash).unwrap()), &mut hash.clone())
+                .read(&blobs.join(node_path(hash).unwrap()), &mut hash.clone())
                 .unwrap();
         };
         for index in [0, 1, 2, 0, 3] {
@@ -509,7 +585,7 @@ mod tests {
         std::fs::write(blobs.join(node_path(&nodes[0]).unwrap()), b"changed").unwrap();
         assert!(
             cache
-                .read::<true>(
+                .read(
                     &blobs.join(node_path(&nodes[0]).unwrap()),
                     &mut nodes[0].clone()
                 )

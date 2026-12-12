@@ -24,7 +24,14 @@ fn proteus_tool_describe_returns_policy_visible_hidden_schema() {
 #[test]
 fn proteus_tool_search_returns_compact_policy_visible_matches() {
     let input = workflow_input("search hidden tools");
-    let git_log = test_tool("git_log", "Show commit history", ToolSafety::ReadOnly);
+    let mut git_log = test_tool("git_log", "Show commit history", ToolSafety::ReadOnly)
+        .with_metadata(json!({
+            "tags": ["git", {"nested": false}],
+            "aliases": null,
+            "category": "vcs",
+            "internal": "not returned",
+        }));
+    git_log.input_schema["required"] = json!(["path", false, "path", null, "extra"]);
     let shell = test_tool("shell", "Run terminal commands", ToolSafety::RunsCommands);
     let mut host = FakeHost::default().with_tools(vec![git_log, shell], Vec::new());
     let call = ToolCall::new(
@@ -40,7 +47,16 @@ fn proteus_tool_search_returns_compact_policy_visible_matches() {
     assert_eq!(result.call_id, call.id);
     assert_eq!(output["matches"][0]["name"], "git_log");
     assert_eq!(output["matches"][0]["input_schema"], Value::Null);
-    assert_eq!(output["matches"][0]["required_args"], json!(["path"]));
+    assert_eq!(
+        output["matches"][0]["required_args"],
+        json!(["path", "path", "extra"])
+    );
+    assert_eq!(output["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(output["searched"], 2);
+    assert_eq!(
+        output["matches"][0]["metadata"],
+        json!({"tags": ["git", {"nested": false}], "aliases": null, "category": "vcs"})
+    );
     for args in [
         json!({"query":"history","limit":"3"}),
         json!({"query":"history","safety":"typo"}),
@@ -60,7 +76,9 @@ fn proteus_tool_call_preserves_execution_identity_and_actual_result() {
         dynamic_tools::TOOL_CALL,
         json!({"name": "not_the_tool", "args": {}}),
     )
-    .with_raw_arguments(r#"{"name":"hidden_echo","args":{"path":"README.md"}}"#);
+    .with_raw_arguments(
+        r#"{"name":"hidden_echo","args":{"path":"README.md","flags":[1,{"ok":true},null]}}"#,
+    );
     let input = workflow_input("call hidden tool");
     let run_input = input.clone();
     let hidden_echo = test_tool("hidden_echo", "Echo hidden file", ToolSafety::ReadOnly);
@@ -82,7 +100,10 @@ fn proteus_tool_call_preserves_execution_identity_and_actual_result() {
     let executed_calls = host.executed_calls.lock().expect("executed calls");
     assert_eq!(executed_calls.len(), 1);
     assert_eq!(executed_calls[0].name, "hidden_echo");
-    assert_eq!(executed_calls[0].args, json!({"path": "README.md"}));
+    assert_eq!(
+        executed_calls[0].args,
+        json!({"path": "README.md", "flags": [1, {"ok": true}, null]})
+    );
     assert_eq!(executed_calls[0].id, outer_call.id);
 
     let result = output
@@ -102,6 +123,44 @@ fn proteus_tool_call_preserves_execution_identity_and_actual_result() {
         checkpoints[0].tool_results[0].execution_call,
         executed_calls[0]
     );
+}
+
+#[test]
+fn mixed_checkpoint_binds_ordinary_and_deferred_calls_in_message_order() {
+    let mut input = workflow_input("mixed checkpoint");
+    let hidden = test_tool("hidden", "Read", ToolSafety::ReadOnly);
+    let mut host = FakeHost::default().with_tools(vec![hidden], vec![]);
+    let mut turn = crate::scaffold::TurnScaffold::begin_persistent(&mut host, &mut input).unwrap();
+    let read = ToolCall::new("a", "read", json!({"path":"a"}));
+    let search = ToolCall::new("b", dynamic_tools::TOOL_SEARCH, json!({"query":"read"}));
+    let outer = ToolCall::new(
+        "c",
+        dynamic_tools::TOOL_CALL,
+        json!({"name":"hidden","args":{"path":"c"}}),
+    );
+    let calls = [read, search, outer];
+    turn.persistent_messages.push(CanonicalMessage::new(
+        MessageRole::Assistant,
+        calls
+            .iter()
+            .rev()
+            .cloned()
+            .map(|call| ContentPart::ToolCall { call })
+            .collect(),
+    ));
+    turn.checkpoint_tools(&host, &input, &calls, "execute")
+        .unwrap();
+    turn.checkpoint(&host, &[]).unwrap();
+    let checkpoints = host.checkpoints.lock().unwrap();
+    assert_eq!(checkpoints[0], checkpoints[1]);
+    let bindings = &checkpoints[0].tool_results;
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(
+        bindings[0].execution_call,
+        ToolCall::new("c", "hidden", json!({"path":"c"}))
+    );
+    assert_eq!(bindings[1].execution_call, calls[0]);
+    assert_no_executed_calls(&host);
 }
 
 #[test]
@@ -143,6 +202,13 @@ fn tool_search_preserves_field_weights_filters_and_case_sensitive_ties() {
         ToolSpec::new(name, description, json!({}), ToolSafety::ReadOnly)
     };
     let candidates = vec![
+        ToolSpec::new(
+            "needle_foo",
+            "needle Needle 中",
+            json!({"NEEDLE": ["needle", "中"]}),
+            ToolSafety::ReadOnly,
+        )
+        .with_metadata(json!({"needle": ["NEEDLE", {"中": ["中", "needle"]}]})),
         make("zeta", "needle"),
         make("alpha", "needle"),
         make("Alpha", "needle"),
@@ -161,7 +227,7 @@ fn tool_search_preserves_field_weights_filters_and_case_sensitive_ties() {
         ToolSpec::new("writer", "needle", json!({}), ToolSafety::WritesFiles),
     ];
     let mut host = FakeHost::default().with_tools(candidates, Vec::new());
-    let query = "  Needle NEEDLE needle  ";
+    let query = "  Needle NEEDLE needle 中  ";
     for limit in [3, 20] {
         let call = ToolCall::new(
             new_call_id(),
@@ -184,6 +250,7 @@ fn tool_search_preserves_field_weights_filters_and_case_sensitive_ties() {
             })
             .collect::<Vec<_>>();
         let expected = [
+            ("needle_foo", 8.0),
             ("needle", 5.0),
             ("metadata_only", 2.0),
             ("Alpha", 1.5),
@@ -194,7 +261,7 @@ fn tool_search_preserves_field_weights_filters_and_case_sensitive_ties() {
         ];
         assert_eq!(actual, expected[..limit.min(expected.len())]);
         assert_eq!(output["query"], query);
-        assert_eq!(output["searched"], 9);
+        assert_eq!(output["searched"], 10);
     }
 }
 
@@ -290,6 +357,25 @@ fn proteus_tool_call_rejects_provider_hosted_tool_without_execution() {
             .expect("executed calls")
             .is_empty()
     );
+}
+
+#[test]
+fn unavailable_meta_tools_are_rejected_before_argument_parsing_or_lookup() {
+    let input = workflow_input("phase gate");
+    let host = FakeHost::default();
+    for (name, phase) in [
+        (dynamic_tools::TOOL_CALL, "plan"),
+        ("proteus_tool_other", "execute"),
+    ] {
+        let call = ToolCall::new(new_call_id(), name, json!({})).with_raw_arguments("{");
+        let result = dynamic_tools::handle_meta_tool_call(&host, &input, &call, phase).unwrap();
+        assert_eq!(
+            result,
+            ToolResult::error(call.id, "workflow tool is unavailable in this phase")
+        );
+    }
+    assert_eq!(host.visible_tool_requests.load(Ordering::SeqCst), 0);
+    assert!(host.executed_calls.lock().unwrap().is_empty());
 }
 
 #[test]

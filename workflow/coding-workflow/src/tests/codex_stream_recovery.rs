@@ -32,8 +32,11 @@ fn codex_stream_retry_budget_is_per_sampling_request_and_preserves_progress() {
             .expect("each successful sampling request resets the stream budget");
         let requests = host.requests.lock().unwrap();
         assert_eq!(requests.len(), 4);
-        assert_eq!(requests[1].messages.last(), Some(&first));
-        assert_eq!(requests[3].messages.last(), Some(&second));
+        for (pair, progress) in requests.chunks_exact(2).zip([&first, &second]) {
+            let mut expected = pair[0].clone();
+            expected.messages.push(progress.clone());
+            assert_eq!(pair[1], expected);
+        }
         assert_eq!(host.executed_calls.lock().unwrap().as_slice(), &[call]);
         assert_eq!(
             host.compactions.lock().unwrap().len(),

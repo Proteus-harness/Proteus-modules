@@ -4,7 +4,7 @@
 
 use std::{
     fs::{self, DirBuilder, File},
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
@@ -158,18 +158,15 @@ pub fn prepare(
             let mut fold = Fold::default();
             let mut scratch = Vec::new();
             let mut encoded = Vec::new();
+            let mut key_buffer = Uuid::encode_buffer();
             while let Some(record) = snapshot.next_with_scratch(&mut scratch)? {
                 check_images(&manifest.images, &record.entry)?;
                 encoded.clear();
                 serde_json::to_writer(&mut encoded, &record)?;
-                let key = record
-                    .record_id
-                    .hyphenated()
-                    .encode_lower(&mut Uuid::encode_buffer())
-                    .to_owned();
+                let key = record.record_id.hyphenated().encode_lower(&mut key_buffer);
                 fold.apply_validated_owned(expected_id, record)?;
                 emit(StageRecord {
-                    key: &key,
+                    key,
                     body: &encoded,
                 })?;
             }
@@ -483,12 +480,17 @@ pub(super) fn carrier(launch: &Launch) -> ConversationBinding {
     }
 }
 
-fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
+fn check_regular(path: &Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(path)?.is_file(),
         "expected regular file {}",
         path.display()
     );
+    Ok(())
+}
+
+fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    check_regular(path)?;
     bounded_read(path, limit)
 }
 
@@ -499,7 +501,7 @@ fn check_images(images: &[StorageBlobRef], entry: &JournalEntry) -> Result<()> {
         JournalEntry::ModelMessageRecorded(item) => std::slice::from_ref(&item.message),
         JournalEntry::ModelResponseRecorded(call) => match &call.outcome {
             ModelResponseOutcome::Response { response } => &response.messages[..],
-            ModelResponseOutcome::Error { .. } => &[],
+            ModelResponseOutcome::Error { failure } => &failure.completed_messages[..],
         },
         _ => &[],
     };
@@ -514,6 +516,31 @@ fn check_images(images: &[StorageBlobRef], entry: &JournalEntry) -> Result<()> {
     Ok(())
 }
 
+// Verification needs only the digest and actual byte count. Consume the
+// opened regular file through EOF or limit + 1, just like bounded_read.
+fn verify_image(path: &Path, expected: &str) -> Result<u64> {
+    check_regular(path)?;
+    let file = File::open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "storage object must be a regular file"
+    );
+    let mut hash = crate::io::Sha256Writer::new();
+    let bytes = std::io::copy(
+        &mut file.take(SESSION_STORAGE_MAX_BLOB_BYTES + 1),
+        &mut hash,
+    )?;
+    ensure!(
+        bytes <= SESSION_STORAGE_MAX_BLOB_BYTES,
+        "storage object exceeds {SESSION_STORAGE_MAX_BLOB_BYTES} bytes"
+    );
+    ensure!(
+        hash.finish_hex() == expected,
+        "legacy attachment hash differs"
+    );
+    Ok(bytes)
+}
+
 fn inspect_images(source: &Path, destination: Option<&Path>) -> Result<Vec<StorageBlobRef>> {
     let source = source.join("images");
     let existing = match fs::symlink_metadata(&source) {
@@ -525,27 +552,34 @@ fn inspect_images(source: &Path, destination: Option<&Path>) -> Result<Vec<Stora
         existing.is_dir(),
         "legacy attachment store is not a directory"
     );
-    let mut files = fs::read_dir(&source)?.collect::<std::io::Result<Vec<_>>>()?;
-    files.sort_unstable_by_key(|file| file.file_name());
+    // Read all entries before copying, but sort only actual object names.
     let mut images = Vec::new();
-    for entry in files {
-        let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|name| valid_sha256(name)) else {
-            continue;
-        };
-        let bytes = read_regular(&entry.path(), SESSION_STORAGE_MAX_BLOB_BYTES as usize)?;
-        ensure!(
-            sha256_matches(&bytes, name),
-            "legacy attachment hash differs"
-        );
-        if let Some(destination) = destination {
+    for entry in fs::read_dir(&source)? {
+        if let Ok(name) = entry?.file_name().into_string()
+            && valid_sha256(&name)
+        {
+            images.push(StorageBlobRef {
+                sha256: name,
+                bytes: 0,
+            });
+        }
+    }
+    images.sort_unstable_by(|a, b| a.sha256.cmp(&b.sha256));
+    for image in &mut images {
+        let name = &image.sha256;
+        let path = source.join(name);
+        image.bytes = if let Some(destination) = destination {
+            let bytes = read_regular(&path, SESSION_STORAGE_MAX_BLOB_BYTES as usize)?;
+            ensure!(
+                sha256_matches(&bytes, name),
+                "legacy attachment hash differs"
+            );
             let target = destination.join("images").join(name);
             atomic_write(&target, &bytes)?;
-        }
-        images.push(StorageBlobRef {
-            sha256: name.to_owned(),
-            bytes: bytes.len() as u64,
-        });
+            bytes.len() as u64
+        } else {
+            verify_image(&path, name)?
+        };
     }
     if let Some(destination) = destination {
         File::open(destination)?.sync_all()?;
@@ -590,6 +624,36 @@ mod tests {
 
     fn control_bytes(source: &Path) -> Vec<u8> {
         serde_json::to_vec(&control::load_persisted(source).unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn failed_response_requires_attachments_from_its_completed_messages() {
+        use proteus_contracts::{
+            domain::{ImageRef, new_exchange_id},
+            model_standard::{ContentPart, ModelFailure},
+            storage::journal::ModelResponseRecorded,
+        };
+
+        let blob = StorageBlobRef {
+            sha256: crate::io::sha256_hex(b"image"),
+            bytes: 5,
+        };
+        let image = ImageRef {
+            id: blob.sha256.clone(),
+            path: Path::new("images").join(&blob.sha256),
+            name: "fixture.png".into(),
+            mime_type: "image/png".into(),
+        };
+        let message =
+            CanonicalMessage::new(MessageRole::Assistant, vec![ContentPart::Image { image }]);
+        let entry = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+            exchange_id: new_exchange_id(),
+            outcome: ModelResponseOutcome::Error {
+                failure: ModelFailure::other("interrupted").with_completed_messages(vec![message]),
+            },
+        });
+        assert!(check_images(&[], &entry).is_err());
+        check_images(&[blob], &entry).unwrap();
     }
 
     #[test]
@@ -665,6 +729,69 @@ mod tests {
             assert_eq!(publish_owner(&source, id, &destination).unwrap(), owner);
             assert_eq!(control_bytes(&source), published);
         }
+    }
+
+    #[test]
+    fn verify_inventory_matches_copy_and_checks_actual_bytes_before_digest() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let bytes = vec![23; 32 * 1024 + 1];
+        let image = source
+            .path()
+            .join("images")
+            .join(crate::io::sha256_hex(&bytes));
+        atomic_write(&image, &bytes).unwrap();
+        let copied = inspect_images(source.path(), Some(destination.path())).unwrap();
+        assert_eq!(inspect_images(source.path(), None).unwrap(), copied);
+        assert_eq!(inspect_images(destination.path(), None).unwrap(), copied);
+        fs::write(&image, b"changed").unwrap();
+        assert_eq!(
+            inspect_images(source.path(), None).unwrap_err().to_string(),
+            "legacy attachment hash differs"
+        );
+        File::create(&image)
+            .unwrap()
+            .set_len(SESSION_STORAGE_MAX_BLOB_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            inspect_images(source.path(), None).unwrap_err().to_string(),
+            format!("storage object exceeds {SESSION_STORAGE_MAX_BLOB_BYTES} bytes")
+        );
+    }
+
+    #[test]
+    fn attachment_inventory_filters_names_and_sorts_before_copying() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let images = root.path().join("images");
+        fs::create_dir(&images).unwrap();
+        for skipped in [b"scratch".as_slice(), &[b'A'; 64], &[0xff; 64]] {
+            fs::write(
+                images.join(std::ffi::OsStr::from_bytes(skipped)),
+                b"ignored",
+            )
+            .unwrap();
+        }
+        let mut expected = Vec::new();
+        for bytes in [b"one".as_slice(), b"two", b"three"] {
+            let sha256 = crate::io::sha256_hex(bytes);
+            fs::write(images.join(&sha256), bytes).unwrap();
+            expected.push(StorageBlobRef {
+                sha256,
+                bytes: bytes.len() as u64,
+            });
+        }
+        expected.sort_unstable_by(|a, b| a.sha256.cmp(&b.sha256));
+        assert_eq!(inspect_images(root.path(), None).unwrap(), expected);
+        let out = tempfile::tempdir().unwrap();
+        fs::write(images.join(&expected[1].sha256), b"modified").unwrap();
+        assert_eq!(
+            inspect_images(root.path(), Some(out.path()))
+                .unwrap_err()
+                .to_string(),
+            "legacy attachment hash differs"
+        );
+        assert_eq!(inspect_images(out.path(), None).unwrap(), &expected[..1]);
     }
 
     #[test]

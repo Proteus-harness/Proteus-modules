@@ -9,6 +9,24 @@ pub(crate) fn message_text(message: &CanonicalMessage) -> String {
     rendered_message_text(message).unwrap_or_else(|| EMPTY_MODEL_RESPONSE.to_owned())
 }
 
+/// The stream already retained the canonical items. Take the only text
+/// buffer when possible, without retaining any spare provider capacity.
+pub(crate) fn into_message_text(mut message: CanonicalMessage) -> String {
+    let mut texts = message
+        .parts
+        .iter_mut()
+        .filter_map(|part| match &mut part.payload {
+            ContentPart::Text { text } => Some(text),
+            _ => None,
+        });
+    if let (Some(text), None) = (texts.next(), texts.next())
+        && !text.is_empty()
+    {
+        return std::mem::take(text).into_boxed_str().into_string();
+    }
+    message_text(&message)
+}
+
 /// Keep the absence of display text separate from text supplied by the model.
 pub(crate) fn rendered_message_text(message: &CanonicalMessage) -> Option<String> {
     let mut text_parts = message.parts.iter().filter_map(|part| match &part.payload {

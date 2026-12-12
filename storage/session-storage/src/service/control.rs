@@ -146,11 +146,31 @@ pub(super) fn save(dir: &Path, control: &Control) -> Result<()> {
     if let Some(owner) = &control.conversation {
         owner.validate_for(dir, control.generation, control.incarnation)?;
     }
-    let bytes = serde_json::to_vec(control)?;
-    ensure!(
-        bytes.len() <= CONTROL_MAX_BYTES,
-        "session generation/deletion ledger exceeds maximum"
-    );
+    // A compact receipt with its key and separator uses at most 162 bytes
+    // today. This is a hint only: charge the actual bytes, including the
+    // optional Conversation owner, against the same limit as before.
+    let header = if control.incarnation.is_some() {
+        136
+    } else {
+        128
+    };
+    let hint = control
+        .deletes
+        .len()
+        .saturating_mul(162)
+        .saturating_add(header);
+    let mut bytes = Vec::with_capacity(hint.min(CONTROL_MAX_BYTES));
+    const TOO_LARGE: &str = "session generation/deletion ledger exceeds maximum";
+    let writer = crate::io::limited_writer(&mut bytes, CONTROL_MAX_BYTES, TOO_LARGE);
+    if let Err(error) = serde_json::to_writer(writer, control) {
+        if !error.is_io() {
+            return Err(error.into());
+        }
+        // Only the byte limit can fail a Vec write. Preserve any later
+        // serialization error (e.g. a non-Unicode owner path) ahead of size.
+        serde_json::to_writer(std::io::sink(), control)?;
+        anyhow::bail!(TOO_LARGE);
+    }
     crate::io::atomic_write(&path(dir)?, &bytes)
 }
 

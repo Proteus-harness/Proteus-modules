@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use proteus_contracts::{
     domain::Event,
-    model_standard::{CanonicalModelRequest, CanonicalModelResponse, ModelFailureKind},
+    model_standard::{CanonicalModelRequest, ModelFailureKind},
     process_module::{ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput},
 };
 use rand::Rng;
 
 use crate::{
+    codex_stream::Sample,
     codex_tools::CodexToolRun,
     config::StreamRetryConfig,
     host::{emit_event, emit_token_usage, ensure_not_cancelled},
@@ -24,7 +25,7 @@ pub(crate) fn complete_sampling_request(
     request: &mut CanonicalModelRequest,
     config: StreamRetryConfig,
     tools: &mut CodexToolRun,
-) -> Result<CanonicalModelResponse, ProcessModuleError> {
+) -> Result<Sample, ProcessModuleError> {
     // Budget belongs to this sampling request, not to the whole turn and not
     // to each completed item emitted by an unsuccessful stream.
     let mut retries = 0;
@@ -38,7 +39,7 @@ pub(crate) fn complete_sampling_request(
         )?;
         let error = match crate::codex_stream::sample(host, input, turn, request, tools) {
             Ok(response) => {
-                emit_token_usage(host, request, response.usage.clone(), "codex_loop")?;
+                emit_token_usage(host, request, response.usage(), "codex_loop")?;
                 return Ok(response);
             }
             Err(error) => error,
@@ -51,15 +52,19 @@ pub(crate) fn complete_sampling_request(
         if !config.allows_retry(retries) {
             return Err(error);
         }
+        // The turn already owns accepted progress. Keep only the reusable slots
+        // of the failed request during checkpoint I/O and backoff.
+        drop(error);
+        request.messages.clear();
         // Persist accepted progress before waiting: a canceled reconnect must
         // leave the same completed history available to a cold reader.
         turn.checkpoint(host, &[])?;
-        request.messages.clone_from(&turn.model_messages);
         retries += 1;
         let delay = advice
             .map(Duration::from_millis)
             .unwrap_or_else(|| retry_delay(retries));
         wait_for_retry(host, delay)?;
+        request.messages.clone_from(&turn.model_messages);
     }
 }
 

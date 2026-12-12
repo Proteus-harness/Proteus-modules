@@ -3,7 +3,7 @@ use crate::backend::PrefixHint;
 
 #[derive(Clone)]
 pub(super) struct PrefixCache {
-    pub stamps: Box<catalog::SourceStamp>,
+    pub stamps: Arc<catalog::SourceStamp>,
     pub revision: StorageRevision,
     pub hint: PrefixHint,
     pub blob_digest: Option<catalog::durable::BlobStampDigest>,
@@ -93,7 +93,7 @@ impl State {
             && catalog::durable::matches_blob_stamps(&dir, &head.blobs) == Some(true)
         {
             let prefix = PrefixCache {
-                stamps: Box::new(stamps),
+                stamps: Arc::new(stamps),
                 revision: fold.revision(),
                 hint: head.prefix_hint(),
                 blob_digest: Some(catalog::durable::blob_stamp_digest(&head.blobs)),
@@ -144,7 +144,7 @@ impl State {
                 && catalog::source_matches(&dir, self.kind, &stamps)?
             {
                 let prefix = PrefixCache {
-                    stamps: Box::new(stamps),
+                    stamps: Arc::new(stamps),
                     revision,
                     hint: PrefixHint {
                         extent: source.extent(),

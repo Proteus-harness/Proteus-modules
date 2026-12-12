@@ -79,7 +79,7 @@ impl BackendKind {
                 |fold, record, hash, _| apply(fold, record, hash),
             ),
             Self::Sqlite => {
-                Sqlite::replay_snapshot_owned(dir, id, cut, T::default, |fold, record, hash| {
+                Sqlite::replay_snapshot_owned(dir, id, cut, T::default, |fold, record, hash, _| {
                     apply(fold, record.into(), hash)
                 })
             }

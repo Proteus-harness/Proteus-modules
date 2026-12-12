@@ -137,6 +137,7 @@ mod tests {
             current_turn_messages_start: 0,
             context_chunks: 0,
             context_token_estimate: None,
+            continuation_estimate: None,
             compactions: vec![],
             history_replacement_len: None,
             pending_preparation: None,

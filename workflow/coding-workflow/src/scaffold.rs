@@ -6,12 +6,15 @@ use proteus_contracts::{
     domain::{
         AgentOutput, CONTEXT_MESSAGE_NAME, Event, HistoryCompactionReport, MessageId, ToolResult,
     },
-    model_standard::{CanonicalMessage, ContentPart, MessageRole},
+    model_standard::{
+        CanonicalMessage, ContentPart, MessageRole, input_estimates::ModelInputEstimate,
+    },
     process_module::{
         ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput, WorkflowModuleOutput,
     },
 };
 use serde_json::Value;
+use std::borrow::Cow;
 
 #[cfg(test)]
 mod history_tests;
@@ -34,6 +37,8 @@ pub(crate) struct TurnScaffold {
     pub(crate) current_turn_messages_start: usize,
     pub(crate) context_chunks: usize,
     pub(crate) context_token_estimate: Option<u32>,
+    // The resume hint belongs to the original candidate, even after canonical ACKs.
+    continuation_estimate: Option<ModelInputEstimate>,
     compactions: Vec<HistoryCompactionReport>,
     history_replacement_len: Option<usize>,
     pending_preparation: Option<PendingPreparation>,
@@ -43,11 +48,7 @@ pub(crate) struct TurnScaffold {
 impl TurnScaffold {
     pub(crate) fn failure(&self, error: ProcessModuleError) -> WorkflowFailure {
         let mut failure = WorkflowFailure::from(error);
-        let history = match &self.pending_preparation {
-            Some(pending) => Ok(pending.previous.history()),
-            None => self.history_update(),
-        };
-        match history {
+        match self.failure_history() {
             Ok(Some(history)) => failure.with_history(history),
             Ok(None) => failure,
             Err(history_error) => {
@@ -75,19 +76,28 @@ impl TurnScaffold {
         {
             return self.checkpoint(host, calls);
         }
+        // Resolve the whole batch before reserving any result identities.
+        // Only deferred calls need a new owner; ordinary arguments can be borrowed.
         let mut execution_calls = Vec::new();
         for call in calls {
             if call.name == crate::dynamic_tools::TOOL_CALL {
                 if let crate::dynamic_tools::DeferredCall::Execute(call) =
                     crate::dynamic_tools::prepare_deferred_call(host, input, call, phase)?
                 {
-                    execution_calls.push(call);
+                    execution_calls.push(Cow::Owned(call));
                 }
             } else if !crate::dynamic_tools::is_meta_tool(&call.name) {
-                execution_calls.push(call.clone());
+                execution_calls.push(Cow::Borrowed(call));
             }
         }
-        self.checkpoint(host, &execution_calls)
+        self.checkpoint_projected(host, execution_calls)
+    }
+
+    pub(crate) fn request_history(&self) -> crate::host::RequestHistory<'_> {
+        crate::host::RequestHistory {
+            messages: &self.model_messages,
+            continuation_estimate: self.continuation_estimate.as_ref(),
+        }
     }
 
     pub(crate) fn begin_without_context(
@@ -95,6 +105,11 @@ impl TurnScaffold {
         input: &mut WorkflowModuleInput,
     ) -> Result<Self, ProcessModuleError> {
         let mut turn = Self::begin_persistent(host, input)?;
+        turn.continuation_estimate = turn
+            .compactions
+            .iter()
+            .rev()
+            .find_map(|report| ModelInputEstimate::from_metadata(&report.metadata));
         turn.model_messages = turn.persistent_messages.clone();
         turn.current_turn_messages_start = turn.model_messages.len();
         Ok(turn)
@@ -143,7 +158,7 @@ impl TurnScaffold {
                     .history_replacement
                     .take()
                     .map(|messages| messages.len());
-                (history.compactions.clone(), replacement_len)
+                (std::mem::take(&mut history.compactions), replacement_len)
             })
             .unwrap_or_default();
 
@@ -156,6 +171,7 @@ impl TurnScaffold {
             current_turn_messages_start: 0,
             context_chunks: 0,
             context_token_estimate: None,
+            continuation_estimate: None,
             compactions,
             history_replacement_len,
             pending_preparation: None,
@@ -167,9 +183,13 @@ impl TurnScaffold {
         host: &mut WorkflowModuleHostMut<'_>,
         input: &mut WorkflowModuleInput,
     ) -> Result<Self, ProcessModuleError> {
-        let mut turn = Self::begin_without_context(host, input)?;
+        let mut turn = Self::begin_persistent(host, input)?;
+        // Context callbacks need only the task. Do not keep a second history
+        // while waiting for them, or build it at all on a rejected turn.
+        let bundle = Self::request_context(host, input)?;
+        turn.model_messages = turn.persistent_messages.clone();
         crate::history::normalize_missing_tool_outputs(&mut turn.model_messages);
-        turn.inject_context(host, input, 0)?;
+        turn.insert_context(0, bundle);
         Ok(turn)
     }
 
@@ -182,6 +202,15 @@ impl TurnScaffold {
         input: &WorkflowModuleInput,
         position: usize,
     ) -> Result<(), ProcessModuleError> {
+        let bundle = Self::request_context(host, input)?;
+        self.insert_context(position, bundle);
+        Ok(())
+    }
+
+    fn request_context(
+        host: &WorkflowModuleHostMut<'_>,
+        input: &WorkflowModuleInput,
+    ) -> Result<proteus_contracts::domain::ContextBundle, ProcessModuleError> {
         let bundle = build_context(host, input)?;
         emit_event(
             host,
@@ -190,6 +219,14 @@ impl TurnScaffold {
                 token_estimate: bundle.token_estimate,
             },
         )?;
+        Ok(bundle)
+    }
+
+    fn insert_context(
+        &mut self,
+        position: usize,
+        bundle: proteus_contracts::domain::ContextBundle,
+    ) {
         self.context_chunks = bundle.chunks.len();
         self.context_token_estimate = bundle.token_estimate;
         self.model_messages.splice(
@@ -200,7 +237,6 @@ impl TurnScaffold {
             }),
         );
         self.current_turn_messages_start = self.model_messages.len();
-        Ok(())
     }
 
     pub(crate) fn checkpoint(
@@ -208,13 +244,26 @@ impl TurnScaffold {
         host: &WorkflowModuleHostMut<'_>,
         calls: &[proteus_contracts::domain::ToolCall],
     ) -> Result<(), ProcessModuleError> {
-        let Some(history) = self.history_update()? else {
+        self.checkpoint_projected(host, calls.iter().map(Cow::Borrowed))
+    }
+
+    fn checkpoint_projected<'a>(
+        &mut self,
+        host: &WorkflowModuleHostMut<'_>,
+        calls: impl IntoIterator<Item = Cow<'a, proteus_contracts::domain::ToolCall>>,
+    ) -> Result<(), ProcessModuleError> {
+        let history = if self.history_replacement_len == Some(self.persistent_messages.len()) {
+            // No appended tail: lend the entire replacement after collecting tool bindings.
+            WorkflowHistoryUpdate::new(Vec::new()).with_history_replacement(Vec::new())
+        } else if let Some(history) = self.history_update_with(&[])? {
+            history
+        } else {
             return Ok(());
         };
         for call in calls {
             self.result_bindings
                 .entry(call.id.clone())
-                .or_insert_with(|| WorkflowToolResultBinding::new(call.clone()));
+                .or_insert_with(|| WorkflowToolResultBinding::new(call.into_owned()));
         }
         // Conversation order, independent of HashMap iteration and completion order.
         let bindings = if self.result_bindings.is_empty() {
@@ -245,8 +294,8 @@ impl TurnScaffold {
 
     pub(crate) fn apply_compaction_report(
         &mut self,
-        report: Option<&HistoryCompactionReport>,
-        target: Option<&ContextPreparationTarget>,
+        report: Option<HistoryCompactionReport>,
+        target: Option<ContextPreparationTarget>,
         compacted_messages: &mut Vec<CanonicalMessage>,
         repair: PersistentRepair,
     ) -> Result<bool, ProcessModuleError> {
@@ -255,11 +304,10 @@ impl TurnScaffold {
         };
 
         if !report.changed {
-            self.compactions.push(report.clone());
+            self.compactions.push(report);
             return Ok(false);
         }
-        self.stage_preparation(target.cloned())?;
-        self.compactions.push(report.clone());
+        self.stage_preparation(target)?;
 
         if let Some(replacement) = report
             .user_message_replacements
@@ -268,6 +316,8 @@ impl TurnScaffold {
         {
             self.current_user_message_id = replacement.replacement_message_id;
         }
+
+        self.compactions.push(report);
 
         let require_persistent_anchor = match repair {
             PersistentRepair::Rebuild => false,
@@ -309,6 +359,10 @@ impl TurnScaffold {
                 "context preparation has not been acknowledged",
             ));
         }
+        // No more model or tool calls. Only accepted history is needed if
+        // the terminal callback fails, and it may block on the host.
+        self.model_messages = Vec::new();
+        self.result_bindings = Default::default();
         let event = Event::TurnFinished {
             output: AgentOutput::new(output_text, metadata),
         };
@@ -328,11 +382,18 @@ impl TurnScaffold {
     pub(crate) fn history_update(
         &self,
     ) -> Result<Option<WorkflowHistoryUpdate>, ProcessModuleError> {
+        self.history_update_with(&self.compactions)
+    }
+
+    fn history_update_with(
+        &self,
+        reports: &[HistoryCompactionReport],
+    ) -> Result<Option<WorkflowHistoryUpdate>, ProcessModuleError> {
         Ok(copy_history_update(
             &self.persistent_messages,
             self.history_split_index()?,
             self.history_replacement_len.is_some(),
-            &self.compactions,
+            reports,
         ))
     }
 

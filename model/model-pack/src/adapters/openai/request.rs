@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+};
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -8,13 +11,14 @@ use crate::{
     adapters::{
         context_render::{
             context_text_block, file_reference_block, instruction_text, into_instruction_text,
-            text_block,
+            take_tool_result_text, text_block,
         },
         tool_view::ModelTool,
     },
     domain::{
-        CacheHints, FileSearchHostedToolConfig, HostedToolConfig, ResponseFormat, ToolCall,
-        ToolCallSurface, ToolChoice, ToolSurface, WebSearchHostedToolConfig,
+        CacheHints, ContextChunk, ContextRenderMode, FileSearchHostedToolConfig, HostedToolConfig,
+        ResponseFormat, ToolCall, ToolCallSurface, ToolChoice, ToolSurface,
+        WebSearchHostedToolConfig,
     },
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, MessagePhase, MessageRole,
@@ -420,10 +424,17 @@ fn to_openai_input(
             flush_message_blocks(&mut input, &mut blocks, &message.role, message.phase);
             match &mut part.payload {
                 ContentPart::Context { chunk } => {
-                    input.push(user_input_message(context_text_block(
-                        "input_text",
-                        std::borrow::Cow::Borrowed(chunk),
-                    )));
+                    let chunk = if keep_history {
+                        Cow::Borrowed(&*chunk)
+                    } else {
+                        // The formatter moves verbatim text; avoid keeping its spare capacity.
+                        let mut owned = std::mem::replace(chunk, ContextChunk::new("", ""));
+                        if owned.render_mode == ContextRenderMode::Verbatim {
+                            owned.content.shrink_to_fit();
+                        }
+                        Cow::Owned(owned)
+                    };
+                    input.push(user_input_message(context_text_block("input_text", chunk)));
                 }
                 ContentPart::ToolCall { call } => {
                     match call.surface {
@@ -444,13 +455,8 @@ fn to_openai_input(
                             input.push(item);
                         }
                         ToolCallSurface::Freeform => {
+                            input.push(openai_freeform_call(call, keep_history)?);
                             freeform_call_ids.insert(call.id.as_str());
-                            input.push(json!({
-                                "type": "custom_tool_call",
-                                "call_id": call.id,
-                                "name": call.name,
-                                "input": freeform_tool_input(call)?,
-                            }));
                         }
                         _ => {
                             return Err(anyhow!(
@@ -471,15 +477,18 @@ fn to_openai_input(
                         "call_id": result.call_id,
                         "output": null,
                     });
-                    item["output"] = openai_tool_output(result, supports_image_input)?;
+                    item["output"] =
+                        openai_tool_output(result, supports_image_input, keep_history)?;
                     input.push(item);
                 }
                 ContentPart::ReasoningSummary { text } => {
-                    input.push(openai_reasoning_item(text, None))
+                    input.push(openai_reasoning_item(text, None, keep_history))
                 }
-                ContentPart::Reasoning { text, signature } => {
-                    input.push(openai_reasoning_item(text, signature.as_deref()))
-                }
+                ContentPart::Reasoning { text, signature } => input.push(openai_reasoning_item(
+                    text,
+                    signature.as_mut(),
+                    keep_history,
+                )),
                 ContentPart::Opaque { format, data } => {
                     if format != super::compaction::FORMAT {
                         return Err(anyhow!(
@@ -534,21 +543,28 @@ fn user_input_message(block: Value) -> Value {
 }
 
 fn openai_tool_output(
-    result: &crate::domain::ToolResult,
+    result: &mut crate::domain::ToolResult,
     supports_image_input: bool,
+    keep_history: bool,
 ) -> Result<Value> {
-    let mut images = super::super::images::tool_images(&result.content).peekable();
-    if images.peek().is_none() {
-        return Ok(Value::String(result.text_or_status()));
-    }
-    if !supports_image_input {
+    use super::super::images::tool_images;
+
+    if !supports_image_input && tool_images(&result.content).next().is_some() {
         return Err(anyhow!(
             "tool result '{}' contains images, but openai.responses image input is disabled",
             result.call_id
         ));
     }
-    // Retain the existing text/error projection, then preserve inline images.
-    let mut blocks = vec![text_block("input_text", result.text_or_status())];
+    let text = if keep_history {
+        result.text_or_status()
+    } else {
+        take_tool_result_text(result)
+    };
+    let mut images = tool_images(&result.content).peekable();
+    if !supports_image_input || images.peek().is_none() {
+        return Ok(Value::String(text));
+    }
+    let mut blocks = vec![text_block("input_text", text)];
     for (mime_type, data) in images {
         // Joining borrowed pieces builds the complete URL in one buffer.
         let url = ["data:", mime_type, ";base64,", data].concat();
@@ -591,28 +607,44 @@ fn flush_message_blocks(
     input.push(value);
 }
 
-fn openai_reasoning_item(summary: &str, encrypted_content: Option<&str>) -> Value {
+fn openai_reasoning_item(
+    summary: &mut String,
+    encrypted_content: Option<&mut String>,
+    keep_history: bool,
+) -> Value {
     let mut item = json!({
         "type": "reasoning",
         "summary": [],
-        "encrypted_content": encrypted_content,
+        "encrypted_content": null,
     });
     if !summary.trim().is_empty() {
-        item["summary"] = Value::Array(vec![json!({ "type": "summary_text", "text": summary })]);
+        item["summary"] = Value::Array(vec![text_block(
+            "summary_text",
+            history_string(summary, keep_history),
+        )]);
+    }
+    if let Some(content) = encrypted_content {
+        item["encrypted_content"] = Value::String(history_string(content, keep_history));
     }
     item
 }
 
-fn freeform_tool_input(call: &ToolCall) -> Result<&str> {
-    call.args
-        .get("input")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            anyhow!(
-                "freeform tool call '{}' requires string arg 'input'",
-                call.name
-            )
-        })
+fn openai_freeform_call(call: &mut ToolCall, keep_history: bool) -> Result<Value> {
+    let Some(Value::String(input)) = call.args.get_mut("input") else {
+        return Err(anyhow!(
+            "freeform tool call '{}' requires string arg 'input'",
+            call.name
+        ));
+    };
+    let mut item = json!({
+        "type": "custom_tool_call",
+        "call_id": call.id,
+        "name": call.name,
+        "input": null,
+    });
+    *item.get_mut("input").expect("freeform input slot") =
+        Value::String(history_string(input, keep_history));
+    Ok(item)
 }
 
 fn role_to_openai(role: &MessageRole) -> &'static str {

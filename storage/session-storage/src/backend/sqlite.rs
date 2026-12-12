@@ -186,9 +186,15 @@ impl Sqlite {
         id: SessionId,
         cut: Option<u64>,
         initialize: impl Fn() -> T,
-        apply: impl Fn(&mut T, JournalRecord, Option<String>) -> Result<()>,
+        apply: impl Fn(&mut T, JournalRecord, Option<String>, bool) -> Result<()>,
     ) -> Result<(Box<dyn RecordSnapshot>, T)> {
         let (conn, end) = open_source(dir, id)?;
+        // decode_for_session binds session_seq to the physical row. The
+        // pinned end is a staging hint only: still scan and verify through EOF.
+        let visit = |fold: &mut T, record: JournalRecord, boundary| {
+            let at_end = record.session_seq == end;
+            apply(fold, record, boundary, at_end)
+        };
         if let Some(tx) = &conn
             && end > 0
             && !tx.is_autocommit()
@@ -203,7 +209,7 @@ impl Sqlite {
                 cut,
                 true,
                 |sequence, bytes| record::decode_for_session(id, sequence, bytes),
-                |record, boundary| apply(&mut folded, record, boundary),
+                |record, boundary| visit(&mut folded, record, boundary),
             );
             if let Ok((hash, after)) = scanned {
                 let fingerprint = crate::io::digest_hex(hash.clone().finish());
@@ -225,12 +231,12 @@ impl Sqlite {
         let mut source = snapshot_source(conn, id, end, None)?;
         let mut folded = initialize();
         if !source.try_visit_rows(cut, &mut |record, boundary| {
-            apply(&mut folded, record, boundary)
+            visit(&mut folded, record, boundary)
         })? {
             while let Some(record) = source.next()? {
                 let boundary =
                     (cut == Some(record.session_seq)).then(|| source.consumed_fingerprint());
-                apply(&mut folded, record, boundary)?;
+                visit(&mut folded, record, boundary)?;
             }
         }
         Ok((Box::new(source), folded))

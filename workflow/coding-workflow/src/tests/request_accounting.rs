@@ -513,8 +513,13 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
         let mut output = ContextPreparationOutput::unchanged(vec![checkpoint.clone()]);
         estimates.write_metadata(&mut output.metadata);
         let host = FakeHost::default().with_compaction_outputs(vec![output]);
-        let prepared =
-            crate::host::pre_turn_request(&input, &host, &[checkpoint.clone()], hint).unwrap();
+        let prepared = crate::host::pre_turn_request(
+            &input,
+            &host,
+            crate::host::RequestHistory::fresh(&[checkpoint.clone()]),
+            hint,
+        )
+        .unwrap();
         assert_eq!(
             ModelInputEstimate::from_metadata(&prepared.request.metadata),
             Some(estimates.clone())
@@ -542,18 +547,43 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
             assert_eq!(material.token_estimate, hint);
         }
         let mut resumed = input.clone();
+        resumed.history.push(checkpoint.clone());
+        let report = prepared.compaction.unwrap();
+        let mut invalid = report.clone();
+        let key =
+            proteus_contracts::model_standard::input_estimates::INPUT_TOKEN_ESTIMATES_METADATA_KEY;
+        invalid.metadata[key]["parts"] = json!([estimates.parts[0], estimates.parts[0]]);
         resumed.runtime.continuation = Some(WorkflowContinuation {
             attempt: 1,
             reason: "resume".into(),
             current_user_message_id: input.history[0].id,
-            history: WorkflowHistoryUpdate::new(vec![])
-                .with_compactions(vec![prepared.compaction.unwrap()]),
+            history: WorkflowHistoryUpdate::new(vec![checkpoint.clone()])
+                .with_compactions(vec![report, invalid]),
         });
-        let replay_host = FakeHost::default();
+        let mut replay_host = FakeHost::default();
+        *replay_host.checkpoint_ack.lock().unwrap() =
+            Some(proteus_contracts::contracts::WorkflowCheckpointAck {
+                history: WorkflowHistoryUpdate::new(vec![checkpoint.clone()]),
+                messages: resumed.history.clone(),
+                revision: Some(7),
+            });
+        let mut turn =
+            crate::scaffold::TurnScaffold::begin_without_context(&mut replay_host, &mut resumed)
+                .unwrap();
+        // Replacing the accepted list must not erase the original fallback or
+        // reintroduce the reports into the canonical history.
+        turn.checkpoint(&replay_host, &[]).unwrap();
+        assert!(
+            turn.history_update()
+                .unwrap()
+                .unwrap()
+                .compactions
+                .is_empty()
+        );
         let replay = crate::host::first_sampling_request(
             &resumed,
             &replay_host,
-            &[checkpoint.clone()],
+            turn.request_history(),
             None,
         )
         .unwrap();
@@ -565,9 +595,14 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
             replay_host.compactions.lock().unwrap().is_empty(),
             "resume must not repeat preparation"
         );
-        let replay_without_checkpoint =
-            crate::host::first_sampling_request(&resumed, &replay_host, &input.history, None)
-                .unwrap();
+        turn.model_messages = input.history.clone();
+        let replay_without_checkpoint = crate::host::first_sampling_request(
+            &resumed,
+            &replay_host,
+            turn.request_history(),
+            None,
+        )
+        .unwrap();
         assert!(
             ModelInputEstimate::from_metadata(&replay_without_checkpoint.request.metadata)
                 .unwrap()
@@ -582,8 +617,9 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
         empty.write_metadata(&mut empty_output.metadata);
         let mut empty_host = FakeHost::default().with_compaction_outputs(vec![empty_output]);
         empty_host.selection_metadata = json!({"selector": "fixture", "hidden": 0});
+        turn.model_messages = vec![checkpoint.clone()];
         let fresh =
-            crate::host::pre_turn_request(&resumed, &empty_host, &[checkpoint.clone()], hint)
+            crate::host::pre_turn_request(&resumed, &empty_host, turn.request_history(), hint)
                 .unwrap();
         assert_eq!(
             ModelInputEstimate::from_metadata(&fresh.request.metadata),
@@ -614,7 +650,7 @@ fn fresh_usage_takes_precedence_over_an_older_restored_hint_for_checkpoint_histo
     crate::host::request_from_state_with_instruction_blocks(
         &input,
         &host,
-        &[checkpoint],
+        crate::host::RequestHistory::fresh(&[checkpoint]),
         vec![],
         None,
         "codex_loop",
@@ -636,8 +672,13 @@ fn first_sampling_keeps_messages_without_running_preparation() {
         CanonicalMessage::text(MessageRole::Assistant, "previous\nзаметка 🦀"),
         input.history[0].clone(),
     ];
-    let prepared = crate::host::first_sampling_request(&input, &host, &messages, Some(4200))
-        .expect("first sampling request");
+    let prepared = crate::host::first_sampling_request(
+        &input,
+        &host,
+        crate::host::RequestHistory::fresh(&messages),
+        Some(4200),
+    )
+    .expect("first sampling request");
     assert_eq!(prepared.request.messages, messages);
     assert_eq!(prepared.request.metadata["compaction_trigger_tokens"], 4200);
     assert!(prepared.compaction.is_none());

@@ -322,8 +322,11 @@ impl State {
             // Do not publish a token until all fallible recovery has succeeded.
             let revision = self.recover_writer(&session)?.revision();
             let writer = self.writers.get_mut(&session).expect("writer exists");
-            let mut lease = writer.lease.clone();
-            lease.token = Uuid::new_v4();
+            let lease = StorageWriterLease {
+                session,
+                token: Uuid::new_v4(),
+                generation: writer.generation,
+            };
             writer.tokens.insert(lease.token);
             return Ok(SessionStorageResponse::Writer { lease, revision });
         }
@@ -369,8 +372,11 @@ impl State {
         }
         ensure!(!control.deleted, "session generation is retired");
         super::control::save(&path, &control)?;
+        // The durable generation is settled. Keep the ownership guard, not
+        // the admission data and delete receipts, through history recovery.
+        drop((control.deletes, descriptor, key, path));
         let lease = StorageWriterLease {
-            session: session.clone(),
+            session,
             token: Uuid::new_v4(),
             generation: control.generation,
         };
@@ -382,9 +388,9 @@ impl State {
         #[cfg(not(all(unix, feature = "private-conversation")))]
         let backend = self.kind.backend();
         self.writers.insert(
-            session.clone(),
+            lease.session.clone(),
             Writer {
-                lease: lease.clone(),
+                generation: lease.generation,
                 tokens: HashSet::from([lease.token]),
                 _ownership: ownership,
                 backend,
@@ -396,7 +402,7 @@ impl State {
         match result {
             Ok(revision) => Ok(SessionStorageResponse::Writer { lease, revision }),
             Err(error) => {
-                self.writers.remove(&session);
+                self.writers.remove(&lease.session);
                 Err(error)
             }
         }

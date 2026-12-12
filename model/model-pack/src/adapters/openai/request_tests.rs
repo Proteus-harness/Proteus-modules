@@ -116,6 +116,7 @@ fn client_metadata_keeps_sorted_keys_and_request_overrides_profile() {
 
 #[test]
 fn request_preserves_instruction_order_and_file_content_without_mutating_source() {
+    use crate::domain::{ContextChunk, ContextRenderMode};
     let request = CanonicalModelRequest::new(
         ModelRef::new("openai", "fixture"),
         vec![CanonicalMessage::new(
@@ -129,6 +130,13 @@ fn request_preserves_instruction_order_and_file_content_without_mutating_source(
                     path: "missing.txt".into(),
                     content: None,
                 },
+                ContentPart::Context {
+                    chunk: ContextChunk::new("repo", "  exact\n")
+                        .with_render_mode(ContextRenderMode::Verbatim),
+                },
+                ContentPart::Context {
+                    chunk: ContextChunk::new("search", "hit").with_path("src/lib.rs".into()),
+                },
             ],
         )],
     )
@@ -141,6 +149,11 @@ fn request_preserves_instruction_order_and_file_content_without_mutating_source(
     let source = serde_json::to_value(&request).unwrap();
     let body = to_openai_request(&request).unwrap();
     assert_eq!(body["instructions"], " high first\n\n\nhigh second\n\nlow");
+    assert_eq!(body["input"][2]["content"][0]["text"], "  exact\n");
+    assert_eq!(
+        body["input"][3]["content"][0]["text"],
+        "Context from search (src/lib.rs):\nhit"
+    );
     assert_eq!(
         body["input"][0]["content"][0]["text"],
         "File reference: src/пример.rs\n  fn main() {}\n\n"
@@ -173,6 +186,43 @@ fn request_preserves_instruction_order_and_file_content_without_mutating_source(
             .get("instructions")
             .is_none()
     );
+}
+
+#[test]
+fn reasoning_history_keeps_wire_bytes_on_fallback_and_owned_requests() {
+    let mut request = CanonicalModelRequest::new(
+        ModelRef::new("openai", "fixture"),
+        vec![CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![
+                ContentPart::ReasoningSummary {
+                    text: "  Шаг 1\n".into(),
+                },
+                ContentPart::Reasoning {
+                    text: "\t ".into(),
+                    signature: Some("opaque+/=".into()),
+                },
+                ContentPart::Reasoning {
+                    text: "ok".into(),
+                    signature: Some(String::new()),
+                },
+            ],
+        )],
+    );
+    let original = serde_json::to_vec(&request).unwrap();
+    let profile = OpenAiModelProfile::from_provider_config(&json!({})).unwrap();
+    let encode = |req: &mut CanonicalModelRequest, keep| {
+        request::encode_request(req, &OpenAiPromptCacheConfig::default(), &profile, keep).unwrap()
+    };
+    let first = encode(&mut request, true);
+    let expected = json!([
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"  Шаг 1\n"}],"encrypted_content":null},
+        {"type":"reasoning","summary":[],"encrypted_content":"opaque+/="},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"ok"}],"encrypted_content":""}
+    ]);
+    assert_eq!(first["input"].to_string(), expected.to_string());
+    assert_eq!(serde_json::to_vec(&request).unwrap(), original);
+    assert_eq!(encode(&mut request, false).to_string(), first.to_string());
 }
 
 #[test]
@@ -262,7 +312,17 @@ fn tool_result_type_uses_the_latest_preceding_call_or_function_default() {
             result("reused"),
         ],
     );
-    let body = to_openai_request(&request).unwrap();
+    let profile = OpenAiModelProfile::from_provider_config(&json!({})).unwrap();
+    let mut retry = request.clone();
+    let encode = |req: &mut CanonicalModelRequest, keep| {
+        request::encode_request(req, &OpenAiPromptCacheConfig::default(), &profile, keep).unwrap()
+    };
+    let body = encode(&mut retry, true);
+    assert_eq!(
+        serde_json::to_vec(&retry).unwrap(),
+        serde_json::to_vec(&request).unwrap()
+    );
+    assert_eq!(encode(&mut retry, false), body);
     let projected = body["input"].as_array().unwrap();
     assert_eq!(projected.len(), request.messages.len());
     for (index, kind, id) in [

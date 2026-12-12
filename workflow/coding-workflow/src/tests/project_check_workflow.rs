@@ -67,11 +67,14 @@ fn deterministic_project_check_passes_without_context_compaction_or_model() {
 
 #[test]
 fn failed_tests_trigger_exactly_one_tool_free_model_explanation() {
-    let response = CanonicalModelResponse::new(
+    let mut response = CanonicalModelResponse::new(
         CanonicalMessage::text(MessageRole::Assistant, "Ошибка находится в assertion."),
         Vec::new(),
         FinishReason::Stop,
     );
+    response
+        .messages
+        .push(CanonicalMessage::text(MessageRole::Assistant, "  "));
     let mut host = FakeHost::with_responses(vec![response]).with_tool_results(vec![
         successful_tool("## main\n M src/lib.rs", json!({})),
         successful_tool("file\tCargo.toml", json!({})),
@@ -93,7 +96,17 @@ fn failed_tests_trigger_exactly_one_tool_free_model_explanation() {
         output.output.metadata["project_check"]["project"]["kind"],
         "rust"
     );
-    assert!(output.output.text.contains("Ошибка находится в assertion."));
+    assert_eq!(
+        output.output.metadata["project_check"]["model_finish_reason"],
+        "Stop"
+    );
+    assert!(
+        output
+            .output
+            .text
+            .ends_with("Ошибка находится в assertion.")
+    );
+    assert_eq!(message_text(&output.new_messages[0]), output.output.text);
 }
 
 #[test]
@@ -135,4 +148,11 @@ fn policy_or_tool_failure_does_not_get_reinterpreted_by_the_model() {
     assert!(host.requests.lock().expect("requests").is_empty());
     assert_eq!(output.output.metadata["project_check"]["status"], "blocked");
     assert!(output.output.text.contains("shell denied by policy"));
+    assert_eq!(output.new_messages.len(), 1);
+    assert_eq!(message_text(&output.new_messages[0]), output.output.text);
+    assert!(matches!(
+        host.events.lock().unwrap().as_slice(),
+        [Event::TaskReceived { .. }, Event::TurnFinished { output: finished }]
+            if finished == &output.output
+    ));
 }

@@ -65,6 +65,22 @@ fn malformed_envelopes_and_multipart_deltas_preserve_terminal_text_and_identity(
 }
 
 #[test]
+fn invalid_phase_keeps_the_indexed_identity_for_the_next_delta() {
+    let mut state = OpenAiStreamState::default();
+    let event = state.translate(
+        r#"{"type":"response.output_item.added","output_index":7,"item":{"type":"message","phase":"?"}}"#,
+    );
+    assert!(matches!(event, Some(ModelStreamEvent::Error { .. })));
+    let id = state.ids["output:7"];
+    assert!(state.text_positions.is_empty());
+    let delta =
+        state.translate(r#"{"type":"response.output_text.delta","output_index":7,"delta":"text"}"#);
+    assert!(matches!(delta, Some(ModelStreamEvent::TextDelta {
+        message_id, phase: None, ..
+    }) if message_id == id));
+}
+
+#[test]
 fn phase_updates_preserve_last_visible_part_and_empty_deltas_do_not_move_it() {
     let mut state = OpenAiStreamState::default();
     let mut id = None;
@@ -227,6 +243,9 @@ fn http_terminal_releases_streamed_items_with_or_without_authoritative_output() 
         (json!([item]), "authoritative"),
     ] {
         let mut state = OpenAiStreamState::for_http_stream(false);
+        let _ = state.translate(
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"item","call_id":"call"}}"#,
+        );
         let delta = state.translate(
             &json!({"type":"response.output_text.delta","item_id":"answer","delta":"recent delta"})
                 .to_string(),
@@ -235,6 +254,8 @@ fn http_terminal_releases_streamed_items_with_or_without_authoritative_output() 
             panic!("expected text delta");
         };
         assert!(!state.streamed_items.is_empty());
+        assert!(!state.call_ids.is_empty());
+        assert!(!state.text_positions.is_empty());
         let terminal = state.translate(
             &json!({"type":"response.completed","response":{"output":output}}).to_string(),
         );
@@ -247,6 +268,8 @@ fn http_terminal_releases_streamed_items_with_or_without_authoritative_output() 
         assert_eq!(message.id, message_id);
         assert_eq!(message.display_text(), expected);
         assert!(state.streamed_items.is_empty());
+        assert_eq!(state.call_ids.capacity(), 0);
+        assert_eq!(state.text_positions.capacity(), 0);
     }
 }
 

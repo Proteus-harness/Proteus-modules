@@ -72,31 +72,70 @@ impl HookModule for Instructions {
         })
     }
 }
+impl OutputBudget {
+    fn apply(&self, event: &HookEvent) -> HookResponse {
+        match event {
+            HookEvent::AfterTool { result, .. } if result.output.len() > self.0.max_bytes => {
+                let text = &result.output;
+                let head = text.floor_char_boundary(self.0.head_bytes);
+                let tail =
+                    text.ceil_char_boundary(text.len() - (self.0.max_bytes - self.0.head_bytes));
+                HookResponse::ToolOutput {
+                    output: [&text[..head], &text[tail..]].concat(),
+                }
+            }
+            _ => HookResponse::Continue,
+        }
+    }
+}
+
+// A direct Rust caller may supply paths or nested values that the wire decoder
+// rejects. Skip the old round trip only for unambiguously encodable input.
+fn plain_tool_input(input: &HookInput) -> bool {
+    use serde_json::Value;
+
+    fn flat(value: &Value) -> bool {
+        let scalar =
+            |v: &Value| v.is_null() || v.is_boolean() || v.is_string() || v.is_u64() || v.is_i64();
+        match value {
+            // Reserved serde keys can reinterpret even flat JSON.
+            Value::Object(fields) => fields
+                .iter()
+                .all(|(key, v)| !key.starts_with('$') && scalar(v)),
+            _ => scalar(value),
+        }
+    }
+
+    let HookEvent::AfterTool { call, result } = &input.event else {
+        return false;
+    };
+    input.conversation.is_none()
+        && input.cwd.to_str().is_some()
+        && result.content.is_empty()
+        && flat(&call.args)
+        && flat(&result.metadata)
+}
+
 impl HookModule for OutputBudget {
     fn invoke_json(
         &self,
         input_json: String,
         _host: &mut dyn HookModuleHost,
     ) -> ProcessModuleResult<String> {
-        let input = decode_hook_input(input_json)?;
-        let result = match input.event {
-            HookEvent::AfterTool { result, .. } if result.output.len() > self.0.max_bytes => {
-                let mut text = result.output;
-                let mut head = self.0.head_bytes;
-                while !text.is_char_boundary(head) {
-                    head -= 1;
-                }
-                let mut tail = text.len() - (self.0.max_bytes - self.0.head_bytes);
-                while !text.is_char_boundary(tail) {
-                    tail += 1;
-                }
-                text.replace_range(head..tail, "");
-                text.shrink_to_fit();
-                HookResponse::ToolOutput { output: text }
-            }
-            _ => HookResponse::Continue,
-        };
+        let result = self.apply(&decode_hook_input(input_json)?.event);
         serde_json::to_string(&result).map_err(error)
+    }
+
+    fn invoke(
+        &self,
+        input: &HookInput,
+        _host: &mut dyn HookModuleHost,
+    ) -> ProcessModuleResult<HookResponse> {
+        if plain_tool_input(input) {
+            return Ok(self.apply(&input.event));
+        }
+        let checked = decode_hook_input(serde_json::to_string(input).map_err(error)?)?;
+        Ok(self.apply(&checked.event))
     }
 }
 pub fn register_hook(
@@ -158,13 +197,16 @@ mod tests {
             (1, 0, Some("")),
             (16, 8, None),
         ] {
-            let response = OutputBudget(BudgetConfig {
+            let budget = OutputBudget(BudgetConfig {
                 max_bytes,
                 head_bytes,
-            })
-            .invoke_json(serde_json::to_string(&input).unwrap(), &mut NoHost)
-            .unwrap();
-            match serde_json::from_str(&response).unwrap() {
+            });
+            let wire = budget
+                .invoke_json(serde_json::to_string(&input).unwrap(), &mut NoHost)
+                .unwrap();
+            let response = budget.invoke(&input, &mut NoHost).unwrap();
+            assert_eq!(wire, serde_json::to_string(&response).unwrap());
+            match response {
                 HookResponse::ToolOutput { output } => {
                     assert_eq!(Some(output.as_str()), expected);
                     assert!(output.len() <= max_bytes);
@@ -174,6 +216,30 @@ mod tests {
             }
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn budget_preserves_unencodable_input_error() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let id = new_call_id();
+        let input = HookInput {
+            event: HookEvent::AfterTool {
+                call: ToolCall::new(id.clone(), "read", serde_json::json!({})),
+                result: ToolResult::ok(id, "stuff"),
+            },
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            cwd: OsString::from_vec(vec![0xff]).into(),
+            conversation: None,
+        };
+        let budget = OutputBudget(BudgetConfig {
+            max_bytes: 1,
+            head_bytes: 1,
+        });
+        assert_eq!(
+            budget.invoke(&input, &mut NoHost).unwrap_err().to_string(),
+            error(serde_json::to_string(&input).unwrap_err()).to_string(),
+        );
+    }
+
     #[test]
     fn config_rejects_unknown_fields_and_missing_required_values() {
         assert!(

@@ -7,7 +7,7 @@ use proteus_contracts::contracts::session_storage::{
 use ring::digest::{Context as Digest, SHA256};
 use std::{
     fs::File,
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
 };
 
 const FILE: &str = ".storage-display-v1";
@@ -68,7 +68,7 @@ impl State {
             return;
         };
         let prefix = views::PrefixCache {
-            stamps: head.stamps.clone(),
+            stamps: Arc::new((*head.stamps).clone()),
             revision: fold.revision(),
             hint,
             blob_digest: None,
@@ -95,54 +95,32 @@ fn save_file(
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(fingerprint.as_bytes())?;
     file.write_all(&[0; CHECKSUM_BYTES])?;
-    let mut hash = Digest::new(&SHA256);
-    hash.update(fingerprint.as_bytes());
-    let checksum = {
-        let mut hashed = CheckpointWriter {
-            out: BufWriter::new(file.as_file_mut()),
-            hash,
-        };
+    // The header is already written. Seed the digest with its fingerprint,
+    // then batch JSON fragments before hashing, not just before file writes.
+    let mut hash = crate::io::Sha256Writer::with_prefix(file.as_file_mut(), fingerprint.as_bytes());
+    {
+        let mut output = BufWriter::new(&mut hash);
         let stream = crate::io::limited_writer(
-            &mut hashed,
+            &mut output,
             SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
             "display checkpoint exceeds byte budget",
         );
         serde_json::to_writer(stream, &(session, state))?;
-        hashed.flush()?;
-        hashed.hash.finish()
-    };
+        output.flush()?;
+    }
+    let checksum = hash.finish();
     file.seek(SeekFrom::Start(FINGERPRINT_BYTES as u64))?;
     file.write_all(checksum.as_ref())?;
     file.persist(dir.join(FILE))?;
     Ok(())
 }
 
-struct CheckpointWriter<W> {
-    out: W,
-    hash: Digest,
-}
-
-impl<W: Write> Write for CheckpointWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let written = self.out.write(bytes)?;
-        self.hash.update(&bytes[..written]);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
-    }
-}
-
-fn verified_payload(
-    dir: &Path,
-    expected: &str,
-    cancelled: &dyn Fn() -> bool,
-) -> Option<Vec<u8>> {
+fn verified_payload(dir: &Path, expected: &str, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
     // Inspect the header on the same regular file that supplies the payload.
     // A checkpoint for an older journal is disposable without reading its body.
     let mut file = File::open(dir.join(FILE)).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
         return None;
     }
     let mut header = [0; HEADER_BYTES];
@@ -152,7 +130,14 @@ fn verified_payload(
         return None;
     }
 
+    // The open file's length is only a capacity hint after the header
+    // matches. Still check actual bytes, EOF and the checksum below.
+    let hint = metadata.len().saturating_sub(HEADER_BYTES as u64);
     let mut payload = Vec::new();
+    if hint <= SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64 {
+        // Failed reservations fall back to the original incremental read.
+        let _ = payload.try_reserve_exact(hint as usize);
+    }
     file.take(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64 + 1)
         .read_to_end(&mut payload)
         .ok()?;

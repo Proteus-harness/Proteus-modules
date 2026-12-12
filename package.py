@@ -125,6 +125,8 @@ def build(selected, profile="release", target_dir=None, env=None, root=ROOT, *, 
         result.stdout, selected, root, sys.stderr)
     if result.returncode:
         raise subprocess.CalledProcessError(result.returncode, command, output=result.stdout)
+    # Only a failed Cargo process needs the full transcript. Release it before hashing artifacts.
+    del result
     if invalid or len(finished) != 1 or finished[0] is not True:
         raise SystemExit("Cargo did not report a successful module build")
     resolved = {}

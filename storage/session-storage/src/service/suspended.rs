@@ -51,6 +51,9 @@ impl SuspendedWriter {
         {
             return None;
         }
+        // The new inventory covers the entire saved prefix. Only it is
+        // needed for the post-replay check and the restored writer head.
+        drop(self.head.blobs);
         let id = self.session.session_id;
         let (source, fold) = Jsonl::replay_after_prefix(
             dir,
@@ -94,6 +97,12 @@ pub(super) struct StagedFold(File);
 
 impl StagedFold {
     pub(super) fn capture(dir: &Path, fold: &Fold) -> Option<Self> {
+        // This optional JSON snapshot includes the entire history plus its
+        // envelope. Skip a doomed temporary file; keep the exact writer limit
+        // for escaping, non-text parts and validation state.
+        if crate::snapshot::history_text_at_least(fold.validation.history(), MAX_BYTES) {
+            return None;
+        }
         let mut file = tempfile::tempfile_in(dir).ok()?;
         let stream = crate::io::limited_writer(
             &mut file,

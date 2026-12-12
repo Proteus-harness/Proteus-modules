@@ -55,6 +55,22 @@ fn independent_writer_handles_share_lease_until_last_release() {
             panic!()
         };
         assert_ne!(second.token, f.lease.token);
+        assert_eq!(second.session, f.lease.session);
+        assert_eq!(second.generation, f.lease.generation);
+        let mut different_key = second.clone();
+        different_key.session.key.push(' ');
+        let mut different_id = second.clone();
+        different_id.session.session_id = new_session_id();
+        for lease in [different_key, different_id] {
+            let error = f
+                .service
+                .execute(SessionStorageRequest::Resume { lease })
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<SessionStorageFailure>(),
+                Some(&SessionStorageFailure::InvalidWriterLease)
+            );
+        }
         f.service
             .execute(SessionStorageRequest::ReleaseWriter {
                 lease: f.lease.clone(),

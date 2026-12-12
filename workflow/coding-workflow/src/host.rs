@@ -17,6 +17,20 @@ use super::{
     token_accounting::{LastModelUsage, preflight_token_estimate, request_token_usage_snapshot},
 };
 
+pub(super) struct RequestHistory<'a> {
+    pub(super) messages: &'a [CanonicalMessage],
+    pub(super) continuation_estimate: Option<&'a ModelInputEstimate>,
+}
+
+impl<'a> RequestHistory<'a> {
+    pub(super) fn fresh(messages: &'a [CanonicalMessage]) -> Self {
+        Self {
+            messages,
+            continuation_estimate: None,
+        }
+    }
+}
+
 pub(super) struct PreparedRequest {
     pub(super) request: CanonicalModelRequest,
     pub(super) compaction: Option<HistoryCompactionReport>,
@@ -35,7 +49,7 @@ struct RequestOptions<'a> {
 pub(super) fn request_from_state(
     input: &WorkflowModuleInput,
     host: &WorkflowModuleHostMut<'_>,
-    messages: &[CanonicalMessage],
+    history: RequestHistory<'_>,
     system_instructions: &str,
     developer_instructions: Option<&str>,
     phase: &str,
@@ -52,7 +66,7 @@ pub(super) fn request_from_state(
     request_from_state_with_instruction_blocks_and_options(
         input,
         host,
-        messages,
+        history,
         instructions,
         developer_instructions,
         phase,
@@ -69,7 +83,7 @@ pub(super) fn request_from_state(
 pub(super) fn request_from_state_with_instruction_blocks(
     input: &WorkflowModuleInput,
     host: &WorkflowModuleHostMut<'_>,
-    messages: &[CanonicalMessage],
+    history: RequestHistory<'_>,
     instructions: Vec<InstructionBlock>,
     developer_instructions: Option<&str>,
     phase: &str,
@@ -79,7 +93,7 @@ pub(super) fn request_from_state_with_instruction_blocks(
     request_from_state_with_instruction_blocks_and_options(
         input,
         host,
-        messages,
+        history,
         instructions,
         developer_instructions,
         phase,
@@ -96,13 +110,13 @@ pub(super) fn request_from_state_with_instruction_blocks(
 pub(super) fn pre_turn_request(
     input: &WorkflowModuleInput,
     host: &WorkflowModuleHostMut<'_>,
-    prior_messages: &[CanonicalMessage],
+    history: RequestHistory<'_>,
     context_hint: Option<u32>,
 ) -> Result<PreparedRequest, ProcessModuleError> {
     request_from_state_with_instruction_blocks_and_options(
         input,
         host,
-        prior_messages,
+        history,
         input.runtime.instructions.clone(),
         None,
         "codex_loop",
@@ -119,13 +133,13 @@ pub(super) fn pre_turn_request(
 pub(super) fn first_sampling_request(
     input: &WorkflowModuleInput,
     host: &WorkflowModuleHostMut<'_>,
-    messages: &[CanonicalMessage],
+    history: RequestHistory<'_>,
     compaction_trigger_tokens: Option<u32>,
 ) -> Result<PreparedRequest, ProcessModuleError> {
     request_from_state_with_instruction_blocks_and_options(
         input,
         host,
-        messages,
+        history,
         input.runtime.instructions.clone(),
         None,
         "codex_loop",
@@ -142,7 +156,7 @@ pub(super) fn first_sampling_request(
 fn request_from_state_with_instruction_blocks_and_options(
     input: &WorkflowModuleInput,
     host: &WorkflowModuleHostMut<'_>,
-    messages: &[CanonicalMessage],
+    history: RequestHistory<'_>,
     mut instructions: Vec<InstructionBlock>,
     developer_instructions: Option<&str>,
     phase: &str,
@@ -173,7 +187,7 @@ fn request_from_state_with_instruction_blocks_and_options(
             .model_ref
             .clone()
             .ok_or_else(|| ProcessModuleError::new("this workflow requires a model"))?,
-        messages.to_vec(),
+        history.messages.to_vec(),
     )
     .with_instructions(instructions)
     .with_tools(selection.tools)
@@ -209,20 +223,7 @@ fn request_from_state_with_instruction_blocks_and_options(
     let estimates = compaction
         .as_ref()
         .and_then(|report| ModelInputEstimate::from_metadata(&report.metadata))
-        .or_else(|| {
-            input
-                .runtime
-                .continuation
-                .as_ref()
-                .and_then(|continuation| {
-                    continuation
-                        .history
-                        .compactions
-                        .iter()
-                        .rev()
-                        .find_map(|report| ModelInputEstimate::from_metadata(&report.metadata))
-                })
-        });
+        .or_else(|| history.continuation_estimate.cloned());
     if let Some(mut estimates) = estimates {
         if !estimates.parts.is_empty() {
             estimates.retain_for(&request.messages);
@@ -366,10 +367,12 @@ fn select_request_tools(
 /// динамической экспозиции обрабатываются локально; зарегистрированные tools
 /// (включая facade-tool `task`) уходят в host batch API, где core применяет
 /// registry/policy/orchestrator и выбирает допустимую concurrency.
+/// Dispatch owns the batch: retire serial arguments as each call finishes,
+/// and release the remaining buffers before checkpointing the results.
 pub(super) fn execute_tools(
     host: &WorkflowModuleHostMut<'_>,
     input: &WorkflowModuleInput,
-    calls: &[ToolCall],
+    calls: Vec<ToolCall>,
     phase: &str,
 ) -> Result<Vec<ToolResult>, ProcessModuleError> {
     if calls.len() <= 1
@@ -378,12 +381,12 @@ pub(super) fn execute_tools(
             .any(|call| dynamic_tools::is_meta_tool(&call.name))
     {
         return calls
-            .iter()
-            .map(|call| execute_or_handle_tool(host, input, call, phase))
+            .into_iter()
+            .map(|call| execute_or_handle_tool(host, input, &call, phase))
             .collect();
     }
     ensure_not_cancelled(host)?;
-    host.execute_tools(&input.task, calls)
+    host.execute_tools(&input.task, &calls)
         .map_err(|error| ProcessModuleError::new(error.message))
 }
 

@@ -9,6 +9,40 @@ fn empty_text_response_gets_placeholder() {
 }
 
 #[test]
+fn owned_text_preserves_the_visible_message_and_all_text_separators() {
+    for chunks in [
+        vec![""],
+        vec!["  "],
+        vec!["answer"],
+        vec!["", "a", " ", "b", ""],
+    ] {
+        let mut parts = vec![ContentPart::ReasoningSummary {
+            text: "hidden".into(),
+        }];
+        parts.extend(
+            chunks
+                .into_iter()
+                .map(|text| ContentPart::Text { text: text.into() }),
+        );
+        let response = CanonicalModelResponse::from_messages(
+            vec![
+                CanonicalMessage::text(MessageRole::Assistant, "previous"),
+                CanonicalMessage::new(MessageRole::Assistant, parts),
+                CanonicalMessage::text(MessageRole::Assistant, "  "),
+            ],
+            vec![],
+            FinishReason::Stop,
+        );
+        let expected = crate::validation::response_output_message("fixture", &response).unwrap();
+        let id = expected.id;
+        let text = message_text(expected);
+        let owned = crate::validation::into_response_output_message("fixture", response).unwrap();
+        assert_eq!(owned.id, id);
+        assert_eq!(crate::output_text::into_message_text(owned), text);
+    }
+}
+
+#[test]
 fn empty_final_output_falls_back_to_latest_tool_result() {
     let result = ToolResult::new(
         proteus_contracts::domain::new_call_id(),

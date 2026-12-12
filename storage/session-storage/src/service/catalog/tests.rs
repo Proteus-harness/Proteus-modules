@@ -183,11 +183,12 @@ fn resident_catalog_uses_observed_descriptor_with_the_cached_projection() {
         std::fs::remove_file(&index).unwrap();
         {
             let mut state = f.service.lock_state().unwrap();
-            let cached = state
-                .catalog
-                .entries
-                .get_mut(&expected.descriptor.session)
-                .unwrap();
+            let session = &expected.descriptor.session;
+            assert!(Arc::ptr_eq(
+                &state.catalog.get(session).unwrap().stamps,
+                &state.prefixes.get(session).unwrap().stamps,
+            ));
+            let cached = state.catalog.entries.get_mut(session).unwrap();
             // Model older descriptor data in the disposable, verified cache.
             // The source journal, locator and source stamps are untouched.
             cached.summary.descriptor.created_at_ms ^= 1;
@@ -425,7 +426,7 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
         let mut prefix = prefix.clone();
         prefix.revision.session_seq = seq as u64;
         state.prefixes.remember(Cow::Owned(key(i)), prefix);
-        state.remember_summary(Box::new([None, None, None]), summary);
+        state.remember_summary(Arc::new([None, None, None]), summary);
     };
     for i in 0..MAX_CATALOG_ENTRIES {
         remember(&mut state, i, 0);

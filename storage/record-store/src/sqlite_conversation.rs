@@ -268,7 +268,7 @@ fn commit_terminal(
                     && body == request.body,
                 "conflicting Conversation operation retry"
             );
-            return Ok(old);
+            return Ok(old.into_receipt());
         }
     }
     ensure!(
@@ -303,7 +303,7 @@ fn commit_terminal(
         )? == 1,
         "Conversation head changed during commit"
     );
-    Ok(TurnReceipt {
+    Ok(CheckedTurn {
         operation_id: request.operation_id,
         generation: binding.generation,
         previous: head,
@@ -311,8 +311,9 @@ fn commit_terminal(
             sequence,
             history_revision: request.history_revision,
         },
-        record_sha256: digest_hex(hash),
-    })
+        hash,
+    }
+    .into_receipt())
 }
 
 /// A read-only cold status. Missing/foreign/invalid/truncated stores fail;
@@ -459,7 +460,7 @@ fn verify_terminal_prefix<T>(
             let raw = row.get_ref(1)?.as_str()?;
             let key = Uuid::parse_str(raw)?;
             ensure!(
-                !key.is_nil() && key.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == raw,
+                !key.is_nil() && matches_uuid_text(raw, key),
                 "invalid Conversation operation key"
             );
             let (receipt, body) = decode(binding, seq, key, sqlite_rows::payload_bytes(row, 2)?)?;
@@ -473,7 +474,8 @@ fn verify_terminal_prefix<T>(
                 found = Some(project
                     .take()
                     .context("duplicate Conversation operation")?(
-                    receipt, body
+                    receipt.into_receipt(),
+                    body,
                 ));
             }
             Ok(())
@@ -492,42 +494,50 @@ fn verify_schema(db: &Connection) -> Result<()> {
 fn verify_schema_for(db: &Connection, canonical_schema: Option<&str>) -> Result<()> {
     // The exact journal DDL generates one implicit index for UNIQUE(record_id).
     // Do not permit extra schema objects to participate in a writer transaction.
+    let sql = "SELECT count(*)=?4 \
+            AND count(CASE WHEN type='table' AND name='conversation_head' \
+                AND tbl_name='conversation_head' AND rootpage>0 AND sql=?1 THEN 1 END)=1 \
+            AND count(CASE WHEN type='index' AND name='sqlite_autoindex_journal_1' \
+                AND tbl_name='journal' AND rootpage>0 AND sql IS NULL THEN 1 END)=1 \
+            AND count(CASE WHEN type='table' AND name='conversation_open' \
+                AND rootpage>0 AND sql=?2 THEN 1 END)=1 \
+            AND count(CASE WHEN type='table' AND name='conversation_fact' \
+                AND rootpage>0 AND sql=?3 THEN 1 END)=1 \
+            AND count(CASE WHEN type='index' AND tbl_name='conversation_open' \
+                AND name IN ('sqlite_autoindex_conversation_open_1', \
+                             'sqlite_autoindex_conversation_open_2', \
+                             'sqlite_autoindex_conversation_open_3') \
+                AND rootpage>0 AND sql IS NULL THEN 1 END)=3 \
+            AND count(CASE WHEN type='index' AND tbl_name='conversation_fact' \
+                AND name IN ('sqlite_autoindex_conversation_fact_1', \
+                             'sqlite_autoindex_conversation_fact_2') \
+                AND rootpage>0 AND sql IS NULL THEN 1 END)=2 \
+            AND (?5 IS NULL OR count(CASE WHEN type='table' AND name='conversation_canonical' \
+                AND rootpage>0 AND sql=?5 THEN 1 END)=1) \
+        FROM main.sqlite_schema";
+    let args = params![
+        HEAD_SCHEMA,
+        attempt::OPEN_SCHEMA,
+        attempt::FACT_SCHEMA,
+        10 + i64::from(canonical_schema.is_some()),
+        canonical_schema,
+    ];
+    let valid = |row: &rusqlite::Row<'_>| row.get::<_, bool>(0);
+    // Reuse only the compiled query on writers. A pinned reader checks its schema once.
     ensure!(
         sqlite_rows::is_writer_journal(db)
-            && db.query_row(
-                "SELECT count(*)=?4
-                     AND count(CASE WHEN type='table' AND name='conversation_head'
-                         AND tbl_name='conversation_head' AND rootpage>0 AND sql=?1 THEN 1 END)=1
-                     AND count(CASE WHEN type='index' AND name='sqlite_autoindex_journal_1'
-                         AND tbl_name='journal' AND rootpage>0 AND sql IS NULL THEN 1 END)=1
-                     AND count(CASE WHEN type='table' AND name='conversation_open'
-                         AND rootpage>0 AND sql=?2 THEN 1 END)=1
-                     AND count(CASE WHEN type='table' AND name='conversation_fact'
-                         AND rootpage>0 AND sql=?3 THEN 1 END)=1
-                     AND count(CASE WHEN type='index' AND tbl_name='conversation_open'
-                         AND name IN ('sqlite_autoindex_conversation_open_1',
-                                      'sqlite_autoindex_conversation_open_2',
-                                      'sqlite_autoindex_conversation_open_3')
-                         AND rootpage>0 AND sql IS NULL THEN 1 END)=3
-                     AND count(CASE WHEN type='index' AND tbl_name='conversation_fact'
-                         AND name IN ('sqlite_autoindex_conversation_fact_1',
-                                      'sqlite_autoindex_conversation_fact_2')
-                         AND rootpage>0 AND sql IS NULL THEN 1 END)=2
-                     AND (?5 IS NULL OR count(CASE WHEN type='table' AND name='conversation_canonical'
-                         AND rootpage>0 AND sql=?5 THEN 1 END)=1)
-                 FROM main.sqlite_schema",
-                params![
-                    HEAD_SCHEMA,
-                    attempt::OPEN_SCHEMA,
-                    attempt::FACT_SCHEMA,
-                    10 + i64::from(canonical_schema.is_some()),
-                    canonical_schema,
-                ],
-                |row| row.get::<_, bool>(0),
-            )?,
+            && if db.is_readonly(rusqlite::MAIN_DB).unwrap_or(true) {
+                db.query_row(sql, args, valid)?
+            } else {
+                db.prepare_cached(sql)?.query_row(args, valid)?
+            },
         "unsupported Conversation schema"
     );
     Ok(())
+}
+
+fn matches_uuid_text(raw: &str, id: Uuid) -> bool {
+    id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == raw
 }
 
 fn read_head(db: &Connection, binding: &ConversationBinding) -> Result<Boundary> {
@@ -540,10 +550,10 @@ fn read_head(db: &Connection, binding: &ConversationBinding) -> Result<Boundary>
         |row| {
             Ok((
                 row.get_ref(0)?.as_str()? == FORMAT
-                    && row.get_ref(1)?.as_str()? == binding.scope.to_string()
-                    && row.get_ref(2)?.as_str()? == binding.log_id.to_string()
-                    && row.get_ref(3)?.as_str()? == binding.session_id.to_string()
-                    && row.get_ref(4)?.as_str()? == binding.generation.to_string()
+                    && matches_uuid_text(row.get_ref(1)?.as_str()?, binding.scope)
+                    && matches_uuid_text(row.get_ref(2)?.as_str()?, binding.log_id)
+                    && matches_uuid_text(row.get_ref(3)?.as_str()?, binding.session_id)
+                    && matches_uuid_text(row.get_ref(4)?.as_str()?, binding.generation)
                     && row.get::<_, i64>(5)? == base_revision
                     && row.get_ref(6)?.as_str()? == binding.base_seal_sha256,
                 row.get::<_, i64>(7)?,
@@ -579,12 +589,33 @@ fn validate_append(request: &TurnAppend<'_>) -> Result<()> {
     Ok(())
 }
 
+// Verify every terminal, but format the digest only when returning a receipt.
+struct CheckedTurn {
+    operation_id: Uuid,
+    generation: Uuid,
+    previous: Boundary,
+    current: Boundary,
+    hash: digest::Digest,
+}
+
+impl CheckedTurn {
+    fn into_receipt(self) -> TurnReceipt {
+        TurnReceipt {
+            operation_id: self.operation_id,
+            generation: self.generation,
+            previous: self.previous,
+            current: self.current,
+            record_sha256: digest_hex(self.hash),
+        }
+    }
+}
+
 fn decode<'a>(
     binding: &ConversationBinding,
     sequence: u64,
     key: Uuid,
     bytes: &'a [u8],
-) -> Result<(TurnReceipt, &'a [u8])> {
+) -> Result<(CheckedTurn, &'a [u8])> {
     ensure!(
         (1..=i64::MAX as u64).contains(&sequence)
             && bytes.len() > HEADER
@@ -608,7 +639,7 @@ fn decode<'a>(
         "Conversation row digest mismatch"
     );
     Ok((
-        TurnReceipt {
+        CheckedTurn {
             operation_id: key,
             generation: binding.generation,
             previous: Boundary {
@@ -619,7 +650,7 @@ fn decode<'a>(
                 sequence,
                 history_revision: current,
             },
-            record_sha256: digest_hex(hash),
+            hash,
         },
         body,
     ))

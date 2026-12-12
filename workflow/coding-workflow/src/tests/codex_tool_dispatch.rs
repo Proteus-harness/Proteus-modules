@@ -33,6 +33,10 @@ fn codex_keeps_model_call_and_declares_the_adapted_execution_once() {
     let executed = host.executed_calls.lock().unwrap();
     assert_eq!(executed.len(), 1);
     assert_eq!(executed[0].name, "apply_patch");
+    assert_eq!(
+        executed[0].args,
+        json!({"patch": "*** Begin Patch\n*** Add File: proof\n+ok\n*** End Patch"})
+    );
     assert_eq!(executed[0].id, call.id);
     let checkpoints = host.checkpoints.lock().unwrap();
     assert_eq!(checkpoints[0].tool_results[0].execution_call, executed[0]);

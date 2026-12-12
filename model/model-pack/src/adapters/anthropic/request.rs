@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use super::AnthropicPromptCacheConfig;
 use crate::{
     adapters::context_render::{
-        context_text_block, file_reference_block, into_instruction_text, text_block,
+        context_text_block, file_reference_block, into_instruction_text, take_tool_result_text,
+        text_block,
     },
     domain::{ToolCallSurface, ToolChoice, ToolSurface},
     model_standard::{
@@ -382,15 +383,7 @@ fn image_block_moves_the_encoded_payload_and_keeps_the_wire_layout() {
 }
 
 fn tool_result_block(mut result: crate::domain::ToolResult) -> Value {
-    // Match ToolResult::text_or_status: a nonempty error outranks output,
-    // even alongside images. Only structured or empty results need rendering.
-    let text = match &mut result.error {
-        Some(error) if !error.is_empty() => std::mem::take(error),
-        _ if !result.output.is_empty() => result.output,
-        _ => result.text_or_status(),
-    }
-    .into_boxed_str()
-    .into_string();
+    let text = take_tool_result_text(&mut result);
     // This encoder owns the history. Keep inline image bytes instead of cloning them.
     let mut images = result
         .content

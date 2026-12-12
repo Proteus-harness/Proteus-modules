@@ -21,8 +21,9 @@ fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
     Ok(path)
 }
 
-// Match the size-hint window used for small journal objects.
-const BLOB_READ_HINT_MAX_BYTES: usize = 256 * 1024;
+// Size ordinary attachments from the opened file, not the requested limit.
+// Larger generic objects still grow on demand; this is not an admission cap.
+const BLOB_READ_HINT_MAX_BYTES: usize = 5 * 1024 * 1024;
 
 const BASE64_REUSE_MIN: usize = 256 * 1024;
 const BASE64_INPUT_BLOCK: usize = 3 * 4096;
@@ -36,6 +37,11 @@ fn encode_verified_blob(mut bytes: Vec<u8>) -> String {
     let encoded_len = base64::encoded_len(len, true).expect("bounded blob's Base64 length");
     bytes.reserve_exact(encoded_len - len);
     bytes.resize(encoded_len, 0);
+    encode_prefix(&mut bytes, len);
+    String::from_utf8(bytes.into_boxed_slice().into_vec()).expect("standard Base64 emits ASCII")
+}
+
+fn encode_prefix(bytes: &mut [u8], len: usize) {
     let mut scratch = [0; BASE64_INPUT_BLOCK];
     let mut end = len;
     while end != 0 {
@@ -55,7 +61,46 @@ fn encode_verified_blob(mut bytes: Vec<u8>) -> String {
         encoded.expect("computed padded Base64 output fits");
         end = start;
     }
-    String::from_utf8(bytes.into_boxed_slice().into_vec()).expect("standard Base64 emits ASCII")
+}
+
+// A PutBlob request already owns a buffer larger than its decoded body.
+// Decode aligned blocks forward; never overwrite unread input.
+fn decode_blob(data: String) -> Result<Vec<u8>, base64::DecodeError> {
+    if data.len() < BASE64_REUSE_MIN {
+        return STANDARD.decode(data);
+    }
+    const ENCODED_BLOCK: usize = BASE64_INPUT_BLOCK / 3 * 4;
+    let mut bytes = data.into_bytes();
+    let mut scratch = [0; BASE64_INPUT_BLOCK];
+    let mut written = 0;
+    for start in (0..bytes.len()).step_by(ENCODED_BLOCK) {
+        let end = (start + ENCODED_BLOCK).min(bytes.len());
+        // Only the first three blocks overlap their destination.
+        let (prefix, rest) = bytes.split_at_mut(start);
+        let input = &rest[..end - start];
+        let overlap = start - written < BASE64_INPUT_BLOCK;
+        let decoded = if overlap {
+            STANDARD.decode_slice(input, &mut scratch)
+        } else {
+            STANDARD.decode_slice(input, &mut prefix[written..])
+        };
+        match decoded {
+            Ok(n) if end == bytes.len() || n == BASE64_INPUT_BLOCK => {
+                if overlap {
+                    bytes[written..written + n].copy_from_slice(&scratch[..n]);
+                }
+                written += n;
+            }
+            _ => {
+                // Padding is legal only at EOF. Restore the full, unpadded
+                // prefix and let the original decoder report the exact error.
+                encode_prefix(&mut bytes[..start], written);
+                return STANDARD.decode(bytes);
+            }
+        }
+    }
+    bytes.truncate(written);
+    Ok(bytes.into_boxed_slice().into_vec())
 }
 
 fn delete_completion(
@@ -100,7 +145,7 @@ impl State {
     ) -> Result<SessionStorageResponse> {
         let dir = self.writer_path(&lease)?;
         let path = object_path(&dir, &expected.sha256, expected.bytes)?;
-        let bytes = STANDARD.decode(data)?;
+        let bytes = decode_blob(data)?;
         ensure!(
             bytes.len() as u64 == expected.bytes
                 && crate::io::sha256_matches(&bytes, &expected.sha256),
@@ -224,12 +269,12 @@ impl State {
             "session generation is retired"
         );
         // Keep ownership until both directory removal and durable receipt finish.
-        let mut writer = self.writers.remove(&lease.session);
-        // Only the backend and its ownership need to survive the filesystem work.
-        // A failed deletion is resumed from its durable receipt, not this Fold.
-        if let Some(writer) = &mut writer {
-            writer.fold = None;
-        }
+        // A retry uses the durable receipt, not the fold or its blob inventory.
+        // Keep the backend ahead of its ownership guard in drop order.
+        let writer = self
+            .writers
+            .remove(&lease.session)
+            .map(|writer| (writer.backend, writer._ownership));
         let response = self.finish_delete(&dir, &lease.session, control, operation_id);
         drop((writer, recovered_ownership));
         response
@@ -369,10 +414,24 @@ mod tests {
             let expected = STANDARD.encode(&bytes);
             let actual = encode_verified_blob(bytes);
             assert_eq!(actual, expected);
+            assert_eq!(
+                decode_blob(expected).unwrap(),
+                STANDARD.decode(&actual).unwrap()
+            );
             if len >= BASE64_REUSE_MIN {
                 assert_eq!(actual.capacity(), actual.len());
             }
         }
+    }
+
+    #[test]
+    fn put_rejects_padding_between_full_base64_blocks_at_the_original_offset() {
+        let mut data = STANDARD.encode(vec![91; 24 * BASE64_INPUT_BLOCK - 1]);
+        data.push_str("AAAA");
+        assert_eq!(
+            decode_blob(data.clone()).unwrap_err(),
+            STANDARD.decode(data).unwrap_err()
+        );
     }
 
     #[test]

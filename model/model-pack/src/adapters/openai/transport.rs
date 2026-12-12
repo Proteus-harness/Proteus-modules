@@ -297,6 +297,9 @@ impl OpenAiResponsesClient {
             let access = auth.access(Some(token)).await?;
             response = send(access.headers).await?;
         }
+        // Neither retries nor credential refresh can reuse the upload now.
+        // A slow error body must not keep the encoded request alive.
+        drop(request);
         ensure_success(response).await
     }
 

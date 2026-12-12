@@ -23,8 +23,10 @@ planning, use search/describe only. Search may also return tools that are \
 already directly available; prefer calling those directly. Do not guess hidden \
 tool names unless they were returned by search or describe.";
 
+const META_TOOL_NAMES: [&str; 3] = [TOOL_SEARCH, TOOL_DESCRIBE, TOOL_CALL];
+
 pub fn is_meta_tool(name: &str) -> bool {
-    matches!(name, TOOL_SEARCH | TOOL_DESCRIBE | TOOL_CALL)
+    META_TOOL_NAMES.contains(&name)
 }
 
 pub fn append_meta_tools_if_hidden(
@@ -51,9 +53,16 @@ pub fn append_meta_tools_if_hidden(
 }
 
 pub fn meta_tool_specs_for_phase(phase: &str) -> Vec<ToolSpec> {
-    let mut tools = vec![
-        ToolSpec::new(
-            TOOL_SEARCH,
+    META_TOOL_NAMES
+        .into_iter()
+        .filter_map(|name| meta_tool_spec(name, phase))
+        .collect()
+}
+
+fn meta_tool_spec(name: &str, phase: &str) -> Option<ToolSpec> {
+    let spec = match name {
+        TOOL_SEARCH => ToolSpec::new(
+            name,
             "Search all policy-visible Proteus tools by capability, including tools that are not in the current hot set. Returns compact matches without full schemas.",
             json!({
                 "type": "object",
@@ -75,14 +84,9 @@ pub fn meta_tool_specs_for_phase(phase: &str) -> Vec<ToolSpec> {
             }),
             ToolSafety::ReadOnly,
         )
-        .with_surface(ToolSurface::workflow_function())
-        .with_parallel_tool_calls(true)
-        .with_metadata(json!({
-            "category": "proteus_dynamic_tools",
-            "hot": true,
-        })),
-        ToolSpec::new(
-            TOOL_DESCRIBE,
+        .with_parallel_tool_calls(true),
+        TOOL_DESCRIBE => ToolSpec::new(
+            name,
             "Describe one policy-visible Proteus tool by exact name, including its input schema.",
             json!({
                 "type": "object",
@@ -96,19 +100,9 @@ pub fn meta_tool_specs_for_phase(phase: &str) -> Vec<ToolSpec> {
             }),
             ToolSafety::ReadOnly,
         )
-        .with_surface(ToolSurface::workflow_function())
-        .with_parallel_tool_calls(true)
-        .with_metadata(json!({
-            "category": "proteus_dynamic_tools",
-            "hot": true,
-        })),
-    ];
-    if phase == "plan" {
-        return tools;
-    }
-    tools.push(
-        ToolSpec::new(
-            TOOL_CALL,
+        .with_parallel_tool_calls(true),
+        TOOL_CALL if phase != "plan" => ToolSpec::new(
+            name,
             "Invoke a policy-visible Proteus tool that is not directly available through the normal policy, approval, validation, timeout, and event-log path.",
             json!({
                 "type": "object",
@@ -125,14 +119,16 @@ pub fn meta_tool_specs_for_phase(phase: &str) -> Vec<ToolSpec> {
                 "required": ["name", "args"]
             }),
             ToolSafety::WritesFiles,
-        )
-        .with_surface(ToolSurface::workflow_function())
-        .with_metadata(json!({
-            "category": "proteus_dynamic_tools",
-            "hot": true,
-        })),
-    );
-    tools
+        ),
+        _ => return None,
+    };
+    Some(
+        spec.with_surface(ToolSurface::workflow_function())
+            .with_metadata(json!({
+                "category": "proteus_dynamic_tools",
+                "hot": true,
+            })),
+    )
 }
 
 pub fn all_policy_visible_tools(
@@ -144,19 +140,17 @@ pub fn all_policy_visible_tools(
 }
 
 fn validated_meta_args<'a>(call: &'a ToolCall, phase: &str) -> Result<Cow<'a, Value>, ToolResult> {
-    let spec = meta_tool_specs_for_phase(phase)
-        .into_iter()
-        .find(|spec| spec.name == call.name)
-        .ok_or_else(|| {
-            ToolResult::error(
-                call.id.clone(),
-                "workflow tool is unavailable in this phase",
-            )
-        })?;
+    let Some(spec) = meta_tool_spec(&call.name, phase) else {
+        return Err(ToolResult::error(
+            call.id.clone(),
+            "workflow tool is unavailable in this phase",
+        ));
+    };
     if let Some(error) = proteus_contracts::domain::validate_tool_call_args(call, &spec) {
         return Err(ToolResult::error(call.id.clone(), error)
             .with_metadata(json!({"validation_error":true})));
     }
+    drop(spec);
     match call.raw_arguments.as_deref() {
         Some(raw) => serde_json::from_str(raw).map(Cow::Owned).map_err(|error| {
             ToolResult::error(
@@ -216,16 +210,17 @@ fn handle_search(
         .unwrap_or(8)
         .clamp(1, 20) as usize;
     let safety = args.get("safety").and_then(Value::as_str);
-    let tools = all_policy_visible_tools(host, input)?;
+    let mut tools = all_policy_visible_tools(host, input)?;
     let query_terms = tokenize(query);
     let mut ranked = tools
-        .iter()
+        .iter_mut()
         .filter(|tool| !is_meta_tool(&tool.name))
         .filter(|tool| safety_matches(tool, safety))
         .map(|tool| (score_tool(tool, &query_terms), tool))
         .filter(|(score, _)| *score > 0.0)
         .collect::<Vec<_>>();
 
+    drop(query_terms);
     ranked.sort_by(|(left_score, left_tool), (right_score, right_tool)| {
         right_score
             .partial_cmp(left_score)
@@ -236,24 +231,18 @@ fn handle_search(
     let matches = ranked
         .into_iter()
         .take(limit)
-        .map(|(score, tool)| {
-            json!({
-                "name": tool.name,
-                "description": tool.description,
-                "safety": safety_label(&tool.safety),
-                "score": score,
-                "required_args": required_args(tool),
-                "metadata": compact_metadata(&tool.metadata),
-            })
-        })
-        .collect::<Vec<_>>();
+        .map(|(score, tool)| take_search_match(tool, score))
+        .collect();
+    let searched = tools.len();
+    // Only the compact matches are needed while encoding the reply.
+    drop(tools);
     json_result(
         call,
-        json!({
-            "matches": matches,
-            "query": query,
-            "searched": tools.len(),
-        }),
+        Value::Object(serde_json::Map::from_iter([
+            ("matches".into(), Value::Array(matches)),
+            ("query".into(), query.into()),
+            ("searched".into(), searched.into()),
+        ])),
     )
 }
 
@@ -380,6 +369,9 @@ pub(crate) fn prepare_deferred_call(
         )));
     }
 
+    // The execution call owns a compact copy of the arguments. Release
+    // the catalog before building it, not after both payloads overlap.
+    drop(tools);
     let inner_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
     Ok(DeferredCall::Execute(ToolCall::new(
         outer_call.id.clone(),
@@ -416,32 +408,34 @@ fn safety_label(safety: &ToolSafety) -> &'static str {
     }
 }
 
-fn required_args(tool: &ToolSpec) -> Vec<String> {
-    tool.input_schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|required| {
-            required
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn compact_metadata(metadata: &Value) -> Value {
-    let mut compact = serde_json::Map::new();
-    if let Some(tags) = metadata.get("tags") {
-        compact.insert("tags".to_owned(), tags.clone());
+// Ranking is complete. Move only the public projection out of this request's
+// disposable catalog, never a whole schema or arbitrary metadata.
+fn take_search_match(tool: &mut ToolSpec, score: f32) -> Value {
+    let mut required = tool
+        .input_schema
+        .get_mut("required")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    required.retain(Value::is_string);
+    required.shrink_to_fit();
+    let mut metadata = serde_json::Map::new();
+    for key in ["tags", "aliases", "category"] {
+        if let Some(value) = tool.metadata.get_mut(key) {
+            metadata.insert(key.to_owned(), value.take());
+        }
     }
-    if let Some(aliases) = metadata.get("aliases") {
-        compact.insert("aliases".to_owned(), aliases.clone());
-    }
-    if let Some(category) = metadata.get("category") {
-        compact.insert("category".to_owned(), category.clone());
-    }
-    Value::Object(compact)
+    Value::Object(serde_json::Map::from_iter([
+        ("name".into(), std::mem::take(&mut tool.name).into()),
+        (
+            "description".into(),
+            std::mem::take(&mut tool.description).into(),
+        ),
+        ("safety".into(), safety_label(&tool.safety).into()),
+        ("score".into(), score.into()),
+        ("required_args".into(), Value::Array(required)),
+        ("metadata".into(), Value::Object(metadata)),
+    ]))
 }
 
 fn score_tool(tool: &ToolSpec, query_terms: &HashSet<String>) -> f32 {
@@ -449,52 +443,69 @@ fn score_tool(tool: &ToolSpec, query_terms: &HashSet<String>) -> f32 {
         return 0.0;
     }
 
-    let mut score = 0.0;
-    score += overlap(query_terms, &tokenize(&tool.name)) as f32 * 5.0;
-    score += overlap(query_terms, &tokenize(&tool.description)) as f32 * 1.5;
-    score += overlap(query_terms, &tokenize(&tool.input_schema.to_string())) as f32 * 0.5;
-    score += overlap(query_terms, &metadata_terms(&tool.metadata)) as f32 * 2.0;
-    score
+    // Each query word counts once per field, even across nested metadata.
+    let overlap = |text: &str| {
+        let mut matched = HashSet::new();
+        collect_matches(text, query_terms, &mut matched);
+        matched.len() as f32
+    };
+    let mut score = overlap(&tool.name) * 5.0;
+    score += overlap(&tool.description) * 1.5;
+    score += overlap(&tool.input_schema.to_string()) * 0.5;
+
+    let mut matched = HashSet::new();
+    collect_metadata_matches(&tool.metadata, query_terms, &mut matched);
+    score + matched.len() as f32 * 2.0
 }
 
 fn tokenize(value: &str) -> HashSet<String> {
-    let mut terms = HashSet::new();
-    extend_terms(value, &mut terms);
-    terms
+    words(&value.to_lowercase()).map(str::to_owned).collect()
 }
 
-fn extend_terms(value: &str, terms: &mut HashSet<String>) {
-    terms.extend(
-        value
-            .to_lowercase()
-            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-            .filter(|term| term.len() > 2)
-            .map(str::to_owned),
-    );
+fn words(lowercase: &str) -> impl Iterator<Item = &str> {
+    lowercase
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|term| term.len() > 2)
 }
 
-fn overlap(left: &HashSet<String>, right: &HashSet<String>) -> usize {
-    left.intersection(right).count()
+fn collect_matches<'q>(value: &str, query: &'q HashSet<String>, matched: &mut HashSet<&'q str>) {
+    if matched.len() == query.len() {
+        return;
+    }
+    let lowercase = if value
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(value.to_lowercase())
+    };
+    for word in words(&lowercase) {
+        if let Some(term) = query.get(word) {
+            matched.insert(term.as_str());
+            if matched.len() == query.len() {
+                break;
+            }
+        }
+    }
 }
 
-fn metadata_terms(metadata: &Value) -> HashSet<String> {
-    let mut terms = HashSet::new();
-    collect_metadata_terms(metadata, &mut terms);
-    terms
-}
-
-fn collect_metadata_terms(value: &Value, terms: &mut HashSet<String>) {
+fn collect_metadata_matches<'q>(
+    value: &Value,
+    query: &'q HashSet<String>,
+    matched: &mut HashSet<&'q str>,
+) {
     match value {
-        Value::String(text) => extend_terms(text, terms),
+        Value::String(text) => collect_matches(text, query, matched),
         Value::Array(items) => {
             for item in items {
-                collect_metadata_terms(item, terms);
+                collect_metadata_matches(item, query, matched);
             }
         }
         Value::Object(map) => {
             for (key, value) in map {
-                extend_terms(key, terms);
-                collect_metadata_terms(value, terms);
+                collect_matches(key, query, matched);
+                collect_metadata_matches(value, query, matched);
             }
         }
         _ => {}

@@ -3,9 +3,20 @@ use std::{borrow::Cow, path::Path};
 use serde_json::{Map, Value};
 
 use crate::{
-    domain::{ContextChunk, ContextRenderMode},
+    domain::{ContextChunk, ContextRenderMode, ToolResult},
     model_standard::InstructionBlock,
 };
+
+/// Take the model-facing text only when the request owns this history.
+/// Match ToolResult::text_or_status, including errors that also carry output.
+pub(super) fn take_tool_result_text(result: &mut ToolResult) -> String {
+    let text = match &mut result.error {
+        Some(error) if !error.is_empty() => std::mem::take(error),
+        _ if !result.output.is_empty() => std::mem::take(&mut result.output),
+        _ => result.text_or_status(),
+    };
+    text.into_boxed_str().into_string()
+}
 
 pub(super) fn file_reference_block(kind: &str, path: &Path, content: Option<&str>) -> Value {
     const PREFIX: &str = "File reference: ";

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
@@ -67,7 +67,8 @@ struct State {
     prefixes: catalog::CatalogCache<views::PrefixCache>,
 }
 struct Writer {
-    lease: StorageWriterLease,
+    // State::writers owns the full locator. No single handle owns this writer.
+    generation: Uuid,
     tokens: HashSet<Uuid>,
     backend: Box<dyn JournalBackend>,
     fold: Option<Fold>,
@@ -376,12 +377,22 @@ impl State {
                 } else {
                     Some(SessionWriteOwnership::acquire_slot(&path)?)
                 };
-                let dir = self.checked_path(&session)?;
-                let control = control::load(&dir)?;
-                ensure!(
-                    !control.deleted && !control.deletes.values().any(|delete| !delete.complete),
-                    "session has been retired or has an unfinished deletion"
-                );
+                // Revalidate the locator after acquiring ownership. One ledger
+                // under that lock supplies both incarnation and delete receipts.
+                let dir = {
+                    let parsed = locator::parse(&session)?;
+                    let control = control::load(&parsed.path)?;
+                    let dir = checked_locator_path(
+                        &session,
+                        parsed,
+                        control::locator_incarnation(&control),
+                    )?;
+                    ensure!(
+                        !control.deleted && control.deletes.values().all(|delete| delete.complete),
+                        "session has been retired or has an unfinished deletion"
+                    );
+                    dir
+                };
                 Ok(SessionStorageResponse::Metadata {
                     document: crate::metadata::compare_exchange(
                         &dir,
@@ -438,7 +449,7 @@ impl State {
             && Some(catalog::durable::blob_stamp_digest(&blobs)) == prefix.blob_digest
         {
             let prefix = views::PrefixCache {
-                stamps: Box::new(stamps),
+                stamps: Arc::new(stamps),
                 revision: prefix.revision,
                 hint: prefix.hint.clone(),
                 blob_digest: prefix.blob_digest,
@@ -453,9 +464,7 @@ impl State {
             .get_mut(&lease.session)
             .ok_or(SessionStorageFailure::InvalidWriterLease)?;
         ensure!(
-            writer.lease.session == lease.session
-                && writer.lease.generation == lease.generation
-                && writer.tokens.contains(&lease.token),
+            writer.generation == lease.generation && writer.tokens.contains(&lease.token),
             SessionStorageFailure::InvalidWriterLease
         );
         Ok(writer)
@@ -489,13 +498,17 @@ impl State {
                 writer.head = Some(head);
             }
         }
-        writer.recovered_fold(&dir, kind)
+        writer.recovered_fold(&dir, kind, session.session_id)
     }
 }
 
 impl Writer {
-    fn recovered_fold(&mut self, dir: &Path, kind: BackendKind) -> Result<&mut Fold> {
-        let id = self.lease.session.session_id;
+    fn recovered_fold(
+        &mut self,
+        dir: &Path,
+        kind: BackendKind,
+        id: SessionId,
+    ) -> Result<&mut Fold> {
         if self.fold.is_none() {
             self.backend.recover(dir, id)?;
             if let Some(fold) = self.backend.restore_fold(id)? {
@@ -536,8 +549,16 @@ impl Writer {
 fn checked_path(session: &SessionLocator) -> Result<PathBuf> {
     let key = locator::parse(session)?;
     let control = control::load_locator_state(&key.path)?;
+    checked_locator_path(session, key, control.incarnation)
+}
+
+fn checked_locator_path(
+    session: &SessionLocator,
+    key: locator::Key,
+    incarnation: Option<Uuid>,
+) -> Result<PathBuf> {
     ensure!(
-        key.incarnation == control.incarnation,
+        key.incarnation == incarnation,
         "session locator incarnation is retired"
     );
     if !key.path.try_exists()? {

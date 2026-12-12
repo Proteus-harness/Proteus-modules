@@ -7,7 +7,8 @@ use proteus_contracts::{
     contracts::WorkflowModelStreamItem,
     domain::MessageId,
     model_standard::{
-        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart,
+        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart, FinishReason,
+        TokenUsage,
     },
     process_module::{ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput},
 };
@@ -17,18 +18,45 @@ use crate::{codex_tools::CodexToolRun, scaffold::TurnScaffold};
 mod in_flight;
 use in_flight::InFlight;
 
+// Only a final answer needs its original items for display. Follow-up
+// history already belongs to the turn, even while tools are being joined.
+pub(crate) enum Sample {
+    FollowUp {
+        finish_reason: FinishReason,
+        usage: Option<TokenUsage>,
+        tool_count: usize,
+    },
+    Final(CanonicalModelResponse),
+}
+
+impl Sample {
+    pub(crate) fn usage(&self) -> Option<TokenUsage> {
+        match self {
+            Self::FollowUp { usage, .. } => usage.clone(),
+            Self::Final(response) => response.usage.clone(),
+        }
+    }
+
+    pub(crate) fn finish_reason(&self) -> FinishReason {
+        match self {
+            Self::FollowUp { finish_reason, .. } => finish_reason.clone(),
+            Self::Final(response) => response.finish_reason.clone(),
+        }
+    }
+}
+
 pub(crate) fn sample(
     host: &mut WorkflowModuleHostMut<'_>,
     input: &WorkflowModuleInput,
     turn: &mut TurnScaffold,
     request: &CanonicalModelRequest,
     tools: &mut CodexToolRun,
-) -> Result<CanonicalModelResponse, ProcessModuleError> {
+) -> Result<Sample, ProcessModuleError> {
     std::thread::scope(|scope| {
         let host = &*host;
         let mut sample = SampleProgress::default();
         let mut in_flight = InFlight::default();
-        let mut accept = |messages: &[CanonicalMessage], completed| {
+        let mut accept = |messages: Items<'_>| {
             sample.accept(
                 host,
                 input,
@@ -36,7 +64,6 @@ pub(crate) fn sample(
                 request,
                 tools,
                 messages,
-                completed,
                 |batch, parallel| in_flight.start(scope, host, input, batch, parallel),
             )
         };
@@ -47,19 +74,36 @@ pub(crate) fn sample(
                 let item = host.next_model_stream(&cursor)?;
                 match item {
                     WorkflowModelStreamItem::MessageCompleted { message } => {
-                        accept(&[], Some(message))?;
+                        accept(Items::Completed(message))?;
                     }
-                    WorkflowModelStreamItem::Response { response } => {
+                    WorkflowModelStreamItem::Response { mut response } => {
                         crate::validation::validate_codex_model_response(
                             "codex_loop",
                             request,
                             &response,
                         )?;
-                        accept(&response.messages, None)?;
-                        return Ok(response);
+                        // The loop consumes only the validated canonical fields.
+                        // Don't carry raw provider JSON through checkpoints or tool joins.
+                        response.provider_metadata = serde_json::Value::Null;
+                        let tool_count = response.tool_calls.len();
+                        if (response.finish_reason == FinishReason::ToolCalls && tool_count != 0)
+                            || response.end_turn == Some(false)
+                        {
+                            // Dispatch uses the original message parts, not the
+                            // response-level mirror of their arguments.
+                            drop(response.tool_calls);
+                            accept(Items::FollowUp(response.messages))?;
+                            return Ok(Sample::FollowUp {
+                                finish_reason: response.finish_reason,
+                                usage: response.usage,
+                                tool_count,
+                            });
+                        }
+                        accept(Items::Retained(&response.messages))?;
+                        return Ok(Sample::Final(response));
                     }
                     WorkflowModelStreamItem::Error { failure } => {
-                        accept(&failure.completed_messages, None)?;
+                        accept(Items::Retained(&failure.completed_messages))?;
                         return Err(ProcessModuleError::from_model_failure(failure));
                     }
                 }
@@ -72,6 +116,14 @@ pub(crate) fn sample(
             None => outcome,
         }
     })
+}
+
+// Final responses and failures must keep their original items. All other
+// items can move straight into the persistent history after ID admission.
+enum Items<'a> {
+    Completed(CanonicalMessage),
+    FollowUp(Vec<CanonicalMessage>),
+    Retained(&'a [CanonicalMessage]),
 }
 
 #[derive(Default)]
@@ -88,8 +140,7 @@ impl SampleProgress {
         turn: &mut TurnScaffold,
         request: &CanonicalModelRequest,
         tools: &mut CodexToolRun,
-        messages: &[CanonicalMessage],
-        completed: Option<CanonicalMessage>,
+        messages: Items<'_>,
         mut start: impl FnMut(
             crate::codex_tools::CodexToolBatch,
             bool,
@@ -97,23 +148,29 @@ impl SampleProgress {
     ) -> Result<(), ProcessModuleError> {
         let mut calls = Vec::new();
         let mut changed = false;
-        let messages = messages
-            .iter()
-            .map(Cow::Borrowed)
-            .chain(completed.map(Cow::Owned));
-        for message in messages {
+        let mut record = |message: Cow<'_, CanonicalMessage>| {
             if !self.messages.insert(message.id) {
-                continue;
+                return;
             }
             changed = true;
-            turn.model_messages.push(message.as_ref().clone());
-            calls.extend(message.parts.iter().filter_map(|part| match &part.payload {
-                ContentPart::ToolCall { call } => Some(call.clone()),
-                _ => None,
-            }));
-            // Standalone completions already own their payload. Terminal
-            // responses and failures keep theirs for the caller.
-            turn.persistent_messages.push(message.into_owned());
+            let mut message = message.into_owned();
+            // A detached checkpoint keeps this item rather than replacing it
+            // with an ACK. Don't retain spare stream text or part capacity.
+            message.parts.shrink_to_fit();
+            for part in &mut message.parts {
+                match &mut part.payload {
+                    ContentPart::ToolCall { call } => calls.push(call.clone()),
+                    ContentPart::Text { text } => text.shrink_to_fit(),
+                    _ => {}
+                }
+            }
+            turn.model_messages.push(message.clone());
+            turn.persistent_messages.push(message);
+        };
+        match messages {
+            Items::Completed(message) => record(Cow::Owned(message)),
+            Items::FollowUp(items) => items.into_iter().for_each(|item| record(Cow::Owned(item))),
+            Items::Retained(items) => items.iter().for_each(|item| record(Cow::Borrowed(item))),
         }
         if !calls.is_empty() {
             if !self.had_tools {

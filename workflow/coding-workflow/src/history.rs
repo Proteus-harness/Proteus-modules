@@ -19,7 +19,7 @@ pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage
         .iter()
         .enumerate()
         .flat_map(|(index, message)| message.parts.iter().map(move |part| (index, part)));
-    let results = parts.clone().filter_map(|(_, part)| match &part.payload {
+    let mut results = parts.clone().filter_map(|(_, part)| match &part.payload {
         ContentPart::ToolResult { result } => Some(&result.call_id),
         _ => None,
     });
@@ -35,15 +35,26 @@ pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage
         return;
     };
 
-    // An earlier result may still close this call (including a reused ID).
-    // Check only the unproven suffix against the full set before synthesizing.
+    let aborted = |id: &str| {
+        let mut output = tool_result_message(ToolResult::error(id.to_owned(), "aborted"));
+        output.parts[0].scope = PartScope::Request;
+        output
+    };
+    // A single unproven call needs one membership check, not an index
+    // of the whole chat. An earlier result can still close a reused ID.
+    let Some(second) = calls.next() else {
+        let (index, id) = first;
+        if !results.any(|result| result == id) {
+            messages.insert(index + 1, aborted(id));
+        }
+        return;
+    };
+
     let completed: HashSet<_> = results.collect();
     let mut inserts = Vec::new();
-    for (index, id) in std::iter::once(first).chain(calls) {
+    for (index, id) in [first, second].into_iter().chain(calls) {
         if !completed.contains(id) {
-            let mut output = tool_result_message(ToolResult::error(id.clone(), "aborted"));
-            output.parts[0].scope = PartScope::Request;
-            inserts.push((index + 1, output));
+            inserts.push((index + 1, aborted(id)));
         }
     }
     for (index, output) in inserts.into_iter().rev() {

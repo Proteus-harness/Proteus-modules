@@ -132,6 +132,13 @@ impl CanonicalWriter {
         read_state(&tx, &self.inner.binding, self.base_session_seq)
     }
 
+    /// Shed idle caches without closing the writer or releasing its lease.
+    pub fn release_idle_memory(&mut self) {
+        self.inner.db.flush_prepared_statement_cache();
+        // Reclaiming clean pages is best effort, not part of a commit.
+        let _ = self.inner.db.release_memory();
+    }
+
     /// The UUID is the durable operation ID. An exact retry returns the
     /// original receipt even after later records have been appended.
     pub fn append(&mut self, append: CanonicalAppend<'_>) -> Result<CanonicalReceipt> {
@@ -152,8 +159,9 @@ impl CanonicalWriter {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let head = read_state(&tx, binding, base)?;
-        let key = append.record_id.to_string();
-        let existing = read_one(&tx, binding, base, head, Lookup::RecordId(&key), |record| {
+        let mut key_buffer = Uuid::encode_buffer();
+        let key = append.record_id.hyphenated().encode_lower(&mut key_buffer);
+        let existing = read_one(&tx, binding, base, head, Lookup::RecordId(key), |record| {
             ensure!(
                 record.receipt.previous == append.previous
                     && record.receipt.current == append.current
@@ -184,7 +192,7 @@ impl CanonicalWriter {
         payload.extend_from_slice(&append.current.history_revision.to_be_bytes());
         payload.extend_from_slice(hash.as_ref());
         payload.extend_from_slice(append.body);
-        sqlite_rows::insert_next(&tx, ordinal, &key, &payload)?;
+        sqlite_rows::insert_next(&tx, ordinal, key, &payload)?;
         ensure!(
             tx.execute(
                 "UPDATE conversation_head SET sequence=?1,history_revision=?2
@@ -269,7 +277,11 @@ impl CanonicalSnapshot {
             &self.binding,
             self.base_session_seq,
             self.head,
-            Lookup::RecordId(&record_id.to_string()),
+            Lookup::RecordId(
+                record_id
+                    .hyphenated()
+                    .encode_lower(&mut Uuid::encode_buffer()),
+            ),
             visit,
         )?;
         if result.is_none() {
@@ -443,11 +455,7 @@ fn decode_record<'a>(
     let raw = row.get_ref(1)?.as_str()?;
     let record_id = Uuid::parse_str(raw)?;
     ensure!(
-        !record_id.is_nil()
-            && record_id
-                .hyphenated()
-                .encode_lower(&mut Uuid::encode_buffer())
-                == raw,
+        !record_id.is_nil() && matches_uuid_text(raw, record_id),
         "invalid canonical Conversation record ID"
     );
     let payload = sqlite_rows::payload_bytes(row, 2)?;

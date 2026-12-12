@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use crate::{
     host::{complete_model, emit_event, execute_tool},
     metadata::with_workflow_phase,
-    output_text::message_text,
+    output_text::into_message_text,
     scaffold::TurnScaffold,
-    validation::{response_output_message, validate_model_response},
+    validation::{into_response_output_message, validate_model_response},
 };
 
 pub(crate) const PROJECT_CHECK_MODULE_ID: &str = "coding.project_check";
@@ -63,66 +63,58 @@ pub(crate) fn run_project_check(
 ) -> Result<WorkflowModuleOutput, ProcessModuleError> {
     super::intents::reject(&input)?;
     let mut turn = TurnScaffold::begin_persistent(host, &mut input)?;
+    let report = check_project(host, &input)?;
+    finish(host, &input, &mut turn, report)
+}
 
-    let git_status = run_tool(host, &input, "git-status", "git_status", json!({}))?;
+// Only the report survives into the terminal event, not the command
+// output, diagnostic request or model response used to build it.
+fn check_project(
+    host: &mut WorkflowModuleHostMut<'_>,
+    input: &WorkflowModuleInput,
+) -> Result<CheckReport, ProcessModuleError> {
+    let git_status = run_tool(host, input, "git-status", "git_status", json!({}))?;
     if !git_status.ok {
-        return finish(
-            host,
-            &input,
-            &mut turn,
-            blocked_report("git_status", "git status", &git_status),
-        );
+        return Ok(blocked_report("git_status", "git status", &git_status));
     }
     let git_dirty = git_status_is_dirty(&git_status.output);
     drop(git_status);
 
-    let root_entries = run_tool(
-        host,
-        &input,
-        "list-root",
-        "list_dir",
-        json!({ "path": "." }),
-    )?;
+    let root_entries = run_tool(host, input, "list-root", "list_dir", json!({ "path": "." }))?;
     if !root_entries.ok {
-        return finish(
-            host,
-            &input,
-            &mut turn,
-            blocked_report("project_detection", "project root listing", &root_entries),
-        );
+        return Ok(blocked_report(
+            "project_detection",
+            "project root listing",
+            &root_entries,
+        ));
     }
 
     let project = detect_project(&root_entries.output);
     drop(root_entries);
     let Some(project) = project else {
-        return finish(
-            host,
-            &input,
-            &mut turn,
-            CheckReport {
-                text: format!(
-                    "Тип проекта не определён. Поддерживаемые markers: {}.",
-                    PROJECTS
-                        .iter()
-                        .map(|project| format!("`{}`", project.marker))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                status: "unsupported",
-                stage: "project_detection",
-                project: None,
-                git_dirty: Some(git_dirty),
-                exit_code: None,
-                timed_out: None,
-                model_calls: 0,
-                model_finish_reason: None,
-            },
-        );
+        return Ok(CheckReport {
+            text: format!(
+                "Тип проекта не определён. Поддерживаемые markers: {}.",
+                PROJECTS
+                    .iter()
+                    .map(|project| format!("`{}`", project.marker))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            status: "unsupported",
+            stage: "project_detection",
+            project: None,
+            git_dirty: Some(git_dirty),
+            exit_code: None,
+            timed_out: None,
+            model_calls: 0,
+            model_finish_reason: None,
+        });
     };
 
     let test_result = run_tool(
         host,
-        &input,
+        input,
         "run-tests",
         "shell",
         json!({
@@ -140,61 +132,48 @@ pub(crate) fn run_project_check(
         .and_then(Value::as_bool);
 
     if test_result.ok {
-        return finish(
-            host,
-            &input,
-            &mut turn,
-            CheckReport {
-                text: format!(
-                    "Проверка проекта завершена успешно.\n\n- Тип: `{}` (`{}`)\n- Команда: `{}`\n- Рабочее дерево: {}",
-                    project.kind,
-                    project.marker,
-                    project.command,
-                    git_state(git_dirty),
-                ),
-                status: "passed",
-                stage: "tests",
-                project: Some(project),
-                git_dirty: Some(git_dirty),
-                exit_code,
-                timed_out,
-                model_calls: 0,
-                model_finish_reason: None,
-            },
-        );
+        return Ok(CheckReport {
+            text: format!(
+                "Проверка проекта завершена успешно.\n\n- Тип: `{}` (`{}`)\n- Команда: `{}`\n- Рабочее дерево: {}",
+                project.kind,
+                project.marker,
+                project.command,
+                git_state(git_dirty),
+            ),
+            status: "passed",
+            stage: "tests",
+            project: Some(project),
+            git_dirty: Some(git_dirty),
+            exit_code,
+            timed_out,
+            model_calls: 0,
+            model_finish_reason: None,
+        });
     }
 
     if exit_code.is_none() && timed_out.is_none() {
-        return finish(
-            host,
-            &input,
-            &mut turn,
-            blocked_report("tests", "test command", &test_result).with_project(project, git_dirty),
+        return Ok(
+            blocked_report("tests", "test command", &test_result).with_project(project, git_dirty)
         );
     }
 
     let Some(model_ref) = input.runtime.model_ref.clone() else {
-        return finish(
-            host,
-            &input,
-            &mut turn,
-            CheckReport {
-                text: format!(
-                    "Проверка проекта завершилась ошибкой.\n{}",
-                    test_result.output
-                ),
-                status: "failed",
-                stage: "tests",
-                project: Some(project),
-                git_dirty: Some(git_dirty),
-                exit_code,
-                timed_out,
-                model_calls: 0,
-                model_finish_reason: None,
-            },
-        );
+        return Ok(CheckReport {
+            text: format!(
+                "Проверка проекта завершилась ошибкой.\n{}",
+                test_result.output
+            ),
+            status: "failed",
+            stage: "tests",
+            project: Some(project),
+            git_dirty: Some(git_dirty),
+            exit_code,
+            timed_out,
+            model_calls: 0,
+            model_finish_reason: None,
+        });
     };
-    let diagnostic = diagnostic_prompt(&input, project, git_dirty, &test_result);
+    let diagnostic = diagnostic_prompt(input, project, git_dirty, &test_result);
     // The explanation uses only this bounded diagnostic, not the full tool result.
     drop(test_result);
     let mut request = CanonicalModelRequest::new(
@@ -228,39 +207,37 @@ pub(crate) fn run_project_check(
         },
     )?;
     validate_model_response("project_check_explain_failure", &request, &response)?;
-    let explanation = message_text(response_output_message(
+    drop(request);
+    let model_finish_reason = match serde_json::to_value(&response.finish_reason) {
+        Ok(Value::String(reason)) => Some(reason),
+        _ => None,
+    };
+    let explanation = into_message_text(into_response_output_message(
         "project_check_explain_failure",
-        &response,
+        response,
     )?);
 
-    finish(
-        host,
-        &input,
-        &mut turn,
-        CheckReport {
-            text: format!(
-                "Проверка проекта завершилась ошибкой.\n\n- Тип: `{}` (`{}`)\n- Команда: `{}`\n- Exit code: {}\n- Рабочее дерево: {}\n\nОбъяснение модели:\n{}",
-                project.kind,
-                project.marker,
-                project.command,
-                exit_code
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "нет".to_owned()),
-                git_state(git_dirty),
-                explanation,
-            ),
-            status: "failed",
-            stage: "tests",
-            project: Some(project),
-            git_dirty: Some(git_dirty),
-            exit_code,
-            timed_out,
-            model_calls: 1,
-            model_finish_reason: serde_json::to_value(&response.finish_reason)
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_owned)),
-        },
-    )
+    Ok(CheckReport {
+        text: format!(
+            "Проверка проекта завершилась ошибкой.\n\n- Тип: `{}` (`{}`)\n- Команда: `{}`\n- Exit code: {}\n- Рабочее дерево: {}\n\nОбъяснение модели:\n{}",
+            project.kind,
+            project.marker,
+            project.command,
+            exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "нет".to_owned()),
+            git_state(git_dirty),
+            explanation,
+        ),
+        status: "failed",
+        stage: "tests",
+        project: Some(project),
+        git_dirty: Some(git_dirty),
+        exit_code,
+        timed_out,
+        model_calls: 1,
+        model_finish_reason,
+    })
 }
 
 fn run_tool(

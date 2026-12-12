@@ -12,6 +12,7 @@ fn turn() -> TurnScaffold {
         current_turn_messages_start: 2,
         context_chunks: 0,
         context_token_estimate: None,
+        continuation_estimate: None,
         compactions: vec![HistoryCompactionReport::unchanged(2, Some("fits".into()))],
         history_replacement_len: None,
         pending_preparation: None,
@@ -86,4 +87,19 @@ fn terminal_projection_keeps_original_history_if_validation_fails() {
         assert_eq!(turn.persistent_messages, original);
         assert_eq!(turn.compactions, reports);
     }
+}
+
+#[test]
+fn failure_during_preparation_includes_only_the_accepted_reports() {
+    let mut turn = turn();
+    turn.persistent_messages
+        .push(CanonicalMessage::text(MessageRole::Assistant, "accepted"));
+    let accepted = turn.history_update().unwrap().unwrap();
+    turn.stage_preparation(None).unwrap();
+    let mut pending = HistoryCompactionReport::unchanged(3, Some("pending".into()));
+    pending.changed = true;
+    pending.summary = Some("not accepted".into());
+    turn.compactions.push(pending);
+    let failure = turn.failure(ProcessModuleError::new("cancelled before checkpoint"));
+    assert_eq!(failure.history, Some(accepted));
 }

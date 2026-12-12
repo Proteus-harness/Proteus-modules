@@ -109,7 +109,9 @@ fn read_bounded_into(reader: impl Read, maximum: usize, output: &mut [u8]) -> Re
 }
 
 pub fn bounded_read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
-    open_bounded(path, maximum, None)
+    // Most message nodes are small. Reserve only the observed size, never
+    // the full limit, and leave large objects on the incremental path.
+    bounded_read_with_size_hint(path, maximum, 64 * 1024)
 }
 
 pub fn bounded_read_with_size_hint(
@@ -117,25 +119,37 @@ pub fn bounded_read_with_size_hint(
     maximum: usize,
     max_hint: usize,
 ) -> Result<Vec<u8>> {
-    open_bounded(path, maximum, Some(max_hint))
-}
-
-fn open_bounded(path: &Path, maximum: usize, max_hint: Option<usize>) -> Result<Vec<u8>> {
     let (file, metadata) = open_regular_with_metadata(path)?;
     // The existing length is an allocation hint from the same file, not an
     // admission check. Large or uncertain reads keep the original growth path.
-    let capacity = match max_hint {
-        Some(hint) if metadata.len() <= hint.min(maximum) as u64 => metadata.len() as usize,
-        _ => 0,
+    let capacity = if metadata.len() <= max_hint.min(maximum) as u64 {
+        metadata.len() as usize
+    } else {
+        0
     };
     read_bounded(file, maximum, capacity)
 }
 
-fn read_bounded(file: File, maximum: usize, capacity: usize) -> Result<Vec<u8>> {
+fn read_bounded(mut file: File, maximum: usize, capacity: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(capacity);
-    file.take(maximum as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > maximum {
-        bail!("storage object exceeds {maximum} bytes");
+    // Leave the last permitted byte for the stack probe. Otherwise read_to_end
+    // can double a full buffer at the limit just to discover EOF.
+    let mut bulk = (&mut file).take(maximum.saturating_sub(1) as u64);
+    bulk.read_to_end(&mut bytes)?;
+    if bulk.limit() == 0 {
+        let mut last = [0];
+        loop {
+            match file.read(&mut last) {
+                Ok(0) => break,
+                Ok(_) if bytes.len() == maximum => bail!("storage object exceeds {maximum} bytes"),
+                Ok(_) => {
+                    bytes.try_reserve_exact(1).map_err(std::io::Error::from)?;
+                    bytes.push(last[0]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     Ok(bytes)
 }

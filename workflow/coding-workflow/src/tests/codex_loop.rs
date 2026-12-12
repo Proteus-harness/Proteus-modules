@@ -160,7 +160,8 @@ fn codex_loop_runs_tool_round_then_stops_on_non_tool_response() {
     let apply_patch = test_tool("apply_patch", "Apply patch", ToolSafety::WritesFiles);
     let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
     let mut host = FakeHost::with_responses(vec![
-        tool_call_response(call.clone()),
+        // Tool calls still require another round despite an explicit end flag.
+        tool_call_response(call.clone()).with_end_turn(true),
         CanonicalModelResponse::new(
             CanonicalMessage::text(MessageRole::Assistant, "final answer"),
             Vec::new(),
@@ -378,9 +379,13 @@ fn codex_loop_returns_applied_compaction_when_model_call_fails() {
 fn codex_loop_continues_when_provider_sets_end_turn_false() {
     let input = workflow_input("continue until the provider ends the turn");
     let run_input = input.clone();
+    let earlier = CanonicalMessage::text(MessageRole::Assistant, "earlier");
     let mut host = FakeHost::with_responses(vec![
-        CanonicalModelResponse::new(
-            CanonicalMessage::text(MessageRole::Assistant, "intermediate"),
+        CanonicalModelResponse::from_messages(
+            vec![
+                earlier.clone(),
+                CanonicalMessage::text(MessageRole::Assistant, "intermediate"),
+            ],
             Vec::new(),
             FinishReason::Stop,
         )
@@ -392,6 +397,11 @@ fn codex_loop_continues_when_provider_sets_end_turn_false() {
         )
         .with_end_turn(true),
     ]);
+    host.stream_items.lock().unwrap().push_back(
+        proteus_contracts::contracts::WorkflowModelStreamItem::MessageCompleted {
+            message: earlier,
+        },
+    );
 
     let run_output = CodingCodexLoopWorkflow
         .run(run_input, &mut host)
@@ -399,19 +409,21 @@ fn codex_loop_continues_when_provider_sets_end_turn_false() {
     let output: WorkflowModuleOutput = run_output;
 
     assert_eq!(output.output.text, "final answer");
-    assert_eq!(host.requests.lock().expect("requests").len(), 2);
+    let requests = host.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].messages.ends_with(&output.new_messages[..2]));
     let assistant_texts = output
         .new_messages
         .iter()
         .filter(|message| message.role == MessageRole::Assistant)
         .map(message_text)
         .collect::<Vec<_>>();
-    assert_eq!(assistant_texts, ["intermediate", "final answer"]);
+    assert_eq!(assistant_texts, ["earlier", "intermediate", "final answer"]);
     assert_no_executed_calls(&host);
 }
 
 #[test]
-fn codex_loop_preserves_commentary_and_uses_the_last_message_as_final_output() {
+fn codex_loop_preserves_all_items_and_uses_the_last_visible_message_as_output() {
     let input = workflow_input("preserve Codex response item phases");
     let run_input = input.clone();
     let response = CanonicalModelResponse::from_messages(
@@ -420,6 +432,13 @@ fn codex_loop_preserves_commentary_and_uses_the_last_message_as_final_output() {
                 .with_phase(MessagePhase::Commentary),
             CanonicalMessage::text(MessageRole::Assistant, "done")
                 .with_phase(MessagePhase::FinalAnswer),
+            CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::Opaque {
+                    format: "fixture".into(),
+                    data: json!({"state":"for next turn"}),
+                }],
+            ),
         ],
         Vec::new(),
         FinishReason::Stop,
@@ -437,7 +456,11 @@ fn codex_loop_preserves_commentary_and_uses_the_last_message_as_final_output() {
         .iter()
         .filter(|message| message.role == MessageRole::Assistant)
         .collect::<Vec<_>>();
-    assert_eq!(assistant_messages.len(), 2);
+    assert_eq!(assistant_messages.len(), 3);
+    assert!(matches!(
+        &assistant_messages[2].parts[0].payload,
+        ContentPart::Opaque { data, .. } if data["state"] == "for next turn"
+    ));
     assert_eq!(assistant_messages[0].phase, Some(MessagePhase::Commentary));
     assert_eq!(assistant_messages[1].phase, Some(MessagePhase::FinalAnswer));
 }
@@ -536,7 +559,7 @@ fn codex_loop_errors_on_length_response() {
 #[test]
 fn codex_loop_errors_when_tool_calls_do_not_match_message_parts() {
     let input = workflow_input("change code");
-    let run_input = input.clone();
+    let progress = CanonicalMessage::text(MessageRole::Assistant, "progress");
     let read_file = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
     let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
     let mut host = FakeHost::with_responses(vec![CanonicalModelResponse::new(
@@ -546,8 +569,14 @@ fn codex_loop_errors_when_tool_calls_do_not_match_message_parts() {
     )])
     .with_tools(vec![read_file.clone()], vec![read_file]);
 
+    host.stream_items.lock().unwrap().push_back(
+        proteus_contracts::contracts::WorkflowModelStreamItem::MessageCompleted {
+            message: progress.clone(),
+        },
+    );
+
     let error = CodingCodexLoopWorkflow
-        .run(run_input, &mut host)
+        .run(input, &mut host)
         .expect_err("workflow must fail");
 
     assert!(
@@ -556,12 +585,12 @@ fn codex_loop_errors_when_tool_calls_do_not_match_message_parts() {
             .as_str()
             .contains("does not match assistant message")
     );
-    assert!(
-        host.executed_calls
-            .lock()
-            .expect("executed calls")
-            .is_empty()
-    );
+    assert_no_executed_calls(&host);
+    assert_eq!(error.history.unwrap().new_messages, vec![progress]);
+    assert!(!host.events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        Event::TokenUsageUpdated { .. } | Event::ModelResponseReceived { .. }
+    )));
 }
 
 #[test]

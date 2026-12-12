@@ -23,7 +23,7 @@ fn regression_workflows_preserve_completed_tool_after_model_failure() {
             };
             let result = ToolResult::ok(call.id.clone(), "known file content");
             let read = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
-            let mut host = FakeHost::with_responses(vec![tool_call_response(model_call)])
+            let mut host = FakeHost::with_responses(vec![tool_call_response(model_call.clone())])
                 .with_tools(
                     vec![read.clone()],
                     if deferred { vec![] } else { vec![read] },
@@ -39,6 +39,9 @@ fn regression_workflows_preserve_completed_tool_after_model_failure() {
                 .expect("completed effect needs failure history");
             assert!(history.new_messages.iter().any(|message| message.parts.iter().any(|part|
             matches!(&part.payload, ContentPart::ToolResult { result: actual } if actual == &result))));
+            assert!(history.new_messages.iter().flat_map(|m| &m.parts).any(|p| {
+                matches!(&p.payload, ContentPart::ToolCall { call } if call == &model_call)
+            }));
             let checkpoints = host.checkpoints.lock().unwrap();
             assert!(
                 checkpoints
