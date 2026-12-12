@@ -21,20 +21,39 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("storage object has no parent")?;
     create_dir_all_durable(parent)?;
     let temp = parent.join(format!(".storage-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)?;
-        sync_directory(parent)
-    })();
+    publish_staged(&temp, path, bytes)?;
+    // Once renamed, a failed directory sync must not unlink a new occupant
+    // of the former staging name.
+    sync_directory(parent)
+}
+
+fn publish_staged(temp: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    // A failed create_new never acquired this name in the first place.
+    let mut file = OpenOptions::new().create_new(true).write(true).open(temp)?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(temp, path));
+    #[cfg(unix)]
     if result.is_err() {
+        discard_owned_stage(temp, &file);
+    }
+    result.map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn discard_owned_stage(temp: &Path, file: &File) {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(named), Ok(opened)) = (std::fs::symlink_metadata(temp), file.metadata()) else {
+        return;
+    };
+    if named.is_file()
+        && named.nlink() == 1
+        && opened.nlink() == 1
+        && (named.dev(), named.ino()) == (opened.dev(), opened.ino())
+    {
         let _ = std::fs::remove_file(temp);
     }
-    result
 }
 
 fn open_regular(path: &Path) -> Result<File> {
@@ -180,4 +199,34 @@ fn bounded_read_checks_actual_bytes_after_an_ordinary_size_change() {
         .unwrap();
     assert_eq!(read_bounded(source, 64, size).unwrap(), b"ini larger");
     assert!(read_bounded(File::open(&path).unwrap(), 4, size).is_err());
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn staging_cleanup_requires_successful_creation_and_the_same_unique_inode() {
+    let root = tempfile::tempdir().unwrap();
+    let temp = root.path().join(".storage-synthetic.tmp");
+    let other = root.path().join("other");
+    let path = root.path().join("directory");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(&temp, b"someone else").unwrap();
+    assert!(publish_staged(&temp, &path, b"new").is_err());
+    assert_eq!(std::fs::read(&temp).unwrap(), b"someone else");
+    std::fs::remove_file(&temp).unwrap();
+    assert!(publish_staged(&temp, &path, b"new").is_err());
+    assert!(!temp.exists());
+
+    let file = File::create_new(&temp).unwrap();
+    std::fs::rename(&temp, &other).unwrap();
+    std::fs::write(&temp, b"replacement").unwrap();
+    discard_owned_stage(&temp, &file);
+    assert_eq!(std::fs::read(&temp).unwrap(), b"replacement");
+    std::fs::remove_file(&temp).unwrap();
+    std::fs::hard_link(&other, &temp).unwrap();
+    discard_owned_stage(&temp, &file);
+    assert!(temp.exists());
+    std::fs::remove_file(&temp).unwrap();
+    std::os::unix::fs::symlink(&other, &temp).unwrap();
+    discard_owned_stage(&temp, &file);
+    assert!(temp.is_symlink() && other.exists());
 }
