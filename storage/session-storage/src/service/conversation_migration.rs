@@ -279,6 +279,70 @@ fn legacy_descriptor(
     Ok((backend, descriptor))
 }
 
+/// Materialize an explicitly reserved new chat without creating a legacy
+/// journal. The caller already holds the slot and keeps the returned writer
+/// through the final Control publication.
+pub(super) fn initialize_empty(
+    dir: &Path,
+    descriptor: &StorageSessionDescriptor,
+    control: &mut Control,
+) -> Result<record_store::sqlite_conversation::CanonicalWriter> {
+    let birth = control
+        .conversation_birth
+        .as_ref()
+        .context("missing Conversation reservation")?;
+    let id = descriptor.session.session_id;
+    ensure!(
+        birth.session_id == id
+            && birth.incarnation == control.incarnation
+            && control.conversation.is_none()
+            && !control.deleted
+            && !exists(&dir.join(JSONL_JOURNAL_FILE))?
+            && !exists(&dir.join(SQLITE_JOURNAL_FILE))?
+            && inspect_images(dir, None)?.is_empty(),
+        "Conversation reservation collides with existing session data"
+    );
+    let root = managed_root(dir);
+    let manifest = LegacySource {
+        schema_version: SOURCE_SCHEMA,
+        session_id: id,
+        parent_session_id: descriptor.parent_session_id,
+        workspace: descriptor.workspace_path.clone(),
+        session_dir: dir.to_owned(),
+        incarnation: control.incarnation,
+        generation: Some(control.generation),
+        metadata_sha256: Some(source_metadata_sha256(dir)?),
+        backend: birth.backend,
+        extent: 0,
+        fingerprint: Sha256::new(crate::io::sha256_hex(&[]))?,
+        images: Vec::new(),
+    };
+    let prepared = if exists(&root)? {
+        // The previous worker may have died just before or after reserving
+        // canonical genesis. Never adopt a different prepared receiver.
+        let artifact = load_prepared(&root)?;
+        ensure!(
+            artifact.root == root
+                && artifact.source_manifest == serde_json::to_vec(&manifest)?
+                && artifact.prepared.source_revision == StorageRevision::default(),
+            "prepared Conversation does not match this reservation"
+        );
+        verify_contents(&artifact)?;
+        artifact.prepared
+    } else {
+        let empty = birth.backend.backend().snapshot(dir, id)?;
+        write_receiver(&root, manifest, empty)?
+    };
+    let receiver = reserve_canonical_genesis(&root, &carrier(&prepared.launch), 0)?;
+    control.generation = prepared.launch.binding.incarnation;
+    control.conversation = Some(ConversationOwner {
+        root,
+        launch: prepared.launch,
+        source_revision: prepared.source_revision,
+    });
+    Ok(receiver)
+}
+
 fn check_legacy_control(control: Option<&Control>) -> Result<()> {
     if let Some(control) = control {
         ensure!(
@@ -288,6 +352,10 @@ fn check_legacy_control(control: Option<&Control>) -> Result<()> {
         ensure!(
             control.conversation.is_none(),
             "legacy session already transferred to Conversation"
+        );
+        ensure!(
+            control.conversation_birth.is_none(),
+            "Conversation creation is in progress"
         );
     }
     Ok(())

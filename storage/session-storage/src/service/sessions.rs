@@ -244,25 +244,26 @@ impl StorageService {
     }
 }
 
-fn reserved_descriptor(
-    kind: BackendKind,
-    path: PathBuf,
-    workspace_path: PathBuf,
-    session: SessionLocator,
-    parent_session_id: Option<SessionId>,
-) -> StorageSessionDescriptor {
-    StorageSessionDescriptor {
-        session,
-        parent_session_id,
-        workspace_path,
-        record_location: Some(kind.description_path(&path)),
-        local_path: Some(path),
-        created_at_ms: 0,
-        updated_at_ms: 0,
-    }
-}
-
 impl State {
+    fn reserved_descriptor(
+        &self,
+        path: PathBuf,
+        workspace_path: PathBuf,
+        session: SessionLocator,
+        parent_session_id: Option<SessionId>,
+    ) -> StorageSessionDescriptor {
+        StorageSessionDescriptor {
+            session,
+            parent_session_id,
+            workspace_path,
+            // A native receiver's physical path is not chosen until acquisition.
+            record_location: (!self.new_conversations).then(|| self.kind.description_path(&path)),
+            local_path: Some(path),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
     pub(super) fn create(
         &mut self,
         root: PathBuf,
@@ -284,7 +285,7 @@ impl State {
         let session = super::locator::make(&path, &workspace, id, parent, control.incarnation)?;
         let descriptor = if may_create || control.deleted {
             check_selected_format(self.kind, &path)?;
-            reserved_descriptor(self.kind, path, workspace, session, parent)
+            self.reserved_descriptor(path, workspace, session, parent)
         } else {
             let descriptor = self.open(&path)?;
             ensure!(
@@ -302,8 +303,7 @@ impl State {
         let path = self.checked_path(session)?;
         if !path.try_exists()? || super::control::load_locator_state(&path)?.deleted {
             let key = super::locator::parse(session)?;
-            return Ok(reserved_descriptor(
-                self.kind,
+            return Ok(self.reserved_descriptor(
                 path,
                 key.workspace,
                 session.clone(),
@@ -368,10 +368,32 @@ impl State {
             #[cfg(all(unix, feature = "private-conversation"))]
             {
                 control.conversation = None;
+                control.conversation_birth =
+                    self.new_conversations
+                        .then_some(control::ConversationBirth {
+                            session_id: session.session_id,
+                            backend: self.kind,
+                            incarnation: key.incarnation,
+                        });
             }
         }
         ensure!(!control.deleted, "session generation is retired");
+        #[cfg(all(unix, feature = "private-conversation"))]
+        let genesis = if control.conversation_birth.is_some() && control.conversation.is_none() {
+            // Persist the selected owner before creating any receiver data.
+            // Even a differently configured worker must finish the same birth.
+            super::control::save(&path, &control)?;
+            Some(conversation_migration::initialize_empty(
+                &path,
+                &descriptor,
+                &mut control,
+            )?)
+        } else {
+            None
+        };
         super::control::save(&path, &control)?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        drop(genesis);
         // The durable generation is settled. Keep the ownership guard, not
         // the admission data and delete receipts, through history recovery.
         drop((control.deletes, descriptor, key, path));

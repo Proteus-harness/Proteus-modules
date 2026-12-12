@@ -11,6 +11,7 @@ use proteus_module_sdk::{
     hosts::HostBridge,
     session_storage::{SessionStorageExport, SessionStorageModule},
 };
+use serde::Deserialize;
 use serde_json::Value;
 use session_storage::{BackendKind, StorageService};
 
@@ -92,6 +93,14 @@ impl Export for StorageExport {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageConfig {
+    #[cfg(all(unix, feature = "private-conversation"))]
+    #[serde(default)]
+    new_conversations: bool,
+}
+
 fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     if binding.slot != "session_storage" {
         bail!("unsupported storage slot {}", binding.slot);
@@ -101,20 +110,23 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         "sqlite" => BackendKind::Sqlite,
         other => bail!("unsupported storage implementation {other}"),
     };
-    let config = if binding.module_config.is_null() {
-        None
-    } else {
-        Some(
-            binding
-                .module_config
-                .as_object()
-                .ok_or_else(|| anyhow::anyhow!("storage config must be an object"))?,
-        )
+    let config = match &binding.module_config {
+        Value::Null => StorageConfig::default(),
+        Value::Object(_) => StorageConfig::deserialize(&binding.module_config)?,
+        _ => bail!("storage config must be an object"),
     };
-    if config.is_some_and(|config| !config.is_empty()) {
-        bail!("unknown session storage configuration fields");
-    }
-    let backend = Backend(Arc::new(StorageService::new(kind)));
+    #[cfg(all(unix, feature = "private-conversation"))]
+    let service = if config.new_conversations {
+        StorageService::with_new_conversations(kind)
+    } else {
+        StorageService::new(kind)
+    };
+    #[cfg(not(all(unix, feature = "private-conversation")))]
+    let service = {
+        let _ = config;
+        StorageService::new(kind)
+    };
+    let backend = Backend(Arc::new(service));
     let standard = SessionStorageExport::new(binding, backend.clone())?;
     let features = standard.manifest().module_features;
     let projection_negotiated = features

@@ -59,6 +59,7 @@ type Snapshots = hashlink::LinkedHashMap<Box<str>, SnapshotState, std::hash::Ran
 
 struct State {
     kind: BackendKind,
+    new_conversations: bool,
     writers: HashMap<SessionLocator, Writer>,
     suspended: Option<suspended::SuspendedWriter>,
     preparing_writer: Option<SessionLocator>,
@@ -79,12 +80,24 @@ struct Writer {
 }
 impl StorageService {
     pub fn new(kind: BackendKind) -> Self {
+        Self::configured(kind, false)
+    }
+
+    /// Opt in only for newly materialized sessions. Existing owners always
+    /// come from the slot ledger, even if configuration changes on restart.
+    #[cfg(all(unix, feature = "private-conversation"))]
+    pub fn with_new_conversations(kind: BackendKind) -> Self {
+        Self::configured(kind, true)
+    }
+
+    fn configured(kind: BackendKind, new_conversations: bool) -> Self {
         Self {
             kind,
             catalog_scan: Mutex::new(()),
             display_scan: Mutex::new(()),
             state: Mutex::new(State {
                 kind,
+                new_conversations,
                 writers: HashMap::new(),
                 suspended: None,
                 preparing_writer: None,

@@ -20,6 +20,20 @@ pub(super) struct Control<Deletes = BTreeMap<Uuid, DeleteReceipt>> {
     #[cfg(all(unix, feature = "private-conversation"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<ConversationOwner>,
+    // Only for birth directly in Conversation. The descriptor returned by
+    // read-only Create must survive first acquisition (including a restart).
+    #[cfg(all(unix, feature = "private-conversation"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_birth: Option<ConversationBirth>,
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConversationBirth {
+    pub session_id: SessionId,
+    pub backend: BackendKind,
+    pub incarnation: Option<Uuid>,
 }
 
 #[cfg(all(unix, feature = "private-conversation"))]
@@ -38,13 +52,24 @@ impl ConversationOwner {
         dir: &Path,
         generation: Uuid,
         incarnation: Option<Uuid>,
+        birth: Option<&ConversationBirth>,
     ) -> Result<()> {
         self.launch.validate()?;
         let binding = self.launch.binding;
+        let expected = if let Some(birth) = birth {
+            ensure!(
+                birth.session_id == binding.session_id
+                    && self.source_revision == StorageRevision::default(),
+                "invalid initial Conversation owner"
+            );
+            birth.incarnation
+        } else {
+            Some(binding.incarnation)
+        };
         ensure!(
             self.root == super::conversation_migration::managed_root(dir)
                 && generation == binding.incarnation
-                && incarnation == Some(binding.incarnation)
+                && incarnation == expected
                 && matches!(
                     self.launch.expected_head,
                     proteus_contracts::record_store::conversation::ExpectedHead::SealedBase {}
@@ -73,6 +98,8 @@ impl<Deletes: Default> Default for Control<Deletes> {
             deletes: Deletes::default(),
             #[cfg(all(unix, feature = "private-conversation"))]
             conversation: None,
+            #[cfg(all(unix, feature = "private-conversation"))]
+            conversation_birth: None,
         }
     }
 }
@@ -95,7 +122,12 @@ fn read<Deletes: serde::de::DeserializeOwned>(dir: &Path) -> Result<Option<Contr
             if let Some(owner) = &control.conversation {
                 // Deletion retains the same owner through receipt settlement;
                 // a later recreation must clear it along with retirement.
-                owner.validate_for(dir, control.generation, control.incarnation)?;
+                owner.validate_for(
+                    dir,
+                    control.generation,
+                    control.incarnation,
+                    control.conversation_birth.as_ref(),
+                )?;
             }
             Ok(Some(control))
         }
@@ -144,7 +176,12 @@ pub(super) fn load_locator_state(dir: &Path) -> Result<LocatorState> {
 pub(super) fn save(dir: &Path, control: &Control) -> Result<()> {
     #[cfg(all(unix, feature = "private-conversation"))]
     if let Some(owner) = &control.conversation {
-        owner.validate_for(dir, control.generation, control.incarnation)?;
+        owner.validate_for(
+            dir,
+            control.generation,
+            control.incarnation,
+            control.conversation_birth.as_ref(),
+        )?;
     }
     // A compact receipt with its key and separator uses at most 162 bytes
     // today. This is a hint only: charge the actual bytes, including the

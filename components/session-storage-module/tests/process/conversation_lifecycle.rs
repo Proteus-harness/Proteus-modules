@@ -555,3 +555,179 @@ fn corrupted_or_conflicting_rollback_targets_do_not_replace_the_owner() {
         assert_eq!(resume(&mut current_client, &lease).messages.len(), 2);
     }
 }
+
+fn opt_in(module: &str) -> Client {
+    Client::configured(module, &[], json!({"new_conversations": true})).0
+}
+
+#[test]
+fn new_conversations_is_opt_in_and_never_converts_existing_chats() {
+    for module in ["jsonl", "sqlite"] {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut legacy = Client::new(module);
+        let old = create(&mut legacy, config.path(), workspace.path());
+        let (lease, start) = acquire(&mut legacy, &old.session);
+        let ack = commit(
+            &mut legacy,
+            append(
+                lease,
+                start,
+                CanonicalMessage::text(MessageRole::User, "ordinary"),
+            ),
+        );
+        legacy.kill();
+
+        let mut enabled = opt_in(module);
+        let (lease, head) = acquire(&mut enabled, &old.session);
+        assert_eq!(head, ack.revision);
+        enabled.execute(SessionStorageRequest::ReleaseWriter { lease });
+        assert!(old.record_location.unwrap().is_file());
+        assert!(!old.local_path.unwrap().join(".conversation").exists());
+
+        let fresh = create(&mut enabled, config.path(), workspace.path());
+        assert!(fresh.record_location.is_none());
+        let dir = fresh.local_path.unwrap();
+        assert!(!dir.exists(), "Create must remain a read-only reservation");
+        let id = fresh.session.session_id;
+        let (lease, start) = acquire(&mut enabled, &fresh.session);
+        assert_eq!(start, StorageRevision::default());
+        let image = put_png(&mut enabled, &lease, WHITE);
+        let ack = commit(&mut enabled, append(lease, start, image));
+        enabled.kill();
+        assert!(!dir.join("journal.jsonl").exists());
+        assert!(!dir.join("journal.sqlite").exists());
+        assert!(!dir.join("images").exists());
+
+        // A default worker must honour the published owner and the exact
+        // pre-creation descriptor even though no donor journal ever existed.
+        let mut default_worker = Client::new(module);
+        let current = open(&mut default_worker, &dir);
+        assert_eq!(current.session, fresh.session);
+        assert_eq!(current.parent_session_id, fresh.parent_session_id);
+        assert!(
+            current
+                .record_location
+                .unwrap()
+                .starts_with(dir.join(".conversation"))
+        );
+        let (lease, head) = acquire(&mut default_worker, &fresh.session);
+        assert_eq!(head, ack.revision);
+        let state = resume(&mut default_worker, &lease);
+        assert_png(
+            &mut default_worker,
+            &lease.session,
+            &dir.join(".conversation"),
+            state.messages[0].image_refs().next().unwrap(),
+            WHITE,
+        );
+        default_worker.kill();
+
+        assert_eq!(
+            revision(run("--rollback-conversation", &dir, id)),
+            ack.revision
+        );
+        let mut again = opt_in(module);
+        let restored = open(&mut again, &dir);
+        assert_eq!(
+            restored.record_location.unwrap(),
+            dir.join(format!("journal.{module}"))
+        );
+        assert_retired(&mut again, fresh.session);
+        let (lease, head) = acquire(&mut again, &restored.session);
+        assert_eq!(head, ack.revision);
+        let state = resume(&mut again, &lease);
+        assert_png(
+            &mut again,
+            &lease.session,
+            &dir,
+            state.messages[0].image_refs().next().unwrap(),
+            WHITE,
+        );
+    }
+}
+
+#[test]
+fn empty_native_birth_can_resume_after_lost_publication_and_rollback() {
+    for module in ["jsonl", "sqlite"] {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut creator = opt_in(module);
+        let fresh = create(&mut creator, config.path(), workspace.path());
+        let dir = fresh.local_path.unwrap();
+        let session = fresh.session;
+        let (lease, start) = acquire(&mut creator, &session);
+        creator.kill();
+
+        // Simulate death after reservation but before the final ledger rename.
+        let mut pending: Value = serde_json::from_slice(&fs::read(ledger(&dir)).unwrap()).unwrap();
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(dir.join(".conversation/legacy-source.json")).unwrap(),
+        )
+        .unwrap();
+        pending
+            .as_object_mut()
+            .unwrap()
+            .remove("conversation")
+            .unwrap();
+        pending["generation"] = manifest["generation"].clone();
+        fs::write(ledger(&dir), serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert!(
+            !run("--activate-conversation", &dir, session.session_id)
+                .status
+                .success()
+        );
+        let mut cold = Client::new(module);
+        let (recovered, revision_after_restart) = acquire(&mut cold, &session);
+        assert_eq!(recovered.generation, lease.generation);
+        assert_eq!(revision_after_restart, start);
+        cold.kill();
+        assert_eq!(
+            revision(run("--rollback-conversation", &dir, session.session_id)),
+            start
+        );
+        assert!(dir.join(format!("journal.{module}")).is_file());
+        assert_eq!(
+            revision(run("--activate-conversation", &dir, session.session_id)),
+            start
+        );
+    }
+}
+
+#[test]
+fn native_delete_and_recreation_fence_the_original_reservation() {
+    for module in ["jsonl", "sqlite"] {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut creator = opt_in(module);
+        let first = create(&mut creator, config.path(), workspace.path());
+        let (lease, _) = acquire(&mut creator, &first.session);
+        let first_generation = lease.generation;
+        creator.execute(SessionStorageRequest::Delete {
+            lease,
+            operation_id: new_record_id(),
+        });
+        let SessionStorageResponse::Session { descriptor } =
+            creator.execute(SessionStorageRequest::Create {
+                config_root: config.path().into(),
+                workspace_path: workspace.path().into(),
+                session_id: first.session.session_id,
+                parent_session_id: first.parent_session_id,
+            })
+        else {
+            panic!("recreated reservation")
+        };
+        assert_ne!(descriptor.session, first.session);
+        let (current, _) = acquire(&mut creator, &descriptor.session);
+        assert_ne!(current.generation, first_generation);
+        creator.kill();
+        let mut cold = Client::new(module);
+        assert_retired(&mut cold, first.session);
+        let reopened = open(&mut cold, descriptor.local_path.as_deref().unwrap());
+        assert_eq!(reopened.session, descriptor.session);
+        assert_eq!(
+            acquire(&mut cold, &reopened.session).0.generation,
+            current.generation
+        );
+    }
+}

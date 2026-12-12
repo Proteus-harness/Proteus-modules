@@ -34,6 +34,10 @@ impl Client {
     }
 
     fn with_features(module: &str, host_features: &[&str]) -> (Self, Value) {
+        Self::configured(module, host_features, json!({}))
+    }
+
+    fn configured(module: &str, host_features: &[&str], config: Value) -> (Self, Value) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_proteus-session-storage-module"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -51,7 +55,7 @@ impl Client {
         };
         let init = json!({"jsonrpc":"2.0","id":"h:1:0","method":"initialize","params":{
             "protocol_version":"v3","component_id":"storage-test","exports":[{"slot":"session_storage","module_id":module,
-            "contract_version":"v2","composition":"select_one","module_config":{},"host_features":host_features}]}});
+            "contract_version":"v2","composition":"select_one","module_config":config,"host_features":host_features}]}});
         this.send_frame(&init);
         let response = this.receive();
         assert!(response.get("result").is_some(), "{response}");

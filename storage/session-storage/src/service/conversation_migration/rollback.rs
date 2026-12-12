@@ -235,6 +235,7 @@ pub fn rollback_conversation(source: &Path, expected_id: SessionId) -> Result<St
     // interrupted attempt. New Conversation commits can still safely follow it.
     atomic_write(&root.join(ROLLBACK_RECEIPT), &serde_json::to_vec(&receipt)?)?;
     control.conversation = None;
+    control.conversation_birth = None;
     control.generation = receipt.generation;
     control.incarnation = Some(receipt.generation);
     control::save(&dir, &control)?;
