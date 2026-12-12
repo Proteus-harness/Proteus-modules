@@ -1,4 +1,5 @@
 """Build scope, recorded Cargo outputs and independent package publication."""
+from dataclasses import replace
 import importlib.util
 from io import StringIO
 import json
@@ -159,6 +160,38 @@ class PackageTests(unittest.TestCase):
         manifest = json.loads((destination / "share/modules/one/module.json").read_text())
         self.assertEqual(manifest["exports"], {"tool": ["one"]})
         self.assertEqual(manifest["command"], ["bin/proteus-one-module"])
+
+    def test_staging_same_module_in_new_root_preserves_previous_generation(self):
+        item = self.packages["one"]
+        first, second = (self.root / "generations" / version for version in ("A", "B"))
+        package.install(item, self.outputs["one"], first, self.root)
+        manifest_path = Path("share/modules/one/module.json")
+        previous_manifest = (first / manifest_path).read_bytes()
+        executable = Path(*json.loads(previous_manifest)["command"])
+        previous_binary = (first / executable).read_bytes()
+        previous_digest = package.file_sha256(first / executable)
+        self.assertEqual(json.loads(previous_manifest)["sha256"], previous_digest)
+
+        upgraded = replace(item, version="2.0.0")
+        output = self.outputs["one"]
+        output.write_bytes(b"updated module")
+        with self.assertRaisesRegex(SystemExit, "artifact changed before publication"):
+            package.install(upgraded, output, second, self.root, expected_sha256=previous_digest)
+        self.assertFalse((second / manifest_path).exists())
+        self.assertFalse((second / executable).exists())
+        self.assertEqual((first / manifest_path).read_bytes(), previous_manifest)
+        self.assertEqual((first / executable).read_bytes(), previous_binary)
+
+        new_digest = package.file_sha256(output)
+        package.install(upgraded, output, second, self.root, expected_sha256=new_digest)
+        new_manifest = json.loads((second / manifest_path).read_bytes())
+        self.assertEqual(new_manifest["id"], json.loads(previous_manifest)["id"])
+        self.assertEqual(new_manifest["version"], "2.0.0")
+        self.assertEqual(new_manifest["command"], [executable.as_posix()])
+        self.assertEqual(new_manifest["sha256"], new_digest)
+        self.assertEqual(package.file_sha256(second / executable), new_digest)
+        self.assertEqual((first / manifest_path).read_bytes(), previous_manifest)
+        self.assertEqual((first / executable).read_bytes(), previous_binary)
 
     def test_selected_install_does_not_read_unrelated_package_payloads(self):
         self.build(["one"])
