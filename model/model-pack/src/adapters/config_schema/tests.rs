@@ -221,6 +221,9 @@ fn technical_transport_authentication_and_cache_metadata_stay_advanced() {
         for key in [
             "base_url",
             "auth",
+            "auth_file",
+            "implementation",
+            "prompt_cache",
             "prompt_cache_key",
             "client_metadata",
             "request_max_retries",
@@ -241,7 +244,7 @@ fn technical_transport_authentication_and_cache_metadata_stay_advanced() {
 }
 
 #[test]
-fn provider_sections_keep_paths_defaults_and_normal_authentication_visible() {
+fn provider_sections_keep_paths_defaults_and_authentication_metadata() {
     let selector = schema_fields(&json!({}));
     let Kind::Enum { options } = &field(&selector, "implementation").value else {
         panic!("implementation must offer provider choices");
@@ -292,7 +295,10 @@ fn provider_sections_keep_paths_defaults_and_normal_authentication_visible() {
             } else {
                 "api_key"
             };
-            assert!(!field(&schema.fields, auth).advanced);
+            assert_eq!(
+                field(&schema.fields, auth).advanced,
+                implementation == "openai_codex"
+            );
             if implementation != "openai_codex" {
                 assert!(matches!(
                     field(&schema.fields, "api_key").value,
@@ -370,12 +376,30 @@ fn creation_presets_have_valid_forms_and_leave_credentials_to_the_user() {
         schema.validate().unwrap();
         assert!(config.get("api_key").is_none());
         let implementation = config["implementation"].as_str().unwrap();
-        let auth = if implementation == "openai_codex" {
-            "auth_file"
-        } else {
-            "api_key"
+        let primary: Vec<_> = schema
+            .fields
+            .iter()
+            .filter(|field| !field.advanced)
+            .map(|field| field.key.as_str())
+            .collect();
+        let expected: &[&str] = match implementation {
+            "openai" | "anthropic" => &["api_key"],
+            "openai_compatible" => &["base_url", "api_key"],
+            "openai_codex" => {
+                let key = preset["auth"]["credential_file_key"].as_str().unwrap();
+                assert!(field(&schema.fields, key).advanced);
+                &[]
+            }
+            "opencode_go" => {
+                assert!(matches!(
+                    field(&schema.fields, "api_key").value,
+                    Kind::String { secret: true, .. }
+                ));
+                &[]
+            }
+            _ => panic!("unexpected preset {implementation}"),
         };
-        assert!(!field(&schema.fields, auth).advanced);
+        assert_eq!(primary, expected, "{implementation}");
         assert!(
             preset["env_allowlist"]
                 .as_array()
@@ -383,5 +407,61 @@ fn creation_presets_have_valid_forms_and_leave_credentials_to_the_user() {
                 .iter()
                 .any(|name| name == "HOME")
         );
+    }
+}
+
+#[test]
+fn unknown_or_missing_provider_keeps_its_required_selector_visible() {
+    for config in [json!({}), json!({"implementation": "unavailable"})] {
+        let fields = schema_fields(&config);
+        let selector = field(&fields, "implementation");
+        assert!(selector.required && !selector.advanced);
+    }
+}
+
+#[test]
+fn configured_sources_are_visible_without_resolving_them_or_dropping_alternatives() {
+    for (config, visible, alternatives) in [
+        (
+            json!({"implementation":"openai_codex", "auth_file":"/fixture/auth.json"}),
+            vec!["auth_file"],
+            vec!["oauth_issuer", "prompt_cache"],
+        ),
+        (
+            json!({"implementation":"opencode_go", "database_path":"/fixture/db"}),
+            vec!["database_path"],
+            vec!["api_key"],
+        ),
+        (
+            json!({"implementation":"opencode_go", "api_key":"fixture", "database_path":"/fixture/db"}),
+            vec!["api_key"],
+            vec!["database_path"],
+        ),
+        (
+            json!({"implementation":"openai_compatible", "api_key_file":"/fixture/key", "api_key_env":"FALLBACK", "base_url_env":"URL"}),
+            vec!["base_url_env", "api_key_file"],
+            vec!["api_key_env", "api_key", "base_url"],
+        ),
+        (
+            json!({"implementation":"anthropic", "api_key_env":"CUSTOM", "base_url":"https://fixture.invalid", "prompt_cache":false}),
+            vec!["base_url", "api_key_env"],
+            vec!["api_key", "api_key_file", "prompt_cache"],
+        ),
+    ] {
+        let original = config.clone();
+        let schema = config_schema(&config);
+        schema.validate().unwrap();
+        let shown: Vec<_> = schema
+            .fields
+            .iter()
+            .filter(|field| !field.advanced)
+            .map(|field| field.key.as_str())
+            .collect();
+        assert_eq!(shown, visible);
+        for key in alternatives {
+            assert!(field(&schema.fields, key).advanced);
+        }
+        assert!(field(&schema.fields, "implementation").advanced);
+        assert_eq!(config, original);
     }
 }

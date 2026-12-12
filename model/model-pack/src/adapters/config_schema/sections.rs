@@ -1,5 +1,5 @@
 //! Presentation groups do not add nesting to the provider's configuration.
-use super::{Field, ModuleConfigSchema};
+use super::{Field, ModuleConfigSchema, Value};
 use proteus_contracts::domain::ConfigSection;
 
 struct Section {
@@ -14,7 +14,7 @@ const SECTIONS: &[Section] = &[
     Section {
         id: "connection",
         title: "Подключение",
-        description: "Провайдер и адрес его API. Именованные настройки моделей задаются отдельно.",
+        description: "После смены способа подключения сохраните профиль, чтобы обновить форму.",
         keys: &[
             "implementation",
             "base_url",
@@ -26,7 +26,7 @@ const SECTIONS: &[Section] = &[
     Section {
         id: "authentication",
         title: "Авторизация",
-        description: "Если явный ключ пустой, используется файл ключа или окружение. Для подписки используется существующий файл авторизации. Создание записи не подтверждает авторизацию.",
+        description: "Ключ из профиля имеет приоритет перед файлом, затем используется переменная окружения.",
         keys: &[
             "auth_file",
             "api_key_env",
@@ -85,16 +85,55 @@ const SECTIONS: &[Section] = &[
     },
 ];
 
-pub(super) fn group(mut fields: Vec<Field>) -> ModuleConfigSchema {
+// Surface the selected source, never its resolved value. Following the same
+// precedence as the adapter avoids showing a default URL beside a file or env
+// override. A different source remains selectable in the expanded form.
+fn configured_source<'a>(config: &Value, keys: &[&'a str]) -> Option<&'a str> {
+    keys.iter()
+        .copied()
+        .find(|key| config.get(*key).is_some_and(Value::is_string))
+}
+
+pub(super) fn group(mut fields: Vec<Field>, config: &Value) -> ModuleConfigSchema {
+    let implementation = config.get("implementation").and_then(Value::as_str);
+    let key_source = match implementation {
+        Some("openai_codex") => configured_source(config, &["auth_file"]),
+        Some("opencode_go") => configured_source(config, &["api_key", "database_path"]),
+        _ => configured_source(config, &["api_key", "api_key_file", "api_key_env"])
+            .or(Some("api_key")),
+    };
+    let address_source = if implementation == Some("openai_codex") {
+        configured_source(config, &["base_url"])
+    } else {
+        configured_source(config, &["base_url", "base_url_file", "base_url_env"])
+    };
     for field in &mut fields {
+        match field.key.as_str() {
+            "api_key" | "api_key_file" | "api_key_env" | "auth_file" | "database_path" => {
+                field.advanced = key_source != Some(field.key.as_str());
+            }
+            "base_url" | "base_url_file" | "base_url_env" if address_source.is_some() => {
+                field.advanced = address_source != Some(field.key.as_str());
+            }
+            _ => {}
+        }
         if let Some(section) = SECTIONS
             .iter()
             .find(|s| s.keys.contains(&field.key.as_str()))
         {
+            let description = match (section.id, implementation) {
+                ("authentication", Some("openai_codex")) => {
+                    "Войдите через браузер или укажите файл авторизации ChatGPT."
+                }
+                ("authentication", Some("opencode_go")) => {
+                    "Без явного ключа используется ключ из базы OpenCode или переменной OPENCODE_API_KEY."
+                }
+                _ => section.description,
+            };
             field.section = Some(ConfigSection {
                 id: section.id.into(),
                 title: section.title.into(),
-                description: section.description.into(),
+                description: description.into(),
             });
         }
     }

@@ -12,13 +12,51 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
         .get("implementation")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let mut fields = vec![Field::new("implementation","Способ подключения","Способ подключения провайдера. Модель задаётся отдельно. После сохранения форма обновится для выбранного подключения.",Kind::choices(&[
-        ("openai","OpenAI API"),("openai_compatible","OpenAI-совместимый API"),("openai_codex","Подписка ChatGPT"),("anthropic","Anthropic API"),("opencode_go","OpenCode Go (Rust)"),("fake","Тестовая модель"),
-    ])).required()];
+    let implementations = [
+        ("openai", "OpenAI API"),
+        ("openai_compatible", "OpenAI-совместимый API"),
+        ("openai_codex", "Подписка ChatGPT"),
+        ("anthropic", "Anthropic API"),
+        ("opencode_go", "OpenCode Go (Rust)"),
+        ("fake", "Тестовая модель"),
+    ];
+    let selector = Field::new(
+        "implementation",
+        "Способ подключения",
+        "После сохранения проверьте параметры нового подключения. Настройки прежнего подключения останутся в профиле.",
+        Kind::choices(&implementations),
+    )
+    .required();
+    let mut fields = vec![
+        if implementations.iter().any(|(id, _)| *id == implementation) {
+            selector.advanced()
+        } else {
+            selector
+        },
+    ];
     if implementation == "opencode_go" {
-        fields.push(Field::new("api_key", "Ключ API", "Явный ключ OpenCode Go для этого подключения.", Kind::String { multiline: false, secret: true }));
-        fields.push(Field::new("database_path", "База OpenCode", "Путь к SQLite-базе сохранённых ключей OpenCode.", Kind::text()).advanced());
-        return sections::group(fields);
+        fields.push(
+            Field::new(
+                "api_key",
+                "Ключ API",
+                "Заданный здесь ключ хранится в профиле и имеет приоритет перед ключом OpenCode.",
+                Kind::String {
+                    multiline: false,
+                    secret: true,
+                },
+            )
+            .advanced(),
+        );
+        fields.push(
+            Field::new(
+                "database_path",
+                "База OpenCode",
+                "Путь к SQLite-базе сохранённых ключей OpenCode.",
+                Kind::text(),
+            )
+            .advanced(),
+        );
+        return sections::group(fields, config);
     }
     if implementation == "fake" {
         fields.push(
@@ -30,7 +68,7 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
             )
             .unit("мс"),
         );
-        return sections::group(fields);
+        return sections::group(fields, config);
     }
     let codex = implementation == "openai_codex";
     let anthropic = implementation == "anthropic";
@@ -69,12 +107,15 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
         base_url.advanced()
     });
     if codex {
-        fields.push(Field::new(
-            "auth_file",
-            "Файл авторизации",
-            "Без явного пути используется стандартное хранилище авторизации Proteus.",
-            Kind::text(),
-        ));
+        fields.push(
+            Field::new(
+                "auth_file",
+                "Файл авторизации",
+                "Без явного пути используется стандартное хранилище авторизации Proteus.",
+                Kind::text(),
+            )
+            .advanced(),
+        );
         fields.push(
             Field::new(
                 "quota_url",
@@ -171,7 +212,8 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
             "Передавать провайдеру подсказки кэширования входного контекста. Попадание определяет сервер; это не локальное хранение готовых ответов, и включение не гарантирует cache hit.",
             Kind::Boolean {},
         )
-        .with_default(!anthropic || super::anthropic::prompt_cache_default(config)),
+        .with_default(!anthropic || super::anthropic::prompt_cache_default(config))
+        .advanced(),
     );
     if anthropic {
         fields.push(
@@ -412,7 +454,7 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
             ] }),
         ] }).advanced());
     }
-    sections::group(fields)
+    sections::group(fields, config)
 }
 
 // A rejected presentation default neither rewrites the file nor makes an
