@@ -632,6 +632,22 @@ fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix()
         })
         .unwrap();
     assert_eq!(observed, [first_receipt.clone()]);
+    assert_eq!(
+        pinned
+            .read_bounded(base + 1, first_body.len() - 1, |_| -> Result<()> {
+                panic!("oversized canonical body reached the visitor")
+            })
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        pinned
+            .read_bounded(base + 1, first_body.len(), |row| Ok(row.receipt))
+            .unwrap(),
+        Some(first_receipt.clone())
+    );
+    assert!(pinned.read_bounded(base, 0, |_| Ok(())).is_err());
+    assert!(pinned.read_bounded(base + 2, 0, |_| Ok(())).is_err());
     assert!(pinned.read(base + 2, |_| Ok(())).is_err());
     assert!(pinned.find(second_id, |_| Ok(())).unwrap().is_none());
     drop(pinned);

@@ -49,7 +49,7 @@ fn migrated_stock_writer_reconciles_interrupted_ack_without_touching_legacy() {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let parent_session_id = Some(new_session_id());
-        let mut legacy = Client::new(legacy_module);
+        let mut legacy = Client::legacy(legacy_module);
         let SessionStorageResponse::Session { descriptor } =
             legacy.execute(SessionStorageRequest::Create {
                 config_root: config.path().into(),

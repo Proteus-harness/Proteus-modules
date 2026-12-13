@@ -19,6 +19,22 @@ struct Receipt {
     revision: StorageRevision,
 }
 
+impl PreparedArtifact {
+    // An older archive's generation no longer equals the current control.
+    // Its own binding and exact handback revision are still mandatory.
+    pub(in crate::service) fn retired_revision(&self) -> Result<StorageRevision> {
+        let receipt: Receipt = serde_json::from_slice(&read_regular(
+            &self.root.join(ROLLBACK_RECEIPT),
+            MAX_MANIFEST_BYTES,
+        )?)?;
+        ensure!(
+            receipt.binding == self.prepared.launch.binding && !receipt.generation.is_nil(),
+            "retired Conversation binding differs"
+        );
+        Ok(receipt.revision)
+    }
+}
+
 fn completed(root: &Path, id: SessionId, control: &Control) -> Result<Option<Receipt>> {
     check_legacy_control(Some(control))?;
     let path = root.join(ROLLBACK_RECEIPT);

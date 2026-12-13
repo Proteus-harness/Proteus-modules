@@ -242,6 +242,39 @@ impl CanonicalSnapshot {
         self.head
     }
 
+    fn ordinal(&self, session_seq: u64) -> Result<i64> {
+        ensure!(
+            session_seq > self.base_session_seq && session_seq <= self.head.session_seq,
+            "canonical Conversation seek outside pinned tail"
+        );
+        Ok(i64::try_from(session_seq - self.base_session_seq)?)
+    }
+
+    /// A provisional reader can stop before fetching a large BLOB. The length
+    /// and authenticated body come from the same pinned read transaction.
+    /// None means the body exceeded the caller's budget, never a missing row.
+    pub fn read_bounded<T>(
+        &self,
+        session_seq: u64,
+        max_body: usize,
+        visit: impl FnOnce(CanonicalRecord<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let ordinal = self.ordinal(session_seq)?;
+        let bytes: i64 = self
+            .db
+            .prepare_cached("SELECT length(payload) FROM journal WHERE sequence=?1")?
+            .query_row([ordinal], |row| row.get(0))?;
+        let bytes = usize::try_from(bytes)?;
+        ensure!(
+            bytes > HEADER && bytes - HEADER <= MAX_BODY,
+            "invalid canonical Conversation record size"
+        );
+        if bytes - HEADER > max_body {
+            return Ok(None);
+        }
+        self.read(session_seq, visit).map(Some)
+    }
+
     /// Seek within the already pinned logical extent and authenticate the
     /// selected row. Sequences absent from the tail are rejected.
     pub fn read<T>(
@@ -249,16 +282,12 @@ impl CanonicalSnapshot {
         session_seq: u64,
         visit: impl FnOnce(CanonicalRecord<'_>) -> Result<T>,
     ) -> Result<T> {
-        ensure!(
-            session_seq > self.base_session_seq && session_seq <= self.head.session_seq,
-            "canonical Conversation seek outside pinned tail"
-        );
         read_one(
             &self.db,
             &self.binding,
             self.base_session_seq,
             self.head,
-            Lookup::Sequence(i64::try_from(session_seq - self.base_session_seq)?),
+            Lookup::Sequence(self.ordinal(session_seq)?),
             visit,
         )?
         .context("missing canonical Conversation record")

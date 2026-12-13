@@ -67,7 +67,7 @@ impl Export for StorageExport {
                     "Выбор действует со следующего запуска агента. Уже созданные чаты сохранят свой формат.",
                     ConfigValueSchema::Boolean {},
                 )
-                .with_default(false)],
+                .with_default(StorageConfig::default().new_conversations)],
             });
             manifest
         }
@@ -117,12 +117,20 @@ impl Export for StorageExport {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct StorageConfig {
     #[cfg(all(unix, feature = "private-conversation"))]
-    #[serde(default)]
     new_conversations: bool,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            #[cfg(all(unix, feature = "private-conversation"))]
+            new_conversations: true,
+        }
+    }
 }
 
 fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {

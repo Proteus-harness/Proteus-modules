@@ -136,6 +136,15 @@ fn read<Deletes: serde::de::DeserializeOwned>(dir: &Path) -> Result<Option<Contr
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
         {
+            // A copied session directory may have lost its sibling ledger.
+            // Never turn that into permission to fork a new legacy journal.
+            #[cfg(all(unix, feature = "private-conversation"))]
+            super::conversation_migration::check_missing_control(dir)?;
+            #[cfg(not(all(unix, feature = "private-conversation")))]
+            ensure!(
+                !dir.join(".conversation").try_exists()?,
+                "missing storage control for Conversation"
+            );
             Ok(None)
         }
         Err(error) => Err(error),

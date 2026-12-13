@@ -27,7 +27,7 @@ fn prepares_and_cold_verifies_both_real_stock_formats_under_the_old_lease() {
         let transfer = tempfile::tempdir().unwrap();
         let destination = transfer.path().join("prepared");
         let id = new_session_id();
-        let mut old = Client::new(module);
+        let mut old = Client::legacy(module);
         let SessionStorageResponse::Session { descriptor } =
             old.execute(SessionStorageRequest::Create {
                 config_root: config.path().into(),

@@ -172,7 +172,7 @@ impl Migrated {
     fn new(module: &str) -> Self {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let mut client = Client::new(module);
+        let mut client = Client::legacy(module);
         let descriptor = create(&mut client, config.path(), workspace.path());
         let old = descriptor.session;
         let dir = descriptor.local_path.unwrap();
@@ -276,7 +276,7 @@ fn interrupted_preparation_is_retryable_but_never_moves_the_active_owner() {
     for module in ["jsonl", "sqlite"] {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let mut client = Client::new(module);
+        let mut client = Client::legacy(module);
         let descriptor = create(&mut client, config.path(), workspace.path());
         let path = descriptor.local_path.unwrap();
         let id = descriptor.session.session_id;
@@ -351,6 +351,136 @@ fn ledger(dir: &Path) -> PathBuf {
         ".{}.storage-control.json",
         dir.file_name().unwrap().to_str().unwrap()
     ))
+}
+
+#[test]
+fn missing_owner_ledger_does_not_reopen_a_donor_or_start_an_empty_journal() {
+    for module in ["jsonl", "sqlite"] {
+        for migrated in [false, true] {
+            let config = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let mut creator = if migrated {
+                Client::legacy(module)
+            } else {
+                Client::new(module)
+            };
+            let initial = create(&mut creator, config.path(), workspace.path());
+            let dir = initial.local_path.unwrap();
+            let id = initial.session.session_id;
+            let (lease, start) = acquire(&mut creator, &initial.session);
+            let first = commit(
+                &mut creator,
+                append(
+                    lease,
+                    start,
+                    CanonicalMessage::text(MessageRole::User, "first"),
+                ),
+            );
+            creator.kill();
+            if migrated {
+                // Pre-ledger legacy sessions must still support explicit transfer.
+                fs::remove_file(ledger(&dir)).unwrap();
+                assert_eq!(
+                    revision(run("--activate-conversation", &dir, id)),
+                    first.revision
+                );
+            }
+            let mut live = Client::new(module);
+            let session = open(&mut live, &dir).session;
+            let (lease, start) = acquire(&mut live, &session);
+            let latest = commit(
+                &mut live,
+                append(
+                    lease,
+                    start,
+                    CanonicalMessage::text(MessageRole::User, "latest"),
+                ),
+            );
+            live.kill();
+            let original = fs::read(ledger(&dir)).unwrap();
+            let donor = dir.join(format!("journal.{module}"));
+            let before = fs::read(&donor).ok();
+            fs::remove_file(ledger(&dir)).unwrap();
+            for mut worker in [Client::new(module), Client::legacy(module)] {
+                for request in [
+                    SessionStorageRequest::Open { path: dir.clone() },
+                    SessionStorageRequest::AcquireWriter {
+                        session: session.clone(),
+                    },
+                    SessionStorageRequest::OpenSnapshot {
+                        session: session.clone(),
+                    },
+                ] {
+                    worker.send(&request);
+                    assert!(worker.receive().get("error").is_some());
+                }
+            }
+            assert!(!ledger(&dir).exists());
+            assert_eq!(fs::read(&donor).ok(), before);
+            fs::write(ledger(&dir), original).unwrap();
+            let mut cold = Client::new(module);
+            assert_eq!(acquire(&mut cold, &session).1, latest.revision);
+        }
+    }
+}
+
+#[test]
+fn ordinary_conversation_preview_stops_at_resets_and_oversized_rows() {
+    for module in ["jsonl", "sqlite"] {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut client = Client::new(module);
+        let descriptor = create(&mut client, config.path(), workspace.path());
+        let session = descriptor.session;
+        let (lease, start) = acquire(&mut client, &session);
+        let original = commit(
+            &mut client,
+            append(
+                lease.clone(),
+                start,
+                CanonicalMessage::text(MessageRole::User, "before reset"),
+            ),
+        );
+        let image = put_png(&mut client, &lease, WHITE);
+        let mut replacement = append(lease.clone(), original.revision, image);
+        let JournalEntry::HistoryMutated(change) = &mut replacement.entry else {
+            unreachable!()
+        };
+        change.mutation = HistoryMutationKind::Replace;
+        let reset = commit(&mut client, replacement);
+        let latest = commit(
+            &mut client,
+            append(
+                lease.clone(),
+                reset.revision,
+                CanonicalMessage::text(MessageRole::User, "after reset"),
+            ),
+        );
+        let (mut reader, _) =
+            Client::with_features(module, &[SESSION_STORAGE_DISPLAY_TAIL_FEATURE]);
+        let request = SessionStorageRequest::ReadDisplayTail {
+            session,
+            source: None,
+        };
+        let preview = reader.execute(request.clone());
+        request.validate_response(&preview).unwrap();
+        assert_eq!(
+            preview,
+            SessionStorageResponse::DisplayTail {
+                records: vec![reset.record, latest.record],
+                source_matches: false,
+            }
+        );
+        let big = CanonicalMessage::text(MessageRole::User, "x".repeat(512 * 1024));
+        commit(&mut client, append(lease, latest.revision, big));
+        assert_eq!(
+            reader.execute(request),
+            SessionStorageResponse::DisplayTail {
+                records: vec![],
+                source_matches: false,
+            }
+        );
+    }
 }
 
 #[test]
@@ -556,16 +686,16 @@ fn corrupted_or_conflicting_rollback_targets_do_not_replace_the_owner() {
     }
 }
 
-fn opt_in(module: &str) -> Client {
+fn explicitly_enabled(module: &str) -> Client {
     Client::configured(module, &[], json!({"new_conversations": true})).0
 }
 
 #[test]
-fn new_conversations_is_opt_in_and_never_converts_existing_chats() {
+fn default_conversation_and_explicit_legacy_never_convert_existing_chats() {
     for module in ["jsonl", "sqlite"] {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let mut legacy = Client::new(module);
+        let mut legacy = Client::legacy(module);
         let old = create(&mut legacy, config.path(), workspace.path());
         let (lease, start) = acquire(&mut legacy, &old.session);
         let ack = commit(
@@ -578,7 +708,7 @@ fn new_conversations_is_opt_in_and_never_converts_existing_chats() {
         );
         legacy.kill();
 
-        let mut enabled = opt_in(module);
+        let mut enabled = Client::new(module);
         let (lease, head) = acquire(&mut enabled, &old.session);
         assert_eq!(head, ack.revision);
         enabled.execute(SessionStorageRequest::ReleaseWriter { lease });
@@ -599,10 +729,10 @@ fn new_conversations_is_opt_in_and_never_converts_existing_chats() {
         assert!(!dir.join("journal.sqlite").exists());
         assert!(!dir.join("images").exists());
 
-        // A default worker must honour the published owner and the exact
+        // A worker with an explicit opt-out must honour the published owner and the exact
         // pre-creation descriptor even though no donor journal ever existed.
-        let mut default_worker = Client::new(module);
-        let current = open(&mut default_worker, &dir);
+        let mut disabled = Client::legacy(module);
+        let current = open(&mut disabled, &dir);
         assert_eq!(current.session, fresh.session);
         assert_eq!(current.parent_session_id, fresh.parent_session_id);
         assert!(
@@ -611,23 +741,23 @@ fn new_conversations_is_opt_in_and_never_converts_existing_chats() {
                 .unwrap()
                 .starts_with(dir.join(".conversation"))
         );
-        let (lease, head) = acquire(&mut default_worker, &fresh.session);
+        let (lease, head) = acquire(&mut disabled, &fresh.session);
         assert_eq!(head, ack.revision);
-        let state = resume(&mut default_worker, &lease);
+        let state = resume(&mut disabled, &lease);
         assert_png(
-            &mut default_worker,
+            &mut disabled,
             &lease.session,
             &dir.join(".conversation"),
             state.messages[0].image_refs().next().unwrap(),
             WHITE,
         );
-        default_worker.kill();
+        disabled.kill();
 
         assert_eq!(
             revision(run("--rollback-conversation", &dir, id)),
             ack.revision
         );
-        let mut again = opt_in(module);
+        let mut again = Client::new(module);
         let restored = open(&mut again, &dir);
         assert_eq!(
             restored.record_location.unwrap(),
@@ -652,7 +782,7 @@ fn empty_native_birth_can_resume_after_lost_publication_and_rollback() {
     for module in ["jsonl", "sqlite"] {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let mut creator = opt_in(module);
+        let mut creator = explicitly_enabled(module);
         let fresh = create(&mut creator, config.path(), workspace.path());
         let dir = fresh.local_path.unwrap();
         let session = fresh.session;
@@ -677,7 +807,7 @@ fn empty_native_birth_can_resume_after_lost_publication_and_rollback() {
                 .status
                 .success()
         );
-        let mut cold = Client::new(module);
+        let mut cold = Client::legacy(module);
         let (recovered, revision_after_restart) = acquire(&mut cold, &session);
         assert_eq!(recovered.generation, lease.generation);
         assert_eq!(revision_after_restart, start);
@@ -699,7 +829,7 @@ fn native_delete_and_recreation_fence_the_original_reservation() {
     for module in ["jsonl", "sqlite"] {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let mut creator = opt_in(module);
+        let mut creator = explicitly_enabled(module);
         let first = create(&mut creator, config.path(), workspace.path());
         let (lease, _) = acquire(&mut creator, &first.session);
         let first_generation = lease.generation;

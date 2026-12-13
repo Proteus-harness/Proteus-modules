@@ -16,6 +16,7 @@ use std::{
 mod generations;
 
 const SCAN_BYTES: u64 = 256 * 1024 * 1024;
+type Copies = BTreeMap<String, u64>;
 
 #[derive(Default)]
 struct Evidence {
@@ -73,10 +74,11 @@ impl Inventory {
         active: bool,
         remaining: &mut u64,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<()> {
+    ) -> Result<Copies> {
+        let mut copies = Copies::new();
         let path = root.join("images");
         match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(copies),
             result => ensure!(
                 result?.is_dir() && path.canonicalize()? == path,
                 "invalid attachment directory"
@@ -111,13 +113,14 @@ impl Inventory {
                 "attachment length changed"
             );
             evidence.bytes = Some(metadata.len());
+            copies.insert(id.to_owned(), metadata.len());
             if active {
                 evidence.current_copy = true;
             } else {
                 evidence.roots.insert(Root::ArchivedCopy);
             }
         }
-        Ok(())
+        Ok(copies)
     }
 
     fn retained(self) -> Result<Vec<RetainedAttachment>> {
@@ -243,6 +246,8 @@ fn inspect(
         });
     }
     inventory.messages(fold.validation.history(), Root::CurrentHistory)?;
+    let revision = fold.revision();
+    drop(fold);
     crate::metadata::visit_blob_receipts(&dir, cancelled, |blob| {
         catalog::check_cancelled(cancelled)?;
         let item = inventory.image(&blob.sha256)?;
@@ -255,14 +260,13 @@ fn inspect(
         Ok(())
     })?;
     let mut budget = SCAN_BYTES;
-    inventory.directory(&dir, owner_root.is_none(), &mut budget, cancelled)?;
+    let donor = inventory.directory(&dir, owner_root.is_none(), &mut budget, cancelled)?;
     for generation in &generations {
-        inventory.directory(
-            &generation.root,
-            owner_root.as_ref() == Some(&generation.root),
-            &mut budget,
-            cancelled,
-        )?;
+        let active = owner_root.as_ref() == Some(&generation.root);
+        let copies = inventory.directory(&generation.root, active, &mut budget, cancelled)?;
+        generation.verify(id, revision, active, &donor, &copies, cancelled)?;
+    }
+    for generation in &generations {
         generation.recheck()?;
     }
     catalog::check_cancelled(cancelled)?;
@@ -273,7 +277,7 @@ fn inspect(
     );
     let report = AttachmentRetention::Inspected {
         session: session.clone(),
-        revision: fold.revision(),
+        revision,
         owner: if owner_root.is_some() {
             AttachmentOwner::Conversation
         } else {

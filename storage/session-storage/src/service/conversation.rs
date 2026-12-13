@@ -34,7 +34,7 @@ fn position(value: StorageRevision) -> CanonicalRevision {
     }
 }
 
-fn decode(
+pub(super) fn decode(
     root: &Path,
     id: SessionId,
     sequence: u64,

@@ -331,6 +331,19 @@ fn retention_checks_archived_and_current_media_after_cutover_and_rollback() {
         );
         fs::write(&active_copy, b"legacy").unwrap();
         assert_eq!(inspect(&f, &cold), report);
+        let unverified = AttachmentRetention::RetainAll {
+            reason: RetentionHold::Unverified,
+        };
+        // A good active copy cannot mask a missing donor or a divergent
+        // inventory that would prevent the next handback.
+        fs::remove_file(&old.path).unwrap();
+        assert_eq!(inspect(&f, &cold), unverified);
+        fs::write(&old.path, b"legacy").unwrap();
+        let (_, extra) = insert_unattributed(&source);
+        assert_eq!(inspect(&f, &cold), unverified);
+        assert_eq!(fs::read(&extra).unwrap(), b"unattributed");
+        fs::remove_file(extra).unwrap();
+        assert_eq!(inspect(&f, &cold), report);
         crate::rollback_conversation(&source, session.session_id).unwrap();
         reopen_after_transfer(&mut f, &source);
         verify_hook_image(&f, hook, &old.path);
@@ -363,7 +376,30 @@ fn retention_checks_archived_and_current_media_after_cutover_and_rollback() {
             })
             .unwrap();
         let (archived, path) = insert_unattributed(&retired);
-        assert_eq!(roots(&inspect(&f, &cold), &archived), [Root::ArchivedCopy]);
+        let complete = inspect(&f, &cold);
+        assert_eq!(roots(&complete, &archived), [Root::ArchivedCopy]);
+        // The old object is in the sealed manifest, the new one exists only
+        // in the continued journal. Both still exist in the other owners.
+        for image in [&old, &new] {
+            let copy = retired.join("images").join(&image.id);
+            let original = fs::read(&copy).unwrap();
+            fs::remove_file(&copy).unwrap();
+            assert_eq!(inspect(&f, &cold), unverified);
+            assert_eq!(
+                fs::read(target.join("images").join(&image.id)).unwrap(),
+                original
+            );
+            fs::write(&copy, original).unwrap();
+            assert_eq!(inspect(&f, &cold), complete);
+        }
+        let receipt = retired.join("rolled-back.json");
+        let bytes = fs::read(&receipt).unwrap();
+        let mut invalid: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        invalid["revision"]["session_seq"] = serde_json::json!(0);
+        fs::write(&receipt, invalid.to_string()).unwrap();
+        assert_eq!(inspect(&f, &cold), unverified);
+        fs::write(&receipt, bytes).unwrap();
+        assert_eq!(inspect(&f, &cold), complete);
         let incomplete = source.join(".conversation-staging-unfinished");
         fs::create_dir(&incomplete).unwrap();
         assert_eq!(

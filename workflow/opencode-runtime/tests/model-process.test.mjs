@@ -211,7 +211,7 @@ test('ready Core acknowledges native overflow compaction before resampling and p
     const profile = { modules: { workflow: 'opencode_loop', context: 'opencode_context', policy: 'opencode_policy',
         hooks: ['opencode_prompt', 'opencode_compact'] },
         components: { runtime, policy: { command: moduleBin('proteus-policy-pack-module'), exports: { policy: { opencode_policy: {} } } } },
-        module_config: { hook: { opencode_compact: { keep: 0 } }, policy: { opencode_policy: { rules: [{ permission: '*', action: 'allow' }] } } },
+        module_config: { session_storage: { jsonl: { new_conversations: false } }, hook: { opencode_compact: { keep: 0 } }, policy: { opencode_policy: { rules: [{ permission: '*', action: 'allow' }] } } },
         tools: { enabled: ['shell'] }, permissions: { mode: 'normal' } };
     let server, session;
     try {

@@ -12,6 +12,85 @@ impl Generation {
     pub fn recheck(&self) -> Result<()> {
         self.guard.check_named(&self.lock_path)
     }
+
+    // The global report merges identical hashes, but one generation's file
+    // cannot stand in for a missing copy in another generation.
+    pub fn verify(
+        &self,
+        id: SessionId,
+        current: StorageRevision,
+        active: bool,
+        donor: &Copies,
+        copies: &Copies,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        #[cfg(not(all(unix, feature = "private-conversation")))]
+        {
+            let _ = (id, current, active, donor, copies, cancelled);
+            bail!("unsupported Conversation generation")
+        }
+        #[cfg(all(unix, feature = "private-conversation"))]
+        {
+            let dir = self.root.parent().context("missing session directory")?;
+            let artifact = conversation_migration::load_prepared(&self.root)?;
+            let launch = &artifact.prepared.launch;
+            let journal = record_store::sqlite_conversation::canonical_path(
+                &self.root,
+                &conversation_migration::carrier(launch),
+            )?;
+            let slot = journal.parent().context("invalid Conversation slot")?;
+            self.guard.check_named(&ownership_path(slot)?)?;
+            ensure!(
+                artifact.root == self.root && launch.binding.session_id == id,
+                "Conversation generation changed"
+            );
+            for image in artifact.source_images(dir)? {
+                ensure!(
+                    donor.get(&image.sha256) == Some(&image.bytes)
+                        && copies.get(&image.sha256) == Some(&image.bytes),
+                    "missing original Conversation attachment"
+                );
+            }
+            if active {
+                // Handback also needs every donor file, even a hash with no
+                // typed reference. The active journal was already replayed.
+                ensure!(
+                    donor
+                        .iter()
+                        .all(|(hash, bytes)| copies.get(hash) == Some(bytes)),
+                    "legacy attachment inventory diverged"
+                );
+                return Ok(());
+            }
+            let expected = artifact.retired_revision()?;
+            let owner = control::ConversationOwner {
+                root: self.root.clone(),
+                launch: artifact.prepared.launch,
+                source_revision: artifact.prepared.source_revision,
+            };
+            // The manifest stops at activation. Authenticate the archived tail
+            // and check each later typed reference against its own directory.
+            let fold = conversation::replay_fold(&owner, id, cancelled, |fold, record| {
+                attachments::visit_messages(&record.entry, |_, messages| {
+                    for image in messages.iter().flat_map(CanonicalMessage::image_refs) {
+                        ensure!(
+                            copies.contains_key(&image.id) && donor.contains_key(&image.id),
+                            "missing retired Conversation attachment"
+                        );
+                    }
+                    Ok(())
+                })?;
+                fold.apply_validated_owned(id, record)
+            })?;
+            ensure!(
+                fold.revision() == expected
+                    && expected.session_seq <= current.session_seq
+                    && expected.history_revision <= current.history_revision,
+                "retired Conversation revision differs"
+            );
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn acquire(

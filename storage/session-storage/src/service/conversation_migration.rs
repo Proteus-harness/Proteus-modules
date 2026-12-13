@@ -85,6 +85,49 @@ pub(super) fn stage_path(root: &Path) -> PathBuf {
     root.join("legacy-history.sqlite")
 }
 
+/// A legacy session can predate the ledger. Its offline preparation and an
+/// interrupted activation must remain retryable until the receiver has writes.
+pub(super) fn check_missing_control(dir: &Path) -> Result<()> {
+    let root = managed_root(dir);
+    if !exists(&root)? {
+        return Ok(());
+    }
+    const MISSING: &str = "missing storage control for Conversation";
+    ensure!(
+        exists(&dir.join(JSONL_JOURNAL_FILE))? || exists(&dir.join(SQLITE_JOURNAL_FILE))?,
+        MISSING
+    );
+    if !exists(&root.join(PREPARED_RECEIPT))? {
+        return Ok(());
+    }
+    let artifact = load_prepared(&root)?;
+    ensure!(
+        artifact.root == root
+            && artifact.manifest.session_dir == dir
+            && artifact.manifest.generation.is_none()
+            && artifact.manifest.incarnation.is_none(),
+        MISSING
+    );
+    let prepared = &artifact.prepared;
+    let binding = carrier(&prepared.launch);
+    let base = prepared.source_revision.session_seq;
+    match record_store::sqlite_conversation::CanonicalSnapshot::open(&root, &binding, base) {
+        Ok(snapshot) => ensure!(snapshot.head().session_seq == base, MISSING),
+        Err(_) => verify_quiescent(
+            &root,
+            &binding,
+            ExpectedTip {
+                boundary: Boundary {
+                    sequence: 0,
+                    history_revision: prepared.source_revision.history_revision,
+                },
+                terminal: None,
+            },
+        )?,
+    }
+    Ok(())
+}
+
 pub fn prepare(
     source: &Path,
     expected_id: SessionId,
@@ -374,6 +417,14 @@ pub(super) struct PreparedArtifact {
 }
 
 impl PreparedArtifact {
+    pub(super) fn source_images(&self, session_dir: &Path) -> Result<&[StorageBlobRef]> {
+        ensure!(
+            self.manifest.session_dir == session_dir,
+            "Conversation was prepared for another session directory"
+        );
+        Ok(&self.manifest.images)
+    }
+
     pub(super) fn stage_path(&self) -> PathBuf {
         stage_path(&self.root)
     }

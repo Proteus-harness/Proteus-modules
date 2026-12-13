@@ -33,6 +33,11 @@ impl Client {
         Self::with_features(module, &[]).0
     }
 
+    #[cfg(all(unix, feature = "private-conversation"))]
+    fn legacy(module: &str) -> Self {
+        Self::configured(module, &[], json!({"new_conversations": false})).0
+    }
+
     fn with_features(module: &str, host_features: &[&str]) -> (Self, Value) {
         Self::configured(module, host_features, json!({}))
     }
@@ -111,11 +116,13 @@ fn storage_advertises_new_chat_format_only_when_available() {
             assert_eq!(fields.len(), 1);
             assert_eq!(fields[0]["key"], "new_conversations");
             assert_eq!(fields[0]["value"], json!({"type": "boolean"}));
-            assert_eq!(fields[0]["default"], false);
+            assert_eq!(fields[0]["default"], true);
             assert_eq!(fields[0]["required"], false);
-            let (_configured, enabled) =
-                Client::initialize(module, &[], json!({"new_conversations": true}));
-            assert_eq!(*schema, enabled["config_schema"]);
+            for enabled in [true, false] {
+                let (_configured, manifest) =
+                    Client::initialize(module, &[], json!({"new_conversations": enabled}));
+                assert_eq!(*schema, manifest["config_schema"]);
+            }
         } else {
             assert!(schema.is_null());
         }

@@ -1,4 +1,4 @@
-//! A bounded, display-only look at the end of a JSONL journal.
+//! A bounded, display-only look at the end of a session journal.
 use super::*;
 use crate::backend::{JSONL_JOURNAL_FILE, SQLITE_JOURNAL_FILE};
 use crate::{codec, io::compact_json_len};
@@ -54,12 +54,13 @@ impl StorageService {
         // Neither this read nor its final identity check needs the writer lock.
         let dir = checked_path(&session)?;
         #[cfg(all(unix, feature = "private-conversation"))]
-        if conversation::owner(&dir)?.is_some() {
-            // The ordinary display capture validates both halves in one view.
-            // A tail taken from the archived donor cannot describe that view.
+        if let Some(owner) = conversation::owner(&dir)? {
+            let records = conversation_tail(&owner, session.session_id, cancelled)?;
+            check_cancelled(cancelled)?;
             checked_path(&session)?;
             return Ok(SessionStorageResponse::DisplayTail {
-                records: Vec::new(),
+                records,
+                // Only a full capture verifies the seal and the entire prefix.
                 source_matches: false,
             });
         }
@@ -110,6 +111,59 @@ impl StorageService {
             source_matches,
         })
     }
+}
+
+/// Read only the live journal. The sealed donor needs a full verification
+/// before use, and the old journal may already be offline.
+#[cfg(all(unix, feature = "private-conversation"))]
+fn conversation_tail(
+    owner: &control::ConversationOwner,
+    id: SessionId,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<JournalRecord>> {
+    ensure!(
+        owner.launch.binding.session_id == id,
+        "Conversation owner session mismatch"
+    );
+    let base = owner.source_revision.session_seq;
+    let tail = record_store::sqlite_conversation::CanonicalSnapshot::open(
+        &owner.root,
+        &conversation_migration::carrier(&owner.launch),
+        base,
+    )?;
+    let mut records = Vec::new();
+    let mut remaining = WINDOW_BYTES as usize;
+    let mut wire = RECORD_BYTES;
+    for previous in (base..tail.head().session_seq)
+        .rev()
+        .take(SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS)
+    {
+        check_cancelled(cancelled)?;
+        let seq = previous + 1;
+        let Some(record) = tail.read_bounded(seq, remaining, |row| {
+            remaining -= row.body.len();
+            conversation::decode(&owner.root, id, seq, row.receipt.record_id, row.body)
+        })?
+        else {
+            // The omitted row might have replaced all earlier history.
+            break;
+        };
+        if !record.entry.kind().is_display_record() {
+            continue;
+        }
+        let Some(left) = wire.checked_sub(compact_json_len(&record)?) else {
+            break;
+        };
+        wire = left;
+        let baseline = matches!(&record.entry,
+            JournalEntry::HistoryMutated(change) if change.mutation != HistoryMutationKind::Append);
+        records.push(record);
+        if baseline {
+            break;
+        }
+    }
+    records.reverse();
+    Ok(records)
 }
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
