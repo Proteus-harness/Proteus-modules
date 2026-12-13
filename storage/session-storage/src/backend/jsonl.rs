@@ -194,7 +194,7 @@ impl JournalBackend for Jsonl {
         self.committed_offset = Some(length);
         Ok(())
     }
-    fn append(&mut self, dir: &Path, record: &JournalRecord) -> Result<Append> {
+    fn append(&mut self, dir: &Path, record: &JournalRecord, _: Option<&Fold>) -> Result<Append> {
         let path = dir.join(JSONL_JOURNAL_FILE);
         let committed = self
             .committed_offset
@@ -212,12 +212,6 @@ impl JournalBackend for Jsonl {
     }
 }
 
-struct PageBoundary {
-    after: u64,
-    offset: u64,
-    hash: HashContext,
-}
-
 struct JsonlSnapshot {
     frames: PinnedFrames,
     dir: PathBuf,
@@ -226,7 +220,8 @@ struct JsonlSnapshot {
     has_external_payloads: bool,
     // A resident writer can attest semantics before this reader has scanned blobs.
     fully_read: bool,
-    page_boundary: Option<PageBoundary>,
+    // Logical sequence and the physical cursor captured at that boundary.
+    page_boundary: Option<(u64, PageCursor)>,
 }
 impl JsonlSnapshot {
     fn open(dir: &Path, id: SessionId, hint: Option<&PrefixHint>) -> Result<Self> {
@@ -271,7 +266,7 @@ impl JsonlSnapshot {
             ReadFrame::End => {
                 if let Some(expected) = &self.fingerprint {
                     ensure!(
-                        self.consumed_fingerprint() == *expected,
+                        crate::io::digest_matches(self.read_hash().finish(), expected),
                         "journal complete prefix changed during snapshot read"
                     );
                 }
@@ -288,10 +283,10 @@ impl RecordSnapshot for JsonlSnapshot {
         self.frames.at_pinned_end()
     }
 
-    fn page_cursor(&self) -> super::PageCursor {
+    fn page_cursor(&self) -> PageCursor {
         self.frames.cursor()
     }
-    fn restore_page_cursor(&mut self, cursor: super::PageCursor) -> Result<()> {
+    fn restore_page_cursor(&mut self, cursor: PageCursor) -> Result<()> {
         self.frames.position(cursor.position, cursor.hash)
     }
 
@@ -312,23 +307,18 @@ impl RecordSnapshot for JsonlSnapshot {
         self.frames.position(0, HashContext::new(&SHA256))
     }
     fn remember_page_boundary(&mut self, after: u64) {
-        let cursor = self.frames.cursor();
-        self.page_boundary = Some(PageBoundary {
-            after,
-            offset: cursor.position,
-            hash: cursor.hash,
-        });
+        self.page_boundary = Some((after, self.page_cursor()));
     }
     fn reset_for_page(&mut self, after: u64) -> Result<()> {
-        if let Some(cut) = &self.page_boundary
-            && cut.after == after
-            && cut.offset >= self.frames.length() - cut.offset
+        if let Some((sequence, cursor)) = &self.page_boundary
+            && *sequence == after
+            && cursor.position >= self.frames.length() - cursor.position
             && !self.has_external_payloads
         {
             // An offset is not authority: authenticate all pinned bytes before
             // skipping older records. Resume hashing at the actual line boundary.
             self.verify_fixed_prefix()?;
-            return self.frames.position(cut.offset, cut.hash.clone());
+            return self.restore_page_cursor(cursor.clone());
         }
         self.reset()
     }
@@ -369,9 +359,6 @@ impl RecordSnapshot for JsonlSnapshot {
             codec::decode(dir, id, payload)
         })
     }
-    fn consumed_fingerprint(&self) -> String {
-        crate::io::digest_hex(self.frames.read_hash().finish())
-    }
     fn confirm_verified_data(&self) -> Result<bool> {
         if !self.fully_read || self.has_external_payloads {
             // Even an unchanged journal cannot prove blobs still exist.
@@ -382,9 +369,6 @@ impl RecordSnapshot for JsonlSnapshot {
     }
     fn fingerprint(&self) -> &str {
         self.fingerprint.as_deref().expect("sealed JSONL snapshot")
-    }
-    fn read_hash(&self) -> ring::digest::Context {
-        self.frames.read_hash()
     }
     fn extent(&self) -> u64 {
         self.frames.length()

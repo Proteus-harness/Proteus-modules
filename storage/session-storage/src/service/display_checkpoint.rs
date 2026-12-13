@@ -159,7 +159,7 @@ pub(super) fn project(
     stamps: &catalog::SourceStamp,
     budget: u64,
     cancelled: &dyn Fn() -> bool,
-) -> Option<(SnapshotState, StorageDisplaySnapshot, views::PrefixCache)> {
+) -> Option<(display::Prepared, views::PrefixCache)> {
     if !cfg!(unix) || !dir.join(FILE).is_file() {
         return None;
     }
@@ -201,11 +201,6 @@ pub(super) fn project(
     let identity = views::fresh_snapshot(saved_session, prefix.revision, &prefix.hint.fingerprint);
     // This snapshot can serve the display stage. Its saved state is never an
     // in-process witness for writer admission or canonical snapshot reads.
-    let mut snapshot = SnapshotState::new(identity.clone(), source, false, None).ok()?;
-    snapshot.display = Some(display);
-    let projection = StorageDisplaySnapshot {
-        snapshot: identity,
-        state,
-    };
-    Some((snapshot, projection, prefix))
+    let snapshot = SnapshotState::new(identity, source, false, None).ok()?;
+    Some((snapshot.project(state, display), prefix))
 }

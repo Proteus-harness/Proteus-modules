@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use super::AnthropicPromptCacheConfig;
 use crate::{
     adapters::context_render::{
-        context_text_block, file_reference_block, into_instruction_text, take_tool_result_text,
-        text_block,
+        context_text_block, file_reference_block, into_instruction_text, join_paragraphs,
+        take_tool_result_text, text_block,
     },
     domain::{ToolCallSurface, ToolChoice, ToolSurface},
     model_standard::{
@@ -49,37 +49,30 @@ pub(super) fn to_anthropic_request_with_cache(
         ToolChoice::Tool(name) => Some(name.as_str()),
         _ => None,
     };
-    if !request.tools.is_empty() {
-        let last_tool = request.tools.len() - 1;
-        body["tools"] = Value::Array(
-            request
-                .tools
-                .into_iter()
-                .enumerate()
-                .map(|(index, tool)| {
-                    if unoffered == Some(tool.name.as_str()) {
-                        unoffered = None;
-                    }
-                    to_anthropic_tool(
-                        tool.name,
-                        tool.description,
-                        tool.input_schema,
-                        tool.surface,
-                        cache.take_if(|_| request.cache.cache_instructions && index == last_tool),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?,
-        );
+    let count = request.tools.len();
+    let tools = request
+        .tools
+        .into_iter()
+        .enumerate()
+        .map(|(index, tool)| {
+            if unoffered == Some(tool.name.as_str()) {
+                unoffered = None;
+            }
+            let hint = cache.take_if(|_| request.cache.cache_instructions && index + 1 == count);
+            to_anthropic_tool(tool, hint)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(name) = unoffered {
+        return Err(anyhow!("tool_choice references unknown tool '{name}'"));
+    }
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
         body["tool_choice"] = match &request.tool_choice {
             ToolChoice::None => json!({ "type": "none" }),
-            ToolChoice::Auto => json!({ "type": "auto" }),
             ToolChoice::Required => json!({ "type": "any" }),
             ToolChoice::Tool(name) => json!({ "type": "tool", "name": name }),
             _ => json!({ "type": "auto" }),
         };
-    }
-    if let Some(name) = unoffered {
-        return Err(anyhow!("tool_choice references unknown tool '{name}'"));
     }
     if request.cache.cache_context
         && let Some(cache) = cache
@@ -148,66 +141,53 @@ fn joined_instructions(
     instructions: Vec<InstructionBlock>,
     mut systems: Vec<String>,
 ) -> Option<String> {
-    let mut text = into_instruction_text(instructions);
-    // A single group is already the final system prefix.
-    if text.is_empty() {
-        let systems = if systems.len() == 1 {
-            systems.pop().expect("one system instruction")
-        } else {
-            systems.join("\n\n")
-        };
-        return (!systems.is_empty()).then_some(systems);
-    }
-    if systems.len() > 1 || systems.first().is_some_and(|text| !text.is_empty()) {
-        let bytes = systems
-            .iter()
-            .try_fold(0usize, |len, part| {
-                len.checked_add(2)?.checked_add(part.len())
-            })
-            .expect("system prefix capacity overflow");
-        text.reserve_exact(bytes);
-        for system in systems {
-            text.push_str("\n\n");
-            text.push_str(&system);
-        }
-    }
-    Some(text)
+    let text = into_instruction_text(instructions);
+    // A lone empty system message adds nothing. Multiple entries retain
+    // their separators, including leading and trailing empty entries.
+    let system = match systems.as_mut_slice() {
+        [only] if text.is_empty() => std::mem::take(only),
+        [only] if only.is_empty() => text,
+        _ => join_paragraphs(text, systems.iter().map(String::as_str)),
+    };
+    (!system.is_empty()).then_some(system)
 }
 
 fn to_anthropic_tool(
-    name: String,
-    description: String,
-    input_schema: Value,
-    surface: ToolSurface,
+    tool: crate::domain::ToolSpec,
     cache: Option<&AnthropicPromptCacheConfig>,
 ) -> Result<Value> {
-    match surface {
-        ToolSurface::Function { .. } | ToolSurface::WorkflowFunction { .. } => {
-            // These fields are already owned; move their strings and schema into the wire object.
-            let mut value = serde_json::Map::with_capacity(3 + usize::from(cache.is_some()));
-            value.insert("name".to_owned(), Value::String(name));
-            value.insert("description".to_owned(), Value::String(description));
-            value.insert("input_schema".to_owned(), input_schema);
-            if let Some(cache) = cache {
-                value.insert("cache_control".to_owned(), anthropic_cache_control(cache));
-            }
-            Ok(Value::Object(value))
-        }
-        ToolSurface::Freeform { .. } => Err(anyhow!(
-            "tool '{}' uses freeform surface, which anthropic.messages does not support",
-            name
-        )),
-        _ => Err(anyhow!(
-            "tool '{}' uses unsupported surface for anthropic.messages",
-            name
-        )),
+    let name = tool.name;
+    match tool.surface {
+        ToolSurface::Function { .. } | ToolSurface::WorkflowFunction { .. } => {}
+        ToolSurface::Freeform { .. } => anyhow::bail!(
+            "tool '{name}' uses freeform surface, which anthropic.messages does not support"
+        ),
+        _ => anyhow::bail!("tool '{name}' uses unsupported surface for anthropic.messages"),
     }
+    // Move only provider-facing fields. Scheduling and policy stay local.
+    let mut value = serde_json::Map::with_capacity(3 + usize::from(cache.is_some()));
+    value.insert("name".into(), Value::String(name));
+    value.insert("description".into(), Value::String(tool.description));
+    value.insert("input_schema".into(), tool.input_schema);
+    if let Some(cache) = cache {
+        value.insert("cache_control".into(), anthropic_cache_control(cache));
+    }
+    Ok(Value::Object(value))
 }
 
 fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>, Vec<String>)> {
     let mut out = Vec::new();
     let mut system_parts = Vec::new();
-    let mut pending_tool_results = Vec::new();
+    let mut row = None;
+    let mut finish = |row: Option<(&str, Vec<Value>)>| {
+        if let Some((role, mut blocks)) = row {
+            // Release spare capacity once per completed run, not on each append.
+            blocks.shrink_to_fit();
+            let mut message = json!({ "role": role, "content": [] });
+            message["content"] = Value::Array(blocks);
+            out.push(message);
+        }
+    };
 
     let mut messages = messages.into_iter();
     while let Some(message) = messages.next() {
@@ -223,30 +203,18 @@ fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>,
             );
             continue;
         }
-        if message.role == MessageRole::Tool {
-            // Reuse spare final slots; a pending batch must still flush in order.
-            let target = if pending_tool_results.is_empty()
-                && let Some(blocks) = last_role_content(&mut out, "user")
-                && message.parts.len() <= blocks.capacity() - blocks.len()
-            {
-                blocks
-            } else {
-                &mut pending_tool_results
-            };
-            target.extend(tool_result_blocks(message));
-            continue;
-        }
 
-        if !pending_tool_results.is_empty() {
-            push_message(&mut out, "user", std::mem::take(&mut pending_tool_results));
-        }
-
+        // Tool results belong to the same user run, even across system messages.
         let role = anthropic_role(&message);
         let mut blocks = Vec::new();
-        let target = last_role_content(&mut out, role).unwrap_or(&mut blocks);
+        let target = match &mut row {
+            Some((previous, content)) if *previous == role => content,
+            _ => &mut blocks,
+        };
         // A single text block between alternating turns cannot grow into a
         // same-role run. Leave merged, skipped and tool batches on their usual path.
         if target.is_empty()
+            && message.role != MessageRole::Tool
             && single_text(&message)
             && messages.as_slice().first().is_none_or(|next| {
                 matches!(next.role, MessageRole::User | MessageRole::Assistant)
@@ -257,15 +225,13 @@ fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>,
             target.reserve_exact(1);
         }
         append_content_blocks(message, target)?;
+        // Empty or omitted parts must not break the preceding run.
         if !blocks.is_empty() {
-            push_new_message(&mut out, role, blocks);
+            finish(row.replace((role, blocks)));
         }
     }
 
-    if !pending_tool_results.is_empty() {
-        push_message(&mut out, "user", pending_tool_results);
-    }
-
+    finish(row);
     Ok((out, system_parts))
 }
 
@@ -290,6 +256,9 @@ fn anthropic_role(message: &CanonicalMessage) -> &'static str {
 fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> Result<()> {
     for part in message.parts {
         match part.payload {
+            ContentPart::ToolResult { result } => blocks.push(tool_result_block(result)),
+            // A tool envelope exposes only its results, not other attached parts.
+            _ if message.role == MessageRole::Tool => continue,
             ContentPart::Text { text } => blocks.push(text_block("text", text)),
             ContentPart::Context { chunk } => {
                 blocks.push(context_text_block("text", std::borrow::Cow::Owned(chunk)))
@@ -316,7 +285,6 @@ fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> 
                     ));
                 }
             },
-            ContentPart::ToolResult { result } => blocks.push(tool_result_block(result)),
             ContentPart::ReasoningSummary { text } => {
                 blocks.push(text_block("text", format!("Reasoning summary: {text}")));
             }
@@ -357,16 +325,6 @@ fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> 
         }
     }
     Ok(())
-}
-
-fn tool_result_blocks(message: CanonicalMessage) -> impl Iterator<Item = Value> {
-    message
-        .parts
-        .into_iter()
-        .filter_map(|part| match part.payload {
-            ContentPart::ToolResult { result } => Some(tool_result_block(result)),
-            _ => None,
-        })
 }
 
 /// Provider wire shape shared by local attachments and inline tool images.
@@ -426,28 +384,6 @@ fn tool_result_block(mut result: crate::domain::ToolResult) -> Value {
     });
     block["content"] = content;
     block
-}
-
-fn last_role_content<'a>(out: &'a mut [Value], role: &str) -> Option<&'a mut Vec<Value>> {
-    let last = out.last_mut()?;
-    if last.get("role").and_then(Value::as_str) != Some(role) {
-        return None;
-    }
-    last.get_mut("content").and_then(Value::as_array_mut)
-}
-
-fn push_message(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
-    if let Some(content) = last_role_content(out, role) {
-        content.extend(blocks);
-    } else {
-        push_new_message(out, role, blocks);
-    }
-}
-
-fn push_new_message(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
-    let mut message = json!({ "role": role, "content": [] });
-    message["content"] = Value::Array(blocks);
-    out.push(message);
 }
 
 #[test]

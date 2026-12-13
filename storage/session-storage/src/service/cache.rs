@@ -1,10 +1,7 @@
 //! Disposable read caches are not canonical storage and never acquire a writer.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::OpenOptions,
-    io::{BufWriter, Write},
-};
+use std::io::{BufWriter, Write};
 
 const CACHE_ENVELOPE_ALLOWANCE: usize = 1024 * 1024;
 const MAX_CACHE_FILE_BYTES: usize = SESSION_STORAGE_MAX_CACHE_BYTES + CACHE_ENVELOPE_ALLOWANCE;
@@ -127,11 +124,7 @@ impl State {
         }
         // No create_dir_all: a cache write may never resurrect a deleted session.
         let temp = dir.join(format!(".storage-cache-{}.tmp", Uuid::new_v4()));
-        let result = (|| {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temp)?;
+        let Ok(destination) = publish_derived(&temp, |file| {
             {
                 // Compact headers stay cheap; long string runs bypass the buffer.
                 let mut writer = BufWriter::with_capacity(1024, &file);
@@ -147,16 +140,9 @@ impl State {
                 identity::resolve_session_identity(&dir)?.session_id == session_id,
                 "cache target identity changed"
             );
-            let destination = path(&dir, &key);
-            std::fs::rename(&temp, &destination)?;
-            Ok::<_, anyhow::Error>(destination)
-        })();
-        let destination = match result {
-            Ok(destination) => destination,
-            Err(_) => {
-                let _ = std::fs::remove_file(&temp);
-                return Ok(SessionStorageResponse::CacheWritten { etag: None });
-            }
+            Ok(path(&dir, &key))
+        }) else {
+            return Ok(SessionStorageResponse::CacheWritten { etag: None });
         };
         evict(&dir, &destination)?;
         Ok(SessionStorageResponse::CacheWritten { etag: Some(etag) })

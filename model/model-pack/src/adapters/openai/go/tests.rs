@@ -163,10 +163,7 @@ async fn new_workers_can_describe_a_discovered_model_without_network() {
     let fixture = json!({"data":[{"id":id,"type":"chat","limit":{"input":900,"output":100}}]});
     let (url, server) =
         test_http::server(vec![(200, "application/json", fixture.to_string())]).await;
-    assert_eq!(
-        discovering.catalog_from(&http, &url).await.unwrap().models[0].id,
-        id
-    );
+    assert_eq!(discovering.catalog_from(&http, &url).await.models[0].id, id);
     assert_eq!(server.await.unwrap().len(), 1);
 
     let restarted = Go::with_snapshot(Some(snapshot.clone())).unwrap();
@@ -203,7 +200,7 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
         *go.refresh_after.lock().await = None;
         let (bad, bad_server) =
             test_http::server(vec![(200, "application/json", invalid.to_string())]).await;
-        assert_eq!(go.catalog_from(&http, &bad).await.unwrap(), seed);
+        assert!(Arc::ptr_eq(&go.catalog_from(&http, &bad).await, &seed));
         assert_eq!(bad_server.await.unwrap().len(), 1);
     }
     *go.refresh_after.lock().await = None;
@@ -216,10 +213,9 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
     let (url, server) =
         test_http::server(vec![(200, "application/json", fixture.to_string())]).await;
     let (a, b) = tokio::join!(go.catalog_from(&http, &url), go.catalog_from(&http, &url));
-    let a = a.unwrap();
-    assert_eq!(a, b.unwrap());
+    assert!(Arc::ptr_eq(&a, &b));
     assert_eq!(
-        serde_json::to_value(&a).unwrap(),
+        serde_json::to_value(a.as_ref()).unwrap(),
         json!({"models":[
             {"id":"next-model","display_name":"next-model","description":null,"hidden":false,
              "reasoning_efforts":[],"default_reasoning_effort":null},
@@ -240,7 +236,7 @@ async fn live_catalog_is_shared_and_invalid_updates_keep_offline_models() {
     ]});
     let (bad, bad_server) =
         test_http::server(vec![(200, "application/json", duplicate.to_string())]).await;
-    assert_eq!(go.catalog_from(&http, &bad).await.unwrap(), a);
+    assert!(Arc::ptr_eq(&go.catalog_from(&http, &bad).await, &a));
     assert_eq!(
         go.capabilities("next-model").unwrap().max_input_tokens,
         Some(900)
@@ -255,26 +251,17 @@ async fn refresh_only_updates_models_and_warm_reads_need_no_refresh() {
     let fixture = json!({"data":[{"id":"refreshed","type":"chat","limit":{"input":1234}}]});
     let (url, server) =
         test_http::server(vec![(200, "application/json", fixture.to_string())]).await;
-    {
-        let mut refresh_after = go.refresh_after.lock().await;
-        assert!(
-            go.refresh_if_due(&http, &url, &mut refresh_after)
-                .await
-                .is_some()
-        );
-        assert!(
-            go.refresh_if_due(&http, &url, &mut refresh_after)
-                .await
-                .is_none()
-        );
-    }
+    let cold = go.catalog_from(&http, &url).await;
+    let deadline = go.refresh_after.lock().await.expect("fresh deadline");
+    let catalog = go.catalog_from(&http, &url).await;
+    assert!(Arc::ptr_eq(&cold, &catalog));
+    assert_eq!(*go.refresh_after.lock().await, Some(deadline));
     let requests = server.await.unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(
         go.capabilities("refreshed").unwrap().max_input_tokens,
         Some(1234)
     );
-    let catalog = go.catalog_from(&http, &url).await.unwrap();
     assert_eq!(catalog.models.len(), 1);
     assert_eq!(catalog.models[0].id, "refreshed");
 }

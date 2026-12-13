@@ -22,6 +22,35 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+// Project rows as they arrive, without collecting the wire array. Consumers
+// cannot stop early: malformed trailing rows must still be rejected.
+fn read_rows<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    source: D,
+    visit: impl FnMut(T),
+) -> Result<(), D::Error> {
+    use std::marker::PhantomData;
+
+    struct Rows<T, F>(F, PhantomData<fn(T)>);
+
+    impl<'de, T: serde::Deserialize<'de>, F: FnMut(T)> serde::de::Visitor<'de> for Rows<T, F> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sequence")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut rows: A) -> Result<(), A::Error> {
+            let Rows(mut visit, _) = self;
+            while let Some(row) = rows.next_element()? {
+                visit(row);
+            }
+            Ok(())
+        }
+    }
+
+    source.deserialize_seq(Rows(visit, PhantomData))
+}
+
 const MODELS: &str = "https://opencode.ai/inference/go/v1/models";
 const USAGE: &str = "https://opencode.ai/inference/go/v1/usage";
 const BUDGETS: &str = "https://opencode.ai/console/api/policies/current-budgets";
@@ -89,55 +118,38 @@ impl Go {
         }
         Ok(())
     }
-    pub(crate) async fn catalog(&self, http: &Client) -> Result<ModelCatalog> {
-        self.catalog_from(http, MODELS).await
+    pub(crate) async fn catalog(&self, http: &Client) -> ModelCatalog {
+        // Materialize the selected generation after releasing both locks.
+        Arc::unwrap_or_clone(self.catalog_from(http, MODELS).await)
     }
 
-    async fn catalog_from(&self, http: &Client, url: &str) -> Result<ModelCatalog> {
+    async fn catalog_from(&self, http: &Client, url: &str) -> Arc<ModelCatalog> {
         let mut refresh_after = self.refresh_after.lock().await;
-        Ok(
-            match self.refresh_if_due(http, url, &mut refresh_after).await {
-                Some(catalog) => catalog,
-                None => self.models.read().unwrap().catalog(),
-            },
-        )
-    }
-
-    // A newly fetched list still needs a validated public projection. At a
-    // warm/backoff hit, only a caller actually requesting the list needs it.
-    async fn refresh_if_due(
-        &self,
-        http: &Client,
-        url: &str,
-        refresh_after: &mut Option<Instant>,
-    ) -> Option<ModelCatalog> {
+        let cached = || self.models.read().unwrap().catalog();
         if refresh_after.is_some_and(|deadline| Instant::now() < deadline) {
-            return None;
+            return cached();
         }
         let fresh = bytes(
             http.get(url).timeout(Duration::from_secs(3)),
             CATALOG_MAX_BYTES,
         )
         .await
-        .and_then(|raw| {
-            Models::parse_with_catalog(&raw).map(|(models, catalog)| (raw, models, catalog))
-        });
-        if let Ok((raw, models, catalog)) = fresh {
-            *self.models.write().unwrap() = models;
-            *refresh_after = Some(Instant::now() + Duration::from_secs(300));
-            if let Some(path) = self.catalog_snapshot.clone() {
-                let _ =
-                    tokio::task::spawn_blocking(move || write_catalog_snapshot(&path, &raw)).await;
-            } else {
-                drop(raw);
-            }
-            // Materialize the exact published generation after retiring the old rows and body.
-            return Some(Arc::unwrap_or_clone(catalog));
+        .and_then(|raw| Models::parse(&raw).map(|models| (raw, models)));
+        let Ok((raw, models)) = fresh else {
+            // Keep the last valid list or the packaged seed and retry in 15 seconds.
+            *refresh_after = Some(Instant::now() + Duration::from_secs(15));
+            return cached();
+        };
+        // A peer snapshot can replace our models while we write this generation.
+        let catalog = models.catalog();
+        *self.models.write().unwrap() = models;
+        *refresh_after = Some(Instant::now() + Duration::from_secs(300));
+        if let Some(path) = self.catalog_snapshot.clone() {
+            let _ = tokio::task::spawn_blocking(move || write_catalog_snapshot(&path, &raw)).await;
         }
-        // Keep the last valid list or the packaged offline snapshot. Retry in 15 seconds.
-        *refresh_after = Some(Instant::now() + Duration::from_secs(15));
-        None
+        catalog
     }
+
     pub(super) async fn quota(&self, http: &Client, config: &Value) -> Result<ModelQuotaSnapshot> {
         self.quota_from(http, config, USAGE, BUDGETS).await
     }

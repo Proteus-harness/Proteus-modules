@@ -1,7 +1,7 @@
 //! Atomic writes, bounded reads, and digests for local storage objects.
 pub use crate::digest_hex::{append_digest_hex, digest_hex, digest_matches, lower_hex_matches};
 use crate::{create_dir_all_durable, sync_directory};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
 use std::{
     fs::{File, OpenOptions},
@@ -67,6 +67,19 @@ fn open_regular_with_metadata(path: &Path) -> Result<(File, std::fs::Metadata)> 
     Ok((file, metadata))
 }
 
+// Retry interruptions in every bounded path. Only EOF ends a chunk loop;
+// one short read is not proof of the object's length.
+fn read_chunk(reader: &mut impl Read, output: &mut [u8]) -> std::io::Result<Option<usize>> {
+    loop {
+        match reader.read(output) {
+            Ok(0) => return Ok(None),
+            Ok(n) => return Ok(Some(n)),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Compare an existing object without retaining a second copy. Read through to
 /// EOF (or maximum + 1) even after a mismatch so size and I/O errors still win.
 pub fn bounded_file_eq(path: &Path, expected: &[u8], maximum: usize) -> Result<bool> {
@@ -74,14 +87,7 @@ pub fn bounded_file_eq(path: &Path, expected: &[u8], maximum: usize) -> Result<b
     let mut buffer = [0; 16 * 1024];
     let mut remaining = Some(expected);
     let mut total = 0;
-    loop {
-        let count = match file.read(&mut buffer) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if count == 0 {
-            break;
-        }
+    while let Some(count) = read_chunk(&mut file, &mut buffer)? {
         total += count;
         remaining = remaining.and_then(|rest| rest.strip_prefix(&buffer[..count]));
     }
@@ -97,29 +103,17 @@ pub fn bounded_read_into(path: &Path, maximum: usize, output: &mut [u8]) -> Resu
 
 fn read_bounded_into(reader: impl Read, maximum: usize, output: &mut [u8]) -> Result<usize> {
     let mut reader = reader.take(maximum as u64 + 1);
-    let mut read = |buffer: &mut [u8]| loop {
-        match reader.read(buffer) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            result => break result,
-        }
-    };
     let mut total = 0;
-    while total < output.len() {
-        let count = read(&mut output[total..])?;
-        if count == 0 {
-            break;
-        }
+    while total < output.len()
+        && let Some(count) = read_chunk(&mut reader, &mut output[total..])?
+    {
         total += count;
     }
     // On an exact fill, check for EOF without allocating a discard buffer.
-    if total == output.len() && read(&mut [0])? != 0 {
+    if total == output.len() && read_chunk(&mut reader, &mut [0])?.is_some() {
         total += 1;
         let mut trailing = [0; 8 * 1024];
-        loop {
-            let count = read(&mut trailing)?;
-            if count == 0 {
-                break;
-            }
+        while let Some(count) = read_chunk(&mut reader, &mut trailing)? {
             total += count;
         }
     }
@@ -157,17 +151,13 @@ fn read_bounded(mut file: File, maximum: usize, capacity: usize) -> Result<Vec<u
     bulk.read_to_end(&mut bytes)?;
     if bulk.limit() == 0 {
         let mut last = [0];
-        loop {
-            match file.read(&mut last) {
-                Ok(0) => break,
-                Ok(_) if bytes.len() == maximum => bail!("storage object exceeds {maximum} bytes"),
-                Ok(_) => {
-                    bytes.try_reserve_exact(1).map_err(std::io::Error::from)?;
-                    bytes.push(last[0]);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            }
+        while read_chunk(&mut file, &mut last)?.is_some() {
+            ensure!(
+                bytes.len() < maximum,
+                "storage object exceeds {maximum} bytes"
+            );
+            bytes.try_reserve_exact(1).map_err(std::io::Error::from)?;
+            bytes.push(last[0]);
         }
     }
     Ok(bytes)

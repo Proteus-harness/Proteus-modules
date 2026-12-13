@@ -1,5 +1,5 @@
 use proteus_contracts::{
-    domain::{Event, ToolCall, ToolChoice, ToolResult},
+    domain::{ToolCall, ToolChoice, ToolResult},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, InstructionBlock, InstructionKind, MessageRole,
     },
@@ -10,11 +10,8 @@ use proteus_contracts::{
 use serde_json::{Value, json};
 
 use crate::{
-    host::{complete_model, emit_event, execute_tool},
-    metadata::with_workflow_phase,
-    output_text::into_message_text,
-    scaffold::TurnScaffold,
-    validation::{into_response_output_message, validate_model_response},
+    host::execute_tool, metadata::with_workflow_phase, output_text::into_message_text,
+    sampling::sample_prepared, scaffold::TurnScaffold, validation::into_response_output_message,
 };
 
 pub(crate) const PROJECT_CHECK_MODULE_ID: &str = "coding.project_check";
@@ -193,29 +190,14 @@ fn check_project(
     }));
     request.limits.max_input_tokens = input.runtime.max_input_tokens;
 
-    emit_event(
-        host,
-        &Event::ModelRequestPrepared {
-            model: request.model.clone(),
-        },
-    )?;
-    let response = complete_model(host, &request, "project_check_explain_failure")?;
-    emit_event(
-        host,
-        &Event::ModelResponseReceived {
-            finish_reason: response.finish_reason.clone(),
-        },
-    )?;
-    validate_model_response("project_check_explain_failure", &request, &response)?;
+    const PHASE: &str = "project_check_explain_failure";
+    let response = sample_prepared(host, &request, PHASE)?;
     drop(request);
     let model_finish_reason = match serde_json::to_value(&response.finish_reason) {
         Ok(Value::String(reason)) => Some(reason),
         _ => None,
     };
-    let explanation = into_message_text(into_response_output_message(
-        "project_check_explain_failure",
-        response,
-    )?);
+    let explanation = into_message_text(into_response_output_message(PHASE, response)?);
 
     Ok(CheckReport {
         text: format!(

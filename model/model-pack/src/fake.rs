@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::{
     contracts::{Model, ModelEventStream},
-    domain::{ModelRef, ToolCall, ToolResult, new_call_id},
+    domain::{ModelRef, ToolCall, new_call_id},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart, FinishReason,
         MessageRole, ModelCapabilities, ModelStreamEvent,
@@ -69,7 +69,7 @@ impl FakeModelClient {
         request: CanonicalModelRequest,
         stream: bool,
     ) -> Result<ModelEventStream> {
-        let response = self.complete_response(request)?;
+        let response = fake_response(request);
         let Some(chunking) = self.stream_chunking.as_ref().filter(|_| stream) else {
             // Обычное поведение: всё одним Response-event'ом.
             return Ok(Box::pin(stream::once(async move {
@@ -115,83 +115,78 @@ fn text_for_deltas(message: &CanonicalMessage) -> Cow<'_, str> {
     Cow::Owned(message.display_text())
 }
 
-impl FakeModelClient {
-    fn complete_response(&self, request: CanonicalModelRequest) -> Result<CanonicalModelResponse> {
-        let user_text = match latest_turn_input(&request) {
-            LatestTurnInput::User(text) => text,
-            LatestTurnInput::ToolResult(result) => {
-                let result_text = result.text_or_status();
-                let message = CanonicalMessage::text(
-                    MessageRole::Assistant,
-                    format!("Fake final answer after tool result:\n{result_text}"),
-                );
-                return Ok(
-                    CanonicalModelResponse::new(message, Vec::new(), FinishReason::Stop)
-                        .with_provider_metadata(json!({"provider": "fake"})),
-                );
+fn fake_response(request: CanonicalModelRequest) -> CanonicalModelResponse {
+    for message in request.messages.iter().rev() {
+        // Even empty user text wins over any tool results in the same row.
+        if message.role == MessageRole::User {
+            for part in &message.parts {
+                if let ContentPart::Text { text } = &part.payload {
+                    return user_response(&request, text);
+                }
             }
-            LatestTurnInput::Other => "",
-        };
-
-        // Trigger pattern `remember_fact <content>` emits a real tool call into
-        // the remember_fact builtin. This lets integration tests exercise the
-        // full tool-call round trip without depending on an external worker.
-        // Historical "read_file <path>" trigger was retired when file tools
-        // moved to the reference process worker. It is now available again
-        // only when the request explicitly exposes that process tool, which
-        // makes it useful for installed/component integration evidence without
-        // inventing a hidden builtin fallback.
-        let trigger = user_text.trim();
-        if let Some(path) = parse_read_file_request(trigger)
-            && request.tools.iter().any(|tool| tool.name == "read_file")
-        {
-            return Ok(tool_response("read_file", json!({ "path": path })));
         }
-        if is_apply_patch_request(trigger) {
-            return Ok(tool_response(
-                "apply_patch",
-                json!({ "patch": "*** Begin Patch\n*** Add File: smoke.txt\n+smoke\n*** End Patch" }),
-            ));
+        for part in message.parts.iter().rev() {
+            if let ContentPart::ToolResult { result } = &part.payload {
+                return text_response(format!(
+                    "Fake final answer after tool result:\n{}",
+                    result.text_or_status()
+                ));
+            }
         }
-        if is_request_user_input_request(trigger) {
-            return Ok(tool_response(
-                "request_user_input",
-                json!({
-                    "title": "Smoke input",
-                    "header": "Choice",
-                    "question": "Which smoke path should continue?",
-                    "options": [
-                        { "label": "Approve", "description": "approve the smoke request" },
-                        { "label": "Deny", "description": "deny the smoke request" }
-                    ]
-                }),
-            ));
-        }
-        if let Some(fact) = parse_remember_fact_request(trigger) {
-            return Ok(tool_response(
-                "remember_fact",
-                json!({ "kind": "fact", "content": fact }),
-            ));
-        }
-
-        let context_chunks = request
-            .messages
-            .iter()
-            .flat_map(|message| &message.parts)
-            .filter(|part| matches!(&part.payload, ContentPart::Context { .. }))
-            .count();
-        let message = CanonicalMessage::text(
-            MessageRole::Assistant,
-            format!(
-                "Fake final answer. task={user_text:?}; context_chunks={context_chunks}; tools={}",
-                request.tools.len()
-            ),
-        );
-        Ok(
-            CanonicalModelResponse::new(message, Vec::new(), FinishReason::Stop)
-                .with_provider_metadata(json!({"provider": "fake"})),
-        )
     }
+    user_response(&request, "")
+}
+
+fn user_response(request: &CanonicalModelRequest, user_text: &str) -> CanonicalModelResponse {
+    // The process tool read_file is only available when explicitly exposed.
+    let trigger = user_text.trim();
+    if let Some(path) = parse_read_file_request(trigger)
+        && request.tools.iter().any(|tool| tool.name == "read_file")
+    {
+        return tool_response("read_file", json!({ "path": path }));
+    }
+    if smoke_trigger(trigger, "apply_patch") {
+        return tool_response(
+            "apply_patch",
+            json!({ "patch": "*** Begin Patch\n*** Add File: smoke.txt\n+smoke\n*** End Patch" }),
+        );
+    }
+    if smoke_trigger(trigger, "request_user_input")
+        || trigger.eq_ignore_ascii_case("ask_user_input")
+    {
+        return tool_response(
+            "request_user_input",
+            json!({
+                "title": "Smoke input",
+                "header": "Choice",
+                "question": "Which smoke path should continue?",
+                "options": [
+                    { "label": "Approve", "description": "approve the smoke request" },
+                    { "label": "Deny", "description": "deny the smoke request" }
+                ]
+            }),
+        );
+    }
+    if let Some(fact) = parse_remember_fact_request(trigger) {
+        return tool_response("remember_fact", json!({ "kind": "fact", "content": fact }));
+    }
+
+    let context_chunks = request
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter(|part| matches!(&part.payload, ContentPart::Context { .. }))
+        .count();
+    text_response(format!(
+        "Fake final answer. task={user_text:?}; context_chunks={context_chunks}; tools={}",
+        request.tools.len()
+    ))
+}
+
+fn text_response(text: String) -> CanonicalModelResponse {
+    let message = CanonicalMessage::text(MessageRole::Assistant, text);
+    CanonicalModelResponse::new(message, Vec::new(), FinishReason::Stop)
+        .with_provider_metadata(json!({"provider": "fake"}))
 }
 
 fn tool_response(name: &str, args: serde_json::Value) -> CanonicalModelResponse {
@@ -204,38 +199,6 @@ fn tool_response(name: &str, args: serde_json::Value) -> CanonicalModelResponse 
         .with_provider_metadata(json!({"provider": "fake"}))
 }
 
-enum LatestTurnInput<'a> {
-    User(&'a str),
-    ToolResult(&'a ToolResult),
-    Other,
-}
-
-fn latest_turn_input(request: &CanonicalModelRequest) -> LatestTurnInput<'_> {
-    for message in request.messages.iter().rev() {
-        // The first user text in a row wins even if a later part is a tool result.
-        if message.role == MessageRole::User
-            && let Some(text) = message.parts.iter().find_map(|part| match &part.payload {
-                ContentPart::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-        {
-            return LatestTurnInput::User(text);
-        }
-        if let Some(result) = message
-            .parts
-            .iter()
-            .rev()
-            .find_map(|part| match &part.payload {
-                ContentPart::ToolResult { result } => Some(result),
-                _ => None,
-            })
-        {
-            return LatestTurnInput::ToolResult(result);
-        }
-    }
-    LatestTurnInput::Other
-}
-
 fn parse_remember_fact_request(trimmed: &str) -> Option<&str> {
     trimmed
         .strip_prefix("remember_fact ")
@@ -244,22 +207,17 @@ fn parse_remember_fact_request(trimmed: &str) -> Option<&str> {
         .filter(|content| !content.is_empty())
 }
 
-fn is_apply_patch_request(trimmed: &str) -> bool {
-    trimmed.eq_ignore_ascii_case("apply_patch")
-        || trimmed.starts_with("apply_patch ")
-        || trimmed.starts_with("apply_patch:")
+// Only a bare command is case-insensitive; parameterized forms are exact.
+fn smoke_trigger(trimmed: &str, command: &str) -> bool {
+    trimmed.eq_ignore_ascii_case(command)
+        || trimmed
+            .strip_prefix(command)
+            .is_some_and(|tail| tail.starts_with([' ', ':']))
 }
 
 fn parse_read_file_request(trimmed: &str) -> Option<&str> {
     let path = trimmed.strip_prefix("read_file ")?.trim();
     (!path.is_empty()).then_some(path)
-}
-
-fn is_request_user_input_request(trimmed: &str) -> bool {
-    trimmed.eq_ignore_ascii_case("request_user_input")
-        || trimmed.starts_with("request_user_input ")
-        || trimmed.starts_with("request_user_input:")
-        || trimmed.eq_ignore_ascii_case("ask_user_input")
 }
 
 #[cfg(test)]
@@ -270,6 +228,17 @@ mod tests {
         model_standard::{CanonicalMessage, MessageRole, ModelStreamEvent},
     };
     use futures_util::StreamExt;
+
+    async fn first_response(
+        client: &FakeModelClient,
+        request: CanonicalModelRequest,
+    ) -> CanonicalModelResponse {
+        let mut stream = client.stream(request).await.unwrap();
+        match stream.next().await.unwrap().unwrap() {
+            ModelStreamEvent::Response { response } => response,
+            other => panic!("expected response event, got {other:?}"),
+        }
+    }
 
     fn sample_request() -> CanonicalModelRequest {
         CanonicalModelRequest::new(
@@ -363,12 +332,7 @@ mod tests {
             ModelRef::new("fake", "x"),
             vec![CanonicalMessage::text(MessageRole::User, "apply_patch")],
         );
-        let mut stream = client.stream(request).await.unwrap();
-        let event = stream.next().await.unwrap().unwrap();
-        let response = match event {
-            ModelStreamEvent::Response { response } => response,
-            other => panic!("expected response event, got {other:?}"),
-        };
+        let response = first_response(&client, request).await;
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].name, "apply_patch");
         assert_eq!(
@@ -393,11 +357,7 @@ mod tests {
             json!({"type": "object"}),
             ToolSafety::ReadOnly,
         )]);
-        let mut stream = client.stream(request).await.unwrap();
-        let response = match stream.next().await.unwrap().unwrap() {
-            ModelStreamEvent::Response { response } => response,
-            other => panic!("expected response event, got {other:?}"),
-        };
+        let response = first_response(&client, request).await;
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].name, "read_file");
         assert_eq!(response.tool_calls[0].args["path"], "probe.txt");
@@ -407,11 +367,7 @@ mod tests {
             ModelRef::new("fake", "x"),
             vec![CanonicalMessage::text(MessageRole::User, padded)],
         );
-        let mut stream = client.stream(without_tool).await.unwrap();
-        let response = match stream.next().await.unwrap().unwrap() {
-            ModelStreamEvent::Response { response } => response,
-            other => panic!("expected response event, got {other:?}"),
-        };
+        let response = first_response(&client, without_tool).await;
         assert!(response.tool_calls.is_empty());
         assert_eq!(
             response.messages[0].display_text(),
@@ -429,12 +385,7 @@ mod tests {
                 "request_user_input",
             )],
         );
-        let mut stream = client.stream(request).await.unwrap();
-        let event = stream.next().await.unwrap().unwrap();
-        let response = match event {
-            ModelStreamEvent::Response { response } => response,
-            other => panic!("expected response event, got {other:?}"),
-        };
+        let response = first_response(&client, request).await;
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].name, "request_user_input");
         assert_eq!(
@@ -453,29 +404,24 @@ mod tests {
         };
         let request = |rows| CanonicalModelRequest::new(ModelRef::new("fake", "x"), rows);
 
-        let client = FakeModelClient::default();
-        let user_wins = client
-            .complete_response(request(vec![CanonicalMessage::new(
-                MessageRole::User,
-                vec![text(""), result("ignored"), text("also ignored")],
-            )]))
-            .unwrap();
+        let user_wins = fake_response(request(vec![CanonicalMessage::new(
+            MessageRole::User,
+            vec![text(""), result("ignored"), text("also ignored")],
+        )]));
         assert_eq!(
             user_wins.messages[0].display_text(),
             r#"Fake final answer. task=""; context_chunks=0; tools=0"#
         );
 
-        let tool_wins = client
-            .complete_response(request(vec![
-                CanonicalMessage::text(MessageRole::User, "old prompt"),
-                CanonicalMessage::new(
-                    MessageRole::Assistant,
-                    vec![result("first"), result("last")],
-                ),
-                CanonicalMessage::new(MessageRole::User, Vec::new()),
-                CanonicalMessage::text(MessageRole::Assistant, "irrelevant"),
-            ]))
-            .unwrap();
+        let tool_wins = fake_response(request(vec![
+            CanonicalMessage::text(MessageRole::User, "old prompt"),
+            CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![result("first"), result("last")],
+            ),
+            CanonicalMessage::new(MessageRole::User, Vec::new()),
+            CanonicalMessage::text(MessageRole::Assistant, "irrelevant"),
+        ]));
         assert_eq!(
             tool_wins.messages[0].display_text(),
             "Fake final answer after tool result:\nlast"
@@ -502,12 +448,7 @@ mod tests {
                 CanonicalMessage::text(MessageRole::User, "request_user_input"),
             ],
         );
-        let mut stream = client.stream(request).await.unwrap();
-        let event = stream.next().await.unwrap().unwrap();
-        let response = match event {
-            ModelStreamEvent::Response { response } => response,
-            other => panic!("expected response event, got {other:?}"),
-        };
+        let response = first_response(&client, request).await;
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].name, "request_user_input");
     }

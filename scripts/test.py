@@ -16,61 +16,53 @@ MODEL_PACK = "model-pack"
 CORE_SOURCE_FIXTURES = {MODEL_PACK, "rg-search", REFERENCE_MODULE}
 
 
-def explicit_packages(args):
-    """Read plain Cargo package IDs and flag selections that still need metadata."""
+def fixture_scope(args):
+    """Canonicalize package spellings for fixture selection, never for Cargo itself."""
     selectors = {"--workspace", "--all", "--exclude", "--manifest-path"}
     packages = set()
     broad = False
-    cargo_args = iter(args)
-    for arg in cargo_args:
-        if arg.split("=", 1)[0] in selectors:
-            broad = True
-            continue
-        if arg in ("-p", "--package"):
-            package = next(cargo_args, "")
-        elif arg.startswith("--package="):
-            package = arg.split("=", 1)[1]
-        elif arg.startswith("-p"):
-            package = arg[2:]
-        else:
-            continue
-        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", package):
-            broad = True
-            continue
-        packages.add(package)
-    return packages, broad
-
-
-def reference_own_fixture_target(cargo_args):
-    """Recognize a sole Reference target whose fixture requirements we know."""
-    need_package = True
-    targets = {"patch_transaction", "model_exports", "context_preparation_interop",
-               "project_check_workflow"}
-    target = None
-    targets.add("conformance")
-    flags = {"--locked", "--offline", "--frozen", "--release", "-r",
-             "--no-fail-fast", "-q", "--quiet", "-v", "-vv", "--verbose"}
-    args = iter(cargo_args)
+    normalized = []
+    args = iter(args)
     for arg in args:
         if arg in ("-p", "--package"):
             arg = "--package=" + next(args, "")
         elif arg.startswith("-p"):
             arg = "--package=" + arg[2:]
-        elif arg in ("--test", "--bin"):
-            arg += "=" + next(args, "")
-        if arg in flags:
-            continue
+        normalized.append(arg)
         option, _, value = arg.partition("=")
-        if arg == f"--package={REFERENCE_MODULE}" and need_package:
-            need_package = False
-        elif target is None and (
-            (option == "--test" and value in targets)
-            or (option == "--bin" and value == REFERENCE_MODULE)
-        ):
-            target = value
-        else:
-            return None
-    return None if need_package else target
+        if option in selectors:
+            broad = True
+        elif option == "--package":
+            if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", value):
+                packages.add(value)
+            else:
+                broad = True
+    target = None
+    if not broad and packages == {REFERENCE_MODULE}:
+        target = reference_own_fixture_target(normalized)
+    return packages, broad, target
+
+
+def reference_own_fixture_target(args):
+    """Only one Reference selection plus one known target can narrow the setup."""
+    flags = {"--locked", "--offline", "--frozen", "--release", "-r",
+             "--no-fail-fast", "-q", "--quiet", "-v", "-vv", "--verbose"}
+    targets = {"--test": {"patch_transaction", "model_exports", "context_preparation_interop",
+                         "project_check_workflow", "conformance"},
+               "--bin": {REFERENCE_MODULE}}
+    args = iter(args)
+    selected = []
+    for arg in args:
+        if arg in targets:
+            arg += "=" + next(args, "")
+        if arg not in flags:
+            selected.append(arg)
+    package = f"--package={REFERENCE_MODULE}"
+    if len(selected) != 2 or package not in selected:
+        return None
+    selected.remove(package)
+    option, _, value = selected[0].partition("=")
+    return value if value in targets.get(option, ()) else None
 
 
 def pinned_harness_root(env, *, plain_full):
@@ -99,7 +91,7 @@ def main(args):
         values = [value for value in env.get(key, "").split(",") if value]
         env[key] = ",".join(dict.fromkeys([*values, "localhost", "127.0.0.1", "::1"]))
     cargo_args = args[:args.index("--")] if "--" in args else args
-    packages, broad = explicit_packages(cargo_args)
+    packages, broad, target = fixture_scope(cargo_args)
     command = ["cargo", "test"]
     if "--locked" not in cargo_args:
         command.append("--locked")
@@ -107,35 +99,30 @@ def main(args):
     if packages and not broad and "--no-run" in cargo_args:
         # These fixtures are consumed by running tests, not by rustc.
         return subprocess.call(command, cwd=ROOT, env=env)
-    reference_target = reference_own_fixture_target(cargo_args)
     auxiliary_overrides = (
         "PROTEUS_TEST_HARNESS_ROOT", "PROTEUS_TEST_MODULE_ARTIFACTS",
         "PROTEUS_TEST_SESSION_STORAGE_MODULE", "PROTEUS_HOOK_SDK_ROOT",
     )
-    explicit_auxiliary = any(key in env for key in auxiliary_overrides)
-    if reference_target == "patch_transaction" or (
-        reference_target in ("model_exports", REFERENCE_MODULE) and not explicit_auxiliary
-    ):
-        # These targets need no independently prepared runtime fixtures.
+    # Only patch_transaction is independent even with explicit fixture overrides.
+    if target != "patch_transaction" and any(key in env for key in auxiliary_overrides):
+        target = None
+    if target in ("patch_transaction", "model_exports", "conformance", REFERENCE_MODULE):
         return subprocess.call(command, cwd=ROOT, env=env)
-    # Both example-based targets need the pinned Core checkout. Only the
-    # project check also needs the independent Storage executable.
-    core_example = reference_target in {"context_preparation_interop", "project_check_workflow"} \
-        and not explicit_auxiliary
-    if reference_target == "conformance" and not explicit_auxiliary:
-        # Wire conformance binds to Cargo's own Reference executable.
-        return subprocess.call(command, cwd=ROOT, env=env)
+    # Both examples need pinned Core sources, only project_check needs Storage.
+    core_example = target in ("context_preparation_interop", "project_check_workflow")
     reference = (full or REFERENCE_MODULE in packages) and not core_example
-    needs_storage = MODEL_PACK in packages or (core_example and reference_target == "project_check_workflow")
+    needs_storage = MODEL_PACK in packages or target == "project_check_workflow"
     if broad or not packages or packages & CORE_SOURCE_FIXTURES:
         harness = pinned_harness_root(env, plain_full=full and args == ["--workspace", "--no-fail-fast"])
         env["PROTEUS_TEST_HARNESS_ROOT"] = str(harness)
-    if reference:
+    if reference or (needs_storage and not env.get("PROTEUS_TEST_SESSION_STORAGE_MODULE")):
+        selection = [] if reference else ["--package", "session-storage"]
         binaries = json.loads(subprocess.check_output(
-            [sys.executable, str(ROOT / "package.py"), "--profile", "dev", "--print-artifacts"],
+            [sys.executable, str(ROOT / "package.py"), "--profile", "dev", *selection, "--print-artifacts"],
             cwd=ROOT, env=env, text=True,
         ))
         env["PROTEUS_TEST_SESSION_STORAGE_MODULE"] = binaries["session-storage"]
+    if reference:
         env["PROTEUS_TEST_MODULE_ARTIFACTS"] = str(ROOT / "dist/.artifacts/dev.json")
         # Installer integration tests use the real pinned dependency trees.
         # Fresh CI checkouts have no node_modules to copy into the fixture.
@@ -148,13 +135,6 @@ def main(args):
         env["PROTEUS_HOOK_SDK_ROOT"] = str(harness / "examples/modules/hook-process")
         hook_tests = sorted((ROOT / "hook/claude-command-hooks/tests").glob("*.test.mjs"))
         subprocess.run(["node", "--test", *map(str, hook_tests)], cwd=ROOT, env=env, check=True)
-    elif needs_storage and not env.get("PROTEUS_TEST_SESSION_STORAGE_MODULE"):
-        binaries = json.loads(subprocess.check_output(
-            [sys.executable, str(ROOT / "package.py"), "--profile", "dev",
-             "--package", "session-storage", "--print-artifacts"],
-            cwd=ROOT, env=env, text=True,
-        ))
-        env["PROTEUS_TEST_SESSION_STORAGE_MODULE"] = binaries["session-storage"]
     return subprocess.call(command, cwd=ROOT, env=env)
 
 

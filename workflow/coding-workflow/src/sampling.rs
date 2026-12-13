@@ -2,7 +2,7 @@
 //!
 //! Phase selection and history/tool-result ownership remain with the caller.
 use crate::{
-    host::{complete_model, emit_event, request_from_state},
+    host::{RequestStage, complete_model, emit_event, request_from_state},
     scaffold::{PersistentRepair, TurnScaffold},
     token_accounting::LastModelUsage,
     validation::validate_model_response,
@@ -27,14 +27,24 @@ pub(crate) fn sample_step(
     last_usage: &mut Option<LastModelUsage>,
     step: SamplingStep<'_>,
 ) -> Result<CanonicalModelResponse, ProcessModuleError> {
+    let sample = |request: &mut CanonicalModelRequest| {
+        // Disable tools only after any history replacement is acknowledged.
+        if step.disable_tools {
+            request.tools.clear();
+            request.tool_choice = ToolChoice::None;
+        }
+        sample_prepared(host, request, step.phase)
+    };
     let mut prepared = request_from_state(
         input,
         host,
         turn.request_history(),
-        step.system_instructions,
-        step.developer_instructions,
-        step.phase,
-        last_usage.as_ref(),
+        RequestStage::Workflow {
+            phase: step.phase,
+            system: step.system_instructions,
+            developer: step.developer_instructions,
+            last_usage: last_usage.as_ref(),
+        },
     )?;
     if turn.apply_compaction_report(
         prepared.compaction,
@@ -51,9 +61,9 @@ pub(crate) fn sample_step(
             messages: &mut turn.model_messages,
         };
         loan.request.messages = std::mem::take(loan.messages);
-        return sample_prepared(host, &mut loan.request, step);
+        return sample(&mut loan.request);
     }
-    sample_prepared(host, &mut prepared.request, step)
+    sample(&mut prepared.request)
 }
 
 struct HistoryLoan<'a> {
@@ -67,32 +77,25 @@ impl Drop for HistoryLoan<'_> {
     }
 }
 
-fn sample_prepared(
-    host: &mut WorkflowModuleHostMut<'_>,
-    request: &mut CanonicalModelRequest,
-    step: SamplingStep<'_>,
+pub(crate) fn sample_prepared(
+    host: &WorkflowModuleHostMut<'_>,
+    request: &CanonicalModelRequest,
+    phase: &str,
 ) -> Result<CanonicalModelResponse, ProcessModuleError> {
-    // Preserve preparation's selected-tool budget. Suppress tools only after
-    // any history replacement has been acknowledged, as in the original loops.
-    if step.disable_tools {
-        request.tools.clear();
-        request.tool_choice = ToolChoice::None;
-    }
     emit_event(
         host,
         &Event::ModelRequestPrepared {
             model: request.model.clone(),
         },
     )?;
-    let response = complete_model(host, request, step.phase)?;
+    let response = complete_model(host, request, phase)?;
     emit_event(
         host,
         &Event::ModelResponseReceived {
             finish_reason: response.finish_reason.clone(),
         },
     )?;
-    validate_model_response(step.phase, request, &response)?;
-    // Both loops need the validated messages, calls and usage, not the
-    // raw provider envelope. Release it before projecting or saving history.
+    validate_model_response(phase, request, &response)?;
+    // Callers consume the validated response, not the raw provider envelope.
     Ok(response.with_provider_metadata(serde_json::Value::Null))
 }

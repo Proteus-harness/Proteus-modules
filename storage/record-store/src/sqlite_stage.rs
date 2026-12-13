@@ -5,6 +5,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::ErrorKind,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -14,7 +15,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
-    object_io::digest_hex,
+    object_io::{digest_hex, digest_matches},
     sqlite_rows::{self, PrefixRows, PrefixStatus},
     sync_directory,
 };
@@ -74,14 +75,12 @@ pub fn write_stage_from(
     let mut scan = Seal::new(id)?;
     let parent = private_parent(path)?;
     refuse_sidecars(path)?;
-    let mut create = OpenOptions::new();
-    create.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        create.mode(0o600);
-    }
-    let file = create.open(path).context("reserve new SQLite stage")?;
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .context("reserve new SQLite stage")?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     // The offline artifact is one independently readable file. Unlike the
     // legacy/live SQLite writer, its transient rollback journal cannot survive
@@ -102,7 +101,10 @@ pub fn write_stage_from(
         result
     })?;
     ensure!(!rejected, "SQLite stage source ignored a rejected row");
-    let receipt = scan.finish();
+    let receipt = StageReceipt {
+        rows: scan.rows,
+        seal_sha256: digest_hex(scan.finish()),
+    };
     tx.execute(
         "INSERT INTO stage_manifest (singleton,format,scope,log_id,incarnation,source_manifest,row_count,seal_sha256)
          VALUES(1,?1,?2,?3,?4,?5,?6,?7)",
@@ -191,7 +193,11 @@ fn open_stage(
 ) -> Result<PinnedStage> {
     let mut scan = Seal::new(id)?;
     private_parent(path)?;
-    require_regular_file(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "SQLite stage is not a regular single-linked file"
+    );
     refuse_sidecars(path)?;
     ensure!(
         expected_seal_sha256.len() == 64
@@ -241,9 +247,8 @@ fn open_stage(
         })? == PrefixStatus::Complete,
         "incomplete or noncontiguous SQLite stage"
     );
-    let observed = scan.finish();
     ensure!(
-        observed.seal_sha256 == expected_seal_sha256,
+        digest_matches(scan.finish(), expected_seal_sha256),
         "SQLite stage content seal mismatch"
     );
     refuse_sidecars(path)?;
@@ -304,13 +309,10 @@ impl Seal {
         Ok(())
     }
 
-    fn finish(mut self) -> StageReceipt {
+    fn finish(mut self) -> digest::Digest {
         self.hash.update(&[0]);
         self.hash.update(&self.rows.to_be_bytes());
-        StageReceipt {
-            rows: self.rows,
-            seal_sha256: digest_hex(self.hash.finish()),
-        }
+        self.hash.finish()
     }
 }
 
@@ -322,38 +324,15 @@ fn digest_field(hash: &mut digest::Context, bytes: &[u8]) {
 fn private_parent(path: &Path) -> Result<&Path> {
     let parent = path.parent().context("missing SQLite stage directory")?;
     let metadata = fs::symlink_metadata(parent)?;
-    #[cfg(unix)]
-    let private = {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o077 == 0
-    };
-    #[cfg(not(unix))]
-    let private = false;
     ensure!(
         path.is_absolute()
             && path.file_name().is_some()
             && metadata.is_dir()
-            && private
+            && metadata.permissions().mode() & 0o077 == 0
             && parent == parent.canonicalize()?,
         "SQLite stage needs an absolute path in a canonical private directory"
     );
     Ok(parent)
-}
-
-fn require_regular_file(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    #[cfg(unix)]
-    let single_link = {
-        use std::os::unix::fs::MetadataExt;
-        metadata.nlink() == 1
-    };
-    #[cfg(not(unix))]
-    let single_link = false;
-    ensure!(
-        metadata.is_file() && single_link,
-        "SQLite stage is not a regular single-linked file"
-    );
-    Ok(())
 }
 
 fn refuse_sidecars(path: &Path) -> Result<()> {

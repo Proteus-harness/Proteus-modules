@@ -3,14 +3,16 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 mod staging;
 
+// Image IDs are lowercase, unlike historical mixed-case journal blob names.
+pub(super) fn valid_image_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
-    ensure!(
-        sha256.len() == 64
-            && sha256
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "invalid blob hash"
-    );
+    ensure!(valid_image_id(sha256), "invalid blob hash");
     ensure!(
         bytes <= SESSION_STORAGE_MAX_BLOB_BYTES,
         "blob exceeds maximum"
@@ -33,8 +35,8 @@ fn read_path(session: &SessionLocator, sha256: &str, bytes: u64) -> Result<PathB
 /// request, a response, or a full checkpoint. Opaque payloads are untouched.
 #[cfg(all(unix, feature = "private-conversation"))]
 pub(super) fn bind_image_paths(root: &Path, entry: &mut JournalEntry) -> Result<()> {
-    visit_images(entry, |image| {
-        image.path = object_path(root, &image.id, 0)?;
+    visit_image_paths(entry, |id, path| {
+        *path = object_path(root, id, 0)?;
         Ok(())
     })
 }
@@ -43,24 +45,38 @@ pub(super) fn bind_image_paths(root: &Path, entry: &mut JournalEntry) -> Result<
 // Only the prior managed path for this exact object is equivalent.
 #[cfg(all(unix, feature = "private-conversation"))]
 pub(super) fn legacy_retry_paths(dir: &Path, entry: &mut JournalEntry) -> Result<()> {
-    visit_images(entry, |image| {
-        if image.path == object_path(&conversation_migration::managed_root(dir), &image.id, 0)? {
-            image.path = object_path(dir, &image.id, 0)?;
+    visit_image_paths(entry, |id, path| {
+        if *path == object_path(&conversation_migration::managed_root(dir), id, 0)? {
+            *path = object_path(dir, id, 0)?;
         }
         Ok(())
     })
 }
 
+// Validation uses the same typed locations as rebinding, without changing the entry.
 #[cfg(all(unix, feature = "private-conversation"))]
-fn visit_images(
+pub(super) fn check_images(images: &[StorageBlobRef], entry: &mut JournalEntry) -> Result<()> {
+    visit_image_paths(entry, |id, _| {
+        ensure!(
+            images
+                .binary_search_by(|blob| blob.sha256.as_str().cmp(id))
+                .is_ok(),
+            "legacy attachment is missing from its session object store"
+        );
+        Ok(())
+    })
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+fn visit_image_paths(
     entry: &mut JournalEntry,
-    mut visit: impl FnMut(&mut proteus_contracts::domain::ImageRef) -> Result<()>,
+    mut visit: impl FnMut(&str, &mut PathBuf) -> Result<()>,
 ) -> Result<()> {
     use proteus_contracts::model_standard::ContentPart;
     attachments::visit_messages_mut(entry, |_, messages| {
         for part in messages.iter_mut().flat_map(|message| &mut message.parts) {
             if let ContentPart::Image { image } = &mut part.payload {
-                visit(image)?;
+                visit(&image.id, &mut image.path)?;
             }
         }
         Ok(())

@@ -13,19 +13,15 @@ pub(super) struct AnthropicUsage {
 }
 
 impl AnthropicUsage {
-    pub(super) fn merge(&mut self, usage: &Value) {
-        if let Some(value) = token_counter(usage.get("input_tokens")) {
-            self.input = Some(value);
-        }
-        if let Some(value) = token_counter(usage.get("output_tokens")) {
-            self.output = Some(value);
-        }
-        if let Some(value) = token_counter(usage.get("cache_creation_input_tokens")) {
-            self.cache_creation = Some(value);
-        }
-        if let Some(value) = token_counter(usage.get("cache_read_input_tokens")) {
-            self.cache_read = Some(value);
-        }
+    pub(super) fn merge_from(&mut self, envelope: &Value) {
+        let Some(usage) = envelope.get("usage") else {
+            return;
+        };
+        let read = |key: &str| token_counter(usage.get(key));
+        self.input = read("input_tokens").or(self.input);
+        self.output = read("output_tokens").or(self.output);
+        self.cache_creation = read("cache_creation_input_tokens").or(self.cache_creation);
+        self.cache_read = read("cache_read_input_tokens").or(self.cache_read);
     }
 
     pub(super) fn into_token_usage(self) -> Option<TokenUsage> {

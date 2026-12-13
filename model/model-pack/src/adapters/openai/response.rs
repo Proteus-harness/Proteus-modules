@@ -68,34 +68,22 @@ pub(super) fn from_openai_response_with_ids(
     if messages.is_empty() {
         messages.push(CanonicalMessage::new(MessageRole::Assistant, Vec::new()));
     }
-    let usage = parse_usage(&response);
     let mut resp = CanonicalModelResponse::from_messages(messages, tool_calls, finish_reason);
-    if let Some(u) = usage {
-        resp = resp.with_usage(u);
-    }
-    if let Some(end_turn) = response.get("end_turn").and_then(Value::as_bool) {
-        resp = resp.with_end_turn(end_turn);
-    }
+    resp.usage = response.get("usage").and_then(parse_usage);
+    resp.end_turn = response.get("end_turn").and_then(Value::as_bool);
     Ok(resp.with_provider_metadata(response))
 }
 
-fn parse_usage(response: &Value) -> Option<TokenUsage> {
-    let usage = response.get("usage")?;
+fn parse_usage(usage: &Value) -> Option<TokenUsage> {
     let input_tokens = token_counter(usage.get("input_tokens"))?;
     let output_tokens = token_counter(usage.get("output_tokens"))?;
-    let input_details = usage.get("input_tokens_details");
-    let output_details = usage.get("output_tokens_details");
-    let cached_input_tokens =
-        token_counter(input_details.and_then(|details| details.get("cached_tokens")));
-    let cache_creation_input_tokens =
-        token_counter(input_details.and_then(|details| details.get("cache_write_tokens")));
-    let reasoning_output_tokens =
-        token_counter(output_details.and_then(|details| details.get("reasoning_tokens")));
-
+    // Responses already counts cached input in its total, unlike Messages.
+    let input = &usage["input_tokens_details"];
+    let output = &usage["output_tokens_details"];
     Some(
         TokenUsage::new(input_tokens, output_tokens)
-            .with_cached_input_tokens(cached_input_tokens)
-            .with_cache_creation_input_tokens(cache_creation_input_tokens)
-            .with_reasoning_output_tokens(reasoning_output_tokens),
+            .with_cached_input_tokens(token_counter(input.get("cached_tokens")))
+            .with_cache_creation_input_tokens(token_counter(input.get("cache_write_tokens")))
+            .with_reasoning_output_tokens(token_counter(output.get("reasoning_tokens"))),
     )
 }

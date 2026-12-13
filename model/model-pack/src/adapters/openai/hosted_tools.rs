@@ -11,19 +11,17 @@ use crate::domain::{
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct OpenAiHostedToolsProfile {
-    supported_kinds: Vec<HostedToolKind>,
     enabled: Vec<HostedToolConfig>,
-    max_tool_calls: Option<u32>,
+    pub(super) max_tool_calls: Option<u32>,
 }
 
 impl OpenAiHostedToolsProfile {
-    pub(super) fn from_provider_config(config: &Value, capabilities: &Value) -> Result<Self> {
-        let supported_kinds = parse_supported_kinds(capabilities)?;
+    pub(super) fn from_provider_config(
+        config: &Value,
+        supported_kinds: &[HostedToolKind],
+    ) -> Result<Self> {
         let Some(raw) = config.get("hosted_tools") else {
-            return Ok(Self {
-                supported_kinds,
-                ..Self::default()
-            });
+            return Ok(Self::default());
         };
         let raw = RawHostedTools::deserialize(raw)
             .map_err(|error| anyhow::anyhow!("invalid openai hosted_tools config: {error}"))?;
@@ -34,7 +32,7 @@ impl OpenAiHostedToolsProfile {
 
         let mut enabled = Vec::new();
         if let Some(web_search) = raw.web_search {
-            require_capability(&supported_kinds, HostedToolKind::WebSearch)?;
+            require_capability(supported_kinds, HostedToolKind::WebSearch)?;
             validate_domains("allowed_domains", &web_search.allowed_domains)?;
             validate_domains("blocked_domains", &web_search.blocked_domains)?;
             enabled.push(HostedToolConfig::WebSearch {
@@ -48,7 +46,7 @@ impl OpenAiHostedToolsProfile {
             });
         }
         if let Some(file_search) = raw.file_search {
-            require_capability(&supported_kinds, HostedToolKind::FileSearch)?;
+            require_capability(supported_kinds, HostedToolKind::FileSearch)?;
             validate_vector_store_ids(&file_search.vector_store_ids)?;
             if file_search.max_num_results == Some(0) {
                 bail!("openai hosted_tools.file_search.max_num_results must be greater than zero");
@@ -66,64 +64,44 @@ impl OpenAiHostedToolsProfile {
         }
 
         Ok(Self {
-            supported_kinds,
             enabled,
             max_tool_calls: raw.max_tool_calls,
         })
-    }
-
-    pub(super) fn supported_kinds(&self) -> &[HostedToolKind] {
-        &self.supported_kinds
     }
 
     pub(super) fn specs(&self) -> Vec<ToolSpec> {
         // The worker keeps the configuration, not copies of the static schema and metadata.
         self.enabled.iter().cloned().map(hosted_spec).collect()
     }
-
-    pub(super) fn max_tool_calls(&self) -> Option<u32> {
-        self.max_tool_calls
-    }
 }
 
 #[derive(Debug, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct RawHostedTools {
-    #[serde(default)]
     max_tool_calls: Option<u32>,
-    #[serde(default)]
     web_search: Option<RawWebSearch>,
-    #[serde(default)]
     file_search: Option<RawFileSearch>,
 }
 
 #[derive(Debug, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct RawWebSearch {
-    #[serde(default)]
     search_context_size: Option<WebSearchContextSize>,
-    #[serde(default)]
     include_sources: bool,
-    #[serde(default)]
     allowed_domains: Vec<String>,
-    #[serde(default)]
     blocked_domains: Vec<String>,
-    #[serde(default)]
     external_web_access: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct RawFileSearch {
-    #[serde(default)]
     vector_store_ids: Vec<String>,
-    #[serde(default)]
     max_num_results: Option<u32>,
-    #[serde(default)]
     include_results: bool,
 }
 
-fn parse_supported_kinds(capabilities: &Value) -> Result<Vec<HostedToolKind>> {
+pub(super) fn parse_supported_kinds(capabilities: &Value) -> Result<Vec<HostedToolKind>> {
     let Some(value) = capabilities.get("hosted_tools") else {
         return Ok(Vec::new());
     };
@@ -254,14 +232,14 @@ mod tests {
     fn hosted_tools_require_capability_and_validate_config_strictly() {
         let missing = OpenAiHostedToolsProfile::from_provider_config(
             &json!({ "hosted_tools": { "web_search": {} } }),
-            &json!({}),
+            &[],
         )
         .expect_err("enabled tool without capability must fail");
         assert!(missing.to_string().contains("capabilities.hosted_tools"));
 
         let unknown = OpenAiHostedToolsProfile::from_provider_config(
             &json!({ "hosted_tools": { "web_search": { "legacy_domains": [] } } }),
-            &json!({ "hosted_tools": ["web_search"] }),
+            &[HostedToolKind::WebSearch],
         )
         .expect_err("unknown nested config must fail");
         assert!(unknown.to_string().contains("unknown field"));
@@ -303,23 +281,22 @@ mod tests {
 
     #[test]
     fn configured_specs_are_network_provider_hosted_tools() {
-        let profile = OpenAiHostedToolsProfile::from_provider_config(
-            &json!({
-                "hosted_tools": {
-                    "max_tool_calls": 2,
-                    "web_search": { "search_context_size": "low", "include_sources": true },
-                    "file_search": { "vector_store_ids": ["vs_1"], "max_num_results": 3 }
-                }
-            }),
-            &json!({ "hosted_tools": ["file_search", "web_search"] }),
-        )
+        let model = super::super::model_profile::OpenAiModelProfile::from_provider_config(&json!({
+            "capabilities": { "hosted_tools": ["file_search", "web_search"] },
+            "hosted_tools": {
+                "max_tool_calls": 2,
+                "web_search": { "search_context_size": "low", "include_sources": true },
+                "file_search": { "vector_store_ids": ["vs_1"], "max_num_results": 3 }
+            }
+        }))
         .unwrap();
 
         assert_eq!(
-            profile.supported_kinds(),
+            model.capabilities.provider_hosted_tools,
             [HostedToolKind::WebSearch, HostedToolKind::FileSearch],
         );
-        assert_eq!(profile.max_tool_calls(), Some(2));
+        let profile = model.hosted_tools;
+        assert_eq!(profile.max_tool_calls, Some(2));
         assert_eq!(profile.specs().len(), 2);
         assert!(profile.specs().iter().all(|spec| {
             matches!(spec.safety, ToolSafety::Network)

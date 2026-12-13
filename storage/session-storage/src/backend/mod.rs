@@ -2,9 +2,9 @@
 use crate::codec::ReplayReadCache;
 use crate::snapshot::Fold;
 use anyhow::Result;
-use proteus_contracts::domain::SessionId;
+use proteus_contracts::domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId};
 use proteus_contracts::storage::journal::{
-    JOURNAL_SCHEMA_VERSION, JournalReadRecord, JournalRecord,
+    JOURNAL_SCHEMA_VERSION, JournalKind, JournalReadRecord, JournalRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -87,6 +87,48 @@ impl BackendKind {
     }
 }
 
+// The display stage and compact SQLite hooks retain the journal envelope.
+// Each writer supplies only the payload it projects, never a second header.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Record<P> {
+    schema_version: u32,
+    record_id: RecordId,
+    session_seq: u64,
+    timestamp_ms: i64,
+    session_id: SessionId,
+    execution_id: Option<ExecutionId>,
+    thread_id: Option<ThreadId>,
+    turn_id: Option<TurnId>,
+    entry: Entry<P>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry<P> {
+    kind: JournalKind,
+    payload: P,
+}
+
+impl<P> Record<P> {
+    pub(crate) fn with_payload(record: &JournalRecord, payload: P) -> Self {
+        Self {
+            schema_version: record.schema_version,
+            record_id: record.record_id,
+            session_seq: record.session_seq,
+            timestamp_ms: record.timestamp_ms,
+            session_id: record.session_id,
+            execution_id: record.execution_id,
+            thread_id: record.thread_id,
+            turn_id: record.turn_id,
+            entry: Entry {
+                kind: record.entry.kind(),
+                payload,
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PrefixHint {
     pub extent: u64,
@@ -109,6 +151,7 @@ pub(crate) struct SourceVersion {
 type SequentialRowVisitor<'a> = dyn FnMut(JournalRecord, Option<String>) -> Result<()> + 'a;
 
 /// Physical position and incremental digest within one pinned snapshot.
+#[derive(Clone)]
 pub(crate) struct PageCursor {
     pub(crate) position: u64,
     pub(crate) hash: ring::digest::Context,
@@ -183,7 +226,9 @@ pub(crate) trait RecordSnapshot: Send {
     }
     fn fingerprint(&self) -> &str;
     /// Digest of bytes consumed by `next`. A complete validated replay seeds the writer head.
-    fn read_hash(&self) -> ring::digest::Context;
+    fn read_hash(&self) -> ring::digest::Context {
+        self.page_cursor().hash
+    }
     fn extent(&self) -> u64;
     fn prefix_fingerprint(&mut self, sequence: u64) -> Result<Option<String>>;
     fn projected_usage(&self) -> Result<Option<proteus_contracts::domain::SessionUsageSnapshot>> {
@@ -201,7 +246,6 @@ pub(crate) trait JournalBackend: Send {
     ) -> Result<Box<dyn RecordSnapshot>>;
     /// Caller holds the persistent writer lease. Only recovery may repair a torn tail.
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()>;
-    fn append(&mut self, dir: &Path, record: &JournalRecord) -> Result<Append>;
     /// Drop only read projections tied to the suspended fold, never its writer lease.
     fn discard_fold_projection(&mut self) {}
     fn restore_fold(&mut self, _id: SessionId) -> Result<Option<Fold>> {
@@ -210,14 +254,9 @@ pub(crate) trait JournalBackend: Send {
     fn seed_fold(&mut self, _id: SessionId, _fold: &Fold, _fingerprint: &str) -> Result<()> {
         Ok(())
     }
-    fn append_validated(
-        &mut self,
-        dir: &Path,
-        record: &JournalRecord,
-        _fold: &Fold,
-    ) -> Result<Append> {
-        self.append(dir, record)
-    }
+    /// Live commits supply the validated fold; copying an already verified
+    /// suffix back to legacy storage skips only the optional projection.
+    fn append(&mut self, dir: &Path, row: &JournalRecord, fold: Option<&Fold>) -> Result<Append>;
 }
 
 pub(crate) fn replay_records_with<T>(

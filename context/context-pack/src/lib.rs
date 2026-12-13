@@ -13,7 +13,6 @@ mod search_queries;
 mod workspace_files;
 
 use budget::apply_byte_budget;
-use codex::build_codex_context;
 use config::{CodexContextConfig, RepoAwareContextConfig, SimpleContextConfig};
 use proteus_contracts::{
     contracts::ProcessContextProviderInput,
@@ -121,56 +120,115 @@ fn build_repo_aware_context(
     host: &mut ContextBuilderModuleHostMut<'_>,
     config: RepoAwareContextConfig,
 ) -> anyhow::Result<ContextBundle> {
-    let mut chunks = vec![
-        ContextChunk::new("repo_aware:task", String::new())
-            .with_score(1.0)
-            .with_metadata(json!({
-                "provider": "task",
-                "reason": "current user task",
-            })),
-    ];
+    build_ordered_context(task, host, ProjectProfile::Repo(&config))
+}
 
-    for provider in &config.providers {
-        match provider.as_str() {
-            "project_instructions" => {
-                chunks.extend(project_instruction_chunks(&task.cwd, &config)?)
+fn build_codex_context(
+    task: AgentTask,
+    host: &mut ContextBuilderModuleHostMut<'_>,
+    config: CodexContextConfig,
+) -> anyhow::Result<ContextBundle> {
+    build_ordered_context(task, host, ProjectProfile::Codex(&config))
+}
+
+#[derive(Clone, Copy)]
+enum ProjectProfile<'a> {
+    Repo(&'a RepoAwareContextConfig),
+    Codex(&'a CodexContextConfig),
+}
+
+fn build_ordered_context(
+    task: AgentTask,
+    host: &mut ContextBuilderModuleHostMut<'_>,
+    profile: ProjectProfile<'_>,
+) -> anyhow::Result<ContextBundle> {
+    use ProjectProfile::{Codex, Repo};
+
+    // Read common fields without merging the two strict schemas or copying their data.
+    macro_rules! setting {
+        ($field:ident) => {
+            match profile {
+                Repo(config) => &config.$field,
+                Codex(config) => &config.$field,
             }
-            "environment" => chunks.push(environment_chunk(&task.cwd)),
-            "manifest" => chunks.extend(manifest_chunks(
-                &task.cwd,
-                &config.manifest_files,
-                config.max_bytes_per_file,
+        };
+    }
+
+    let mut chunks = Vec::new();
+    if let Repo(_) = profile {
+        // Reserve the first tie-break position, but keep the task intact for providers.
+        chunks.push(chunk(
+            "repo_aware:task",
+            None,
+            String::new(),
+            1.0,
+            "task",
+            "current user task",
+        ));
+    }
+
+    let providers = setting!(providers);
+    let cwd = &task.cwd;
+    for provider in providers {
+        let start = chunks.len();
+        match (provider.as_str(), profile) {
+            ("project_instructions", Repo(config)) => {
+                chunks.extend(project_instruction_chunks(cwd, config)?)
+            }
+            ("project_instructions", Codex(config)) => chunks.extend(
+                codex::codex_project_instruction_chunks(cwd, config, project_instruction_root)?,
+            ),
+            ("environment", Repo(_)) => chunks.push(environment_chunk(cwd)),
+            ("environment", Codex(_)) => {
+                chunks.push(environment_chunk(cwd).with_render_mode(ContextRenderMode::Verbatim))
+            }
+            // In repo_aware, git_diff remains an external provider.
+            ("git_diff", Codex(config)) => chunks.extend(codex::git_diff_chunks(cwd, config)?),
+            ("manifest", _) => chunks.extend(manifest_chunks(
+                cwd,
+                setting!(manifest_files),
+                *setting!(max_bytes_per_file),
             )?),
-            "git_status" => chunks.extend(git_status_chunks(&task.cwd)?),
-            "repo_tree" => chunks.extend(repo_tree_chunks(
-                &task.cwd,
-                config.repo_tree_max_entries,
-                config.repo_tree_max_depth,
-                &config.repo_tree_skip_entries,
+            ("git_status", _) => chunks.extend(git_status_chunks(cwd)?),
+            ("repo_tree", _) => chunks.extend(repo_tree_chunks(
+                cwd,
+                *setting!(repo_tree_max_entries),
+                *setting!(repo_tree_max_depth),
+                setting!(repo_tree_skip_entries),
             )?),
-            "memory" => chunks.extend(memory_chunks(
+            ("memory", _) => chunks.extend(memory_chunks(
                 &task,
                 host,
-                config.memory_provider.as_deref(),
-                config.memory_limit,
+                setting!(memory_provider).as_deref(),
+                *setting!(memory_limit),
             )?),
-            "search" => chunks.extend(search_chunks(
+            ("search", _) => chunks.extend(search_chunks(
                 &task,
                 host,
-                config.search_provider.as_deref(),
-                config.max_search_results,
+                setting!(search_provider).as_deref(),
+                *setting!(max_search_results),
             )?),
-            external => chunks.extend(external_provider_chunks(&task, host, external)?),
+            (external, _) => chunks.extend(external_provider_chunks(&task, host, external)?),
+        }
+        if let Codex(_) = profile {
+            // Discard overwritten metadata before asking for the next provider.
+            retag_context_chunks(
+                &mut chunks[start..],
+                REPO_AWARE_MODULE_ID,
+                CODEX_CONTEXT_MODULE_ID,
+            );
         }
     }
 
-    chunks[0].content = task.text;
-    let chunks = apply_byte_budget(chunks, config.max_context_bytes)?;
-    Ok(project_context_bundle(
-        REPO_AWARE_MODULE_ID,
-        config.providers.len(),
-        chunks,
-    ))
+    let id = match profile {
+        Repo(_) => {
+            chunks[0].content = task.text;
+            REPO_AWARE_MODULE_ID
+        }
+        Codex(_) => CODEX_CONTEXT_MODULE_ID,
+    };
+    let chunks = apply_byte_budget(chunks, *setting!(max_context_bytes))?;
+    Ok(project_context_bundle(id, providers.len(), chunks))
 }
 
 fn project_instruction_chunks(
@@ -384,18 +442,13 @@ fn metadata_with(metadata: Value, key: &str, value: Value) -> Value {
     Value::Object(object)
 }
 
-fn retag_context_chunks(
-    mut chunks: Vec<ContextChunk>,
-    from_prefix: &str,
-    to_prefix: &str,
-) -> Vec<ContextChunk> {
-    for chunk in &mut chunks {
+fn retag_context_chunks(chunks: &mut [ContextChunk], from_prefix: &str, to_prefix: &str) {
+    for chunk in chunks {
         if let Some(rest) = chunk.source.strip_prefix(from_prefix) {
             chunk.source = format!("{to_prefix}{rest}");
         }
         chunk.metadata = metadata_with(chunk.metadata.take(), "context_profile", json!(to_prefix));
     }
-    chunks
 }
 
 fn project_context_bundle(

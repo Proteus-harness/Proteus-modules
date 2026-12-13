@@ -53,56 +53,51 @@ impl<'de, K: serde::Deserialize<'de>, V: serde::Deserialize<'de>> serde::de::Vis
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Refuse an oversized chunk before delegating; charge only bytes actually written.
+struct Limited<W, E> {
+    out: W,
+    remaining: usize,
+    exceeded: E,
+}
+
+impl<W: std::io::Write, E: Fn() -> std::io::Error> std::io::Write for Limited<W, E> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err((self.exceeded)());
+        }
+        let written = self.out.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 pub(crate) fn limited_writer<W: std::io::Write>(
     out: W,
     remaining: usize,
     exceeded: &'static str,
 ) -> impl std::io::Write {
-    struct Limited<W> {
-        out: W,
-        remaining: usize,
-        exceeded: &'static str,
-    }
-
-    impl<W: std::io::Write> std::io::Write for Limited<W> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.remaining {
-                return Err(std::io::Error::other(self.exceeded));
-            }
-            let written = self.out.write(bytes)?;
-            self.remaining -= written;
-            Ok(written)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.out.flush()
-        }
-    }
-
     Limited {
         out,
         remaining,
-        exceeded,
+        exceeded: move || std::io::Error::other(exceeded),
     }
 }
 
 pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .ok_or_else(|| std::io::Error::other("encoded record size overflow"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+    #[cold]
+    fn overflow() -> std::io::Error {
+        std::io::Error::other("encoded record size overflow")
     }
-    let mut count = Counter(0);
+    let mut count = Limited {
+        out: std::io::sink(),
+        remaining: usize::MAX,
+        exceeded: overflow,
+    };
     serde_json::to_writer(&mut count, value)?;
-    Ok(count.0)
+    Ok(usize::MAX - count.remaining)
 }
 
 /// SHA-256 over an optional prefix and the bytes successfully written.

@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+proteus-child-exit-wake = { workspace = true }
 proteus-contracts = { workspace = true }
 anyhow = "1"
 base64 = "0.22"

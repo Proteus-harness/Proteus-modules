@@ -6,56 +6,15 @@ use crate::{
     },
     model_standard::{CanonicalMessage, ContentPart, MessagePhase, MessageRole},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 
 pub(crate) fn parse_output_item(
     item: &Value,
     calls: Option<&mut Vec<ToolCall>>,
 ) -> Result<Option<CanonicalMessage>> {
-    let tool_message = |call: ToolCall| {
-        // Only terminal responses need the separate ordered list of calls.
-        if let Some(calls) = calls {
-            calls.push(call.clone());
-        }
-        CanonicalMessage::new(MessageRole::Assistant, vec![ContentPart::ToolCall { call }])
-    };
-    let message = match item.get("type").and_then(Value::as_str) {
-        Some("message") => {
-            if item.get("role").and_then(Value::as_str) != Some("assistant") {
-                return Err(anyhow!("OpenAI output message must use assistant role"));
-            }
-            let mut parts = Vec::new();
-            let mut refusal_parts = Vec::new();
-            if let Some(content) = item.get("content").and_then(Value::as_array) {
-                for content_item in content {
-                    match content_item.get("type").and_then(Value::as_str) {
-                        Some("output_text") => {
-                            if let Some(text) = content_item.get("text").and_then(Value::as_str) {
-                                parts.push(ContentPart::Text {
-                                    text: text.to_owned(),
-                                });
-                                parse_annotations(content_item, &mut parts)?;
-                            }
-                        }
-                        Some("refusal") => {
-                            let text = required_string(content_item, "refusal", "refusal content")?;
-                            refusal_parts.push(parts.len());
-                            parts.push(ContentPart::Text { text });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let mut message = CanonicalMessage::new(MessageRole::Assistant, parts);
-            if !refusal_parts.is_empty() {
-                message.metadata = json!({"refusal_part_indices": refusal_parts});
-            }
-            if let Some(phase) = parse_message_phase(item)? {
-                message = message.with_phase(phase);
-            }
-            message
-        }
+    let part = match item.get("type").and_then(Value::as_str) {
+        Some("message") => return parse_message(item).map(Some),
         Some("reasoning") => {
             let text = reasoning_summary(item);
             let signature = item
@@ -65,80 +24,90 @@ pub(crate) fn parse_output_item(
             if text.is_empty() && signature.is_none() {
                 return Ok(None);
             }
-            CanonicalMessage::new(
-                MessageRole::Assistant,
-                vec![ContentPart::Reasoning { text, signature }],
-            )
+            ContentPart::Reasoning { text, signature }
         }
-        Some("compaction" | "compaction_summary") => CanonicalMessage::new(
-            MessageRole::Assistant,
-            vec![ContentPart::Opaque {
-                format: super::super::compaction::FORMAT.to_owned(),
-                data: super::super::compaction::canonical_item(item)?,
-            }],
-        ),
-        Some("function_call") => {
-            let call_id = required_call_field(item, "call_id", "function_call")?;
-            let name = required_call_field(item, "name", "function_call")?;
-            let raw = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-            let args = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
-            let call = ToolCall::new(call_id, name, args).with_raw_arguments(raw.to_owned());
-            tool_message(call)
+        Some("compaction" | "compaction_summary") => ContentPart::Opaque {
+            format: super::super::compaction::FORMAT.to_owned(),
+            data: super::super::compaction::canonical_item(item)?,
+        },
+        Some(kind @ ("function_call" | "custom_tool_call")) => {
+            let call_id = required_call_field(item, "call_id", kind)?;
+            let name = required_call_field(item, "name", kind)?;
+            let call = if kind == "function_call" {
+                let raw = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                let args =
+                    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
+                ToolCall::new(call_id, name, args).with_raw_arguments(raw.to_owned())
+            } else {
+                let input = required_call_field(item, "input", kind)?;
+                ToolCall::new(call_id, name, json!({"input": input}))
+                    .with_surface(ToolCallSurface::Freeform)
+            };
+            // Only terminal responses need the separate ordered list of calls.
+            if let Some(calls) = calls {
+                calls.push(call.clone());
+            }
+            ContentPart::ToolCall { call }
         }
-        Some("custom_tool_call") => {
-            let call_id = required_call_field(item, "call_id", "custom_tool_call")?;
-            let name = required_call_field(item, "name", "custom_tool_call")?;
-            let input = required_call_field(item, "input", "custom_tool_call")?;
-            let call = ToolCall::new(call_id, name, json!({"input": input}))
-                .with_surface(ToolCallSurface::Freeform);
-            tool_message(call)
-        }
-        Some("web_search_call") => CanonicalMessage::new(
-            MessageRole::Assistant,
-            vec![ContentPart::HostedToolActivity {
-                activity: parse_web_search_activity(item)?,
-            }],
-        ),
-        Some("file_search_call") => CanonicalMessage::new(
-            MessageRole::Assistant,
-            vec![ContentPart::HostedToolActivity {
-                activity: parse_file_search_activity(item)?,
-            }],
-        ),
+        Some("web_search_call") => ContentPart::HostedToolActivity {
+            activity: parse_web_search_activity(item)?,
+        },
+        Some("file_search_call") => ContentPart::HostedToolActivity {
+            activity: parse_file_search_activity(item)?,
+        },
         _ => return Ok(None),
     };
-    Ok(Some(message))
+    Ok(Some(CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![part],
+    )))
+}
+
+fn parse_message(item: &Value) -> Result<CanonicalMessage> {
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Err(anyhow!("OpenAI output message must use assistant role"));
+    }
+    let mut parts = Vec::new();
+    let mut refusal_parts = Vec::new();
+    if let Some(content) = item.get("content").and_then(Value::as_array) {
+        for content_item in content {
+            match content_item.get("type").and_then(Value::as_str) {
+                Some("output_text") => {
+                    if let Some(text) = content_item.get("text").and_then(Value::as_str) {
+                        parts.push(ContentPart::Text {
+                            text: text.to_owned(),
+                        });
+                        parse_annotations(content_item, &mut parts)?;
+                    }
+                }
+                Some("refusal") => {
+                    let text = required_string(content_item, "refusal", "refusal content")?;
+                    refusal_parts.push(parts.len());
+                    parts.push(ContentPart::Text { text });
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut message = CanonicalMessage::new(MessageRole::Assistant, parts);
+    if !refusal_parts.is_empty() {
+        message.metadata = json!({"refusal_part_indices": refusal_parts});
+    }
+    if let Some(phase) = parse_message_phase(item)? {
+        message = message.with_phase(phase);
+    }
+    Ok(message)
 }
 
 fn reasoning_summary(item: &Value) -> String {
-    const SEPARATOR: &str = "\n\n";
-    let mut parts = item
+    let parts = item
         .get("summary")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter(|summary| summary.get("type").and_then(Value::as_str) == Some("summary_text"))
         .filter_map(|summary| summary.get("text").and_then(Value::as_str));
-    let Some(first) = parts.next() else {
-        return String::new();
-    };
-    let Some(second) = parts.next() else {
-        return first.to_owned();
-    };
-    let rest = std::iter::once(second).chain(parts);
-    let mut text = String::with_capacity(
-        first.len()
-            + rest
-                .clone()
-                .map(|part| SEPARATOR.len() + part.len())
-                .sum::<usize>(),
-    );
-    text.push_str(first);
-    for part in rest {
-        text.push_str(SEPARATOR);
-        text.push_str(part);
-    }
-    text
+    crate::adapters::context_render::join_paragraphs(String::new(), parts)
 }
 
 fn required_call_field<'a>(item: &'a Value, field: &str, kind: &str) -> Result<&'a str> {
@@ -190,12 +159,8 @@ fn parse_web_search_activity(item: &Value) -> Result<HostedToolActivity> {
     let id = required_string(item, "id", "web_search_call")?;
     let status = parse_hosted_status(item.get("status").and_then(Value::as_str));
     let action = match item.get("action") {
-        Some(action) if action.is_object() => parse_web_search_action(action)?,
-        Some(action) if action.is_null() => WebSearchAction::Unknown {
-            name: "missing".to_owned(),
-            raw: Value::Null,
-        },
-        None => WebSearchAction::Unknown {
+        Some(action @ Value::Object(_)) => parse_web_search_action(action)?,
+        None | Some(Value::Null) => WebSearchAction::Unknown {
             name: "missing".to_owned(),
             raw: Value::Null,
         },
@@ -205,14 +170,14 @@ fn parse_web_search_activity(item: &Value) -> Result<HostedToolActivity> {
 }
 
 fn parse_web_search_action(action: &Value) -> Result<WebSearchAction> {
-    let action_type = action
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    match action_type {
+    match action["type"].as_str().unwrap_or("unknown") {
         "search" => Ok(WebSearchAction::Search {
             queries: search_queries(action)?,
-            sources: parse_web_search_sources(action)?,
+            sources: hosted_rows(
+                &action["sources"],
+                "web_search_call action.sources must be an array",
+                web_search_source,
+            )?,
         }),
         "open_page" => Ok(WebSearchAction::OpenPage {
             url: required_string(action, "url", "web_search_call open_page action")?,
@@ -230,91 +195,75 @@ fn parse_web_search_action(action: &Value) -> Result<WebSearchAction> {
 
 fn search_queries(action: &Value) -> Result<Vec<String>> {
     let mut queries = Vec::new();
-    if let Some(values) = action.get("queries") {
-        let values = values
-            .as_array()
-            .ok_or_else(|| anyhow!("web_search_call action.queries must be an array"))?;
-        for value in values {
-            let query = value
-                .as_str()
-                .ok_or_else(|| anyhow!("web_search_call action.queries entries must be strings"))?;
-            if !queries.iter().any(|existing| existing == query) {
-                queries.push(query.to_owned());
-            }
-        }
-    }
-    if let Some(query) = action.get("query") {
-        let query = query
-            .as_str()
-            .ok_or_else(|| anyhow!("web_search_call action.query must be a string"))?;
+    let mut add = |query: &str| {
         if !queries.iter().any(|existing| existing == query) {
             queries.push(query.to_owned());
         }
+    };
+    // Web queries distinguish omitted from null and merge the singular form last.
+    if let Some(values) = action.get("queries") {
+        for value in values
+            .as_array()
+            .context("web_search_call action.queries must be an array")?
+        {
+            add(value
+                .as_str()
+                .context("web_search_call action.queries entries must be strings")?);
+        }
+    }
+    if let Some(value) = action.get("query") {
+        add(value
+            .as_str()
+            .context("web_search_call action.query must be a string")?);
     }
     Ok(queries)
 }
 
-fn parse_web_search_sources(action: &Value) -> Result<Vec<WebSearchSource>> {
-    optional_array(
-        action.get("sources"),
-        "web_search_call action.sources must be an array",
-    )?
-    .iter()
-    .map(|source| {
-        Ok(WebSearchSource::new(
-            required_string(source, "url", "web_search source")?,
-            optional_string(source, "title", "web_search source")?,
-            optional_string(source, "type", "web_search source")?,
-        ))
-    })
-    .collect()
+fn web_search_source(source: &Value) -> Result<WebSearchSource> {
+    Ok(WebSearchSource::new(
+        required_string(source, "url", "web_search source")?,
+        optional_string(source, "title", "web_search source")?,
+        optional_string(source, "type", "web_search source")?,
+    ))
 }
 
 fn parse_file_search_activity(item: &Value) -> Result<HostedToolActivity> {
-    let id = required_string(item, "id", "file_search_call")?;
-    let status = parse_hosted_status(item.get("status").and_then(Value::as_str));
-    let queries = optional_array(
-        item.get("queries"),
-        "file_search_call queries must be an array or null",
-    )?
-    .iter()
-    .map(|value| {
-        value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow!("file_search_call queries entries must be strings"))
-    })
-    .collect::<Result<Vec<_>>>()?;
-    let results = parse_file_search_results(item.get("results"))?;
     Ok(HostedToolActivity::FileSearch {
-        id,
-        status,
-        queries,
-        results,
+        id: required_string(item, "id", "file_search_call")?,
+        status: parse_hosted_status(item["status"].as_str()),
+        queries: hosted_rows(
+            &item["queries"],
+            "file_search_call queries must be an array or null",
+            |value| {
+                value
+                    .as_str()
+                    .context("file_search_call queries entries must be strings")
+                    .map(str::to_owned)
+            },
+        )?,
+        results: hosted_rows(
+            &item["results"],
+            "file_search_call results must be an array or null",
+            file_search_result,
+        )?,
     })
 }
 
-fn parse_file_search_results(value: Option<&Value>) -> Result<Vec<FileSearchResult>> {
-    optional_array(value, "file_search_call results must be an array or null")?
-        .iter()
-        .map(|result| {
-            let score = result
-                .get("score")
-                .map(|score| {
-                    score
-                        .as_f64()
-                        .ok_or_else(|| anyhow!("file_search result score must be a number"))
-                })
-                .transpose()?;
-            Ok(FileSearchResult::new(
-                required_string(result, "file_id", "file_search result")?,
-                optional_string(result, "filename", "file_search result")?,
-                score,
-                optional_string(result, "text", "file_search result")?,
-                result.get("attributes").cloned().unwrap_or(Value::Null),
-            ))
+fn file_search_result(result: &Value) -> Result<FileSearchResult> {
+    let score = result
+        .get("score")
+        .map(|v| {
+            v.as_f64()
+                .context("file_search result score must be a number")
         })
-        .collect()
+        .transpose()?;
+    Ok(FileSearchResult::new(
+        required_string(result, "file_id", "file_search result")?,
+        optional_string(result, "filename", "file_search result")?,
+        score,
+        optional_string(result, "text", "file_search result")?,
+        result["attributes"].clone(),
+    ))
 }
 
 fn parse_hosted_status(status: Option<&str>) -> HostedToolStatus {
@@ -327,11 +276,16 @@ fn parse_hosted_status(status: Option<&str>) -> HostedToolStatus {
     }
 }
 
-fn optional_array<'a>(value: Option<&'a Value>, error: &'static str) -> Result<&'a [Value]> {
+// These optional arrays allow both omission and null, but never skip a malformed entry.
+fn hosted_rows<T>(
+    value: &Value,
+    error: &'static str,
+    parse: impl Fn(&Value) -> Result<T>,
+) -> Result<Vec<T>> {
     match value {
-        None | Some(Value::Null) => Ok(&[]),
-        Some(Value::Array(values)) => Ok(values),
-        Some(_) => Err(anyhow!(error)),
+        Value::Null => Ok(Vec::new()),
+        Value::Array(rows) => rows.iter().map(parse).collect(),
+        _ => Err(anyhow!(error)),
     }
 }
 
@@ -344,15 +298,11 @@ fn required_string(value: &Value, field: &str, context: &str) -> Result<String> 
 }
 
 fn optional_string(value: &Value, field: &str, context: &str) -> Result<Option<String>> {
-    value
-        .get(field)
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| anyhow!("{context} field '{field}' must be a string"))
-        })
-        .transpose()
+    match value.get(field) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(anyhow!("{context} field '{field}' must be a string")),
+    }
 }
 
 fn required_u32(value: &Value, field: &str, context: &str) -> Result<u32> {

@@ -3,7 +3,7 @@ use crate::model_standard::{ContentPart, ModelStreamEvent};
 
 #[test]
 fn compact_drops_completed_noncheckpoints_after_projecting_them() {
-    let mut state = OpenAiStreamState::for_compaction(true);
+    let mut state = OpenAiStreamState::for_http_stream(true);
     let text = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"visible"}]});
     let done = |item| json!({"type":"response.output_item.done","item":item}).to_string();
     assert!(matches!(state.translate(&done(text)).as_slice(),
@@ -393,7 +393,7 @@ fn terminal_fallback_retains_only_done_items_including_unknown_provider_fields()
 
 #[test]
 fn compact_preserves_checkpoint_identity_without_buffering_partial_text() {
-    let mut state = OpenAiStreamState::for_compaction(true);
+    let mut state = OpenAiStreamState::for_http_stream(true);
     for (kind, field, text) in [
         ("response.output_text.delta", "delta", "a"),
         ("response.refusal.delta", "delta", "b"),

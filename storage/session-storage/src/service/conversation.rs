@@ -292,10 +292,6 @@ impl RecordSnapshot for ConversationSnapshot {
         &self.fingerprint
     }
 
-    fn read_hash(&self) -> HashContext {
-        self.hash.clone()
-    }
-
     fn extent(&self) -> u64 {
         self.tail.head().session_seq
     }
@@ -426,16 +422,10 @@ impl JournalBackend for WriterBackend {
         Ok(Some(fold))
     }
 
-    fn append(&mut self, _: &Path, _: &JournalRecord) -> Result<Append> {
-        bail!("Conversation append requires canonical validation")
-    }
-
-    fn append_validated(
-        &mut self,
-        _: &Path,
-        record: &JournalRecord,
-        fold: &Fold,
-    ) -> Result<Append> {
+    fn append(&mut self, _: &Path, record: &JournalRecord, fold: Option<&Fold>) -> Result<Append> {
+        let Some(fold) = fold else {
+            bail!("Conversation append requires canonical validation")
+        };
         let bytes = serde_json::to_vec(record)?;
         let current = position(fold.revision());
         ensure!(

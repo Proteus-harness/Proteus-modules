@@ -1,7 +1,6 @@
 use super::*;
 use crate::io::{MAX_PAYLOAD_BYTES, compact_json_len};
 use proteus_contracts::domain::RecordId;
-use proteus_contracts::storage::journal::{HistoryMutated, HistoryMutationKind};
 
 fn canonicalize_entry(entry: JournalEntry) -> Result<JournalEntry> {
     let kind = entry.kind();
@@ -87,7 +86,7 @@ impl State {
         let result = (|| {
             let fold = writer.fold.as_mut().expect("writer initialized");
             fold.apply(record.session_id, &record)?;
-            writer.backend.append_validated(&dir, &record, fold)
+            writer.backend.append(&dir, &record, Some(fold))
         })();
         match result {
             Ok(append) => {
@@ -151,55 +150,32 @@ impl State {
             return Ok(found);
         }
         let (fold, mut found, recover_history) = match self.kind {
-            BackendKind::Sqlite => {
-                Sqlite::replay_commit(
-                    &dir,
-                    session.session_id,
-                    |(fold, found, recover): &mut (Fold, _, bool), record, at_end| {
-                        if at_end
-                            && record.record_id == id
-                            && let JournalEntry::HistoryMutated(row) = &record.entry
-                            && (row.mutation == HistoryMutationKind::Replace
-                                || (row.mutation == HistoryMutationKind::Append
-                                    && fold.validation.history().is_empty()))
-                            && row.compaction.is_none()
-                            && row.tool_results.is_empty()
-                            && crate::snapshot::history_text_at_least(
-                                &row.messages,
-                                SESSION_STORAGE_PAGE_BYTE_BUDGET,
-                            )
-                        {
-                            ensure!(!cancelled(), "storage read canceled");
-                            // The validated history at EOF is exactly this row for
-                            // Replace or Append to an empty conversation. Earlier
-                            // rows may be non-history facts or a clear.
-                            let envelope = JournalRecord {
-                                entry: JournalEntry::HistoryMutated(HistoryMutated {
-                                    messages: Vec::new(),
-                                    compaction: None,
-                                    tool_results: Vec::new(),
-                                    ..*row
-                                }),
-                                ..record
-                            };
-                            let before = fold.revision();
-                            fold.apply_validated_owned(session.session_id, record)?;
-                            *recover = true;
-                            *found = Some((
-                                before,
-                                StorageCommitAck {
-                                    operation_id: id,
-                                    revision: fold.revision(),
-                                    record: envelope,
-                                },
-                            ));
-                            Ok(())
-                        } else {
-                            apply(fold, found, record.into())
-                        }
-                    },
-                )?
-            }
+            BackendKind::Sqlite => Sqlite::replay_commit(
+                &dir,
+                session.session_id,
+                |(fold, found, recover): &mut (Fold, _, bool), record, at_end| {
+                    if at_end
+                        && record.record_id == id
+                        && let Some((envelope, 0)) = fold.terminal_history_envelope(&record, false)
+                    {
+                        ensure!(!cancelled(), "storage read canceled");
+                        let before = fold.revision();
+                        fold.apply_validated_owned(session.session_id, record)?;
+                        *recover = true;
+                        *found = Some((
+                            before,
+                            StorageCommitAck {
+                                operation_id: id,
+                                revision: fold.revision(),
+                                record: envelope,
+                            },
+                        ));
+                        Ok(())
+                    } else {
+                        apply(fold, found, record.into())
+                    }
+                },
+            )?,
             BackendKind::Jsonl => {
                 self.kind
                     .replay_with_boundary(

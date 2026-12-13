@@ -41,6 +41,42 @@ struct Terminal {
 }
 
 impl Fold {
+    /// The owned validator retains plain terminal mutations intact. Snapshot
+    /// pages can recover an appended suffix; an ACK requires the whole history.
+    pub(crate) fn terminal_history_envelope(
+        &self,
+        record: &JournalRecord,
+        allow_suffix: bool,
+    ) -> Option<(JournalRecord, usize)> {
+        use proteus_contracts::storage::journal::HistoryMutated;
+        let JournalEntry::HistoryMutated(row) = &record.entry else {
+            return None;
+        };
+        let start = match row.mutation {
+            HistoryMutationKind::Replace => 0,
+            HistoryMutationKind::Append if allow_suffix || self.validation.history().is_empty() => {
+                self.validation.history().len()
+            }
+            _ => return None,
+        };
+        if row.compaction.is_some()
+            || !row.tool_results.is_empty()
+            || !history_text_at_least(&row.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET)
+        {
+            return None;
+        }
+        let envelope = JournalRecord {
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                messages: Vec::new(),
+                compaction: None,
+                tool_results: Vec::new(),
+                ..*row
+            }),
+            ..*record
+        };
+        Some((envelope, start))
+    }
+
     // The current compact JSON has at least 124 bytes per message (UUID,
     // shortest role, null phase, empty parts/name/call ID, one-byte metadata)
     // and 117 more per Text part (UUID, User, Trace, empty string). UTF-8
@@ -368,40 +404,24 @@ impl SnapshotState {
         &mut self,
         turn_id: proteus_contracts::domain::TurnId,
     ) -> Result<Option<Vec<proteus_contracts::contracts::ModelContextObservation>>> {
-        let mut context = Some(ModelContextProjection::current_only());
+        let mut reached = false;
         let mut observations = None;
         self.fold_snapshot(false, |state, id, record| {
-            let mut next = state.next_sequence()?;
-            let sequence = record.session_seq;
-            let mut observe = |record: &JournalRecord| {
-                if let JournalEntry::TurnOpened(_) = &record.entry
-                    && let Some(admitted) = record.turn_id
-                {
-                    // Validation rejects repeated turn IDs. Once the target
-                    // opens, only a later admission can invalidate the answer;
-                    // no later fact belongs in its prior context.
-                    observations = if admitted == turn_id {
-                        context.take().map(ModelContextProjection::into_snapshot)
-                    } else {
-                        None
-                    };
-                }
-                if let Some(context) = &mut context {
-                    context.apply(record);
-                }
+            let opening = match &record.entry {
+                JournalEntry::TurnOpened(_) => record.turn_id,
+                _ => None,
             };
-            // The temporary validator can keep owned history messages
-            // instead of copying them from the decoded journal record.
-            match record {
-                Cow::Owned(record) => state
-                    .validation
-                    .apply_sequenced_for_read(id, record, &mut next, observe)?,
-                Cow::Borrowed(record) => {
-                    state.validation.apply_sequenced(id, record, &mut next)?;
-                    observe(record);
-                }
+            if !reached && opening != Some(turn_id) {
+                return state.apply_read::<true, false>(id, record);
             }
-            state.session_seq = sequence;
+            // Validate the entire suffix without projecting it. A later
+            // opening invalidates the answer; duplicate turn IDs are rejected.
+            state.apply_read::<false, false>(id, record)?;
+            if let Some(turn) = opening {
+                reached = true;
+                observations = (turn == turn_id)
+                    .then(|| std::mem::take(&mut state.model_context).into_snapshot());
+            }
             Ok(())
         })?;
         Ok(observations)
@@ -468,38 +488,14 @@ impl SnapshotState {
         let mut visit = |record: JournalRecord, external| -> Result<()> {
             ensure!(!cancelled(), "storage read canceled");
             if capture && record.session_seq == boundary {
-                let mut moved_history_start = None;
-                let record = if let JournalEntry::HistoryMutated(row) = &record.entry
-                    && matches!(
-                        row.mutation,
-                        HistoryMutationKind::Append | HistoryMutationKind::Replace
-                    )
-                    && row.compaction.is_none()
-                    && row.tool_results.is_empty()
-                    && history_text_at_least(&row.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET)
+                let (record, moved_history_start) = if let Some((envelope, start)) =
+                    state.terminal_history_envelope(&record, true)
                 {
-                    use proteus_contracts::storage::journal::HistoryMutated;
-                    // The owned validator appends the original messages intact
-                    // or replaces the whole history. Keep just the boundary.
-                    moved_history_start = Some(if row.mutation == HistoryMutationKind::Append {
-                        state.validation.history().len()
-                    } else {
-                        0
-                    });
-                    let envelope = JournalRecord {
-                        entry: JournalEntry::HistoryMutated(HistoryMutated {
-                            messages: Vec::new(),
-                            compaction: None,
-                            tool_results: Vec::new(),
-                            ..*row
-                        }),
-                        ..record
-                    };
                     apply(&mut state, id, Cow::Owned(record))?;
-                    envelope
+                    (envelope, Some(start))
                 } else {
                     apply(&mut state, id, Cow::Borrowed(&record))?;
-                    record
+                    (record, None)
                 };
                 terminal = Some(Terminal {
                     record,

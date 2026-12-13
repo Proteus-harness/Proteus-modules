@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
 };
 
 use ::record_store::{
@@ -19,7 +19,6 @@ use proteus_contracts::record_store::{
         ExecutionLogInit, ExecutionLogRead, ExecutionLogReadRequest, ExecutionRow,
     },
 };
-use uuid::Uuid;
 
 use super::{
     accepted_record::{self, Append, StoredAccepted},
@@ -72,73 +71,6 @@ pub(super) struct JsonlRecordStore {
     identity: SealBinding,
     execution: Option<ExecutionLogBinding>,
     writer: Mutex<Option<Writer>>,
-}
-
-/// A short shared lease protects each admission/page, not the gap between
-/// them. Retain unleased directory/lock descriptors so inode reuse cannot
-/// disguise a retired slot; the RecordFile itself pins the record inode.
-pub(super) struct ExecutionSnapshot<'a> {
-    store: &'a JsonlRecordStore,
-    slot_inode: File,
-    lock_inode: File,
-    file: RecordFile,
-    rows: Vec<(Uuid, Vec<u8>)>,
-    invalid: bool,
-}
-
-pub(super) struct ExecutionPage {
-    pub(super) rows: Vec<(u64, Uuid, FactRow)>,
-    pub(super) head: u64,
-    pub(super) eof: bool,
-}
-
-impl ExecutionSnapshot<'_> {
-    fn check_slot(&self, slot: &Path) -> Result<()> {
-        ensure!(
-            same_directory(slot, &self.slot_inode)?,
-            "ExecutionLog snapshot slot changed"
-        );
-        check_same_lock(&ownership_path(slot)?, &self.lock_inode)
-    }
-
-    pub(super) fn page(&mut self, after: u64, limit: usize) -> Result<ExecutionPage> {
-        ensure!(!self.invalid, "ExecutionLog snapshot invalidated");
-        ensure!(
-            (1..=EXECUTION_ROWS).contains(&limit),
-            "invalid ExecutionLog page limit"
-        );
-        let head = self.rows.len();
-        let start = usize::try_from(after)?;
-        ensure!(start <= head, "ExecutionLog page starts beyond pinned head");
-        let end = (start + limit).min(head);
-        let slot = self.store.existing_slot()?;
-        // Contention alone does not invalidate a snapshot. After successfully
-        // taking the lease, identity or prefix errors permanently invalidate it.
-        let lease = ExistingSlotLock::take(&slot, false)?;
-        let result = (|| {
-            self.check_slot(&slot)?;
-            self.store.check_layout(&slot)?;
-            self.file.refresh_read_snapshot()?;
-            let rows = self.rows[start..end]
-                .iter()
-                .enumerate()
-                .map(|(i, (key, bytes))| {
-                    Ok(((start + i + 1) as u64, *key, FactRow::decode(bytes)?))
-                })
-                .collect::<Result<_>>()?;
-            lease.check_named(&ownership_path(&slot)?)?;
-            self.check_slot(&slot)?;
-            Ok(ExecutionPage {
-                rows,
-                head: head as u64,
-                eof: end == head,
-            })
-        })();
-        if result.is_err() {
-            self.invalid = true;
-        }
-        result
-    }
 }
 
 // Drop the pinned file/index before releasing the lease which protects it.
@@ -249,10 +181,7 @@ impl JsonlRecordStore {
                     })?;
                     // Only now is the first row sealed and synced, before init ACK.
                 }
-                *store
-                    .writer
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("RecordStore writer poisoned"))? = Some(Writer {
+                *store.lock_writer()? = Some(Writer {
                     file,
                     _lease: WriterLease::New {
                         _lock: lease,
@@ -268,6 +197,12 @@ impl JsonlRecordStore {
             }
         }
         Ok(store)
+    }
+
+    fn lock_writer(&self) -> Result<MutexGuard<'_, Option<Writer>>> {
+        self.writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("RecordStore writer poisoned"))
     }
 
     fn existing_slot(&self) -> Result<PathBuf> {
@@ -325,16 +260,12 @@ impl JsonlRecordStore {
             "aggregate operation on ExecutionLog"
         );
         req.validate().map_err(anyhow::Error::msg)?;
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("RecordStore writer poisoned"))?;
+        let mut writer = self.lock_writer()?;
         let found = match writer.as_mut() {
             Some(writer) => {
                 let slot = self.existing_slot()?;
-                writer._lease.check(&slot)?;
-                self.check_layout(&slot)?;
-                writer.file.find_with(req.operation_id, decode_body)?
+                self.checked_file(writer, &slot)?
+                    .find_with(req.operation_id, decode_body)?
             }
             None => {
                 let (mut file, _lease, _) = self.open_reader()?;
@@ -359,42 +290,54 @@ impl JsonlRecordStore {
             });
         }
         let writer = state.as_mut().context("RecordStore writer absent")?;
-        writer._lease.check(&slot)?;
-        self.check_layout(&slot)?;
+        self.checked_file(writer, &slot)
+    }
+
+    fn checked_file<'a>(&self, writer: &'a mut Writer, slot: &Path) -> Result<&'a mut RecordFile> {
+        writer._lease.check(slot)?;
+        self.check_layout(slot)?;
         Ok(&mut writer.file)
     }
 
-    pub(super) fn pin_execution(&self) -> Result<ExecutionSnapshot<'_>> {
-        let binding = self
-            .execution
-            .context("ExecutionLog snapshot on aggregate format")?;
+    // The worker only asks for the entire bounded log. Keep its verified
+    // projection, not a second copy of the row bytes to decode and fold again.
+    fn read_pinned_execution(&self, expected: Option<&str>) -> Result<ExecutionLogRead> {
         let slot = self.existing_slot()?;
         let lock_path = ownership_path(&slot)?;
         let lease = ExistingSlotLock::take(&slot, false)?;
         let slot_inode = File::open(&slot)?;
         // A distinct open description, not a clone of the flock-bearing fd.
         let lock_inode = File::open(&lock_path)?;
-        self.check_layout(&slot)?;
-        let mut rows = Vec::with_capacity(EXECUTION_ROWS);
-        let mut fold = ExecutionLogFold::new(binding)?;
-        let file = RecordFile::reopen(&slot, &self.identity, false, |frame| {
-            let (key, bytes) = (frame.key, frame.body);
-            fold_frame(&mut fold, frame)?;
-            rows.push((key, bytes.to_vec()));
-            Ok(())
-        })?;
-        verified_projection(fold, file.head(), None)?;
-        let snapshot = ExecutionSnapshot {
-            store: self,
-            slot_inode,
-            lock_inode,
-            file,
-            rows,
-            invalid: false,
+        let check_slot = |slot: &Path| {
+            ensure!(
+                same_directory(slot, &slot_inode)?,
+                "ExecutionLog snapshot slot changed"
+            );
+            check_same_lock(&ownership_path(slot)?, &lock_inode)
         };
+        self.check_layout(&slot)?;
+        let (mut file, fold) = self.reopen(&slot, false)?;
+        let fold = fold.context("ExecutionLog snapshot on aggregate format")?;
+        let head = file.head();
+        let read = verified_projection(fold, head, expected)?;
         lease.check_named(&lock_path)?;
-        snapshot.check_slot(&slot)?;
-        Ok(snapshot)
+        check_slot(&slot)?;
+        drop((lease, lock_path, slot));
+
+        // A writer may append between leases. Recheck the same inodes and
+        // authenticated prefix before returning only the pinned head's result.
+        let slot = self.existing_slot()?;
+        let lease = ExistingSlotLock::take(&slot, false)?;
+        check_slot(&slot)?;
+        self.check_layout(&slot)?;
+        file.refresh_read_snapshot()?;
+        lease.check_named(&ownership_path(&slot)?)?;
+        check_slot(&slot)?;
+        ensure!(
+            head <= EXECUTION_ROWS as u64,
+            "ExecutionLog snapshot exceeds its admitted bound"
+        );
+        Ok(read)
     }
 
     pub(super) fn read_execution(
@@ -410,28 +353,16 @@ impl JsonlRecordStore {
             "foreign ExecutionLog result operation"
         );
         let expected_input_sha256 = request.expected_input_sha256.as_deref();
-        let mut state = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("RecordStore writer poisoned"))?;
+        let mut state = self.lock_writer()?;
         if let Some(writer) = state.as_mut() {
             let slot = self.existing_slot()?;
-            writer._lease.check(&slot)?;
-            self.check_layout(&slot)?;
+            let file = self.checked_file(writer, &slot)?;
             let mut fold = ExecutionLogFold::new(binding)?;
-            let head = writer
-                .file
-                .visit_verified(|frame| fold_frame(&mut fold, frame))?;
+            let head = file.visit_verified(|frame| fold_frame(&mut fold, frame))?;
             verified_projection(fold, head, expected_input_sha256)
         } else {
             drop(state);
-            let page = self.pin_execution()?.page(0, EXECUTION_ROWS)?;
-            ensure!(page.eof, "ExecutionLog snapshot exceeds its admitted bound");
-            let mut fold = ExecutionLogFold::new(binding)?;
-            for (sequence, operation, row) in page.rows {
-                fold.push(sequence, operation, row)?;
-            }
-            verified_projection(fold, page.head, expected_input_sha256)
+            self.read_pinned_execution(expected_input_sha256)
         }
     }
 
@@ -450,10 +381,7 @@ impl JsonlRecordStore {
             "expected ExecutionLog completion for the admitted execution"
         );
         let bytes = request.row.encode()?;
-        let mut state = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("RecordStore writer poisoned"))?;
+        let mut state = self.lock_writer()?;
         let file = self.writer_file(&mut state)?;
         let mut fold = ExecutionLogFold::new(binding)?;
         let mut matches = false;
@@ -489,10 +417,7 @@ impl JsonlRecordStore {
             "aggregate operation on ExecutionLog"
         );
         req.validate().map_err(anyhow::Error::msg)?;
-        let mut state = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("RecordStore writer poisoned"))?;
+        let mut state = self.lock_writer()?;
         let live = self.writer_file(&mut state)?;
         let found = live.find_with(req.operation_id, decode_body)?;
         match accepted_record::decide_append(req, live.head(), found)? {

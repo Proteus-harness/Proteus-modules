@@ -306,7 +306,22 @@ fn custom_server_keeps_active_key_and_address_sources_and_advanced_options() {
             .collect::<Vec<_>>(),
         ["base_url_env", "api_key_file"]
     );
-    assert!(fields.iter().all(|f| f.section.is_some()));
+    let mut sections: Vec<_> = fields
+        .iter()
+        .map(|f| f.section.as_ref().unwrap().id.as_str())
+        .collect();
+    sections.dedup();
+    assert_eq!(
+        sections,
+        [
+            "connection",
+            "authentication",
+            "cache",
+            "response",
+            "api_compatibility",
+            "network"
+        ]
+    );
     for (key, section) in [
         ("implementation", "connection"),
         ("api_key", "authentication"),

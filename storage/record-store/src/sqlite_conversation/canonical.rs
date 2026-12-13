@@ -178,14 +178,7 @@ impl CanonicalWriter {
             "stale canonical Conversation revision"
         );
 
-        let hash = canonical_digest(
-            binding,
-            base,
-            append.record_id,
-            append.previous,
-            append.current,
-            append.body,
-        );
+        let hash = append.digest(binding, base);
         let ordinal = append.current.session_seq - base;
         let mut payload = Vec::with_capacity(HEADER + append.body.len());
         payload.extend_from_slice(&append.previous.history_revision.to_be_bytes());
@@ -207,13 +200,7 @@ impl CanonicalWriter {
             "canonical Conversation head moved during append"
         );
         tx.commit()?;
-        Ok(CanonicalReceipt {
-            record_id: append.record_id,
-            generation: binding.generation,
-            previous: append.previous,
-            current: append.current,
-            record_sha256: digest_hex(hash),
-        })
+        Ok(append.into_receipt(binding, hash))
     }
 }
 
@@ -507,26 +494,19 @@ fn decode_record<'a>(
         "invalid canonical Conversation record revision"
     );
     let body = &payload[HEADER..];
-    let hash = canonical_digest(
-        binding,
-        base_session_seq,
+    let row = CanonicalAppend {
         record_id,
         previous,
         current,
         body,
-    );
+    };
+    let hash = row.digest(binding, base_session_seq);
     ensure!(
         hash.as_ref() == &payload[16..HEADER],
         "canonical Conversation record digest mismatch"
     );
     Ok(CanonicalRecord {
-        receipt: CanonicalReceipt {
-            record_id,
-            generation: binding.generation,
-            previous,
-            current,
-            record_sha256: digest_hex(hash),
-        },
+        receipt: row.into_receipt(binding, hash),
         body,
     })
 }
@@ -539,23 +519,28 @@ fn valid_transition(previous: CanonicalRevision, current: CanonicalRevision) -> 
             .is_some_and(|advance| advance <= 1)
 }
 
-fn canonical_digest(
-    binding: &ConversationBinding,
-    base_session_seq: u64,
-    id: Uuid,
-    previous: CanonicalRevision,
-    current: CanonicalRevision,
-    body: &[u8],
-) -> digest::Digest {
-    let mut hash = binding_digest(CANONICAL_FORMAT, binding, id);
-    for value in [
-        base_session_seq,
-        current.session_seq,
-        previous.history_revision,
-        current.history_revision,
-    ] {
-        hash.update(&value.to_be_bytes());
+impl CanonicalAppend<'_> {
+    fn digest(&self, binding: &ConversationBinding, base_session_seq: u64) -> digest::Digest {
+        let mut hash = binding_digest(CANONICAL_FORMAT, binding, self.record_id);
+        for value in [
+            base_session_seq,
+            self.current.session_seq,
+            self.previous.history_revision,
+            self.current.history_revision,
+        ] {
+            hash.update(&value.to_be_bytes());
+        }
+        hash.update(self.body);
+        hash.finish()
     }
-    hash.update(body);
-    hash.finish()
+
+    fn into_receipt(self, binding: &ConversationBinding, hash: digest::Digest) -> CanonicalReceipt {
+        CanonicalReceipt {
+            record_id: self.record_id,
+            generation: binding.generation,
+            previous: self.previous,
+            current: self.current,
+            record_sha256: digest_hex(hash),
+        }
+    }
 }

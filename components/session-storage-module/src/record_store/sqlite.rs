@@ -72,16 +72,6 @@ impl ExecutionSnapshot {
         self.fold
             .finish_matching(verified.sequence(), expected_input_sha256)
     }
-
-    fn read_all(mut self, expected_input_sha256: Option<&str>) -> Result<ExecutionProjection> {
-        loop {
-            let (head, seen) = self.rows.position();
-            if seen == head {
-                return self.finish(expected_input_sha256);
-            }
-            self = self.page(MAX_EXECUTION_ROWS)?;
-        }
-    }
 }
 
 /// Preserve literal Unix filenames, including URI delimiters and non-UTF8 bytes.
@@ -293,6 +283,12 @@ impl RecordStore {
         Ok(head)
     }
 
+    fn execution_binding(&self) -> Result<&ExecutionLogBinding> {
+        self.execution
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("execution format required"))
+    }
+
     fn committed_head(&self, db: &Connection, limit: u64) -> Result<u64> {
         encoded_rows::verify_committed_head(db, self.check_identity(db)?, limit)
     }
@@ -358,10 +354,7 @@ impl RecordStore {
     }
 
     pub(super) fn pin_execution(&self) -> Result<ExecutionSnapshot> {
-        let binding = self
-            .execution
-            .ok_or_else(|| anyhow::anyhow!("execution format required"))?;
-        let fold = ExecutionLogFold::new(binding)?;
+        let fold = ExecutionLogFold::new(*self.execution_binding()?)?;
         let rows = encoded_rows::PinnedKeyedPrefix::open(
             &self.existing_path()?,
             MAX_EXECUTION_ROWS,
@@ -379,24 +372,24 @@ impl RecordStore {
         if let Ok(_reader) = ::record_store::ExistingSlotLock::take(self.slot.path(), false) {
             let path = self.existing_path()?;
             if !self.slot.path().join("records.sqlite-wal").try_exists()? {
-                let binding = self
-                    .execution
-                    .ok_or_else(|| anyhow::anyhow!("execution format required"))?;
+                let binding = self.execution_binding()?;
                 let db = open_checkpointed(&path)?;
-                let (fold, head) = self.scan_execution(&db, binding, None)?;
+                let (fold, head) = self.scan_execution(&db, *binding, None)?;
                 return fold.finish_matching(head, expected);
             }
         }
-        self.pin_execution()?.read_all(expected)
+        // The pinned head is bounded by this same limit. A single page
+        // covers it or fails; finish still verifies the complete prefix.
+        self.pin_execution()?
+            .page(MAX_EXECUTION_ROWS)
+            .and_then(|complete| complete.finish(expected))
     }
 
     pub(super) fn read_execution(
         &self,
         request: &ExecutionLogReadRequest,
     ) -> Result<ExecutionLogRead> {
-        let binding = self
-            .execution
-            .ok_or_else(|| anyhow::anyhow!("execution format required"))?;
+        let binding = self.execution_binding()?;
         request.validate()?;
         ensure!(
             request.operation_id == binding.completion.operation_id,
@@ -431,9 +424,7 @@ impl RecordStore {
         &self,
         request: ExecutionLogAppend,
     ) -> Result<RecordStoreReceipt> {
-        let binding = self
-            .execution
-            .ok_or_else(|| anyhow::anyhow!("execution format required"))?;
+        let binding = self.execution_binding()?;
         ensure!(
             request.expected_sequence == 1
                 && request.row.operation_id == binding.completion.operation_id,
@@ -442,7 +433,7 @@ impl RecordStore {
         let bytes = request.row.encode()?;
         let (_ownership, mut db) = self.writer()?;
         let txn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mut fold, head) = self.scan_execution(&txn, binding, Some(&bytes))?;
+        let (mut fold, head) = self.scan_execution(&txn, *binding, Some(&bytes))?;
         if head == 1 {
             fold.push(2, binding.completion.operation_id, request.row)?;
         }

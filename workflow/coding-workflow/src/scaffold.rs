@@ -367,15 +367,26 @@ impl TurnScaffold {
             output: AgentOutput::new(output_text, metadata),
         };
         emit_event(host, &event)?;
-        let history = self.history_update_parts()?;
         let Event::TurnFinished { output } = event else {
             unreachable!("just constructed the terminal event");
         };
+        // Validate before moving anything out of the turn: a failed finish
+        // still needs the original accepted history for its error envelope.
+        let index = self.history_split_index()?;
+        let new_messages = if index == 0 {
+            take_shrunk(&mut self.persistent_messages)
+        } else {
+            self.persistent_messages.split_off(index)
+        };
+        let compactions = take_shrunk(&mut self.compactions);
+        let history_replacement = self
+            .history_replacement_len
+            .map(|_| take_shrunk(&mut self.persistent_messages));
         Ok(WorkflowModuleOutput {
             output,
-            new_messages: history.new_messages,
-            history_replacement: history.history_replacement,
-            compactions: history.compactions,
+            new_messages,
+            history_replacement,
+            compactions,
         })
     }
 
@@ -412,29 +423,12 @@ impl TurnScaffold {
                 }),
         }
     }
+}
 
-    fn history_update_parts(&mut self) -> Result<WorkflowHistoryUpdate, ProcessModuleError> {
-        // Validate before moving anything out of the turn: a failed finish
-        // still needs the original accepted history for its error envelope.
-        let index = self.history_split_index()?;
-        let suffix = if index == 0 {
-            let mut suffix = std::mem::take(&mut self.persistent_messages);
-            suffix.shrink_to_fit();
-            suffix
-        } else {
-            self.persistent_messages.split_off(index)
-        };
-        let mut compactions = std::mem::take(&mut self.compactions);
-        compactions.shrink_to_fit();
-        let history = WorkflowHistoryUpdate::new(suffix).with_compactions(compactions);
-        Ok(if self.history_replacement_len.is_some() {
-            let mut prefix = std::mem::take(&mut self.persistent_messages);
-            prefix.shrink_to_fit();
-            history.with_history_replacement(prefix)
-        } else {
-            history
-        })
-    }
+fn take_shrunk<T>(source: &mut Vec<T>) -> Vec<T> {
+    let mut items = std::mem::take(source);
+    items.shrink_to_fit();
+    items
 }
 
 fn copy_history_update(
@@ -447,7 +441,8 @@ fn copy_history_update(
     if suffix.is_empty() && !replace_prefix {
         return None;
     }
-    let history = WorkflowHistoryUpdate::new(suffix.to_vec()).with_compactions(compactions.to_vec());
+    let history =
+        WorkflowHistoryUpdate::new(suffix.to_vec()).with_compactions(compactions.to_vec());
     Some(if replace_prefix {
         history.with_history_replacement(prefix.to_vec())
     } else {

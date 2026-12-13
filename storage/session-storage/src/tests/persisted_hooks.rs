@@ -147,7 +147,7 @@ fn both_backends_roundtrip_compact_hook_records_and_keep_sqlite_self_contained()
             BackendKind::Sqlite => Box::new(Sqlite::default()),
         };
         backend.recover(dir.path(), record.session_id).unwrap();
-        backend.append(dir.path(), &record).unwrap();
+        backend.append(dir.path(), &record, None).unwrap();
         let mut snapshot = backend.snapshot(dir.path(), record.session_id).unwrap();
         assert_eq!(snapshot.next().unwrap(), Some(record.clone()));
         assert_eq!(snapshot.next().unwrap(), None);
@@ -202,7 +202,7 @@ fn sqlite_reads_old_full_hook_rows_before_new_compact_rows() {
     let mut new = old.clone();
     new.session_seq = 2;
     new.record_id = new_record_id();
-    backend.append(dir.path(), &new).unwrap();
+    backend.append(dir.path(), &new, None).unwrap();
     let mut snapshot = backend.snapshot(dir.path(), old.session_id).unwrap();
     assert_eq!(snapshot.next().unwrap(), Some(old));
     assert_eq!(snapshot.next().unwrap(), Some(new));

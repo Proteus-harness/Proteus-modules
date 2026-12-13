@@ -1,52 +1,24 @@
 use super::request::to_anthropic_request;
 use crate::{
-    domain::{ImageRef, ModelRef, ToolCall, ToolContent, ToolResult},
+    adapters::test_images::{self, TOOL_GIF, TOOL_PNG},
+    domain::{ModelRef, ToolCall, ToolResult},
     model_standard::{CanonicalMessage, CanonicalModelRequest, ContentPart, MessageRole},
 };
 
 #[test]
 fn local_image_is_encoded_as_base64_image_block_before_text() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("image");
-    std::fs::write(&path, STANDARD.decode(data).unwrap()).unwrap();
-    let request = CanonicalModelRequest::new(
-        ModelRef::new("anthropic", "vision"),
-        vec![CanonicalMessage::new(
-            MessageRole::User,
-            vec![
-                ContentPart::Image {
-                    image: ImageRef {
-                        id: "fixture".into(),
-                        name: "board.png".into(),
-                        mime_type: "image/png".into(),
-                        path,
-                    },
-                },
-                ContentPart::Text {
-                    text: "Describe".into(),
-                },
-            ],
-        )],
-    );
+    let (folder, request) = test_images::local_image("anthropic");
     let body = to_anthropic_request(&request).unwrap();
     assert_eq!(
         body["messages"][0]["content"][0],
-        serde_json::json!({"type":"image", "source":{"type":"base64","media_type":"image/png","data":data}})
+        serde_json::json!({"type":"image", "source":{"type":"base64","media_type":"image/png","data":TOOL_PNG}})
     );
     assert_eq!(body["messages"][0]["content"][1]["text"], "Describe");
-}
-
-const TOOL_PNG: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
-const TOOL_GIF: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
-
-fn inline_image(mime_type: &str, data: &str) -> ToolContent {
-    ToolContent::Image {
-        mime_type: mime_type.into(),
-        data: data.into(),
-    }
+    folder.close().unwrap();
+    assert!(
+        format!("{:#}", to_anthropic_request(&request).unwrap_err())
+            .contains("cannot read attached image")
+    );
 }
 
 fn tool_result_request(result: ToolResult, role: MessageRole) -> CanonicalModelRequest {
@@ -73,14 +45,7 @@ fn tool_result_request(result: ToolResult, role: MessageRole) -> CanonicalModelR
 #[test]
 fn tool_images_preserve_text_order_and_result_grouping_in_both_message_paths() {
     for role in [MessageRole::Tool, MessageRole::User] {
-        let result = ToolResult::ok("image-call".into(), "Tool caption").with_content(vec![
-            inline_image("image/png", TOOL_PNG),
-            ToolContent::Binary {
-                mime_type: "application/pdf".into(),
-                data: "not an image".into(),
-            },
-            inline_image("image/gif", TOOL_GIF),
-        ]);
+        let result = test_images::mixed_images();
         let body = to_anthropic_request(&tool_result_request(result, role)).unwrap();
         assert_eq!(body["messages"].as_array().unwrap().len(), 2);
         assert_eq!(body["messages"][1]["role"], "user");
@@ -103,20 +68,8 @@ fn tool_images_preserve_text_order_and_result_grouping_in_both_message_paths() {
 
 #[test]
 fn image_results_keep_error_precedence_and_content_only_fallback() {
-    let mut error = ToolResult::error("image-call".into(), "Tool error");
-    error.output = "Lower-priority output".into();
-    let mut empty_error = ToolResult::error("image-call".into(), "");
-    empty_error.output = "Fallback output".into();
-    for (result, expected) in [
-        (error, "Tool error"),
-        (empty_error, "Fallback output"),
-        (
-            ToolResult::ok("image-call".into(), ""),
-            "[image tool content: image/png]",
-        ),
-    ] {
+    for (result, expected) in test_images::image_status_cases() {
         let is_error = !result.ok;
-        let result = result.with_content(vec![inline_image("image/png", TOOL_PNG)]);
         assert_eq!(result.text_or_status(), expected);
         let body = to_anthropic_request(&tool_result_request(result, MessageRole::Tool)).unwrap();
         let block = &body["messages"][1]["content"][0];
@@ -132,27 +85,7 @@ fn image_results_keep_error_precedence_and_content_only_fallback() {
 
 #[test]
 fn non_image_results_keep_string_wire_shape_and_text_semantics() {
-    let mut error = ToolResult::error("image-call".into(), "Tool error");
-    error.output = "Lower-priority output".into();
-    let structured = ToolResult::ok("image-call".into(), "").with_content(vec![
-        ToolContent::Text {
-            text: "Text block".into(),
-        },
-        ToolContent::Json {
-            value: serde_json::json!({"count": 2}),
-        },
-        ToolContent::Binary {
-            mime_type: "image/png".into(),
-            data: TOOL_PNG.into(),
-        },
-    ]);
-    for result in [
-        ToolResult::ok("image-call".into(), "Output"),
-        ToolResult::ok("image-call".into(), ""),
-        ToolResult::error("image-call".into(), ""),
-        error,
-        structured,
-    ] {
+    for result in test_images::non_image_results() {
         let expected = result.text_or_status();
         let is_error = !result.ok;
         let body = to_anthropic_request(&tool_result_request(result, MessageRole::Tool)).unwrap();

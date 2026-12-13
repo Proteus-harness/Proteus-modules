@@ -2,7 +2,6 @@
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs::OpenOptions,
     io::{BufWriter, Seek, SeekFrom, Write},
 };
 
@@ -113,57 +112,6 @@ fn walk_blob_stamps(
     Some(())
 }
 
-struct BlobStampMatch<'a> {
-    // Index keys are already sorted under the same Path ordering. Borrow
-    // their stamps and keep only the outcome of the last observation.
-    paths: Vec<(&'a PathBuf, &'a FileStamp)>,
-    // Keep one densely packed last-observation byte per sorted entry.
-    last: Vec<Option<bool>>,
-    seen_expected: usize,
-    saw_mismatch: bool,
-    unexpected: BTreeSet<PathBuf>,
-}
-
-impl<'a> BlobStampMatch<'a> {
-    fn new(expected: &'a BlobStamps) -> Self {
-        Self {
-            paths: expected.iter().collect(),
-            last: vec![None; expected.len()],
-            seen_expected: 0,
-            saw_mismatch: false,
-            unexpected: BTreeSet::new(),
-        }
-    }
-
-    fn observe(&mut self, name: &Path, stamp: FileStamp) -> usize {
-        match self.paths.binary_search_by(|(p, _)| p.as_path().cmp(name)) {
-            Ok(index) => {
-                let (_, expected) = self.paths[index];
-                let last = &mut self.last[index];
-                self.seen_expected += usize::from(last.is_none());
-                let matches = *expected == stamp;
-                self.saw_mismatch |= !matches;
-                *last = Some(matches);
-            }
-            Err(_) => {
-                // Keep distinct unexpected paths too, so the walk hits the
-                // same cap at the same entry even for an invalid catalog.
-                self.unexpected.insert(name.to_owned());
-            }
-        }
-        self.seen_expected + self.unexpected.len()
-    }
-
-    fn matches(&self) -> bool {
-        // If all paths were observed and none ever differed, the last stamp
-        // matched for every key. A changing directory can repeat a path, so
-        // after any disagreement use the same last-observation rule as before.
-        self.unexpected.is_empty()
-            && self.seen_expected == self.paths.len()
-            && (!self.saw_mismatch || self.last.iter().all(|last| *last == Some(true)))
-    }
-}
-
 pub(in crate::service) fn matches_blob_stamps(dir: &Path, expected: &BlobStamps) -> Option<bool> {
     matches_with_cancellation(dir, expected, &|| false)
 }
@@ -173,9 +121,32 @@ fn matches_with_cancellation(
     expected: &BlobStamps,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<bool> {
-    let mut seen = BlobStampMatch::new(expected);
-    walk_blob_stamps(dir, cancelled, |name, stamp| seen.observe(name, stamp))?;
-    Some(seen.matches())
+    // Borrow the sorted keys and stamps. Only the last observation of
+    // each path matters, even if the directory changes during the walk.
+    let paths: Vec<_> = expected.iter().collect();
+    let mut last = vec![None; paths.len()];
+    let mut seen = 0;
+    let mut unexpected = BTreeSet::new();
+    let mut saw_mismatch = false;
+    walk_blob_stamps(dir, cancelled, |name, stamp| {
+        match paths.binary_search_by(|(p, _)| p.as_path().cmp(name)) {
+            Ok(i) => {
+                let matches = *paths[i].1 == stamp;
+                saw_mismatch |= !matches;
+                seen += usize::from(last[i].replace(matches).is_none());
+            }
+            Err(_) => {
+                // Count distinct unexpected paths toward the walk limit too.
+                unexpected.insert(name.to_owned());
+            }
+        }
+        seen + unexpected.len()
+    })?;
+    Some(
+        unexpected.is_empty()
+            && seen == paths.len()
+            && (!saw_mismatch || last.iter().all(|&same| same == Some(true))),
+    )
 }
 
 // Keep a thin reference to the owned path already in the inventory. Lookups
@@ -475,44 +446,30 @@ pub(in crate::service) fn save(
     prefix: &super::super::views::PrefixCache,
     blobs: &BlobStamps,
 ) {
-    let result = (|| -> Result<()> {
-        // A concurrent append or payload replacement makes this generation unusable.
-        ensure!(
-            source_matches(dir, kind, &prefix.stamps)?,
-            "catalog source changed"
-        );
-        ensure!(
-            matches_blob_stamps(dir, blobs) == Some(true),
-            "catalog blobs changed"
-        );
-        let data = Index {
-            summary,
-            stamps: prefix.stamps.as_ref(),
-            blobs,
-            revision: prefix.revision,
-            extent: prefix.hint.extent,
-            fingerprint: &prefix.hint.fingerprint,
-        };
-        let temporary = dir.join(format!(".storage-catalog-{}.tmp", Uuid::new_v4()));
-        // Only clean up a temporary file this invocation successfully created.
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        let write = (|| -> Result<()> {
-            encode_to(&mut file, &data, blobs.len())?;
-            drop(file);
-            // Missing, partial, and stale indexes all fall back to journal
-            // replay. Publishing the cache does not need a durability barrier.
-            std::fs::rename(&temporary, dir.join(FILE))?;
-            Ok(())
-        })();
-        if write.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        write
-    })();
-    let _ = result;
+    // Without journal.jsonl, recency comes from the session directory.
+    // Writing even a disposable index there would reorder an empty chat.
+    if matches!(kind, BackendKind::Jsonl) && prefix.stamps[0].is_none() {
+        return;
+    }
+    // A concurrent append or payload replacement makes this generation unusable.
+    if !source_matches(dir, kind, &prefix.stamps).unwrap_or(false)
+        || matches_blob_stamps(dir, blobs) != Some(true)
+    {
+        return;
+    }
+    let data = Index {
+        summary,
+        stamps: prefix.stamps.as_ref(),
+        blobs,
+        revision: prefix.revision,
+        extent: prefix.hint.extent,
+        fingerprint: &prefix.hint.fingerprint,
+    };
+    let temporary = dir.join(format!(".storage-catalog-{}.tmp", Uuid::new_v4()));
+    let _ = publish_derived(&temporary, |mut file| {
+        encode_to(&mut file, &data, blobs.len())?;
+        Ok(dir.join(FILE))
+    });
 }
 
 #[cfg(test)]
@@ -533,6 +490,19 @@ mod tests {
         let bytes = std::fs::read(dir.join(FILE)).unwrap();
         let envelope: Envelope = serde_json::from_slice(&bytes).unwrap();
         (f, envelope.data)
+    }
+
+    #[test]
+    fn listing_an_unwritten_jsonl_chat_keeps_its_original_recency() {
+        let f = crate::tests::Fixture::new(BackendKind::Jsonl);
+        let dir = f.descriptor.local_path.as_ref().unwrap();
+        let first = f.service.catalog_summary(dir, false, &|| false).unwrap();
+        assert!(!dir.join(FILE).exists());
+        let reopened = StorageService::new(BackendKind::Jsonl);
+        assert_eq!(
+            reopened.catalog_summary(dir, false, &|| false).unwrap(),
+            first
+        );
     }
 
     #[test]

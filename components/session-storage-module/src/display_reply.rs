@@ -35,19 +35,28 @@ type MessageSlot = (Vec<CanonicalMessage>, &'static [&'static str], &'static str
 pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> {
     let slot: MessageSlot = match &mut response {
         SessionStorageResponse::Sessions { sessions } => {
-            // Release each descriptor's paths, opaque key and preview as its
-            // wire value takes their place. Keep the DTO envelope and row order.
-            let summaries = mem::take(sessions);
-            let mut result = serde_json::to_value(response)?;
-            let rows = result
-                .get_mut("sessions")
-                .and_then(Value::as_array_mut)
-                .context("serialized storage reply omitted its sessions array")?;
-            rows.reserve_exact(summaries.len());
-            for summary in summaries {
-                rows.push(serde_json::to_value(summary)?);
+            let rows = mem::take(sessions);
+            return rows_into_value(response, rows, &["sessions"], |row| {
+                Ok(serde_json::to_value(row)?)
+            });
+        }
+        SessionStorageResponse::Candidates { sessions } => {
+            // Release spare key capacity before reserving the reply array.
+            for row in sessions.iter_mut() {
+                row.session.key.shrink_to_fit();
             }
-            return Ok(result);
+            let rows = mem::take(sessions);
+            return rows_into_value(response, rows, &["sessions"], |mut row| {
+                let key = mem::take(&mut row.session.key);
+                let mut value = serde_json::to_value(row)?;
+                restore_string(
+                    value.get_mut("session").and_then(|s| s.get_mut("key")),
+                    key,
+                    "serialized candidate omitted its locator key",
+                    "serialized candidate key changed",
+                )?;
+                Ok(value)
+            });
         }
         SessionStorageResponse::Metadata {
             document: Some(document),
@@ -79,35 +88,6 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
             &["conversation", "messages"],
             "serialized storage conversation omitted its messages array",
         ),
-        SessionStorageResponse::Candidates { sessions } => {
-            // Keep the DTO serializer for every field except opaque JSON
-            // locators, which are already owned and may contain two paths.
-            let keys: Vec<_> = sessions
-                .iter_mut()
-                .map(|row| mem::take(&mut row.session.key).into_boxed_str())
-                .collect();
-            let mut result = serde_json::to_value(response)?;
-            let rows = result
-                .get_mut("sessions")
-                .and_then(Value::as_array_mut)
-                .context("serialized storage reply omitted its sessions array")?;
-            ensure!(
-                rows.len() == keys.len(),
-                "serialized candidate count changed"
-            );
-            for (row, key) in rows.iter_mut().zip(keys) {
-                let slot = row
-                    .get_mut("session")
-                    .and_then(|session| session.get_mut("key"))
-                    .context("serialized candidate omitted its locator key")?;
-                ensure!(
-                    slot.as_str() == Some(""),
-                    "serialized candidate key changed"
-                );
-                *slot = Value::String(key.into_string());
-            }
-            return Ok(result);
-        }
         SessionStorageResponse::DisplaySnapshot {
             projection: Some(projection),
         } => (
@@ -131,17 +111,40 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
         }
         SessionStorageResponse::Records { page } => {
             let records = mem::take(&mut page.records);
-            return records_into_value(response, records, &["page", "records"]);
+            return rows_into_value(response, records, &["page", "records"], record_into_value);
         }
         SessionStorageResponse::DisplayTail { records, .. } => {
             let records = mem::take(records);
-            return records_into_value(response, records, &["records"]);
+            return rows_into_value(response, records, &["records"], record_into_value);
         }
         _ => return Ok(serde_json::to_value(response)?),
     };
     let mut value = serde_json::to_value(response)?;
     restore_messages(&mut value, slot)?;
     Ok(value)
+}
+
+// Keep the DTO envelope and row order. Drop paths and previews as each row
+// reaches the wire instead of retaining the entire list and a second key array.
+fn rows_into_value<T>(
+    response: SessionStorageResponse,
+    rows: Vec<T>,
+    path: &[&str],
+    encode: impl Fn(T) -> Result<Value>,
+) -> Result<Value> {
+    let mut result = serde_json::to_value(response)?;
+    let field = path.last().context("missing storage array path")?;
+    let output = path
+        .iter()
+        .try_fold(&mut result, |node, field| node.get_mut(*field))
+        .and_then(Value::as_array_mut)
+        .with_context(|| format!("serialized storage reply omitted its {field} array"))?;
+    ensure!(output.is_empty(), "serialized candidate count changed");
+    output.reserve_exact(rows.len());
+    for row in rows {
+        output.push(encode(row)?);
+    }
+    Ok(result)
 }
 
 // A journal record has the same shape in a page, a tail and a commit ACK.
@@ -200,9 +203,7 @@ impl RecordPayload {
     }
 
     fn restore(self, record: &mut Value) -> Result<()> {
-        let payload = record
-            .get_mut("entry")
-            .and_then(|entry| entry.get_mut("payload"))
+        let payload = slot_at(record, &["entry", "payload"])
             .context("serialized journal record omitted its payload")?;
         match self {
             Self::Messages(slot) => restore_messages(payload, slot),
@@ -218,27 +219,13 @@ impl RecordPayload {
     }
 }
 
-fn records_into_value(
-    response: SessionStorageResponse,
-    records: Vec<JournalRecord>,
-    path: &[&str],
-) -> Result<Value> {
-    let mut result = serde_json::to_value(response)?;
-    let output = path
-        .iter()
-        .try_fold(&mut result, |node, field| node.get_mut(*field))
-        .and_then(Value::as_array_mut)
-        .context("serialized storage reply omitted its records array")?;
-    output.reserve_exact(records.len());
-    for mut record in records {
-        let payload = RecordPayload::take(&mut record.entry);
-        let mut value = serde_json::to_value(record)?;
-        if let Some(payload) = payload {
-            payload.restore(&mut value)?;
-        }
-        output.push(value);
+fn record_into_value(mut record: JournalRecord) -> Result<Value> {
+    let payload = RecordPayload::take(&mut record.entry);
+    let mut value = serde_json::to_value(record)?;
+    if let Some(payload) = payload {
+        payload.restore(&mut value)?;
     }
-    Ok(result)
+    Ok(value)
 }
 
 const MIN_COMPACT_LEAF_BYTES: usize = 4 * 1024;
@@ -247,27 +234,9 @@ fn take_compact_string(text: &mut String) -> Option<String> {
     (text.len() >= MIN_COMPACT_LEAF_BYTES && text.capacity() == text.len()).then(|| mem::take(text))
 }
 
-fn take_reasoning_strings(
-    payload: &mut ContentPart,
-) -> Option<(&'static str, [Option<String>; 2])> {
-    let (variant, strings) = match payload {
-        ContentPart::ReasoningSummary { text } => {
-            ("ReasoningSummary", [take_compact_string(text), None])
-        }
-        ContentPart::Reasoning { text, signature } => (
-            "Reasoning",
-            // Keep the Option discriminant, including Some(empty).
-            [
-                take_compact_string(text),
-                signature.as_mut().and_then(take_compact_string),
-            ],
-        ),
-        _ => return None,
-    };
-    strings
-        .iter()
-        .any(Option::is_some)
-        .then_some((variant, strings))
+// Follow only keys that the DTO emitted. No JSON pointer parsing, insertion or reordering.
+fn slot_at<'a>(value: &'a mut Value, path: &[&str]) -> Option<&'a mut Value> {
+    path.iter().try_fold(value, |node, key| node.get_mut(*key))
 }
 
 // Opaque data can retain spare capacity after decode. Only lift a known,
@@ -365,12 +334,8 @@ impl ToolResultPayload {
         if self.0.iter().all(Option::is_none) && self.1.is_empty() {
             return Ok(());
         }
-        let mut result = envelope;
-        for segment in path {
-            result = result
-                .get_mut(*segment)
-                .context("serialized display tool result omitted its payload")?;
-        }
+        let result = slot_at(envelope, path)
+            .context("serialized display tool result omitted its payload")?;
         for (field, text) in ["output", "error"].into_iter().zip(self.0) {
             if let Some(text) = text {
                 restore_string(
@@ -418,9 +383,7 @@ impl ToolResultPayload {
 // The caller selects the DTO slot; lookup, order and owned-leaf restoration
 // are shared by ordinary conversation, display snapshot and journal replies.
 fn restore_messages(envelope: &mut Value, (messages, path, missing): MessageSlot) -> Result<()> {
-    let serialized_messages = path
-        .iter()
-        .try_fold(envelope, |node, field| node.get_mut(*field))
+    let serialized_messages = slot_at(envelope, path)
         .and_then(Value::as_array_mut)
         .context(missing)?;
     // Map directly from the owned vector so the collector can reuse its
@@ -438,42 +401,74 @@ fn restore_messages(envelope: &mut Value, (messages, path, missing): MessageSlot
     Ok(())
 }
 
-fn restore_parts(value: &mut Value, parts: Vec<CanonicalPart>) -> Result<()> {
-    if let Some(serialized_parts) = value.get_mut("parts").and_then(Value::as_array_mut) {
-        serialized_parts.reserve_exact(parts.len());
-        for mut part in parts {
-            let tool_result = match &mut part.payload {
-                ContentPart::ToolResult { result } => Some(ToolResultPayload::take(result)),
-                _ => None,
-            };
-            let tool_call = match &mut part.payload {
-                ContentPart::ToolCall { call } => ToolCallPayload::take(call),
-                _ => None,
-            };
-            let owned_text: Option<(_, &[&str])> = match &mut part.payload {
-                // A pending wire reply must not retain spare capacity from a producer.
-                ContentPart::Text { text } if text.len() == text.capacity() => {
-                    Some((mem::take(text), &["payload", "Text", "text"]))
+// A part can have only one payload. Lift its compact leaves once, without
+// carrying independent optional slots for every other kind through serialization.
+enum PartPayload {
+    Text(String, &'static [&'static str]),
+    Opaque(&'static str, String),
+    Reasoning(&'static str, [Option<String>; 2]),
+    Call(ToolCallPayload),
+    Result(ToolResultPayload),
+}
+
+impl PartPayload {
+    fn take(payload: &mut ContentPart) -> Option<Self> {
+        Some(match payload {
+            ContentPart::ToolResult { result } => Self::Result(ToolResultPayload::take(result)),
+            ContentPart::ToolCall { call } => Self::Call(ToolCallPayload::take(call)?),
+            ContentPart::Text { text } if text.len() == text.capacity() => {
+                Self::Text(mem::take(text), &["payload", "Text", "text"])
+            }
+            ContentPart::Context { chunk } => Self::Text(
+                take_compact_string(&mut chunk.content)?,
+                &["payload", "Context", "chunk", "content"],
+            ),
+            ContentPart::FileRef {
+                content: Some(text),
+                ..
+            } => Self::Text(
+                take_compact_string(text)?,
+                &["payload", "FileRef", "content"],
+            ),
+            ContentPart::Opaque { format, data } => {
+                let (field, text) = take_compact_opaque_leaf(format, data)?;
+                Self::Opaque(field, text)
+            }
+            ContentPart::ReasoningSummary { text } => {
+                Self::Reasoning("ReasoningSummary", [Some(take_compact_string(text)?), None])
+            }
+            ContentPart::Reasoning { text, signature } => {
+                // Keep the Option discriminant, including Some(empty).
+                let strings = [
+                    take_compact_string(text),
+                    signature.as_mut().and_then(take_compact_string),
+                ];
+                if strings.iter().all(Option::is_none) {
+                    return None;
                 }
-                ContentPart::Context { chunk } => take_compact_string(&mut chunk.content)
-                    .map(|text| (text, &["payload", "Context", "chunk", "content"][..])),
-                ContentPart::FileRef {
-                    content: Some(text),
-                    ..
-                } => take_compact_string(text)
-                    .map(|text| (text, &["payload", "FileRef", "content"][..])),
-                _ => None,
-            };
-            let opaque_leaf = match &mut part.payload {
-                ContentPart::Opaque { format, data } => take_compact_opaque_leaf(format, data),
-                _ => None,
-            };
-            let reasoning = take_reasoning_strings(&mut part.payload);
-            let mut value = serde_json::to_value(part)?;
-            if let Some((variant, strings)) = reasoning {
-                let payload = value
-                    .get_mut("payload")
-                    .and_then(|value| value.get_mut(variant))
+                Self::Reasoning("Reasoning", strings)
+            }
+            _ => return None,
+        })
+    }
+    fn restore(self, value: &mut Value) -> Result<()> {
+        match self {
+            Self::Text(text, path) => restore_string(
+                slot_at(value, path),
+                text,
+                "serialized display text omitted its string slot",
+                "serialized display text slot changed",
+            ),
+            Self::Opaque(field, text) => restore_string(
+                slot_at(value, &["payload", "Opaque", "data", field]),
+                text,
+                "serialized opaque display part omitted its string slot",
+                "serialized opaque display string slot changed",
+            ),
+            Self::Call(call) => call.restore(slot_at(value, &["payload", "ToolCall", "call"])),
+            Self::Result(result) => result.restore(value, &["payload", "ToolResult", "result"]),
+            Self::Reasoning(variant, strings) => {
+                let payload = slot_at(value, &["payload", variant])
                     .context("serialized display reasoning omitted its payload")?;
                 for (field, text) in ["text", "signature"].into_iter().zip(strings) {
                     if let Some(text) = text {
@@ -485,43 +480,25 @@ fn restore_parts(value: &mut Value, parts: Vec<CanonicalPart>) -> Result<()> {
                         )?;
                     }
                 }
+                Ok(())
             }
-            if let Some((text, path)) = owned_text {
-                restore_string(
-                    path.iter()
-                        .try_fold(&mut value, |node, field| node.get_mut(*field)),
-                    text,
-                    "serialized display text omitted its string slot",
-                    "serialized display text slot changed",
-                )?;
-            }
-            if let Some((field, text)) = opaque_leaf {
-                restore_string(
-                    value
-                        .get_mut("payload")
-                        .and_then(|value| value.get_mut("Opaque"))
-                        .and_then(|value| value.get_mut("data"))
-                        .and_then(|value| value.get_mut(field)),
-                    text,
-                    "serialized opaque display part omitted its string slot",
-                    "serialized opaque display string slot changed",
-                )?;
-            }
-            if let Some(payload) = tool_call {
-                payload.restore(
-                    value
-                        .get_mut("payload")
-                        .and_then(|v| v.get_mut("ToolCall"))
-                        .and_then(|v| v.get_mut("call")),
-                )?;
-            }
-            if let Some(strings) = tool_result {
-                strings.restore(&mut value, &["payload", "ToolResult", "result"])?;
-            }
-            serialized_parts.push(value);
         }
-        Ok(())
-    } else {
-        anyhow::bail!("serialized display message omitted its parts array")
     }
+}
+
+fn restore_parts(value: &mut Value, parts: Vec<CanonicalPart>) -> Result<()> {
+    let serialized_parts = value
+        .get_mut("parts")
+        .and_then(Value::as_array_mut)
+        .context("serialized display message omitted its parts array")?;
+    serialized_parts.reserve_exact(parts.len());
+    for mut part in parts {
+        let moved = PartPayload::take(&mut part.payload);
+        let mut value = serde_json::to_value(part)?;
+        if let Some(payload) = moved {
+            payload.restore(&mut value)?;
+        }
+        serialized_parts.push(value);
+    }
+    Ok(())
 }

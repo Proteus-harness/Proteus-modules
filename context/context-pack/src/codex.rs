@@ -1,61 +1,9 @@
 use super::*;
 
-pub(super) fn build_codex_context(
-    task: AgentTask,
-    host: &mut ContextBuilderModuleHostMut<'_>,
-    config: CodexContextConfig,
-) -> anyhow::Result<ContextBundle> {
-    let mut chunks = Vec::new();
-
-    for provider in &config.providers {
-        let provider_chunks = match provider.as_str() {
-            "project_instructions" => {
-                codex_project_instruction_chunks(&task.cwd, &config, project_instruction_root)?
-            }
-            "environment" => {
-                vec![environment_chunk(&task.cwd).with_render_mode(ContextRenderMode::Verbatim)]
-            }
-            "manifest" => {
-                manifest_chunks(&task.cwd, &config.manifest_files, config.max_bytes_per_file)?
-            }
-            "git_status" => git_status_chunks(&task.cwd)?,
-            "git_diff" => git_diff_chunks(&task.cwd, &config)?,
-            "repo_tree" => repo_tree_chunks(
-                &task.cwd,
-                config.repo_tree_max_entries,
-                config.repo_tree_max_depth,
-                &config.repo_tree_skip_entries,
-            )?,
-            "memory" => memory_chunks(
-                &task,
-                host,
-                config.memory_provider.as_deref(),
-                config.memory_limit,
-            )?,
-            "search" => search_chunks(
-                &task,
-                host,
-                config.search_provider.as_deref(),
-                config.max_search_results,
-            )?,
-            external => external_provider_chunks(&task, host, external)?,
-        };
-        chunks.extend(retag_context_chunks(
-            provider_chunks,
-            "repo_aware",
-            "codex_context",
-        ));
-    }
-
-    let chunks = apply_byte_budget(chunks, config.max_context_bytes)?;
-    Ok(project_context_bundle(
-        CODEX_CONTEXT_MODULE_ID,
-        config.providers.len(),
-        chunks,
-    ))
-}
-
-fn git_diff_chunks(cwd: &Path, config: &CodexContextConfig) -> anyhow::Result<Vec<ContextChunk>> {
+pub(super) fn git_diff_chunks(
+    cwd: &Path,
+    config: &CodexContextConfig,
+) -> anyhow::Result<Vec<ContextChunk>> {
     let mut content = String::new();
     let mut total = 0;
     let limit = config.git_diff_max_bytes;
@@ -110,7 +58,7 @@ fn finish_git_diff(mut text: String, total: usize, limit: usize) -> String {
     text
 }
 
-fn codex_project_instruction_chunks(
+pub(super) fn codex_project_instruction_chunks(
     cwd: &Path,
     config: &CodexContextConfig,
     resolve_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,

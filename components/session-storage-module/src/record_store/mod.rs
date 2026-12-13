@@ -26,69 +26,47 @@ enum Store {
     ExecutionJsonl(JsonlRecordStore),
 }
 
-pub(super) fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
-    bind(binding, MODULE_ID)
-}
-
-pub(super) fn load_jsonl(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
-    bind(binding, JSONL_MODULE_ID)
-}
-
-pub(super) fn load_sqlite_execution(
-    binding: ProcessComponentExportInitialize,
-) -> Result<Box<dyn Export>> {
-    bind_execution(binding, RecordStoreFormat::SqliteExecutionLogV1)
-}
-
-pub(super) fn load_jsonl_execution(
-    binding: ProcessComponentExportInitialize,
-) -> Result<Box<dyn Export>> {
-    bind_execution(binding, RecordStoreFormat::JsonlExecutionLogV1)
-}
-
-fn bind_execution(
-    binding: ProcessComponentExportInitialize,
+// Only the launch mode selects the decoder and backend; never infer them
+// from an incoming config or an existing slot.
+pub(super) fn load(
     expected: RecordStoreFormat,
-) -> Result<Box<dyn Export>> {
-    validate_export(&binding, expected.module_id())?;
-    let init: ExecutionLogInit = serde_json::from_value(binding.module_config)?;
-    ensure!(
-        init.format == expected,
-        "unexpected private execution log format"
-    );
-    let host_root = std::env::current_dir()?;
-    Ok(Box::new(match expected {
-        RecordStoreFormat::SqliteExecutionLogV1 => {
-            Store::ExecutionSqlite(RecordStore::bind_execution(&host_root, init)?)
-        }
-        RecordStoreFormat::JsonlExecutionLogV1 => {
-            Store::ExecutionJsonl(JsonlRecordStore::bind_execution(&host_root, init)?)
-        }
-        _ => bail!("invalid ExecutionLog/v1 worker"),
-    }))
-}
-
-fn bind(binding: ProcessComponentExportInitialize, expected: &str) -> Result<Box<dyn Export>> {
-    validate_export(&binding, expected)?;
-    let init = serde_json::from_value(binding.module_config)?;
-    let host_root = std::env::current_dir()?;
-    Ok(Box::new(match expected {
-        MODULE_ID => Store::Sqlite(RecordStore::bind(&host_root, init)?),
-        JSONL_MODULE_ID => Store::Jsonl(JsonlRecordStore::bind(&host_root, init)?),
-        _ => bail!("invalid private RecordStore worker"),
-    }))
-}
-
-fn validate_export(binding: &ProcessComponentExportInitialize, expected: &str) -> Result<()> {
-    ensure!(
-        binding.slot == SLOT
-            && binding.module_id == expected
-            && binding.contract_version == CONTRACT_VERSION
-            && binding.composition == ProcessModuleComposition::SelectOne
-            && binding.host_features.is_empty(),
-        "invalid private RecordStore binding"
-    );
-    Ok(())
+) -> impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
+    use RecordStoreFormat::*;
+    move |binding| {
+        ensure!(
+            binding.slot == SLOT
+                && binding.module_id == expected.module_id()
+                && binding.contract_version == CONTRACT_VERSION
+                && binding.composition == ProcessModuleComposition::SelectOne
+                && binding.host_features.is_empty(),
+            "invalid private RecordStore binding"
+        );
+        let store = match expected {
+            SqliteAggregateV1 | JsonlAggregateV1 => {
+                let init = serde_json::from_value(binding.module_config)?;
+                let root = std::env::current_dir()?;
+                if expected == SqliteAggregateV1 {
+                    Store::Sqlite(RecordStore::bind(&root, init)?)
+                } else {
+                    Store::Jsonl(JsonlRecordStore::bind(&root, init)?)
+                }
+            }
+            SqliteExecutionLogV1 | JsonlExecutionLogV1 => {
+                let init: ExecutionLogInit = serde_json::from_value(binding.module_config)?;
+                ensure!(
+                    init.format == expected,
+                    "unexpected private execution log format"
+                );
+                let root = std::env::current_dir()?;
+                if expected == SqliteExecutionLogV1 {
+                    Store::ExecutionSqlite(RecordStore::bind_execution(&root, init)?)
+                } else {
+                    Store::ExecutionJsonl(JsonlRecordStore::bind_execution(&root, init)?)
+                }
+            }
+        };
+        Ok(Box::new(store))
+    }
 }
 
 impl Export for Store {
@@ -107,33 +85,26 @@ impl Export for Store {
         }
     }
 
-    fn invoke(&self, method: &str, params: Value, _host: &HostBridge) -> Result<Value> {
-        Ok(match (self, method) {
-            (Self::Sqlite(store), APPEND_ACCEPTED) => {
-                serde_json::to_value(store.append_accepted(serde_json::from_value(params)?)?)?
-            }
-            (Self::Jsonl(store), APPEND_ACCEPTED) => {
-                serde_json::to_value(store.append_accepted(serde_json::from_value(params)?)?)?
-            }
-            (Self::ExecutionSqlite(store), APPEND_ACCEPTED) => {
-                serde_json::to_value(store.append_execution(serde_json::from_value(params)?)?)?
-            }
-            (Self::ExecutionJsonl(store), APPEND_ACCEPTED) => {
-                serde_json::to_value(store.append_execution(serde_json::from_value(params)?)?)?
-            }
-            (Self::Sqlite(store), ACCEPTED) => {
-                serde_json::to_value(store.accepted(serde_json::from_value(params)?)?)?
-            }
-            (Self::Jsonl(store), ACCEPTED) => {
-                serde_json::to_value(store.accepted(serde_json::from_value(params)?)?)?
-            }
-            (Self::ExecutionSqlite(store), ACCEPTED) => {
-                serde_json::to_value(store.read_execution(&serde_json::from_value(params)?)?)?
-            }
-            (Self::ExecutionJsonl(store), ACCEPTED) => {
-                serde_json::to_value(store.read_execution(&serde_json::from_value(params)?)?)?
-            }
+    fn invoke(&self, method: &str, input: Value, _host: &HostBridge) -> Result<Value> {
+        fn call<I: serde::de::DeserializeOwned, O: serde::Serialize>(
+            input: Value,
+            op: impl FnOnce(I) -> Result<O>,
+        ) -> Result<Value> {
+            let request = serde_json::from_value(input)?;
+            let reply = op(request)?;
+            Ok(serde_json::to_value(reply)?)
+        }
+
+        match (self, method) {
+            (Self::Sqlite(db), APPEND_ACCEPTED) => call(input, |r| db.append_accepted(r)),
+            (Self::Jsonl(db), APPEND_ACCEPTED) => call(input, |r| db.append_accepted(r)),
+            (Self::ExecutionSqlite(db), APPEND_ACCEPTED) => call(input, |r| db.append_execution(r)),
+            (Self::ExecutionJsonl(db), APPEND_ACCEPTED) => call(input, |r| db.append_execution(r)),
+            (Self::Sqlite(db), ACCEPTED) => call(input, |r| db.accepted(r)),
+            (Self::Jsonl(db), ACCEPTED) => call(input, |r| db.accepted(r)),
+            (Self::ExecutionSqlite(db), ACCEPTED) => call(input, |r| db.read_execution(&r)),
+            (Self::ExecutionJsonl(db), ACCEPTED) => call(input, |r| db.read_execution(&r)),
             _ => bail!("unsupported private RecordStore method"),
-        })
+        }
     }
 }

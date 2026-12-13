@@ -50,113 +50,93 @@ pub(crate) fn run_plan_execute_review(
     run_loop(&input, host, &mut turn).map_err(|error| turn.failure(error))
 }
 
+enum DraftPhase {
+    Plan,
+    Execute,
+}
+
+// Return the number of tool rounds and the private text's finish reason, if any.
+// Plan gets a final text-only attempt; execute may exhaust its budget without a draft.
+fn run_phase(
+    input: &WorkflowModuleInput,
+    host: &mut WorkflowModuleHostMut<'_>,
+    turn: &mut TurnScaffold,
+    last_usage: &mut Option<LastModelUsage>,
+    stage: DraftPhase,
+) -> Result<(usize, Option<FinishReason>), ProcessModuleError> {
+    let (phase, developer, attempts) = match stage {
+        DraftPhase::Plan => (
+            "plan",
+            PLAN_DEVELOPER_INSTRUCTIONS,
+            MAX_PLAN_TOOL_ROUNDS + 1,
+        ),
+        DraftPhase::Execute => ("execute", EXECUTE_DEVELOPER_INSTRUCTIONS, MAX_TOOL_ROUNDS),
+    };
+    let planning = matches!(stage, DraftPhase::Plan);
+    for round in 0..attempts {
+        let force_text = planning && round == MAX_PLAN_TOOL_ROUNDS;
+        let response = sample_step(
+            input,
+            host,
+            turn,
+            last_usage,
+            SamplingStep {
+                phase,
+                system_instructions: PLAN_SYSTEM_INSTRUCTIONS,
+                developer_instructions: Some(developer),
+                disable_tools: force_text,
+            },
+        )?;
+        let run_tools = !force_text
+            && response.finish_reason == FinishReason::ToolCalls
+            && !response.tool_calls.is_empty();
+        let messages = response.messages.into_iter().map(|message| {
+            if planning {
+                with_workflow_phase(message, PLAN_EXECUTE_REVIEW_MODULE_ID, phase)
+            } else {
+                message
+            }
+        });
+        let start = turn.model_messages.len();
+        if run_tools {
+            let saved = turn.persistent_messages.len();
+            turn.persistent_messages.extend(messages);
+            turn.model_messages
+                .extend_from_slice(&turn.persistent_messages[saved..]);
+        } else {
+            turn.model_messages.extend(messages);
+        }
+        if let Some(usage) = response.usage {
+            *last_usage = Some(LastModelUsage {
+                usage,
+                message_count: turn.model_messages.len(),
+            });
+        }
+        if !run_tools {
+            // Both private phases survive durable ACKs without entering public history.
+            make_private_projection(&mut turn.model_messages[start..]);
+            return Ok((round, Some(response.finish_reason)));
+        }
+        turn.checkpoint_tools(host, input, &response.tool_calls, phase)?;
+        for call in response.tool_calls {
+            let result = execute_or_handle_tool(host, input, &call, phase)?;
+            turn.append_tool_results(std::iter::once(result))?;
+            turn.checkpoint(host, &[])?;
+        }
+    }
+    Ok((attempts, None))
+}
+
 fn run_loop(
     input: &WorkflowModuleInput,
     host: &mut WorkflowModuleHostMut<'_>,
     turn: &mut TurnScaffold,
 ) -> Result<WorkflowModuleOutput, ProcessModuleError> {
-    let mut last_usage: Option<LastModelUsage> = None;
-    let mut plan_tool_rounds_used = 0usize;
-    for plan_round in 0..=MAX_PLAN_TOOL_ROUNDS {
-        // The last plan round must finish with text, not a pending tool call.
-        let forced_text_round = plan_round == MAX_PLAN_TOOL_ROUNDS;
-        let plan_response = sample_step(
-            input,
-            host,
-            turn,
-            &mut last_usage,
-            SamplingStep {
-                phase: "plan",
-                system_instructions: PLAN_SYSTEM_INSTRUCTIONS,
-                developer_instructions: Some(PLAN_DEVELOPER_INSTRUCTIONS),
-                disable_tools: forced_text_round,
-            },
-        )?;
-        let persist_plan = !forced_text_round
-            && plan_response.finish_reason == FinishReason::ToolCalls
-            && !plan_response.tool_calls.is_empty();
-        let start = turn.model_messages.len();
-        let tagged = plan_response
-            .messages
-            .into_iter()
-            .map(|message| with_workflow_phase(message, PLAN_EXECUTE_REVIEW_MODULE_ID, "plan"));
-        if persist_plan {
-            let persistent_start = turn.persistent_messages.len();
-            turn.persistent_messages.extend(tagged);
-            turn.model_messages
-                .extend_from_slice(&turn.persistent_messages[persistent_start..]);
-        } else {
-            turn.model_messages.extend(tagged);
-        }
-        if let Some(usage) = plan_response.usage.clone() {
-            last_usage = Some(LastModelUsage {
-                usage,
-                message_count: turn.model_messages.len(),
-            });
-        }
-
-        if !persist_plan {
-            // The private plan must survive canonical durable ACK replacement,
-            // without becoming public conversation history.
-            make_private_projection(&mut turn.model_messages[start..]);
-            break;
-        }
-        plan_tool_rounds_used += 1;
-        turn.checkpoint_tools(host, input, &plan_response.tool_calls, "plan")?;
-        for call in plan_response.tool_calls {
-            let result = execute_or_handle_tool(host, input, &call, "plan")?;
-            turn.append_tool_results(std::iter::once(result))?;
-            turn.checkpoint(host, &[])?;
-        }
-    }
-
-    let mut draft_finish_reason = None;
-    let mut tool_round_limit_reached = true;
-    for _round in 0..MAX_TOOL_ROUNDS {
-        let response = sample_step(
-            input,
-            host,
-            turn,
-            &mut last_usage,
-            SamplingStep {
-                phase: "execute",
-                system_instructions: PLAN_SYSTEM_INSTRUCTIONS,
-                developer_instructions: Some(EXECUTE_DEVELOPER_INSTRUCTIONS),
-                disable_tools: false,
-            },
-        )?;
-
-        let should_run_tools =
-            response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
-        let start = turn.model_messages.len();
-        if should_run_tools {
-            turn.model_messages
-                .extend(response.messages.iter().cloned());
-            turn.persistent_messages.extend(response.messages);
-        } else {
-            turn.model_messages.extend(response.messages);
-        }
-        if let Some(usage) = response.usage {
-            last_usage = Some(LastModelUsage {
-                usage,
-                message_count: turn.model_messages.len(),
-            });
-        }
-        if !should_run_tools {
-            // The draft is also request-only, not a durable steering anchor.
-            make_private_projection(&mut turn.model_messages[start..]);
-            draft_finish_reason = Some(response.finish_reason);
-            tool_round_limit_reached = false;
-            break;
-        }
-
-        turn.checkpoint_tools(host, input, &response.tool_calls, "execute")?;
-        for call in response.tool_calls {
-            let result = execute_or_handle_tool(host, input, &call, "execute")?;
-            turn.append_tool_results(std::iter::once(result))?;
-            turn.checkpoint(host, &[])?;
-        }
-    }
+    let mut last_usage = None;
+    let (plan_tool_rounds_used, _) =
+        run_phase(input, host, turn, &mut last_usage, DraftPhase::Plan)?;
+    let (_, draft_finish_reason) =
+        run_phase(input, host, turn, &mut last_usage, DraftPhase::Execute)?;
 
     let final_response = sample_step(
         input,
@@ -190,7 +170,7 @@ fn run_loop(
         turn.context_token_estimate,
         json!({
             "max_tool_rounds": MAX_TOOL_ROUNDS,
-            "tool_round_limit_reached": tool_round_limit_reached,
+            "tool_round_limit_reached": draft_finish_reason.is_none(),
             "draft_finish_reason": draft_finish_reason,
             "max_plan_tool_rounds": MAX_PLAN_TOOL_ROUNDS,
             "plan_tool_rounds_used": plan_tool_rounds_used,

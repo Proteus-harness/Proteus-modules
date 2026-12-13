@@ -230,7 +230,7 @@ async fn checkpoint_survives_cold_history_and_cannot_be_sent_to_an_unsupported_e
 #[test]
 fn strict_collector_waits_for_terminal_and_accepts_upstream_alias() {
     for kind in ["compaction", "compaction_summary"] {
-        let mut state = OpenAiStreamState::for_compaction(true);
+        let mut state = OpenAiStreamState::for_http_stream(true);
         let mut item = checkpoint();
         item["type"] = json!(kind);
         assert!(state.translate(&done(item.clone()).to_string()).is_none());
@@ -261,7 +261,7 @@ fn strict_collector_rejects_missing_duplicate_or_malformed_done_checkpoint() {
         vec![checkpoint(), checkpoint()],
         vec![json!({"type":"compaction","encrypted_content":""})],
     ] {
-        let mut state = OpenAiStreamState::for_compaction(true);
+        let mut state = OpenAiStreamState::for_http_stream(true);
         for item in items {
             assert!(state.translate(&done(item).to_string()).is_none());
         }

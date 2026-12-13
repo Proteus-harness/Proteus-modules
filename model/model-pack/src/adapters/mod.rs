@@ -10,7 +10,6 @@ mod sse;
 mod stream_fallback_tests;
 #[cfg(test)]
 mod test_http;
-mod tool_view;
 
 pub use anthropic::*;
 pub use openai::*;
@@ -32,3 +31,6 @@ fn token_counter(value: Option<&serde_json::Value>) -> Option<u32> {
         .as_u64()
         .map(|count| u32::try_from(count).unwrap_or(u32::MAX))
 }
+
+#[cfg(test)]
+mod test_images;

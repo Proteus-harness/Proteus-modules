@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::sanitize::{DsmlStreamFilter, sanitize_owned_provider_text};
+use super::sanitize::{DsmlStreamFilter, sanitize_provider_text};
 use super::stop::StopReason;
 use super::thinking::{RedactedThinking, thinking_part};
 use super::usage::AnthropicUsage;
@@ -83,144 +83,15 @@ impl AnthropicStreamState {
         drop(data);
         match event_type {
             "message_start" => {
-                if let Some(usage) = parsed
-                    .get("message")
-                    .and_then(|message| message.get("usage"))
-                {
-                    self.usage.merge(usage);
-                }
+                self.usage.merge_from(&parsed["message"]);
                 None
             }
             "content_block_start" => {
-                let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let block = parsed.get_mut("content_block")?;
-                let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
-                let is_text = block_type == "text";
-                let new_block = match block_type {
-                    "thinking" => Some(AnthropicBlock::Thinking {
-                        text: take_string(block, "thinking").unwrap_or_default(),
-                        signature: take_string(block, "signature"),
-                    }),
-                    "redacted_thinking" => {
-                        match RedactedThinking::parse(std::borrow::Cow::Owned(block.take())) {
-                            Ok(block) => Some(AnthropicBlock::Redacted(block)),
-                            Err(message) => {
-                                return Some(ModelStreamEvent::Error {
-                                    failure: ModelFailure::other(message),
-                                });
-                            }
-                        }
-                    }
-                    "text" => Some(AnthropicBlock::Text {
-                        text: String::new(),
-                        filter: DsmlStreamFilter::default(),
-                    }),
-                    "tool_use" => {
-                        let id = take_string(block, "id").unwrap_or_default();
-                        let name = take_string(block, "name").unwrap_or_default();
-                        Some(AnthropicBlock::ToolUse {
-                            id,
-                            name,
-                            // SSE без JSON-байтов сохраняет input стартового блока.
-                            initial_input: block.get_mut("input").map_or(Value::Null, Value::take),
-                            input_json: String::new(),
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(block) = new_block {
-                    if index > self.blocks.len() {
-                        // Leave room for the actual block when filling a gap.
-                        self.blocks.reserve(index + 1 - self.blocks.len());
-                        self.blocks.resize_with(index, || AnthropicBlock::Text {
-                            text: String::new(),
-                            filter: DsmlStreamFilter::default(),
-                        });
-                    }
-                    match self.blocks.get_mut(index) {
-                        Some(slot) => *slot = block,
-                        None => self.blocks.push(block),
-                    }
-                }
-                if is_text
-                    && let Some(text) = take_string(block, "text")
-                    && !text.is_empty()
-                {
-                    return self.append_text(index, text);
-                }
-                None
+                self.start_block(block_index(&parsed), parsed.get_mut("content_block")?)
             }
-            "content_block_delta" => {
-                let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let delta = parsed.get_mut("delta");
-                let delta_type = delta
-                    .as_deref()
-                    .and_then(|d| d.get("type"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                match delta_type {
-                    "thinking_delta" => {
-                        let Some(AnthropicBlock::Thinking { text: buf, .. }) =
-                            self.blocks.get_mut(index)
-                        else {
-                            return None;
-                        };
-                        let text =
-                            take_string(delta?, "thinking").filter(|text| !text.is_empty())?;
-                        buf.push_str(&text);
-                        Some(ModelStreamEvent::ReasoningSummaryDelta { text })
-                    }
-                    "signature_delta" => {
-                        if let Some(AnthropicBlock::Thinking { signature, .. }) =
-                            self.blocks.get_mut(index)
-                            && let Some(partial) = take_string(delta?, "signature")
-                        {
-                            match signature {
-                                Some(signature) => signature.push_str(&partial),
-                                None if !partial.is_empty() => {
-                                    *signature = Some(partial);
-                                }
-                                None => {}
-                            }
-                        }
-                        None
-                    }
-                    "text_delta" => {
-                        let text = take_string(delta?, "text").unwrap_or_default();
-                        self.append_text(index, text)
-                    }
-                    "input_json_delta" => {
-                        let partial =
-                            take_string(delta?, "partial_json").filter(|part| !part.is_empty())?;
-                        let Some(AnthropicBlock::ToolUse {
-                            id,
-                            initial_input,
-                            input_json,
-                            ..
-                        }) = self.blocks.get_mut(index)
-                        else {
-                            return None;
-                        };
-                        // JSON-дельты заменяют input, а не дополняют его.
-                        *initial_input = Value::Null;
-                        input_json.push_str(&partial);
-                        Some(ModelStreamEvent::ToolCallDelta {
-                            call_id: id.clone(),
-                            name: None,
-                            args_delta: partial,
-                        })
-                    }
-                    _ => None,
-                }
-            }
+            "content_block_delta" => self.delta(block_index(&parsed), parsed.get_mut("delta")?),
             "content_block_stop" => {
-                let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let Some(AnthropicBlock::Text { text, filter }) = self.blocks.get_mut(index) else {
-                    return None;
-                };
-                let pending = filter.finish();
-                text.push_str(&pending);
-                self.text_delta(pending)
+                self.update_text(block_index(&parsed), DsmlStreamFilter::finish)
             }
             "message_delta" => {
                 if let Some(stop) = parsed
@@ -230,9 +101,7 @@ impl AnthropicStreamState {
                 {
                     self.stop_reason = StopReason::parse(stop);
                 }
-                if let Some(usage) = parsed.get("usage") {
-                    self.usage.merge(usage);
-                }
+                self.usage.merge_from(&parsed);
                 None
             }
             "message_stop" => Some(self.finalise()),
@@ -243,26 +112,110 @@ impl AnthropicStreamState {
         }
     }
 
-    // Start/delta/stop share the same block-owned filter and text buffer.
-    fn append_text(&mut self, index: usize, text: String) -> Option<ModelStreamEvent> {
-        let Some(AnthropicBlock::Text { text: buf, filter }) = self.blocks.get_mut(index) else {
-            return None;
+    fn start_block(&mut self, index: usize, block: &mut Value) -> Option<ModelStreamEvent> {
+        let mut initial = None;
+        let new_block = match block.get("type")?.as_str()? {
+            "thinking" => AnthropicBlock::Thinking {
+                text: take_string(block, "thinking").unwrap_or_default(),
+                signature: take_string(block, "signature"),
+            },
+            "redacted_thinking" => {
+                match RedactedThinking::parse(std::borrow::Cow::Owned(block.take())) {
+                    Ok(block) => AnthropicBlock::Redacted(block),
+                    Err(message) => {
+                        return Some(ModelStreamEvent::Error {
+                            failure: ModelFailure::other(message),
+                        });
+                    }
+                }
+            }
+            "text" => {
+                initial = take_string(block, "text").filter(|text| !text.is_empty());
+                empty_text()
+            }
+            "tool_use" => AnthropicBlock::ToolUse {
+                id: take_string(block, "id").unwrap_or_default(),
+                name: take_string(block, "name").unwrap_or_default(),
+                initial_input: block.get_mut("input").map_or(Value::Null, Value::take),
+                input_json: String::new(),
+            },
+            _ => return None,
         };
-        let text = filter.filter(text);
-        buf.push_str(&text);
-        self.text_delta(text)
+        if index > self.blocks.len() {
+            // Leave room for the actual block when filling a gap.
+            self.blocks.reserve(index + 1 - self.blocks.len());
+            self.blocks.resize_with(index, empty_text);
+        }
+        match self.blocks.get_mut(index) {
+            Some(slot) => *slot = new_block,
+            None => self.blocks.push(new_block),
+        }
+        let text = initial?;
+        self.update_text(index, |filter| filter.filter(text))
     }
 
-    fn text_delta(&self, text: String) -> Option<ModelStreamEvent> {
-        if text.is_empty() {
-            None
-        } else {
-            Some(ModelStreamEvent::TextDelta {
-                message_id: self.message_id,
-                phase: None,
-                text,
-            })
+    fn delta(&mut self, index: usize, delta: &mut Value) -> Option<ModelStreamEvent> {
+        let kind = delta.get("type")?.as_str()?;
+        if kind == "text_delta" {
+            let text = take_string(delta, "text").unwrap_or_default();
+            return self.update_text(index, |filter| filter.filter(text));
         }
+        match (kind, self.blocks.get_mut(index)?) {
+            ("thinking_delta", AnthropicBlock::Thinking { text: buf, .. }) => {
+                let text = take_string(delta, "thinking").filter(|text| !text.is_empty())?;
+                buf.push_str(&text);
+                Some(ModelStreamEvent::ReasoningSummaryDelta { text })
+            }
+            ("signature_delta", AnthropicBlock::Thinking { signature, .. }) => {
+                let part = take_string(delta, "signature").filter(|part| !part.is_empty())?;
+                match signature {
+                    Some(sig) => sig.push_str(&part),
+                    None => *signature = Some(part),
+                }
+                None
+            }
+            (
+                "input_json_delta",
+                AnthropicBlock::ToolUse {
+                    id,
+                    initial_input,
+                    input_json,
+                    ..
+                },
+            ) => {
+                let partial = take_string(delta, "partial_json").filter(|part| !part.is_empty())?;
+                // Only a nonempty JSON fragment replaces the start input.
+                *initial_input = Value::Null;
+                input_json.push_str(&partial);
+                Some(ModelStreamEvent::ToolCallDelta {
+                    call_id: id.clone(),
+                    name: None,
+                    args_delta: partial,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    // Start, delta and stop must advance the same block's filter and buffer.
+    fn update_text(
+        &mut self,
+        index: usize,
+        update: impl FnOnce(&mut DsmlStreamFilter) -> String,
+    ) -> Option<ModelStreamEvent> {
+        let AnthropicBlock::Text { text: buf, filter } = self.blocks.get_mut(index)? else {
+            return None;
+        };
+        let text = update(filter);
+        if text.is_empty() {
+            return None;
+        }
+        buf.push_str(&text);
+        Some(ModelStreamEvent::TextDelta {
+            message_id: self.message_id,
+            phase: None,
+            text,
+        })
     }
 
     fn finalise(&mut self) -> ModelStreamEvent {
@@ -285,7 +238,7 @@ impl AnthropicStreamState {
                 } => {
                     // Tolerate a missing block_stop without moving its suffix to another block.
                     text.push_str(&filter.finish());
-                    let text = sanitize_owned_provider_text(text);
+                    let text = sanitize_provider_text(text);
                     if text.is_empty() {
                         continue;
                     }
@@ -333,10 +286,19 @@ impl AnthropicStreamState {
         let mut message = CanonicalMessage::new(MessageRole::Assistant, parts);
         message.id = self.message_id;
         let mut resp = CanonicalModelResponse::new(message, tool_calls, finish_reason);
-        if let Some(u) = std::mem::take(&mut self.usage).into_token_usage() {
-            resp = resp.with_usage(u);
-        }
+        resp.usage = std::mem::take(&mut self.usage).into_token_usage();
         ModelStreamEvent::Response { response: resp }
+    }
+}
+
+fn block_index(frame: &Value) -> usize {
+    frame.get("index").and_then(Value::as_u64).unwrap_or(0) as usize
+}
+
+fn empty_text() -> AnthropicBlock {
+    AnthropicBlock::Text {
+        text: String::new(),
+        filter: DsmlStreamFilter::default(),
     }
 }
 

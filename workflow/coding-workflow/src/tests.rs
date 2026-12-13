@@ -38,7 +38,7 @@ use proteus_contracts::{
 };
 
 #[derive(Default)]
-struct FakeHost {
+pub(super) struct FakeHost {
     stream_items: Mutex<VecDeque<proteus_contracts::contracts::WorkflowModelStreamItem>>,
     checkpoints: Mutex<Vec<proteus_contracts::contracts::WorkflowHistoryCheckpoint>>,
     checkpoint_prefix: Option<Vec<CanonicalMessage>>,

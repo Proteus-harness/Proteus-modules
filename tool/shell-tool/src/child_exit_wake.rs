@@ -1,50 +1,32 @@
 //! Exit readiness only: observing/reaping and process-group ownership stay with
 //! the existing lifetime owner. Unsupported kernels retain the polling fallback.
 
+use proteus_child_exit_wake::{ExitHandle, Wake};
 use std::time::{Duration, Instant};
-
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 const FALLBACK_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(super) struct ChildExitWake {
-    #[cfg(target_os = "linux")]
-    descriptor: Option<OwnedFd>,
+    descriptor: Option<ExitHandle>,
 }
 
 impl ChildExitWake {
     pub(super) fn new(pid: Option<u32>) -> Self {
-        #[cfg(target_os = "linux")]
-        let descriptor = pid.and_then(|pid| {
-            // SAFETY: this only opens a readiness handle for an owned child.
-            // pidfd_open sets close-on-exec; it neither signals nor reaps it.
-            let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-            if descriptor < 0 {
-                // ENOSYS, restricted environments, resource limits, and a child
-                // already lost to another reaper all retain existing behavior.
-                None
-            } else {
-                Some(unsafe { OwnedFd::from_raw_fd(descriptor as RawFd) })
-            }
-        });
-        #[cfg(not(target_os = "linux"))]
-        let _ = pid;
         Self {
-            #[cfg(target_os = "linux")]
-            descriptor,
+            descriptor: pid.and_then(ExitHandle::open),
         }
     }
 
     pub(super) fn wait(&self) {
-        #[cfg(target_os = "linux")]
-        if let Some(descriptor) = &self.descriptor
-            && wait_readable(descriptor.as_raw_fd())
-        {
-            return;
+        if let Some(descriptor) = &self.descriptor {
+            loop {
+                match descriptor.poll(None) {
+                    Wake::Readable => return,
+                    Wake::Interrupted => continue,
+                    Wake::TimedOut | Wake::Fallback => break,
+                }
+            }
         }
-        // A failed readiness wait must not turn the owner's fallback into a
-        // busy loop. Other platforms keep their previous observation cadence.
         std::thread::sleep(FALLBACK_INTERVAL);
     }
 
@@ -55,53 +37,16 @@ impl ChildExitWake {
             return;
         }
         let started = Instant::now();
-        #[cfg(target_os = "linux")]
-        if let Some(descriptor) = &self.descriptor {
-            let mut pollfd = libc::pollfd {
-                fd: descriptor.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let millis = remaining
-                .as_millis()
-                .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0))
-                .min(i32::MAX as u128) as i32;
-            // SAFETY: this object retains the readiness descriptor. On timeout
-            // or EINTR the caller rechecks its child and original deadline.
-            let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
-            if ready == 0
-                || (ready > 0 && pollfd.revents & (libc::POLLIN | libc::POLLHUP) != 0)
-                || (ready < 0
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted)
-            {
-                return;
-            }
+        if let Some(descriptor) = &self.descriptor
+            && descriptor.poll(Some(remaining)) != Wake::Fallback
+        {
+            return;
         }
         std::thread::sleep(
             remaining
                 .saturating_sub(started.elapsed())
                 .min(FALLBACK_INTERVAL),
         );
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn wait_readable(descriptor: RawFd) -> bool {
-    let mut pollfd = libc::pollfd {
-        fd: descriptor,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: the owning ChildExitWake keeps this descriptor alive. The
-        // owner never holds the lifetime lock here, so kill can wake this wait.
-        let ready = unsafe { libc::poll(&mut pollfd, 1, -1) };
-        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        // HUP can mean somebody else reaped the child: the existing observer
-        // handles ECHILD and revokes numeric signal authority on its next pass.
-        return ready > 0 && pollfd.revents & (libc::POLLIN | libc::POLLHUP) != 0;
     }
 }
 
@@ -212,10 +157,6 @@ mod tests {
             wake.wait();
             assert!(started.elapsed() >= FALLBACK_INTERVAL);
         }
-        assert!(
-            !wait_readable(i32::MAX),
-            "POLLNVAL must not be treated as child exit"
-        );
     }
 
     #[test]

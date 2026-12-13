@@ -3,23 +3,6 @@ use serde_json::{Map, Value, json};
 
 use crate::token_accounting::estimate_message_tokens;
 
-pub(crate) fn output_metadata(
-    module_id: &str,
-    input: &WorkflowModuleInput,
-    messages: &[CanonicalMessage],
-    context_chunks: usize,
-    context_token_estimate: Option<u32>,
-) -> Value {
-    output_metadata_with_extra(
-        module_id,
-        input,
-        messages,
-        context_chunks,
-        context_token_estimate,
-        json!({}),
-    )
-}
-
 pub(crate) fn output_metadata_with_extra(
     module_id: &str,
     input: &WorkflowModuleInput,

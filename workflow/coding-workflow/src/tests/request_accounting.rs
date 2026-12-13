@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::{RequestHistory, RequestStage, request_from_state};
 use crate::metadata::insert_metadata;
 
 #[test]
@@ -513,11 +514,11 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
         let mut output = ContextPreparationOutput::unchanged(vec![checkpoint.clone()]);
         estimates.write_metadata(&mut output.metadata);
         let host = FakeHost::default().with_compaction_outputs(vec![output]);
-        let prepared = crate::host::pre_turn_request(
+        let prepared = request_from_state(
             &input,
             &host,
-            crate::host::RequestHistory::fresh(&[checkpoint.clone()]),
-            hint,
+            RequestHistory::fresh(&[checkpoint.clone()]),
+            RequestStage::CodexPreTurn { context_hint: hint },
         )
         .unwrap();
         assert_eq!(
@@ -580,11 +581,13 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
                 .compactions
                 .is_empty()
         );
-        let replay = crate::host::first_sampling_request(
+        let replay = request_from_state(
             &resumed,
             &replay_host,
             turn.request_history(),
-            None,
+            RequestStage::CodexFirst {
+                trigger_tokens: None,
+            },
         )
         .unwrap();
         assert_eq!(
@@ -596,11 +599,13 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
             "resume must not repeat preparation"
         );
         turn.model_messages = input.history.clone();
-        let replay_without_checkpoint = crate::host::first_sampling_request(
+        let replay_without_checkpoint = request_from_state(
             &resumed,
             &replay_host,
             turn.request_history(),
-            None,
+            RequestStage::CodexFirst {
+                trigger_tokens: None,
+            },
         )
         .unwrap();
         assert!(
@@ -618,9 +623,13 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
         let mut empty_host = FakeHost::default().with_compaction_outputs(vec![empty_output]);
         empty_host.selection_metadata = json!({"selector": "fixture", "hidden": 0});
         turn.model_messages = vec![checkpoint.clone()];
-        let fresh =
-            crate::host::pre_turn_request(&resumed, &empty_host, turn.request_history(), hint)
-                .unwrap();
+        let fresh = request_from_state(
+            &resumed,
+            &empty_host,
+            turn.request_history(),
+            RequestStage::CodexPreTurn { context_hint: hint },
+        )
+        .unwrap();
         assert_eq!(
             ModelInputEstimate::from_metadata(&fresh.request.metadata),
             Some(empty)
@@ -647,15 +656,14 @@ fn fresh_usage_takes_precedence_over_an_older_restored_hint_for_checkpoint_histo
         usage: TokenUsage::new(200, 14),
         message_count: 1,
     };
-    crate::host::request_from_state_with_instruction_blocks(
+    request_from_state(
         &input,
         &host,
-        crate::host::RequestHistory::fresh(&[checkpoint]),
-        vec![],
-        None,
-        "codex_loop",
-        Some(&last),
-        Some(100),
+        RequestHistory::fresh(&[checkpoint]),
+        RequestStage::CodexFollowUp {
+            last_usage: Some(&last),
+            context_hint: Some(100),
+        },
     )
     .unwrap();
     assert_eq!(
@@ -672,11 +680,13 @@ fn first_sampling_keeps_messages_without_running_preparation() {
         CanonicalMessage::text(MessageRole::Assistant, "previous\nзаметка 🦀"),
         input.history[0].clone(),
     ];
-    let prepared = crate::host::first_sampling_request(
+    let prepared = request_from_state(
         &input,
         &host,
-        crate::host::RequestHistory::fresh(&messages),
-        Some(4200),
+        RequestHistory::fresh(&messages),
+        RequestStage::CodexFirst {
+            trigger_tokens: Some(4200),
+        },
     )
     .expect("first sampling request");
     assert_eq!(prepared.request.messages, messages);

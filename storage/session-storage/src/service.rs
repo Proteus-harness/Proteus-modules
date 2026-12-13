@@ -232,6 +232,27 @@ impl StorageService {
     }
 }
 
+// Cache and catalog files are disposable. Publish the complete file by rename,
+// without creating directories or requiring a journal durability barrier.
+fn publish_derived(
+    temporary: &Path,
+    write: impl FnOnce(std::fs::File) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    // A failed exclusive create never gives us ownership of the temporary.
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(temporary)?;
+    write(file)
+        .and_then(|destination| {
+            std::fs::rename(temporary, &destination)?;
+            Ok(destination)
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(temporary);
+        })
+}
+
 fn release_allocator_pages() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {

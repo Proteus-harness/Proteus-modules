@@ -31,35 +31,17 @@ mod wire {
     fn read_chat_entries<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<(Vec<ModelCatalogEntry>, Vec<super::Entry>), D::Error> {
-        struct Rows;
-
-        impl<'de> serde::de::Visitor<'de> for Rows {
-            type Value = (Vec<ModelCatalogEntry>, Vec<super::Entry>);
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a sequence")
+        let (mut models, mut entries) = (Vec::new(), Vec::new());
+        super::super::read_rows(deserializer, |row: Entry<'de>| {
+            if row.kind == "chat" {
+                let (model, entry) = row.project();
+                models.push(model);
+                entries.push(entry);
             }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut rows: A,
-            ) -> Result<Self::Value, A::Error> {
-                let (mut models, mut entries) = (Vec::new(), Vec::new());
-                // Decode every row, even when its kind is filtered out.
-                while let Some(row) = rows.next_element::<Entry<'de>>()? {
-                    if row.kind == "chat" {
-                        let (model, entry) = row.project();
-                        models.push(model);
-                        entries.push(entry);
-                    }
-                }
-                models.shrink_to_fit();
-                entries.shrink_to_fit();
-                Ok((models, entries))
-            }
-        }
-
-        deserializer.deserialize_seq(Rows)
+        })?;
+        models.shrink_to_fit();
+        entries.shrink_to_fit();
+        Ok((models, entries))
     }
 
     #[derive(Debug, Deserialize)]
@@ -99,26 +81,13 @@ struct Modalities {
 fn image_input_supported<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<bool, D::Error> {
-    struct ImageInput;
-    impl<'de> serde::de::Visitor<'de> for ImageInput {
-        type Value = bool;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a sequence")
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut input: A) -> Result<bool, A::Error> {
-            let mut supports_image = false;
-            // Decode the whole array even after a match, to reject invalid entries.
-            while let Some(WireText(item)) = input.next_element()? {
-                supports_image = supports_image || item == "image" || item.starts_with("image/");
-            }
-            Ok(supports_image)
-        }
-    }
-
-    deserializer.deserialize_seq(ImageInput)
+    let mut image = false;
+    super::read_rows(deserializer, |WireText(item)| {
+        image = image || item == "image" || item.starts_with("image/");
+    })?;
+    Ok(image)
 }
+
 #[derive(Default, Debug, Deserialize)]
 struct Limits {
     input: Option<u32>,
@@ -126,21 +95,17 @@ struct Limits {
     output: Option<u32>,
 }
 #[derive(Default, Debug, Deserialize)]
+#[serde(default)]
 struct Capabilities {
-    #[serde(default)]
     tools: Feature,
-    #[serde(default)]
     reasoning: Feature,
-    #[serde(default)]
     pub temperature: bool,
-    #[serde(default)]
     pub top_p: bool,
 }
 #[derive(Default, Debug, Deserialize)]
+#[serde(default)]
 struct Feature {
-    #[serde(default)]
     supported: bool,
-    #[serde(default)]
     effort: Vec<String>,
 }
 
@@ -161,12 +126,6 @@ impl Models {
         })
     }
 
-    pub(super) fn parse_with_catalog(bytes: &[u8]) -> Result<(Self, Arc<ModelCatalog>)> {
-        let models = Self::parse(bytes)?;
-        let catalog = Arc::clone(&models.catalog);
-        Ok((models, catalog))
-    }
-
     pub(super) fn get(&self, id: &str) -> Option<&Entry> {
         self.catalog
             .models
@@ -175,8 +134,8 @@ impl Models {
             .find_map(|(row, entry)| (row.id == id).then_some(entry))
     }
 
-    pub(super) fn catalog(&self) -> ModelCatalog {
-        self.catalog.as_ref().clone()
+    pub(super) fn catalog(&self) -> Arc<ModelCatalog> {
+        Arc::clone(&self.catalog)
     }
 }
 
@@ -237,7 +196,7 @@ mod tests {
             {"id":"blank","name":"  \t","type":"chat"},
             {"id":"named","name":"  Model Name  ","type":"chat"}
         ]}"#;
-        let (_, catalog) = Models::parse_with_catalog(raw).unwrap();
+        let catalog = Models::parse(raw).unwrap().catalog();
         assert!(catalog.models[0].hidden);
         assert!(!catalog.models[1].hidden);
         let labels: Vec<_> = catalog

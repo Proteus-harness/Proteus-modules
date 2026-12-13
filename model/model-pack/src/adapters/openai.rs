@@ -164,31 +164,15 @@ impl OpenAiResponsesClient {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let stream_error_fallback = config
-            .get("stream_error_fallback")
-            .map(|value| {
-                value.as_bool().ok_or_else(|| {
-                    anyhow::anyhow!("openai stream_error_fallback must be a boolean")
-                })
-            })
-            .transpose()?
-            .unwrap_or(false);
+        let stream_error_fallback =
+            model_profile::optional_bool(&config, "stream_error_fallback")?.unwrap_or(false);
         let prompt_cache = OpenAiPromptCacheConfig::from_provider_config(&config);
         let model_profile = OpenAiModelProfile::take_from_config(&mut config)?;
         let request_retry = RequestRetry::from_config(&config)?;
         let stream_idle_timeout = SseIdleTimeout::from_config(&config)?;
-        let http1_only = config
-            .get("http1_only")
-            .map(|value| {
-                value
-                    .as_bool()
-                    .ok_or_else(|| anyhow::anyhow!("openai http1_only must be a boolean"))
-            })
-            .transpose()?
-            .unwrap_or(false);
         // The caller selects the final transport policy before this single build.
         // Codex must not construct and discard an ordinary API client first.
-        if http1_only {
+        if model_profile::optional_bool(&config, "http1_only")?.unwrap_or(false) {
             http = http.http1_only();
         }
 
@@ -241,7 +225,7 @@ impl Model for OpenAiResponsesClient {
         &self,
         request: crate::contracts::ModelInputEstimateRequest,
     ) -> Result<Option<crate::contracts::ModelInputEstimate>> {
-        if !self.model_profile.supports_compaction {
+        if !self.model_profile.capabilities.supports_compaction {
             return Ok(None);
         }
         request.validate().map_err(anyhow::Error::msg)?;
@@ -257,7 +241,7 @@ impl Model for OpenAiResponsesClient {
 
     async fn catalog(&self) -> Result<Option<ModelCatalog>> {
         if let Some(go) = &self.go {
-            return Ok(Some(go.catalog(&self.http).await?));
+            return Ok(Some(go.catalog(&self.http).await));
         }
         self.codex_catalog().await
     }
@@ -277,7 +261,7 @@ impl Model for OpenAiResponsesClient {
         if let Some(go) = &self.go {
             return go.capabilities(&model.model);
         }
-        Ok(self.model_profile.capabilities())
+        Ok(self.model_profile.capabilities.clone())
     }
 
     fn provider_hosted_tools(
@@ -360,90 +344,51 @@ impl OpenAiResponsesClient {
         let mut sse = super::sse::events(response);
         let events = async_stream::stream! {
             let mut state = OpenAiStreamState::for_http_stream(compact);
-            let mut saw_terminal_event = false;
-            loop {
-                let chunk = match idle_timeout.next(&mut sse).await {
-                    Ok(Some(chunk)) => chunk,
-                    end => {
-                        // Neither EOF nor an idle timeout can trigger a retry.
-                        drop(state);
-                        drop(fallback);
-                        drop(sse);
-                        if let Err(failure) = end {
-                            yield Ok(ModelStreamEvent::Error { failure });
-                            saw_terminal_event = true;
-                        }
-                        break;
-                    }
+            // Only a transport error may enter the diagnostic retry path.
+            // EOF, timeouts and provider errors are already terminal events.
+            let outcome = loop {
+                let data = match idle_timeout.next(&mut sse).await {
+                    Ok(Some(Ok(frame))) => frame.data,
+                    Ok(Some(Err(error))) => break Err(error),
+                    Err(failure) => break Ok(ModelStreamEvent::Error { failure }),
+                    Ok(None) => break Ok(ModelStreamEvent::Error {
+                        failure: ModelFailure::new(
+                            ModelFailureKind::StreamDisconnected,
+                            "openai responses stream ended without a terminal event",
+                        ),
+                    }),
                 };
-                match chunk.map(|event| event.data) {
-                    Ok(data) => {
-                        let Some(mapped) = state.translate_frame(data) else {
-                            continue;
-                        };
-                        if matches!(
-                            mapped,
-                            ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }
-                        ) {
-                            // A mapped terminal event cannot need repair, another frame or a retry.
-                            drop(state);
-                            drop(fallback);
-                            drop(sse);
-                            saw_terminal_event = true;
-                            yield Ok(mapped);
-                            break;
-                        }
-                        if !compact {
-                            yield Ok(mapped);
-                        }
+                match state.translate_frame(data) {
+                    Some(event @ (ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. })) => {
+                        break Ok(event);
                     }
-                    Err(error) => {
-                        // A diagnostic retry reads a new response. Keep only the
-                        // diagnostic text, not the decoder or invalid input bytes.
-                        drop(state);
-                        drop(sse);
-                        let message = format!("sse transport error: {error}");
-                        drop(error);
-                        if let Some(fallback) = fallback {
-                            let result = Box::pin(async move {
-                                let (client, request) = *fallback;
-                                client.complete_response(request).await
-                            }).await;
-                            match result {
-                                Ok(response) => {
-                                    drop(message);
-                                    yield Ok(ModelStreamEvent::Response { response });
-                                }
-                                Err(fallback_error) => {
-                                    let kind = ModelFailure::from_error(&fallback_error).kind;
-                                    let diagnostic = format!(
-                                        "{message}; non-stream fallback failed: {fallback_error}"
-                                    );
-                                    drop(message);
-                                    drop(fallback_error);
-                                    yield Ok(ModelStreamEvent::Error {
-                                        failure: ModelFailure::new(kind, diagnostic),
-                                    });
-                                }
-                            }
-                        } else {
-                            yield Ok(ModelStreamEvent::Error {
-                                failure: ModelFailure::new(ModelFailureKind::StreamDisconnected, message),
-                            });
-                        }
-                        saw_terminal_event = true;
-                        break;
-                    }
+                    Some(delta) if !compact => yield Ok(delta),
+                    _ => {}
                 }
-            }
-            if !saw_terminal_event {
-                yield Ok(ModelStreamEvent::Error {
-                    failure: ModelFailure::new(
-                        ModelFailureKind::StreamDisconnected,
-                        "openai responses stream ended without a terminal event",
-                    ),
-                });
-            }
+            };
+            // Release decoder and response before retrying or handing off the terminal event.
+            drop(state);
+            drop(sse);
+            let outcome = outcome.map_err(|error| format!("sse transport error: {error}"));
+            let terminal = match (outcome, fallback) {
+                (Ok(event), _) => event,
+                (Err(message), None) => ModelStreamEvent::Error {
+                    failure: ModelFailure::new(ModelFailureKind::StreamDisconnected, message),
+                },
+                (Err(message), Some(fallback)) => Box::pin(async move {
+                    let (client, request) = *fallback;
+                    match client.complete_response(request).await {
+                        Ok(response) => ModelStreamEvent::Response { response },
+                        Err(error) => ModelStreamEvent::Error {
+                            failure: ModelFailure::new(
+                                ModelFailure::from_error(&error).kind,
+                                format!("{message}; non-stream fallback failed: {error}"),
+                            ),
+                        },
+                    }
+                }).await,
+            };
+            yield Ok(terminal);
         };
         Ok(Box::pin(events))
     }

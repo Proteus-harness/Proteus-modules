@@ -8,9 +8,9 @@ use proteus_contracts::{
             SESSION_STORAGE_PAGE_BYTE_BUDGET, StorageResumeState, StorageRevision,
         },
     },
-    domain::{ExecutionId, HistoryCompactionReport, RecordId, SessionId, ThreadId, TurnId},
+    domain::{HistoryCompactionReport, ThreadId, TurnId},
     model_standard::CanonicalMessage,
-    storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord},
+    storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord},
 };
 use serde::Serialize;
 use std::{
@@ -44,55 +44,14 @@ struct CheckpointBaseline {
     staged_bytes: u64,
 }
 
-// This borrowed view has the same wire shape as JournalRecord. Only the display
-// messages can be narrowed once the strict fold has received the original record.
 #[derive(Serialize)]
-struct DisplayCheckpoint<'a> {
-    schema_version: u32,
-    record_id: RecordId,
-    session_seq: u64,
-    timestamp_ms: i64,
-    session_id: SessionId,
-    execution_id: Option<ExecutionId>,
-    thread_id: Option<ThreadId>,
-    turn_id: Option<TurnId>,
-    entry: DisplayCheckpointEntry<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
-enum DisplayCheckpointEntry<'a> {
-    HistoryMutated {
-        previous_revision: u64,
-        new_revision: u64,
-        mutation: HistoryMutationKind,
-        messages: &'a [CanonicalMessage],
-        compaction: &'a Option<HistoryCompactionReport>,
-        tool_results: &'a [WorkflowToolResultBinding],
-    },
-}
-
-impl<'a> DisplayCheckpoint<'a> {
-    fn suffix(record: &JournalRecord, mutation: &'a HistoryMutated, prefix: usize) -> Self {
-        Self {
-            schema_version: record.schema_version,
-            record_id: record.record_id,
-            session_seq: record.session_seq,
-            timestamp_ms: record.timestamp_ms,
-            session_id: record.session_id,
-            execution_id: record.execution_id,
-            thread_id: record.thread_id,
-            turn_id: record.turn_id,
-            entry: DisplayCheckpointEntry::HistoryMutated {
-                previous_revision: mutation.previous_revision,
-                new_revision: mutation.new_revision,
-                mutation: mutation.mutation,
-                messages: &mutation.messages[prefix..],
-                compaction: &mutation.compaction,
-                tool_results: &mutation.tool_results,
-            },
-        }
-    }
+struct CheckpointSuffix<'a> {
+    previous_revision: u64,
+    new_revision: u64,
+    mutation: HistoryMutationKind,
+    messages: &'a [CanonicalMessage],
+    compaction: &'a Option<HistoryCompactionReport>,
+    tool_results: &'a [WorkflowToolResultBinding],
 }
 
 impl DisplayWriter {
@@ -236,9 +195,17 @@ impl DisplayWriter {
         if let Some((_, mutation)) = checkpoint.filter(|_| prefix > 0) {
             // Both occurrences are in the same turn. The earlier record still
             // supplies display parts and first-occurrence dates for this prefix.
+            let suffix = CheckpointSuffix {
+                previous_revision: mutation.previous_revision,
+                new_revision: mutation.new_revision,
+                mutation: mutation.mutation,
+                messages: &mutation.messages[prefix..],
+                compaction: &mutation.compaction,
+                tool_results: &mutation.tool_results,
+            };
             serde_json::to_writer(
                 &mut *self,
-                &DisplayCheckpoint::suffix(record, mutation, prefix),
+                &crate::backend::Record::with_payload(record, suffix),
             )?;
         } else {
             serde_json::to_writer(&mut *self, record)?;
@@ -398,7 +365,7 @@ fn display_checkpoint_staging_keeps_changed_messages_and_resets_at_barriers() {
             ToolCall, new_execution_id, new_record_id, new_session_id, new_thread_id, new_turn_id,
         },
         model_standard::MessageRole,
-        storage::journal::JOURNAL_SCHEMA_VERSION,
+        storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION},
     };
 
     let mut writer = DisplayWriter::new(192 * 1024).unwrap();

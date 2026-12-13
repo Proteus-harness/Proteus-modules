@@ -4,12 +4,13 @@ use serde_json::{Value, json};
 
 use super::{
     compaction::Checkpoint,
+    errors::{failure_from_sse_error, failure_from_sse_failed, incomplete_response_message},
     response::{item_key, parse_message_phase, parse_output_item},
-    stream::{finalize_completed_event, translate_non_message_event, translate_tool_call_delta},
+    stream::{finalize_completed_event, take_string, translate_tool_call_delta},
 };
 use crate::{
     domain::{MessageId, new_message_id},
-    model_standard::{MessagePhase, ModelStreamEvent},
+    model_standard::{MessagePhase, ModelFailure, ModelStreamEvent},
 };
 
 #[cfg(test)]
@@ -39,20 +40,10 @@ pub(super) struct OpenAiStreamState {
     text_positions: HashMap<String, TextPosition>,
     completed: Completed,
     streamed_items: BTreeMap<usize, (String, BTreeMap<u64, (String, bool)>)>,
-    take_terminal_items: bool,
 }
 
 impl OpenAiStreamState {
     pub(super) fn for_http_stream(compact: bool) -> Self {
-        // HTTP stops at the first terminal frame, so it can move the repair
-        // strings into the response before canonical parsing.
-        Self {
-            take_terminal_items: true,
-            ..Self::for_compaction(compact)
-        }
-    }
-
-    pub(super) fn for_compaction(compact: bool) -> Self {
         Self {
             completed: if compact {
                 Completed::Compact(Checkpoint::default())
@@ -80,6 +71,8 @@ impl OpenAiStreamState {
             .get("output_index")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
+        let failed = |failure| Some(ModelStreamEvent::Error { failure });
+        let invalid = |error: anyhow::Error| failed(ModelFailure::other(error.to_string()));
         match event_type {
             "response.output_item.added" | "response.output_item.done" => {
                 let done = event_type == "response.output_item.done";
@@ -115,49 +108,38 @@ impl OpenAiStreamState {
                 }
                 let key = item_key(item, index);
                 let message_id = stream_message_id(&mut self.ids, &key);
-                match parse_message_phase(item) {
-                    Ok(phase) => {
-                        // An update or reset must preserve visible part boundaries.
-                        if let Some(position) = self.text_positions.get_mut(key.as_ref()) {
-                            position.phase = phase;
-                        } else if phase.is_some() {
-                            self.text_positions
-                                .entry(key.into_owned())
-                                .or_default()
-                                .phase = phase;
-                        }
-                    }
-                    Err(error) => {
-                        return Some(ModelStreamEvent::Error {
-                            failure: crate::model_standard::ModelFailure::other(error.to_string()),
-                        });
-                    }
+                let phase = match parse_message_phase(item) {
+                    Ok(phase) => phase,
+                    Err(error) => return invalid(error),
+                };
+                // An update or reset must preserve visible part boundaries.
+                if let Some(position) = self.text_positions.get_mut(key.as_ref()) {
+                    position.phase = phase;
+                } else if phase.is_some() {
+                    self.text_positions
+                        .entry(key.into_owned())
+                        .or_default()
+                        .phase = phase;
                 }
                 if !done {
                     return None;
                 }
-                match parse_output_item(item, None) {
-                    Ok(Some(mut message)) => {
-                        message.id = message_id;
-                        Some(ModelStreamEvent::MessageCompleted { message })
-                    }
-                    Ok(None) => None,
-                    Err(error) => Some(ModelStreamEvent::Error {
-                        failure: crate::model_standard::ModelFailure::other(error.to_string()),
-                    }),
-                }
+                let mut message = match parse_output_item(item, None) {
+                    Ok(message) => message?,
+                    Err(error) => return invalid(error),
+                };
+                message.id = message_id;
+                Some(ModelStreamEvent::MessageCompleted { message })
             }
             "response.output_text.delta" | "response.refusal.delta" | "response.refusal.done" => {
                 let refusal = event_type.starts_with("response.refusal.");
                 let done = event_type == "response.refusal.done";
                 let field = if done { "refusal" } else { "delta" };
-                let Some(Value::String(text)) = parsed.get_mut(field).map(Value::take) else {
-                    return None;
-                };
-                let key = match parsed.get_mut("item_id").map(Value::take) {
-                    Some(Value::String(key)) => key,
-                    _ => super::response::indexed_item_key(index),
-                };
+                let text = take_string(parsed.get_mut(field)?)?;
+                let key = parsed
+                    .get_mut("item_id")
+                    .and_then(take_string)
+                    .unwrap_or_else(|| super::response::indexed_item_key(index));
                 if matches!(self.completed, Completed::Compact(_)) {
                     // Compact exposes only terminal responses/errors, and uses the
                     // completed checkpoint, never text/refusal deltas, as output.
@@ -206,55 +188,48 @@ impl OpenAiStreamState {
                 })
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_summary.delta" => {
-                if let Some(Value::String(delta)) = parsed.get_mut("delta") {
-                    return Some(ModelStreamEvent::ReasoningSummaryDelta {
-                        text: std::mem::take(delta),
-                    });
-                }
-                None
+                Some(ModelStreamEvent::ReasoningSummaryDelta {
+                    text: take_string(parsed.get_mut("delta")?)?,
+                })
             }
             "response.completed" => {
                 let completed_items = match &mut self.completed {
                     Completed::Response(items) => std::mem::take(items),
                     Completed::Compact(checkpoint) => {
                         if let Err(error) = checkpoint.finish(&mut parsed) {
-                            return Some(ModelStreamEvent::Error {
-                                failure: crate::model_standard::ModelFailure::other(
-                                    error.to_string(),
-                                ),
-                            });
+                            return invalid(error);
                         }
                         return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
                     }
                 };
-                if self.take_terminal_items {
-                    // No more tool deltas. Text positions belong only to repair,
-                    // not to the subsequent canonical response parse.
-                    self.call_ids = HashMap::new();
-                    let positions = std::mem::take(&mut self.text_positions);
-                    let rows = std::mem::take(&mut self.streamed_items);
-                    let streamed_items = || {
-                        rows.into_values().map(move |(key, parts)| {
-                            let phase = positions.get(&key).and_then(|position| position.phase);
-                            reconstruct_item(key, phase, parts.into_values())
-                        })
-                    };
-                    finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
-                } else {
-                    let positions = &self.text_positions;
-                    let streamed_items = || {
-                        self.streamed_items.values().map(|(key, parts)| {
-                            let phase = positions.get(key).and_then(|position| position.phase);
-                            reconstruct_item(key.clone(), phase, parts.values().cloned())
-                        })
-                    };
-                    finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
-                }
+                // HTTP ends at this terminal event. Release call ids and move
+                // buffered rows only if the response needs reconstruction.
+                self.call_ids = HashMap::new();
+                let positions = std::mem::take(&mut self.text_positions);
+                let rows = std::mem::take(&mut self.streamed_items);
+                let streamed_items = || {
+                    rows.into_values().map(move |(key, parts)| {
+                        let phase = positions.get(&key).and_then(|position| position.phase);
+                        reconstruct_item(key, phase, parts.into_values())
+                    })
+                };
+                finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 translate_tool_call_delta(&mut parsed, &self.call_ids)
             }
-            _ => translate_non_message_event(event_type, &parsed),
+            "response.incomplete" => {
+                let response = parsed.get("response").unwrap_or(&parsed);
+                failed(ModelFailure::other(incomplete_response_message(response)))
+            }
+            "response.error" | "error" => {
+                failed(failure_from_sse_error(&parsed, "unknown openai error"))
+            }
+            "response.failed" => failed(failure_from_sse_failed(
+                &parsed,
+                "response.failed event received",
+            )),
+            _ => None,
         }
     }
 }

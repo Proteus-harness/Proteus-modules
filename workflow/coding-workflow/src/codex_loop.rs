@@ -12,10 +12,7 @@ use crate::{
     codex_stream::Sample,
     codex_tools::CodexToolRun,
     config::StreamRetryConfig,
-    host::{
-        PreparedRequest, emit_event, first_sampling_request, pre_turn_request,
-        request_from_state_with_instruction_blocks,
-    },
+    host::{PreparedRequest, RequestStage, emit_event, request_from_state},
     metadata::output_metadata_with_extra,
     model_context::preflight_estimate_hint,
     output_text::into_message_text,
@@ -68,11 +65,11 @@ fn run_loop(
                 .ok_or_else(|| {
                     ProcessModuleError::new("pre-turn history dropped the current user message")
                 })?;
-        let mut prepared = pre_turn_request(
+        let mut prepared = request_from_state(
             input,
             host,
             crate::host::RequestHistory::fresh(&turn.model_messages[..current_user_position]),
-            context_hint,
+            RequestStage::CodexPreTurn { context_hint },
         )?;
         let mut compacted = std::mem::take(&mut prepared.request.messages);
         if prepared
@@ -117,18 +114,24 @@ fn run_loop(
                     preparation_target: None,
                 }
             } else {
-                first_sampling_request(input, host, turn.request_history(), None)?
+                request_from_state(
+                    input,
+                    host,
+                    turn.request_history(),
+                    RequestStage::CodexFirst {
+                        trigger_tokens: None,
+                    },
+                )?
             }
         } else {
-            request_from_state_with_instruction_blocks(
+            request_from_state(
                 input,
                 host,
                 turn.request_history(),
-                input.runtime.instructions.clone(),
-                None,
-                "codex_loop",
-                last_usage.as_ref(),
-                context_hint,
+                RequestStage::CodexFollowUp {
+                    last_usage: last_usage.as_ref(),
+                    context_hint,
+                },
             )?
         };
         if turn.apply_compaction_report(

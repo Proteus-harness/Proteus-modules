@@ -101,9 +101,10 @@ fn priority(block: &InstructionBlock) -> std::cmp::Reverse<u8> {
 
 fn ordered_instruction_text(instructions: &mut [&InstructionBlock]) -> String {
     instructions.sort_by_key(|block| priority(block));
-    let mut text = String::new();
-    append_instructions(&mut text, instructions.iter().copied());
-    text
+    join_paragraphs(
+        String::new(),
+        instructions.iter().map(|block| block.text.as_str()),
+    )
 }
 
 /// Consuming encoders can reuse the first visible block as the prefix buffer.
@@ -117,32 +118,41 @@ pub(super) fn into_instruction_text(mut instructions: Vec<InstructionBlock>) -> 
     let Some((first, rest)) = instructions.split_first_mut() else {
         return String::new();
     };
-    let mut text = std::mem::take(&mut first.text);
-    append_instructions(&mut text, rest.iter());
-    text.into_boxed_str().into_string()
+    let text = std::mem::take(&mut first.text);
+    join_paragraphs(text, rest.iter().map(|block| block.text.as_str()))
+        .into_boxed_str()
+        .into_string()
 }
 
-fn append_instructions<'a>(
-    text: &mut String,
-    blocks: impl ExactSizeIterator<Item = &'a InstructionBlock> + Clone,
-) {
+/// An empty prefix means no previous paragraph. Every supplied part, even
+/// an empty string, occupies a position. Filtering belongs to the adapter.
+pub(super) fn join_paragraphs<'a>(
+    mut text: String,
+    mut parts: impl Iterator<Item = &'a str> + Clone,
+) -> String {
     const SEPARATOR: &str = "\n\n";
-    let separators = blocks.len().saturating_sub(usize::from(text.is_empty()));
-    let bytes = separators
-        .checked_mul(SEPARATOR.len())
-        .and_then(|size| {
-            blocks
-                .clone()
-                .try_fold(size, |len, block| len.checked_add(block.text.len()))
-        })
-        .expect("instruction text capacity overflow");
-    text.reserve_exact(bytes);
-    for block in blocks {
-        if !text.is_empty() {
-            text.push_str(SEPARATOR);
-        }
-        text.push_str(&block.text);
+    let Some(first) = parts.next() else {
+        return text;
+    };
+    let mut rest = parts.peekable();
+    if text.is_empty() && rest.peek().is_none() {
+        return first.to_owned();
     }
+    let lead = if text.is_empty() { "" } else { SEPARATOR };
+    let bytes = rest
+        .clone()
+        .try_fold(lead.len() + first.len(), |n, part| {
+            n.checked_add(SEPARATOR.len())?.checked_add(part.len())
+        })
+        .expect("paragraph capacity overflow");
+    text.reserve_exact(bytes);
+    text.push_str(lead);
+    text.push_str(first);
+    for part in rest {
+        text.push_str(SEPARATOR);
+        text.push_str(part);
+    }
+    text
 }
 
 #[test]

@@ -1,74 +1,39 @@
 use serde_json::Value;
 
-use super::errors::{failure_from_sse_error, failure_from_sse_failed, incomplete_response_message};
 use super::response::from_openai_response_with_ids;
 use crate::model_standard::{ModelFailure, ModelStreamEvent};
 
 #[cfg(test)]
 mod tests;
 
+// A decoded frame is disposable. Move its owned strings into the event.
+pub(super) fn take_string(field: &mut Value) -> Option<String> {
+    match field.take() {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
 pub(super) fn translate_tool_call_delta(
     parsed: &mut Value,
     call_ids: &std::collections::HashMap<String, String>,
 ) -> Option<ModelStreamEvent> {
-    let Some(Value::String(delta)) = parsed.get_mut("delta") else {
-        return None;
+    let args_delta = take_string(parsed.get_mut("delta")?).filter(|delta| !delta.is_empty())?;
+    let item_id = parsed.get_mut("item_id").and_then(take_string);
+    // A registered mapping wins. Only an absent call_id permits item_id
+    // as fallback; null, invalid and empty explicit IDs are not aliases.
+    let call_id = if let Some(id) = item_id.as_ref().and_then(|id| call_ids.get(id)) {
+        id.clone()
+    } else if let Some(id) = parsed.get_mut("call_id") {
+        take_string(id)?
+    } else {
+        item_id?
     };
-    if delta.is_empty() {
-        return None;
-    }
-    let args_delta = std::mem::take(delta);
-    let mapped = parsed
-        .get("item_id")
-        .and_then(Value::as_str)
-        .and_then(|id| call_ids.get(id));
-    let call_id = match mapped {
-        Some(id) => id.clone(),
-        None => {
-            // An explicit null or invalid call_id must not fall back to item_id.
-            let field = if parsed.get("call_id").is_some() {
-                "call_id"
-            } else {
-                "item_id"
-            };
-            let Some(Value::String(id)) = parsed.get_mut(field) else {
-                return None;
-            };
-            std::mem::take(id)
-        }
-    };
-    if call_id.is_empty() {
-        return None;
-    }
-    Some(ModelStreamEvent::ToolCallDelta {
+    (!call_id.is_empty()).then_some(ModelStreamEvent::ToolCallDelta {
         call_id,
         name: None,
         args_delta,
     })
-}
-
-/// Остальные SSE events OpenAI Responses API после stateful dispatch.
-/// `response.completed` обрабатывает OpenAiStreamState через
-/// finalize_completed_event; неизвестные events здесь игнорируются.
-pub(super) fn translate_non_message_event(
-    event_type: &str,
-    parsed: &Value,
-) -> Option<ModelStreamEvent> {
-    match event_type {
-        "response.incomplete" => {
-            let response = parsed.get("response").unwrap_or(parsed);
-            Some(ModelStreamEvent::Error {
-                failure: ModelFailure::other(incomplete_response_message(response)),
-            })
-        }
-        "response.error" | "error" => Some(ModelStreamEvent::Error {
-            failure: failure_from_sse_error(parsed, "unknown openai error"),
-        }),
-        "response.failed" => Some(ModelStreamEvent::Error {
-            failure: failure_from_sse_failed(parsed, "response.failed event received"),
-        }),
-        _ => None,
-    }
 }
 
 /// Строит финальный Response из события response.completed. Пустой или
@@ -89,12 +54,8 @@ pub(super) fn finalize_completed_event<I: IntoIterator<Item = Value>>(
         .get_mut("output")
         .and_then(Value::as_array_mut)
         .map(std::mem::take)
-        .unwrap_or_default();
-    if output.is_empty() {
-        output = fallback_items;
-    } else {
-        drop(fallback_items);
-    }
+        .filter(|items| !items.is_empty())
+        .unwrap_or(fallback_items);
     if !has_emittable_text_or_tool_call(&output) {
         // Reconstruct deltas only when terminal output and completed items
         // cannot supply emittable text or a tool call.
@@ -117,68 +78,56 @@ fn merge_reconstructed(output: &mut Vec<Value>, streamed: impl IntoIterator<Item
     let mut walked = 0usize;
     let mut positions = None;
     for item in streamed {
-        let Some(id) = item.get("id") else {
-            output.push(item);
-            continue;
-        };
-        if let Some(key) = id.as_str() {
-            if positions.is_none() && output.len() >= 16 && walked >= output.len().saturating_mul(2)
-            {
-                let mut index = std::collections::HashMap::new();
-                for (i, existing) in output.iter().enumerate() {
-                    if let Some(key) = existing.get("id").and_then(Value::as_str)
-                        && !index.contains_key(key)
-                    {
-                        index.insert(key.to_owned(), i);
-                    }
+        let id = item.get("id");
+        let key = id.and_then(Value::as_str);
+        if key.is_some()
+            && positions.is_none()
+            && output.len() >= 16
+            && walked >= output.len().saturating_mul(2)
+        {
+            let mut index = std::collections::HashMap::new();
+            for (i, existing) in output.iter().enumerate() {
+                if let Some(key) = existing["id"].as_str()
+                    && !index.contains_key(key)
+                {
+                    index.insert(key.to_owned(), i);
                 }
-                positions = Some(index);
             }
-            if let Some(index) = &mut positions {
-                if let Some(&i) = index.get(key) {
-                    output[i] = item;
-                } else {
-                    index.insert(key.to_owned(), output.len());
-                    output.push(item);
-                }
-                continue;
-            }
+            positions = Some(index);
         }
-        let pos = output
-            .iter()
-            .position(|existing| existing.get("id") == Some(id));
-        if id.is_string() {
+        let pos = match (id, &positions) {
+            (None, _) => None,
+            (Some(Value::String(key)), Some(index)) => index.get(key).copied(),
+            (Some(id), _) => output.iter().position(|row| row.get("id") == Some(id)),
+        };
+        if key.is_some() && positions.is_none() {
             walked = walked.saturating_add(pos.unwrap_or(output.len()));
         }
         if let Some(i) = pos {
             output[i] = item;
         } else {
+            if let (Some(index), Some(key)) = (&mut positions, key) {
+                index.insert(key.to_owned(), output.len());
+            }
             output.push(item);
         }
     }
 }
 
 fn has_emittable_text_or_tool_call(items: &[Value]) -> bool {
-    items
-        .iter()
-        .any(|item| match item.get("type").and_then(Value::as_str) {
-            Some("function_call" | "custom_tool_call") => true,
-            Some("message") => item
-                .get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|content| {
-                    let field = match content.get("type").and_then(Value::as_str) {
-                        Some("output_text") => "text",
-                        Some("refusal") => "refusal",
-                        _ => return false,
-                    };
-                    content
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| !text.trim().is_empty())
-                }),
-            _ => false,
-        })
+    let visible = |part: &Value| {
+        let text = match part["type"].as_str() {
+            Some("output_text") => &part["text"],
+            Some("refusal") => &part["refusal"],
+            _ => return false,
+        };
+        text.as_str().is_some_and(|s| !s.trim().is_empty())
+    };
+    items.iter().any(|item| match item["type"].as_str() {
+        Some("function_call" | "custom_tool_call") => true,
+        Some("message") => item["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(visible)),
+        _ => false,
+    })
 }

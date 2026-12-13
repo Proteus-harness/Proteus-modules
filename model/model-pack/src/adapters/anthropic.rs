@@ -14,15 +14,16 @@ use crate::{
     contracts::{Model, ModelEventStream},
     domain::ModelRef,
     model_standard::{
-        CanonicalModelRequest, CanonicalModelResponse, ModelCapabilities, ModelFailure,
-        ModelFailureKind, ModelStreamEvent,
+        CanonicalModelRequest, ModelCapabilities, ModelFailure, ModelFailureKind, ModelStreamEvent,
     },
 };
 
 #[cfg(test)]
 use crate::{
     domain::{ToolCall, ToolCallSurface, ToolSpec, ToolSurface},
-    model_standard::{CanonicalMessage, ContentPart, FinishReason, MessageRole},
+    model_standard::{
+        CanonicalMessage, CanonicalModelResponse, ContentPart, FinishReason, MessageRole,
+    },
 };
 
 mod errors;
@@ -179,52 +180,29 @@ impl AnthropicMessagesClient {
         request: CanonicalModelRequest,
         stream: bool,
     ) -> Result<ModelEventStream> {
-        if stream {
-            self.stream_response(request).await
-        } else {
-            let response = self.complete_response(request).await?;
-            Ok(Box::pin(futures_stream::once(async move {
-                Ok(ModelStreamEvent::Response { response })
-            })))
-        }
-    }
-
-    async fn complete_response(
-        &self,
-        request: CanonicalModelRequest,
-    ) -> Result<CanonicalModelResponse> {
-        let request = self.prepare_request(request, false)?;
+        let request = self.prepare_request(request, stream)?;
         let response = send_with_transport_retry(request).await?;
-
         let status = response.status();
-        let response_text = response.text().await?;
+        // Only recoverable SSE failures use the batch error body. All other
+        // streaming statuses retain reqwest's error_for_status semantics.
+        if stream && !errors::may_recover_http(status) {
+            return Ok(Self::sse_events(response.error_for_status()?));
+        }
+        let text = response.text().await?;
         if !status.is_success() {
-            return Err(anyhow::Error::new(errors::http_failure(
-                status,
-                &response_text,
-            )));
+            return Err(errors::http_failure(status, &text).into());
         }
-
-        let response: Value = serde_json::from_str(&response_text)?;
+        let raw = serde_json::from_str(&text)?;
         // The parsed Value owns provider metadata; drop the wire copy before projection.
-        drop(response_text);
-        response::decode_response(status, response)
+        drop(text);
+        let response = response::decode_response(status, raw)?;
+        Ok(Box::pin(futures_stream::once(async move {
+            Ok(ModelStreamEvent::Response { response })
+        })))
     }
 
-    async fn stream_response(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
-        let request = self.prepare_request(request, true)?;
-        let response = send_with_transport_retry(request).await?;
+    fn sse_events(response: reqwest::Response) -> ModelEventStream {
         let status = response.status();
-        if errors::may_recover_http(status) {
-            let response_text = response.text().await?;
-            return Err(anyhow::Error::new(errors::http_failure(
-                status,
-                &response_text,
-            )));
-        }
-        // Preserve the existing handling of every other HTTP status.
-        let response = response.error_for_status()?;
-
         // Anthropic SSE stateful: content_block_start открывает блок,
         // множество content_block_delta расширяют его, content_block_stop
         // закрывает. Для tool_use input_json_delta приходит инкрементально;
@@ -263,7 +241,7 @@ impl AnthropicMessagesClient {
             drop(sse);
             yield Ok(terminal);
         };
-        Ok(Box::pin(events))
+        Box::pin(events)
     }
 
     fn prepare_request(
@@ -276,31 +254,23 @@ impl AnthropicMessagesClient {
             body["stream"] = json!(true);
         }
         let url = format!("{}/v1/messages", self.base_url);
-        let api_key = self.api_key()?;
-        // The builder owns reusable JSON bytes. Do not keep the rendered Value
-        // alive while sending or waiting to retry.
-        Ok(self.request_builder(&url, &body, &api_key))
-    }
-
-    fn api_key(&self) -> Result<String> {
-        read_secret_from_config(
+        let api_key = read_secret_from_config(
             &self.secret_config,
             "ANTHROPIC_API_KEY",
             "anthropic_api_key",
-        )
-    }
-
-    fn request_builder(&self, url: &str, body: &Value, api_key: &str) -> reqwest::RequestBuilder {
+        )?;
+        // The builder owns reusable JSON bytes. Do not keep the rendered Value
+        // alive while sending or waiting to retry.
         let builder = self
             .http
             .post(url)
             .header("anthropic-version", &self.api_version)
             .header(CONTENT_TYPE, "application/json")
-            .json(body);
-        match self.auth {
-            AnthropicAuth::XApiKey => builder.header("x-api-key", api_key),
+            .json(&body);
+        Ok(match self.auth {
+            AnthropicAuth::XApiKey => builder.header("x-api-key", api_key.as_str()),
             AnthropicAuth::Bearer => builder.header(AUTHORIZATION, format!("Bearer {api_key}")),
-        }
+        })
     }
 }
 

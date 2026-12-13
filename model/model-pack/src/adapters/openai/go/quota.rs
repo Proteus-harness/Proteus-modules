@@ -135,33 +135,18 @@ struct Vendor<'a> {
 }
 fn budgets(bytes: &[u8]) -> Result<Vec<ModelQuotaBucket>> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let projected = serde::Deserializer::deserialize_seq(&mut deserializer, BudgetRows)
-        .context("invalid OpenCode budgets")?;
-    deserializer.end().context("invalid OpenCode budgets")?;
-    projected
-}
-
-struct BudgetRows;
-
-impl<'de> serde::de::Visitor<'de> for BudgetRows {
-    type Value = Result<Vec<ModelQuotaBucket>>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a sequence")
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut rows: A) -> Result<Self::Value, A::Error> {
-        let mut projection = Ok(BudgetProjection::default());
-        // Decode every row even after a semantic error, so malformed JSON
-        // or an invalid row type still outranks an invalid budget projection.
-        while let Some(rule) = rows.next_element()? {
-            projection = projection.and_then(|mut projected| {
-                projected.add(rule)?;
-                Ok(projected)
-            });
+    let mut projection = Ok(BudgetProjection::default());
+    // Preserve the first semantic error, unless decoding fails anywhere in the array.
+    super::read_rows(&mut deserializer, |rule| {
+        if let Ok(state) = &mut projection
+            && let Err(error) = state.add(rule)
+        {
+            projection = Err(error);
         }
-        Ok(projection.map(|projected| projected.buckets))
-    }
+    })
+    .context("invalid OpenCode budgets")?;
+    deserializer.end().context("invalid OpenCode budgets")?;
+    projection.map(|state| state.buckets)
 }
 
 #[derive(Default)]

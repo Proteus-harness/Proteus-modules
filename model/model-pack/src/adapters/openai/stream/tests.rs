@@ -302,54 +302,50 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
 }
 
 #[test]
-fn repeated_terminal_repair_keeps_stream_state_and_ordered_parts() {
-    use super::super::stream_state::OpenAiStreamState;
-    let mut state = OpenAiStreamState::default();
-    let _ = state.translate(&json!({"type":"response.output_item.added", "output_index":2,
-        "item":{"id":"later", "type":"message", "role":"assistant", "phase":"commentary", "content":[]}
-    }).to_string());
-    let later = state.translate(
-        &json!({"type":"response.refusal.delta", "output_index":2,
-        "item_id":"later", "content_index":1, "delta":"No."})
-        .to_string(),
-    );
-    let [
-        ModelStreamEvent::TextDelta {
-            message_id: later_id,
-            ..
-        },
-    ] = later.as_slice()
-    else {
-        panic!("later delta");
-    };
-    let earlier = state.translate(
-        &json!({"type":"response.output_text.delta", "output_index":0,
-        "item_id":"earlier", "content_index":0, "delta":"first"})
-        .to_string(),
-    );
-    let [
-        ModelStreamEvent::TextDelta {
-            message_id: earlier_id,
-            ..
-        },
-    ] = earlier.as_slice()
-    else {
-        panic!("earlier delta");
-    };
-    let _ = state.translate(
-        &json!({"type":"response.output_text.delta", "output_index":2,
-        "item_id":"later", "content_index":0, "delta":"before refusal"})
-        .to_string(),
-    );
-    let first = state.translate(&terminal(json!([])).to_string());
-    let second = state.translate(&terminal(json!([])).to_string());
-    let first = response(&first);
-    let second = response(&second);
-    assert_eq!(
-        first.provider_metadata.to_string(),
-        second.provider_metadata.to_string()
-    );
-    for response in [first, second] {
+fn terminal_repair_keeps_ordered_parts_across_streams() {
+    // A live stream consumes its first terminal. Repeat the same trace
+    // from a fresh decoder, checking delta identities within each run.
+    let repair = || {
+        use super::super::stream_state::OpenAiStreamState;
+        let mut state = OpenAiStreamState::default();
+        let _ = state.translate(&json!({"type":"response.output_item.added", "output_index":2,
+            "item":{"id":"later", "type":"message", "role":"assistant", "phase":"commentary", "content":[]}
+        }).to_string());
+        let later = state.translate(
+            &json!({"type":"response.refusal.delta", "output_index":2,
+            "item_id":"later", "content_index":1, "delta":"No."})
+            .to_string(),
+        );
+        let [
+            ModelStreamEvent::TextDelta {
+                message_id: later_id,
+                ..
+            },
+        ] = later.as_slice()
+        else {
+            panic!("later delta");
+        };
+        let earlier = state.translate(
+            &json!({"type":"response.output_text.delta", "output_index":0,
+            "item_id":"earlier", "content_index":0, "delta":"first"})
+            .to_string(),
+        );
+        let [
+            ModelStreamEvent::TextDelta {
+                message_id: earlier_id,
+                ..
+            },
+        ] = earlier.as_slice()
+        else {
+            panic!("earlier delta");
+        };
+        let _ = state.translate(
+            &json!({"type":"response.output_text.delta", "output_index":2,
+            "item_id":"later", "content_index":0, "delta":"before refusal"})
+            .to_string(),
+        );
+        let end = state.translate(&terminal(json!([])).to_string());
+        let response = response(&end);
         assert_eq!(response.messages.len(), 2);
         assert_eq!(response.messages[0].id, *earlier_id);
         assert_eq!(response.messages[0].display_text(), "first");
@@ -360,7 +356,9 @@ fn repeated_terminal_repair_keeps_stream_state_and_ordered_parts() {
             response.messages[1].metadata["refusal_part_indices"],
             json!([1])
         );
-    }
+        response.provider_metadata.to_string()
+    };
+    assert_eq!(repair(), repair());
 }
 
 #[test]

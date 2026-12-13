@@ -15,12 +15,11 @@ use proteus_contracts::{
         SESSION_STORAGE_MAX_BLOB_BYTES, StorageBlobRef, StorageRevision, StorageSessionDescriptor,
     },
     domain::SessionId,
-    model_standard::CanonicalMessage,
     record_store::{
         LogId,
         conversation::{Binding, ExpectedHead, Launch, LaunchMode, Sha256},
     },
-    storage::journal::{JournalEntry, JournalRecord},
+    storage::journal::JournalRecord,
 };
 use record_store::{
     sqlite_conversation::{
@@ -32,7 +31,10 @@ use record_store::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::control::{self, Control, ConversationOwner};
+use super::{
+    control::{self, Control, ConversationOwner},
+    objects::{check_images, valid_image_id},
+};
 use crate::{
     backend::{BackendKind, JSONL_JOURNAL_FILE, SQLITE_JOURNAL_FILE},
     identity::SESSION_METADATA_FILE,
@@ -247,8 +249,8 @@ fn write_receiver(
             let mut scratch = Vec::new();
             let mut encoded = Vec::new();
             let mut key_buffer = Uuid::encode_buffer();
-            while let Some(record) = snapshot.next_with_scratch(&mut scratch)? {
-                check_images(&manifest.images, &record.entry)?;
+            while let Some(mut record) = snapshot.next_with_scratch(&mut scratch)? {
+                check_images(&manifest.images, &mut record.entry)?;
                 encoded.clear();
                 serde_json::to_writer(&mut encoded, &record)?;
                 let key = record.record_id.hyphenated().encode_lower(&mut key_buffer);
@@ -514,12 +516,12 @@ fn verify_contents(artifact: &PreparedArtifact) -> Result<()> {
             &identity,
             prepared.launch.base_seal_sha256.as_str(),
             |sequence, key, bytes| {
-                let record: JournalRecord = serde_json::from_slice(bytes)?;
+                let mut record: JournalRecord = serde_json::from_slice(bytes)?;
                 ensure!(
                     sequence == record.session_seq && Uuid::parse_str(key)? == record.record_id,
                     "prepared record identity differs"
                 );
-                check_images(&manifest.images, &record.entry)?;
+                check_images(&manifest.images, &mut record.entry)?;
                 fold.apply_validated_owned(manifest.session_id, record)
             },
         )
@@ -637,8 +639,8 @@ fn verify_legacy_source(
     );
     let mut fold = Fold::default();
     let mut scratch = Vec::new();
-    while let Some(record) = snapshot.next_with_scratch(&mut scratch)? {
-        check_images(&manifest.images, &record.entry)?;
+    while let Some(mut record) = snapshot.next_with_scratch(&mut scratch)? {
+        check_images(&manifest.images, &mut record.entry)?;
         fold.apply_validated_owned(manifest.session_id, record)?;
     }
     ensure!(
@@ -672,20 +674,6 @@ fn check_regular(path: &Path) -> Result<()> {
 fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
     check_regular(path)?;
     bounded_read(path, limit)
-}
-
-fn check_images(images: &[StorageBlobRef], entry: &JournalEntry) -> Result<()> {
-    super::attachments::visit_messages(entry, |_, messages| {
-        for image in messages.iter().flat_map(CanonicalMessage::image_refs) {
-            ensure!(
-                images
-                    .binary_search_by(|copied| copied.sha256.cmp(&image.id))
-                    .is_ok(),
-                "legacy attachment is missing from its session object store"
-            );
-        }
-        Ok(())
-    })
 }
 
 // Verification needs only the digest and actual byte count. Consume the
@@ -728,7 +716,7 @@ fn inspect_images(source: &Path, destination: Option<&Path>) -> Result<Vec<Stora
     let mut images = Vec::new();
     for entry in fs::read_dir(&source)? {
         if let Ok(name) = entry?.file_name().into_string()
-            && valid_sha256(&name)
+            && valid_image_id(&name)
         {
             images.push(StorageBlobRef {
                 sha256: name,
@@ -766,21 +754,14 @@ fn inspect_images(source: &Path, destination: Option<&Path>) -> Result<Vec<Stora
     Ok(images)
 }
 
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::Fixture;
     use proteus_contracts::{
         contracts::{SessionStorageRequest, SessionStorageResponse},
-        model_standard::MessageRole,
-        storage::journal::ModelResponseOutcome,
+        model_standard::{CanonicalMessage, MessageRole},
+        storage::journal::{JournalEntry, ModelResponseOutcome},
     };
 
     fn prepared_fixture(kind: BackendKind) -> (Fixture, PathBuf, PathBuf, PreparedConversation) {
@@ -826,14 +807,14 @@ mod tests {
         };
         let message =
             CanonicalMessage::new(MessageRole::Assistant, vec![ContentPart::Image { image }]);
-        let entry = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+        let mut entry = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
             exchange_id: new_exchange_id(),
             outcome: ModelResponseOutcome::Error {
                 failure: ModelFailure::other("interrupted").with_completed_messages(vec![message]),
             },
         });
-        assert!(check_images(&[], &entry).is_err());
-        check_images(&[blob], &entry).unwrap();
+        assert!(check_images(&[], &mut entry).is_err());
+        check_images(&[blob], &mut entry).unwrap();
     }
 
     #[test]

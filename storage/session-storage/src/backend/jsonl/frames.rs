@@ -61,10 +61,6 @@ impl PinnedFrames {
         self.source.at_pinned_end()
     }
 
-    pub(super) fn read_hash(&self) -> HashContext {
-        self.hash.clone()
-    }
-
     #[cfg(test)]
     pub(super) fn buffer_capacity(&self) -> usize {
         self.source.buffer_capacity().unwrap()

@@ -27,46 +27,42 @@ pub(super) async fn ensure_success(mut response: reqwest::Response) -> Result<re
 }
 
 fn failure_from_http_error_body(status: reqwest::StatusCode, body: &[u8]) -> ModelFailure {
-    let parsed = serde_json::from_slice::<Value>(body).ok();
-    let mut failure =
-        failure_from_error_value(parsed.as_ref().and_then(|value| value.get("error")), || {
-            format!(
-                "OpenAI API error {status}: {}",
-                String::from_utf8_lossy(body)
-            )
-        });
+    let parsed = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let mut failure = failure_from_error_value(&parsed["error"], || {
+        format!(
+            "OpenAI API error {status}: {}",
+            String::from_utf8_lossy(body)
+        )
+    });
     // The provider's bounded HTTP retry has finished. Codex's sampling loop
     // still treats InternalServerError as retryable, with its own budget.
     if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR {
-        failure.kind = ModelFailureKind::Retryable {
-            retry_delay_ms: None,
-        };
+        failure.kind = retryable(None);
     }
     failure
 }
 
+fn retryable(retry_delay_ms: Option<u64>) -> ModelFailureKind {
+    ModelFailureKind::Retryable { retry_delay_ms }
+}
+
 fn failure_from_error_value(
-    error: Option<&Value>,
+    error: &Value,
     fallback_message: impl FnOnce() -> String,
 ) -> ModelFailure {
-    let message = error
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
+    let message = error["message"]
+        .as_str()
         .map_or_else(fallback_message, str::to_owned);
-    let kind = error
-        .and_then(|error| error.get("code"))
-        .and_then(Value::as_str)
-        .filter(|code| *code == "context_length_exceeded")
-        .map(|_| ModelFailureKind::ContextWindowExceeded)
-        .unwrap_or(ModelFailureKind::Other);
+    let kind = match error["code"].as_str() {
+        Some("context_length_exceeded") => ModelFailureKind::ContextWindowExceeded,
+        _ => ModelFailureKind::Other,
+    };
     ModelFailure::new(kind, message)
 }
 
 pub(super) fn incomplete_response_message(response: &Value) -> String {
-    let reason = response
-        .get("incomplete_details")
-        .and_then(|details| details.get("reason"))
-        .and_then(Value::as_str)
+    let reason = response["incomplete_details"]["reason"]
+        .as_str()
         .unwrap_or("unknown");
     format!("Incomplete response returned, reason: {reason}")
 }
@@ -75,7 +71,7 @@ pub(super) fn failure_from_sse_error(
     payload: &Value,
     fallback_message: impl Into<String>,
 ) -> ModelFailure {
-    failure_from_error_value(payload.get("error").or(Some(payload)), || {
+    failure_from_error_value(payload.get("error").unwrap_or(payload), || {
         fallback_message.into()
     })
 }
@@ -84,49 +80,38 @@ pub(super) fn failure_from_sse_failed(
     payload: &Value,
     fallback_message: impl Into<String>,
 ) -> ModelFailure {
-    let error = payload
-        .get("response")
-        .and_then(|response| response.get("error"))
-        .and_then(|error| FailedResponseError::deserialize(error).ok());
-    let Some(error) = error else {
-        return ModelFailure::new(
-            ModelFailureKind::Retryable {
-                retry_delay_ms: None,
-            },
-            fallback_message,
-        );
+    use ModelFailureKind::ContextWindowExceeded;
+
+    let Ok(error) = FailedResponseError::deserialize(&payload["response"]["error"]) else {
+        return ModelFailure::new(retryable(None), fallback_message);
     };
     // This is the pinned Responses failure classification, not the HTTP/error
     // event classification. Unknown response.failed causes are transient.
-    let kind = match error.code {
-        Some("context_length_exceeded") => ModelFailureKind::ContextWindowExceeded,
+    let message = error.message.unwrap_or_default();
+    let policy_error = |fallback| {
+        let provided = error.message.filter(|m| !m.trim().is_empty());
+        ModelFailure::other(provided.unwrap_or(fallback))
+    };
+    match error.code {
+        Some("context_length_exceeded") => ModelFailure::new(ContextWindowExceeded, message),
+        Some("cyber_policy") => {
+            policy_error("This request has been flagged for possible cybersecurity risk.")
+        }
+        Some("misalignment_policy_violation") => {
+            policy_error("This request was blocked due to a misalignment policy violation.")
+        }
+        Some("invalid_prompt" | "bio_policy") => {
+            ModelFailure::other(error.message.unwrap_or("Invalid request."))
+        }
         Some(
-            "insufficient_quota"
-            | "usage_not_included"
-            | "cyber_policy"
-            | "misalignment_policy_violation"
-            | "invalid_prompt"
-            | "bio_policy"
-            | "server_is_overloaded"
-            | "slow_down",
-        ) => ModelFailureKind::Other,
-        _ => ModelFailureKind::Retryable {
-            retry_delay_ms: retry_delay_ms(&error),
-        },
-    };
-    let message = match error.code {
-        Some("cyber_policy") => error
-            .message
-            .filter(|message| !message.trim().is_empty())
-            .unwrap_or("This request has been flagged for possible cybersecurity risk."),
-        Some("misalignment_policy_violation") => error
-            .message
-            .filter(|message| !message.trim().is_empty())
-            .unwrap_or("This request was blocked due to a misalignment policy violation."),
-        Some("invalid_prompt" | "bio_policy") => error.message.unwrap_or("Invalid request."),
-        _ => error.message.unwrap_or_default(),
-    };
-    ModelFailure::new(kind, message)
+            "insufficient_quota" | "usage_not_included" | "server_is_overloaded" | "slow_down",
+        ) => ModelFailure::other(message),
+        Some("rate_limit_exceeded") => {
+            let delay = error.message.and_then(retry_delay_ms);
+            ModelFailure::new(retryable(delay), message)
+        }
+        _ => ModelFailure::new(retryable(None), message),
+    }
 }
 
 // Validate the same fields as the pinned parser, borrowing strings from the event.
@@ -143,24 +128,19 @@ struct FailedResponseError<'a> {
     misalignment: Option<serde::de::IgnoredAny>,
 }
 
-fn retry_delay_ms(error: &FailedResponseError<'_>) -> Option<u64> {
-    if error.code != Some("rate_limit_exceeded") {
-        return None;
-    }
+fn retry_delay_ms(message: &str) -> Option<u64> {
     static RE: OnceLock<regex_lite::Regex> = OnceLock::new();
     let regex = RE.get_or_init(|| {
         regex_lite::Regex::new(r"(?i)try again in\s*(\d+(?:\.\d+)?)\s*(s|ms|seconds?)")
             .expect("valid pinned rate-limit regex")
     });
-    let captures = regex.captures(error.message?)?;
+    let captures = regex.captures(message)?;
     let value = captures.get(1)?.as_str().parse::<f64>().ok()?;
-    let unit = captures.get(2)?.as_str().to_ascii_lowercase();
-    let delay = if unit == "s" || unit.starts_with("second") {
-        Duration::try_from_secs_f64(value).ok()?
-    } else if unit == "ms" {
+    // The pinned pattern only accepts milliseconds and seconds.
+    let delay = if captures.get(2)?.as_str().eq_ignore_ascii_case("ms") {
         Duration::from_millis(value as u64)
     } else {
-        return None;
+        Duration::try_from_secs_f64(value).ok()?
     };
     // Canonical advice is whole milliseconds; unrepresentable values cannot
     // be carried across the process boundary.
@@ -174,13 +154,13 @@ mod tests {
     #[test]
     fn only_the_documented_openai_error_code_is_actionable() {
         let context = failure_from_error_value(
-            Some(&serde_json::json!({"code": "context_length_exceeded", "message": "too long"})),
+            &serde_json::json!({"code": "context_length_exceeded", "message": "too long"}),
             || "fallback".to_owned(),
         );
         assert_eq!(context.kind, ModelFailureKind::ContextWindowExceeded);
 
         let arbitrary = failure_from_error_value(
-            Some(&serde_json::json!({"code": "rate_limit_exceeded", "message": "slow down"})),
+            &serde_json::json!({"code": "rate_limit_exceeded", "message": "slow down"}),
             || "fallback".to_owned(),
         );
         assert_eq!(arbitrary.kind, ModelFailureKind::Other);

@@ -26,7 +26,7 @@ Git pin в manifest остаётся прежним; отдельное прим
 | `policy/` | Разрешения и подтверждения |
 | `hook/` | Обработка истории, отбор инструментов |
 | `tool/` | Файлы, shell, git, patch, plan, skills, Rust LSP, CodeMode, [чтение веб-страницы](tool/web-fetch/README.md) |
-| `storage/` | [Хранение истории сессий: JSONL и SQLite](storage/session-storage/README.md) |
+| `storage/` | [Чаты Conversation и журналы операций вне чата](storage/session-storage/README.md) |
 | `context_provider/` | Поиск и память; некоторые также экспортируют tool |
 | `components/` | Исполняемые сборки с несколькими exports |
 | `research/` | Эксперименты вне основного Cargo workspace |
@@ -112,6 +112,10 @@ API, ограничения исполнения и пример — в [CodeMod
 Индекс без SHA-256 требует новой сборки выбранного пакета. Пути берутся из Cargo artifacts, включая
 внешние target/cache каталоги. Общий `proteus-reference-module` остался только
 для conformance/differential tests и не входит в обычную поставку.
+
+Версию комплекта для релиза Desktop задаёт `workspace.metadata.proteus.release-version`
+в корневом `Cargo.toml`. У каждого пакета своя `package.version`: её используют
+каталог и установщик. При выпуске комплекта выравнивать версии пакетов не нужно.
 
 Установщик сначала готовит бинарник, licenses и metadata, затем заменяет файлы.
 При перехваченной ошибке возвращает прежние файлы; если восстановление не удалось,

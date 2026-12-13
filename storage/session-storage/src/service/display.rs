@@ -2,9 +2,11 @@
 use super::*;
 #[cfg(all(unix, feature = "private-conversation"))]
 use crate::backend::RecordSnapshot;
-use crate::display::{DisplayWriter, MAX_STAGING_BYTES, state_fits};
+use crate::display::{DisplayRecords, DisplayWriter, MAX_STAGING_BYTES, state_fits};
 use crate::snapshot::history_text_at_least;
-use proteus_contracts::contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES;
+use proteus_contracts::contracts::session_storage::{
+    SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, StorageResumeState,
+};
 use std::{
     sync::{MutexGuard, TryLockError},
     thread,
@@ -14,6 +16,17 @@ use std::{
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
     ensure!(!cancelled(), "display snapshot capture canceled");
     Ok(())
+}
+
+// A refused stage disables the projection, never validation of the remaining rows.
+fn stage_display(display: &mut Option<DisplayWriter>, record: &JournalRecord, at_end: bool) {
+    if record.entry.kind().is_display_record()
+        && let Some(writer) = display
+        && ((at_end && writer.discards_terminal_history(record))
+            || writer.push(record, at_end).is_err())
+    {
+        *display = None;
+    }
 }
 
 struct PreparingWriter<'a>(&'a Mutex<State>);
@@ -38,6 +51,26 @@ pub(super) fn lock_for_read<'a, T>(
             // The process cancellation flag cannot wake a blocked mutex waiter.
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
         }
+    }
+}
+
+pub(super) type Prepared = (SnapshotState, StorageDisplaySnapshot);
+
+impl SnapshotState {
+    pub(super) fn project(mut self, state: StorageResumeState, rows: DisplayRecords) -> Prepared {
+        self.display = Some(rows);
+        let snapshot = self.identity.clone();
+        (self, StorageDisplaySnapshot { snapshot, state })
+    }
+}
+
+impl State {
+    fn publish_display(&mut self, prepared: Option<Prepared>) -> Result<SessionStorageResponse> {
+        let projection = prepared.map(|(snapshot, projection)| {
+            self.remember_snapshot(snapshot);
+            projection
+        });
+        Ok(SessionStorageResponse::DisplaySnapshot { projection })
     }
 }
 
@@ -94,22 +127,16 @@ impl StorageService {
                     state.conversation.revision,
                     source.fingerprint(),
                 );
-                let mut snapshot = SnapshotState::new(identity.clone(), source, true, None)?;
-                snapshot.display = Some(display);
+                let snapshot = SnapshotState::new(identity, source, true, None)?;
+                let prepared = snapshot.project(state, display);
                 let mut service = lock_for_read(&self.state, cancelled)?;
                 service.checked_path(&session)?;
-                service.remember_snapshot(snapshot);
-                return Ok(SessionStorageResponse::DisplaySnapshot {
-                    projection: Some(StorageDisplaySnapshot {
-                        snapshot: identity,
-                        state,
-                    }),
-                });
+                return service.publish_display(Some(prepared));
             }
         }
         let stamps = catalog::source_stamp(&dir, self.kind)?;
         if matches!(self.kind, BackendKind::Jsonl)
-            && let Some((snapshot, projection, prefix)) =
+            && let Some((prepared, prefix)) =
                 display_checkpoint::project(&dir, &session, &stamps, budget, cancelled)
         {
             let mut state = lock_for_read(&self.state, cancelled)?;
@@ -117,10 +144,7 @@ impl StorageService {
             if prefix.valid_at_with_cancellation(&dir, &stamps, cancelled)
                 && catalog::source_matches(&dir, self.kind, &stamps)?
             {
-                state.remember_snapshot(snapshot);
-                return Ok(SessionStorageResponse::DisplaySnapshot {
-                    projection: Some(projection),
-                });
+                return state.publish_display(Some(prepared));
             }
         }
         let blobs = catalog::durable::blob_stamps(&dir);
@@ -144,15 +168,7 @@ impl StorageService {
              -> Result<()> {
                 check_cancelled(cancelled)?;
                 state.apply_display_read(session.session_id, record, |record| {
-                    if record.entry.kind().is_display_record()
-                        && let Some(writer) = display
-                    {
-                        if (at_end && writer.discards_terminal_history(record))
-                            || writer.push(record, at_end).is_err()
-                        {
-                            *display = None;
-                        }
-                    }
+                    stage_display(display, record, at_end)
                 })?;
                 if let Some(hash) = boundary {
                     *previous_boundary = Some((state.revision(), hash));
@@ -182,15 +198,12 @@ impl StorageService {
                 if !source.try_visit_rows(cut, &mut |record, hash| {
                     apply(&mut staged, record.into(), hash, false)
                 })? {
-                    let mut line = Vec::new();
-                    let mut cache = crate::codec::ReplayReadCache::default();
-                    while let Some(record) = source.next_replaying(&mut line, &mut cache)? {
-                        let boundary = (cut == Some(record.session_seq)).then(|| {
-                            source.remember_page_boundary(record.session_seq);
-                            source.consumed_fingerprint()
-                        });
-                        apply(&mut staged, record, boundary, false)?;
-                    }
+                    staged = crate::backend::replay_records_with(
+                        source.as_mut(),
+                        cut,
+                        staged,
+                        &|fold, record, hash, _| apply(fold, record, hash, false),
+                    )?;
                 }
                 if source.source_version()? != version {
                     source.verify_fixed_prefix()?;
@@ -244,14 +257,8 @@ impl StorageService {
             if !state_fits(&state) {
                 return Ok(None);
             }
-            let mut snapshot =
-                SnapshotState::new(identity.clone(), source, true, previous_boundary)?;
-            snapshot.display = Some(display);
-            let projection = StorageDisplaySnapshot {
-                snapshot: identity,
-                state,
-            };
-            Ok(Some((snapshot, projection)))
+            let snapshot = SnapshotState::new(identity, source, true, previous_boundary)?;
+            Ok(Some(snapshot.project(state, display)))
         })()?;
 
         let mut state = lock_for_read(&self.state, cancelled)?;
@@ -278,11 +285,7 @@ impl StorageService {
             }
         }
         check_cancelled(cancelled)?;
-        let projection = prepared.map(|(snapshot, projection)| {
-            state.remember_snapshot(snapshot);
-            projection
-        });
-        Ok(SessionStorageResponse::DisplaySnapshot { projection })
+        state.publish_display(prepared)
     }
 
     #[cfg(all(unix, feature = "private-conversation"))]
@@ -298,14 +301,7 @@ impl StorageService {
         let (mut source, fold) =
             conversation::replay_with_head(owner, id, cancelled, |fold, record, head| {
                 fold.apply_display_read(id, record.into(), |record| {
-                    let at_end = record.session_seq == head.session_seq;
-                    if record.entry.kind().is_display_record()
-                        && let Some(writer) = &mut display
-                        && ((at_end && writer.discards_terminal_history(record))
-                            || writer.push(record, at_end).is_err())
-                    {
-                        display = None;
-                    }
+                    stage_display(&mut display, record, record.session_seq == head.session_seq)
                 })
             })?;
         let revision = fold.revision();
@@ -327,17 +323,10 @@ impl StorageService {
         let mut service = lock_for_read(&self.state, cancelled)?;
         service.checked_path(&session)?;
         let Some((source, state, display)) = prepared else {
-            return Ok(SessionStorageResponse::DisplaySnapshot { projection: None });
+            return service.publish_display(None);
         };
         let identity = views::fresh_snapshot(session, revision, source.fingerprint());
-        let mut snapshot = SnapshotState::new(identity.clone(), Box::new(source), true, None)?;
-        snapshot.display = Some(display);
-        service.remember_snapshot(snapshot);
-        Ok(SessionStorageResponse::DisplaySnapshot {
-            projection: Some(StorageDisplaySnapshot {
-                snapshot: identity,
-                state,
-            }),
-        })
+        let snapshot = SnapshotState::new(identity, Box::new(source), true, None)?;
+        service.publish_display(Some(snapshot.project(state, display)))
     }
 }

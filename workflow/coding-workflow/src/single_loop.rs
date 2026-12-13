@@ -1,7 +1,7 @@
 use crate::SINGLE_LOOP_MODULE_ID;
 use crate::{
     host::execute_tools,
-    metadata::{output_metadata, output_metadata_with_extra},
+    metadata::output_metadata_with_extra,
     output_text::{output_text_from_rendered, rendered_message_text},
     sampling::{SamplingStep, sample_step},
     scaffold::TurnScaffold,
@@ -44,17 +44,24 @@ fn run_loop(
 ) -> Result<WorkflowModuleOutput, ProcessModuleError> {
     let mut last_usage: Option<LastModelUsage> = None;
 
-    for _round in 0..max_tool_rounds {
+    let mut remaining = max_tool_rounds;
+    loop {
+        let forced_final = remaining == 0;
+        let phase = if forced_final {
+            "single_loop_final"
+        } else {
+            "single_loop"
+        };
         let response = sample_step(
             input,
             host,
             turn,
             &mut last_usage,
             SamplingStep {
-                phase: "single_loop",
+                phase,
                 system_instructions: SYSTEM_INSTRUCTIONS,
                 developer_instructions: None,
-                disable_tools: false,
+                disable_tools: forced_final,
             },
         )?;
 
@@ -62,14 +69,23 @@ fn run_loop(
             .extend(response.messages.iter().cloned());
         let should_run_tools =
             response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
-        if !should_run_tools {
-            let text = checkpoint_output_text(turn, host, "single_loop", response)?;
-            let metadata = output_metadata(
+        if forced_final || !should_run_tools {
+            let text = checkpoint_output_text(turn, host, phase, response)?;
+            let extra = if forced_final {
+                json!({
+                    "max_tool_rounds": max_tool_rounds,
+                    "tool_round_limit_reached": true,
+                })
+            } else {
+                json!({})
+            };
+            let metadata = output_metadata_with_extra(
                 SINGLE_LOOP_MODULE_ID,
                 input,
                 &turn.model_messages,
                 turn.context_chunks,
                 turn.context_token_estimate,
+                extra,
             );
             return turn.finish(host, text, metadata);
         }
@@ -81,40 +97,12 @@ fn run_loop(
                 message_count: turn.model_messages.len(),
             });
         }
-        turn.checkpoint_tools(host, input, &response.tool_calls, "single_loop")?;
-        let results = execute_tools(host, input, response.tool_calls, "single_loop")?;
+        turn.checkpoint_tools(host, input, &response.tool_calls, phase)?;
+        let results = execute_tools(host, input, response.tool_calls, phase)?;
         turn.append_tool_results(results)?;
         turn.checkpoint(host, &[])?;
+        remaining -= 1;
     }
-
-    let response = sample_step(
-        input,
-        host,
-        turn,
-        &mut last_usage,
-        SamplingStep {
-            phase: "single_loop_final",
-            system_instructions: SYSTEM_INSTRUCTIONS,
-            developer_instructions: None,
-            disable_tools: true,
-        },
-    )?;
-
-    turn.model_messages
-        .extend(response.messages.iter().cloned());
-    let text = checkpoint_output_text(turn, host, "single_loop_final", response)?;
-    let metadata = output_metadata_with_extra(
-        SINGLE_LOOP_MODULE_ID,
-        input,
-        &turn.model_messages,
-        turn.context_chunks,
-        turn.context_token_estimate,
-        json!({
-            "max_tool_rounds": max_tool_rounds,
-            "tool_round_limit_reached": true,
-        }),
-    );
-    turn.finish(host, text, metadata)
 }
 
 fn checkpoint_output_text(

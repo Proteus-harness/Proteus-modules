@@ -46,20 +46,19 @@ pub(super) struct ConversationOwner {
 }
 
 #[cfg(all(unix, feature = "private-conversation"))]
-impl ConversationOwner {
-    pub(super) fn validate_for(
-        &self,
-        dir: &Path,
-        generation: Uuid,
-        incarnation: Option<Uuid>,
-        birth: Option<&ConversationBirth>,
-    ) -> Result<()> {
-        self.launch.validate()?;
-        let binding = self.launch.binding;
-        let expected = if let Some(birth) = birth {
+impl<Deletes> Control<Deletes> {
+    fn validate_owner(&self, dir: &Path) -> Result<()> {
+        // Deletion retains the same owner through receipt settlement;
+        // a later recreation must clear it along with retirement.
+        let Some(owner) = &self.conversation else {
+            return Ok(());
+        };
+        owner.launch.validate()?;
+        let binding = owner.launch.binding;
+        let expected = if let Some(birth) = &self.conversation_birth {
             ensure!(
                 birth.session_id == binding.session_id
-                    && self.source_revision == StorageRevision::default(),
+                    && owner.source_revision == StorageRevision::default(),
                 "invalid initial Conversation owner"
             );
             birth.incarnation
@@ -67,16 +66,16 @@ impl ConversationOwner {
             Some(binding.incarnation)
         };
         ensure!(
-            self.root == super::conversation_migration::managed_root(dir)
-                && generation == binding.incarnation
-                && incarnation == expected
+            owner.root == super::conversation_migration::managed_root(dir)
+                && self.generation == binding.incarnation
+                && self.incarnation == expected
                 && matches!(
-                    self.launch.expected_head,
+                    owner.launch.expected_head,
                     proteus_contracts::record_store::conversation::ExpectedHead::SealedBase {}
                 )
-                && self.launch.mode
+                && owner.launch.mode
                     == proteus_contracts::record_store::conversation::LaunchMode::ContinueExisting
-                && self.launch.base_history_revision == self.source_revision.history_revision,
+                && owner.launch.base_history_revision == owner.source_revision.history_revision,
             "invalid published Conversation owner"
         );
         Ok(())
@@ -119,16 +118,7 @@ fn read<Deletes: serde::de::DeserializeOwned>(dir: &Path) -> Result<Option<Contr
         Ok(bytes) => {
             let control: Control<Deletes> = serde_json::from_slice(&bytes)?;
             #[cfg(all(unix, feature = "private-conversation"))]
-            if let Some(owner) = &control.conversation {
-                // Deletion retains the same owner through receipt settlement;
-                // a later recreation must clear it along with retirement.
-                owner.validate_for(
-                    dir,
-                    control.generation,
-                    control.incarnation,
-                    control.conversation_birth.as_ref(),
-                )?;
-            }
+            control.validate_owner(dir)?;
             Ok(Some(control))
         }
         Err(error)
@@ -183,14 +173,7 @@ pub(super) fn load_locator_state(dir: &Path) -> Result<LocatorState> {
 
 pub(super) fn save(dir: &Path, control: &Control) -> Result<()> {
     #[cfg(all(unix, feature = "private-conversation"))]
-    if let Some(owner) = &control.conversation {
-        owner.validate_for(
-            dir,
-            control.generation,
-            control.incarnation,
-            control.conversation_birth.as_ref(),
-        )?;
-    }
+    control.validate_owner(dir)?;
     // A compact receipt with its key and separator uses at most 162 bytes
     // today. This is a hint only: charge the actual bytes, including the
     // optional Conversation owner, against the same limit as before.

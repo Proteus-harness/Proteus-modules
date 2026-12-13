@@ -5,23 +5,22 @@ const DSML_MARKER: &str = "｜｜DSML｜｜";
 const OPEN_BLOCK: &str = "<｜｜DSML｜｜tool_calls>";
 const CLOSE_BLOCK: &str = "</｜｜DSML｜｜tool_calls>";
 
-pub(super) fn sanitize_provider_text(text: &str) -> String {
-    if !text.contains(DSML_MARKER) {
-        return text.trim().to_owned();
+pub(super) fn sanitize_provider_text<'a>(text: impl Into<Cow<'a, str>>) -> String {
+    let mut text = text.into();
+    if text.contains(DSML_MARKER) {
+        // Remove entire tool blocks before stripping individual tags. Reversing
+        // the passes would keep the text inside a block.
+        text = strip_delimited(
+            text,
+            |s| s.find(OPEN_BLOCK).map(|i| (i, i + OPEN_BLOCK.len())),
+            CLOSE_BLOCK,
+        );
+        text = strip_delimited(text, next_dsml_tag, ">");
     }
-    match strip_dsml(text) {
+    match text {
         Cow::Borrowed(text) => text.trim().to_owned(),
         Cow::Owned(text) => trim_owned_text(text),
     }
-}
-
-pub(super) fn sanitize_owned_provider_text(mut text: String) -> String {
-    if text.contains(DSML_MARKER)
-        && let Cow::Owned(cleaned) = strip_dsml(&text)
-    {
-        text = cleaned;
-    }
-    trim_owned_text(text)
 }
 
 fn trim_owned_text(mut text: String) -> String {
@@ -33,10 +32,6 @@ fn trim_owned_text(mut text: String) -> String {
     }
     // Do not keep spare capacity in the completed message.
     text.into_boxed_str().into_string()
-}
-
-fn strip_dsml(text: &str) -> Cow<'_, str> {
-    strip_dsml_tags(strip_dsml_tool_blocks(text))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,9 +55,7 @@ impl DsmlStreamFilter {
                 return String::new();
             };
             self.markup = Markup::Text;
-            let (out, pending) = self.process(rest);
-            self.pending = pending;
-            return out;
+            return self.process(rest);
         }
         // Markers need a fullwidth bar. Without one, only a trailing '<'
         // or '</' can join a marker in the next delta.
@@ -91,9 +84,7 @@ impl DsmlStreamFilter {
             input.push_str(&text);
             &input
         };
-        let (out, pending) = self.process(text);
-        self.pending = pending;
-        out
+        self.process(text)
     }
 
     pub(super) fn finish(&mut self) -> String {
@@ -108,85 +99,61 @@ impl DsmlStreamFilter {
         }
     }
 
-    fn process(&mut self, mut rest: &str) -> (String, String) {
+    fn process(&mut self, mut rest: &str) -> String {
         let mut out = String::new();
-        loop {
+        let pending = loop {
             if self.markup == Markup::ToolBlock {
-                if let Some(end) = rest.find(CLOSE_BLOCK) {
-                    rest = &rest[end + CLOSE_BLOCK.len()..];
-                    self.markup = Markup::Text;
-                    continue;
-                }
-                let keep = longest_marker_suffix_len(rest, &[CLOSE_BLOCK]);
-                let emit_len = rest.len().saturating_sub(keep);
-                return (out, rest[emit_len..].to_owned());
-            }
-
-            let Some((start, end_marker)) = next_dsml_tag(rest) else {
-                // The loose open/close tag prefixes are also prefixes of these blocks.
-                let keep = longest_marker_suffix_len(rest, &[OPEN_BLOCK, CLOSE_BLOCK]);
-                let emit_len = rest.len().saturating_sub(keep);
-                out.push_str(&rest[..emit_len]);
-                return (out, rest[emit_len..].to_owned());
-            };
-
-            out.push_str(&rest[..start]);
-            let after_marker = &rest[end_marker..];
-            if rest[start..].starts_with(OPEN_BLOCK) {
-                rest = &rest[start + OPEN_BLOCK.len()..];
-                self.markup = Markup::ToolBlock;
+                let Some((_, tail)) = rest.split_once(CLOSE_BLOCK) else {
+                    break split_marker_suffix(rest, &[CLOSE_BLOCK]).1;
+                };
+                rest = tail;
+                self.markup = Markup::Text;
                 continue;
             }
 
-            let Some(end) = after_marker.find('>') else {
-                let tag = &rest[start..];
+            let Some((start, end_marker)) = next_dsml_tag(rest) else {
+                // Loose tag prefixes are also prefixes of the block markers.
+                let (visible, suffix) = split_marker_suffix(rest, &[OPEN_BLOCK, CLOSE_BLOCK]);
+                out.push_str(visible);
+                break suffix;
+            };
+
+            out.push_str(&rest[..start]);
+            let tag = &rest[start..];
+            if let Some(tail) = tag.strip_prefix(OPEN_BLOCK) {
+                rest = tail;
+                self.markup = Markup::ToolBlock;
+                continue;
+            }
+            let Some((_, tail)) = rest[end_marker..].split_once('>') else {
                 if OPEN_BLOCK.starts_with(tag) {
-                    return (out, tag.to_owned());
+                    break tag;
                 }
                 self.markup = Markup::LooseTag;
-                return (out, String::new());
+                break "";
             };
-            rest = &after_marker[end + 1..];
-        }
+            rest = tail;
+        };
+        self.pending = pending.to_owned();
+        out
     }
 }
 
-fn longest_marker_suffix_len(text: &str, markers: &[&str]) -> usize {
+fn split_marker_suffix<'a>(text: &'a str, markers: &[&str]) -> (&'a str, &'a str) {
     // Every marker starts with its only '<', so at most one suffix can match.
     let max = markers.iter().map(|marker| marker.len()).max().unwrap_or(0);
     let Some(offset) = text.bytes().rev().take(max).position(|byte| byte == b'<') else {
-        return 0;
+        return (text, "");
     };
-    let suffix = &text[text.len() - offset - 1..];
+    let (head, suffix) = text.split_at(text.len() - offset - 1);
     if markers
         .iter()
         .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
     {
-        suffix.len()
+        (head, suffix)
     } else {
-        0
+        (text, "")
     }
-}
-
-fn strip_dsml_tool_blocks(text: &str) -> Cow<'_, str> {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(OPEN_BLOCK) {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + OPEN_BLOCK.len()..];
-        if let Some(end) = after_open.find(CLOSE_BLOCK) {
-            rest = &after_open[end + CLOSE_BLOCK.len()..];
-        } else {
-            return Cow::Owned(out);
-        }
-    }
-    // A marker may be a loose tag or literal text. Without a tool block
-    // the next pass can read the original bytes.
-    if rest.len() == text.len() {
-        return Cow::Borrowed(text);
-    }
-    out.push_str(rest);
-    Cow::Owned(out)
 }
 
 /// Find the first open or close tag without searching the unconsumed tail
@@ -202,25 +169,26 @@ fn next_dsml_tag(text: &str) -> Option<(usize, usize)> {
     })
 }
 
-fn strip_dsml_tags(text: Cow<'_, str>) -> Cow<'_, str> {
+fn strip_delimited<'a>(
+    text: Cow<'a, str>,
+    next: impl Fn(&str) -> Option<(usize, usize)>,
+    close: &str,
+) -> Cow<'a, str> {
     let mut out = String::new();
     let mut rest = text.as_ref();
-    loop {
-        let Some((start, end_marker)) = next_dsml_tag(rest) else {
-            // With no loose tag, keep the block pass's output as it is.
-            if rest.len() == text.len() {
-                return text;
-            }
-            out.push_str(rest);
-            return Cow::Owned(out);
-        };
+    while let Some((start, end_marker)) = next(rest) {
         out.push_str(&rest[..start]);
-        let after_marker = &rest[end_marker..];
-        let Some(end) = after_marker.find('>') else {
+        let Some((_, tail)) = rest[end_marker..].split_once(close) else {
+            // An unterminated region consumes the rest of this answer.
             return Cow::Owned(out);
         };
-        rest = &after_marker[end + 1..];
+        rest = tail;
     }
+    if rest.len() == text.len() {
+        return text;
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 #[cfg(test)]

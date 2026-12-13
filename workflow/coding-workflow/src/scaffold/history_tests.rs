@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::FakeHost;
 
 fn turn() -> TurnScaffold {
     let current = CanonicalMessage::text(MessageRole::User, "current request");
@@ -70,7 +71,12 @@ fn terminal_projection_matches_borrowed_history_including_empty_replacement() {
             .push(CanonicalMessage::text(MessageRole::Assistant, "result"));
         turn.history_replacement_len = boundary;
         let expected = turn.history_update().unwrap().unwrap();
-        assert_eq!(turn.history_update_parts().unwrap(), expected);
+        let result = turn
+            .finish(&mut FakeHost::default(), "done".into(), Value::Null)
+            .unwrap();
+        assert_eq!(result.new_messages, expected.new_messages);
+        assert_eq!(result.history_replacement, expected.history_replacement);
+        assert_eq!(result.compactions, expected.compactions);
     }
 }
 
@@ -83,7 +89,10 @@ fn terminal_projection_keeps_original_history_if_validation_fails() {
         turn.history_replacement_len = boundary;
         turn.current_user_message_id = proteus_contracts::domain::new_message_id();
         let expected = turn.history_update().unwrap_err().message;
-        assert_eq!(turn.history_update_parts().unwrap_err().message, expected);
+        let error = turn
+            .finish(&mut FakeHost::default(), "done".into(), Value::Null)
+            .unwrap_err();
+        assert_eq!(error.message, expected);
         assert_eq!(turn.persistent_messages, original);
         assert_eq!(turn.compactions, reports);
     }

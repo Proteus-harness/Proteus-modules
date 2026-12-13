@@ -200,9 +200,7 @@ impl Sqlite {
             try_pinned_fold(conn.as_ref(), end, &initialize, |fold, sequence, bytes| {
                 hash.update(bytes);
                 let record = record::decode_for_session(id, sequence, bytes)?;
-                let boundary =
-                    (cut == Some(sequence)).then(|| crate::io::digest_hex(hash.clone().finish()));
-                visit(fold, record, boundary)
+                visit(fold, record, boundary_digest(&hash, cut, sequence))
             })
         {
             let fingerprint = crate::io::digest_hex(hash.clone().finish());
@@ -263,8 +261,7 @@ impl Sqlite {
             visit(&mut folded, record, boundary)
         })? {
             while let Some(record) = source.next()? {
-                let boundary =
-                    (cut == Some(record.session_seq)).then(|| source.consumed_fingerprint());
+                let boundary = boundary_digest(&source.current_hash, cut, record.session_seq);
                 visit(&mut folded, record, boundary)?;
             }
         }
@@ -397,9 +394,6 @@ impl JournalBackend for Sqlite {
         }
         Ok(())
     }
-    fn append(&mut self, _dir: &Path, record: &JournalRecord) -> Result<Append> {
-        self.append_record(record, None)
-    }
     fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
         let conn = self.writer.as_ref().expect("writer opened");
         let tx = conn.unchecked_transaction()?;
@@ -425,18 +419,12 @@ impl JournalBackend for Sqlite {
             fingerprint,
         )
     }
-    fn append_validated(
+    fn append(
         &mut self,
         _dir: &Path,
         record: &JournalRecord,
-        fold: &Fold,
+        fold: Option<&Fold>,
     ) -> Result<Append> {
-        self.append_record(record, Some(fold))
-    }
-}
-
-impl Sqlite {
-    fn append_record(&mut self, record: &JournalRecord, fold: Option<&Fold>) -> Result<Append> {
         let conn = self
             .writer
             .as_mut()
@@ -574,21 +562,27 @@ impl RecordSnapshot for SqliteSnapshot {
             return Ok(false);
         }
 
-        let id = self.id;
-        let (hash, after) = scan_display_rows(
-            conn,
-            self.end,
-            cut,
-            |sequence, bytes| record::decode_for_session(id, sequence, bytes),
-            visit,
-        )?;
+        let mut hash = HashContext::new(&SHA256);
+        let mut after = 0;
+        {
+            // Preserve the compatibility cursor's bounds and error precedence.
+            let mut stmt = conn.prepare(
+                "SELECT sequence,payload FROM journal WHERE sequence>0 AND sequence<=?1 ORDER BY sequence",
+            )?;
+            let mut rows = stmt.query([i64::try_from(self.end)?])?;
+            while let Some(row) = rows.next()? {
+                let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
+                let bytes = payload_bytes(row, 1)?;
+                hash.update(bytes);
+                let record = record::decode_for_session(self.id, sequence, bytes)?;
+                visit(record, boundary_digest(&hash, cut, sequence))?;
+                after = sequence;
+            }
+        }
         self.current_hash = hash;
         self.after = after;
         self.verify_consumed_fingerprint()?;
         Ok(true)
-    }
-    fn consumed_fingerprint(&self) -> String {
-        crate::io::digest_hex(self.current_hash.clone().finish())
     }
     fn confirm_verified_data(&self) -> Result<bool> {
         // The open read transaction pins both the payloads and their order.
@@ -596,9 +590,6 @@ impl RecordSnapshot for SqliteSnapshot {
     }
     fn fingerprint(&self) -> &str {
         &self.fingerprint
-    }
-    fn read_hash(&self) -> HashContext {
-        self.current_hash.clone()
     }
     fn extent(&self) -> u64 {
         self.end
@@ -632,6 +623,12 @@ impl RecordSnapshot for SqliteSnapshot {
     }
 }
 
+// Each replay path hashes the literal BLOB. Only the requested row needs
+// a separate prefix digest; subsequent rows continue the same hash.
+fn boundary_digest(hash: &HashContext, cut: Option<u64>, sequence: u64) -> Option<String> {
+    (cut == Some(sequence)).then(|| crate::io::digest_hex(hash.clone().finish()))
+}
+
 // A failed speculative pass discards its fold. The caller restarts on
 // the same pinned transaction to preserve compatibility error precedence.
 fn try_pinned_fold<T>(
@@ -653,38 +650,6 @@ fn try_pinned_fold<T>(
     )
     .ok()?;
     (status == PrefixStatus::Complete).then_some(fold)
-}
-
-fn scan_display_rows(
-    conn: &Connection,
-    end: u64,
-    cut: Option<u64>,
-    decode: impl Fn(u64, &[u8]) -> Result<JournalRecord>,
-    mut visit: impl FnMut(JournalRecord, Option<String>) -> Result<()>,
-) -> Result<(HashContext, u64)> {
-    // Hash the literal BLOB and let the Session codec bind it to the
-    // physical sequence, carrying only the requested cut fingerprint.
-    let mut hash = HashContext::new(&SHA256);
-    let mut apply = |sequence, row: &rusqlite::Row<'_>| {
-        let bytes = payload_bytes(row, 1)?;
-        hash.update(bytes);
-        let record = decode(sequence, bytes)?;
-        let boundary =
-            (cut == Some(sequence)).then(|| crate::io::digest_hex(hash.clone().finish()));
-        visit(record, boundary)
-    };
-    // Preserve the compatibility cursor's bounds and error precedence.
-    let mut stmt = conn.prepare(
-        "SELECT sequence,payload FROM journal WHERE sequence>0 AND sequence<=?1 ORDER BY sequence",
-    )?;
-    let mut rows = stmt.query([i64::try_from(end)?])?;
-    let mut after = 0_u64;
-    while let Some(row) = rows.next()? {
-        let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
-        apply(sequence, row)?;
-        after = sequence;
-    }
-    Ok((hash, after))
 }
 
 #[cfg(test)]

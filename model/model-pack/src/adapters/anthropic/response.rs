@@ -9,7 +9,6 @@ use crate::{
     domain::ToolCall,
     model_standard::{
         CanonicalMessage, CanonicalModelResponse, ContentPart, FinishReason, MessageRole,
-        TokenUsage,
     },
 };
 
@@ -26,85 +25,58 @@ pub(super) fn decode_response(
         return Err(anyhow!("Anthropic API error: {error}"));
     }
 
+    let stop = StopReason::parse(response["stop_reason"].as_str().unwrap_or_default());
+    let content = response["content"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Anthropic response did not contain content array"))?;
+
+    // Invalid opaque blocks outrank recovery. No other content survives a context stop.
+    if let Some(failure) = stop.context_window_failure(status) {
+        for item in content {
+            if item["type"] == "redacted_thinking" {
+                RedactedThinking::validate(item).map_err(anyhow::Error::msg)?;
+            }
+        }
+        return Err(failure.into());
+    }
+
+    let finish_reason = stop.finish_reason();
     let mut parts = Vec::new();
     let mut tool_calls = Vec::new();
-    let stop = StopReason::parse(
-        response
-            .get("stop_reason")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-    );
-    let finish_reason = stop.finish_reason();
-    let accept_tool_calls = finish_reason == FinishReason::ToolCalls;
-    // On a context stop we never emit a partial message. Still validate the
-    // envelope and opaque blocks so malformed responses win over recovery.
-    let context_failure = stop.context_window_failure(status);
-
-    for item in response
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("Anthropic response did not contain content array"))?
-    {
-        match item.get("type").and_then(Value::as_str) {
-            Some("thinking") if context_failure.is_none() => {
-                if let Some(text) = item.get("thinking").and_then(Value::as_str) {
-                    let signature = item.get("signature").and_then(Value::as_str);
-                    parts.extend(thinking_part(text, signature));
+    for item in content {
+        let field = |key: &str| item[key].as_str();
+        match field("type") {
+            Some("thinking") => {
+                if let Some(text) = field("thinking") {
+                    parts.extend(thinking_part(text, field("signature")));
                 }
-            }
-            Some("redacted_thinking") if context_failure.is_some() => {
-                RedactedThinking::validate(item).map_err(anyhow::Error::msg)?;
             }
             Some("redacted_thinking") => {
                 let block = RedactedThinking::parse(std::borrow::Cow::Borrowed(item))
                     .map_err(anyhow::Error::msg)?;
                 parts.push(block.into_part());
             }
-            Some("text") if context_failure.is_none() => {
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    let text = sanitize_provider_text(text);
-                    if !text.is_empty() {
-                        parts.push(ContentPart::Text { text });
-                    }
+            Some("text") => {
+                if let Some(text) = field("text").map(sanitize_provider_text)
+                    && !text.is_empty()
+                {
+                    parts.push(ContentPart::Text { text });
                 }
             }
-            Some("tool_use") if accept_tool_calls => {
-                let id = item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("tool_use missing id"))?
-                    .to_owned();
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("tool_use missing name"))?
-                    .to_owned();
-                let args = item.get("input").cloned().unwrap_or(Value::Null);
-                let call = ToolCall::new(id, name, args);
+            Some("tool_use") if finish_reason == FinishReason::ToolCalls => {
+                let required = |key| field(key).ok_or_else(|| anyhow!("tool_use missing {key}"));
+                let call = ToolCall::new(required("id")?, required("name")?, item["input"].clone());
                 parts.push(ContentPart::ToolCall { call: call.clone() });
                 tool_calls.push(call);
             }
-            Some("tool_use") => {}
             _ => {}
         }
     }
 
-    if let Some(failure) = context_failure {
-        return Err(failure.into());
-    }
-
     let message = CanonicalMessage::new(MessageRole::Assistant, parts);
-    let usage = parse_usage(&response);
-    let mut resp = CanonicalModelResponse::new(message, tool_calls, finish_reason);
-    if let Some(u) = usage {
-        resp = resp.with_usage(u);
-    }
-    resp = resp.with_provider_metadata(response);
-    Ok(resp)
-}
-
-fn parse_usage(response: &Value) -> Option<TokenUsage> {
     let mut usage = AnthropicUsage::default();
-    usage.merge(response.get("usage")?);
-    usage.into_token_usage()
+    usage.merge_from(&response);
+    let mut resp = CanonicalModelResponse::new(message, tool_calls, finish_reason);
+    resp.usage = usage.into_token_usage();
+    Ok(resp.with_provider_metadata(response))
 }

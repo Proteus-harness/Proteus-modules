@@ -5,8 +5,6 @@ use proteus_contracts::domain::{
 };
 use serde_json::Value;
 
-mod sections;
-
 pub fn config_schema(config: &Value) -> ModuleConfigSchema {
     let implementation = config
         .get("implementation")
@@ -49,11 +47,13 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
     .required()
     .advanced()
     .with_default(implementation);
+    if implementation == "openai_compatible" {
+        return custom_server(config, identity);
+    }
     let mut fields = vec![identity];
     match implementation {
         "openai_codex" => {} // Login is supplied by the package's auth action.
         "openai" | "anthropic" | "opencode_go" => fields.push(api_key(implementation)),
-        "openai_compatible" => return custom_server(config, fields),
         "fake" => fields.push(
             Field::new(
                 "stream_delay_ms",
@@ -85,24 +85,43 @@ fn api_key(implementation: &str) -> Field {
     )
 }
 
+// Declare each field once, in display order. Only the selected source
+// is visible by default. Grouping never changes the configuration path.
+fn section(
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    primary: Option<&'static str>,
+) -> impl Fn(Field) -> Field {
+    move |mut field| {
+        field.advanced = primary != Some(field.key.as_str());
+        field.section(id, title, description)
+    }
+}
+
+// Follow adapter precedence, without resolving files or environment variables.
+fn configured_source(config: &Value, keys: [&'static str; 3]) -> &'static str {
+    keys.into_iter()
+        .find(|key| config.get(*key).is_some_and(Value::is_string))
+        .unwrap_or(keys[0])
+}
+
 /// Only a user-defined Responses endpoint exposes transport, compatibility,
 /// credential sources and cache overrides. The adapter still reads all keys
 /// already present in a profile, including ones absent from this form.
-fn custom_server(config: &Value, mut fields: Vec<Field>) -> ModuleConfigSchema {
-    for (key, title, description) in [
-        (
-            "user_agent",
-            "Имя клиента HTTP",
-            "User-Agent, которым это подключение представляется API-серверу.",
-        ),
-        (
-            "session_header",
-            "Заголовок сессии",
-            "Имя HTTP-заголовка для идентификатора текущей сессии. При включении запрос должен иметь client_metadata.session_id; общее значение из настроек не используется.",
-        ),
-    ] {
-        fields.push(Field::new(key, title, description, Kind::text()).advanced());
-    }
+fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
+    let mut fields = Vec::new();
+
+    let connection = section(
+        "connection",
+        "Подключение",
+        "Адрес можно задать напрямую, через переменную окружения или файл.",
+        Some(configured_source(
+            config,
+            ["base_url", "base_url_file", "base_url_env"],
+        )),
+    );
+    fields.push(connection(identity));
     let base_url = Field::new(
         "base_url",
         "Адрес сервера",
@@ -110,186 +129,185 @@ fn custom_server(config: &Value, mut fields: Vec<Field>) -> ModuleConfigSchema {
         Kind::text(),
     )
     .with_default(super::openai::OPENAI_BASE_URL);
-    fields.push(base_url);
-    fields.push(
+    fields.push(connection(base_url));
+    for (key, title) in [
+        ("base_url_file", "Файл с адресом сервера"),
+        ("base_url_env", "Переменная с адресом сервера"),
+        ("base_url_json_key", "Поле адреса в JSON"),
+    ] {
+        fields.push(connection(Field::new(
+            key,
+            title,
+            "Используется при отсутствии явного base_url.",
+            Kind::text(),
+        )));
+    }
+
+    let auth = section(
+        "authentication",
+        "Авторизация",
+        "Ключ из профиля имеет приоритет перед файлом, затем используется переменная окружения.",
+        Some(configured_source(
+            config,
+            ["api_key", "api_key_file", "api_key_env"],
+        )),
+    );
+    fields.push(auth(
         Field::new(
             "api_key_env",
             "Переменная с ключом",
             "Используется, если не заданы явный ключ API или файл с ключом.",
             Kind::text(),
         )
-        .with_default("OPENAI_API_KEY")
-        .advanced(),
-    );
-    fields.push(
-        Field::new(
-            "api_key_file",
-            "Файл с ключом",
-            "JSON-файл с ключом API.",
-            Kind::text(),
-        )
-        .advanced(),
-    );
-    fields.push(
+        .with_default("OPENAI_API_KEY"),
+    ));
+    fields.push(auth(Field::new(
+        "api_key_file",
+        "Файл с ключом",
+        "JSON-файл с ключом API.",
+        Kind::text(),
+    )));
+    fields.push(auth(
         Field::new(
             "api_key_json_key",
             "Поле ключа в JSON",
             "Имя поля в файле с ключом.",
             Kind::text(),
         )
-        .with_default("api_key")
-        .advanced(),
+        .with_default("api_key"),
+    ));
+    fields.push(auth(api_key("openai_compatible")));
+
+    let cache = section(
+        "cache",
+        "Кэширование",
+        "Подсказки серверу для повторного использования входного контекста.",
+        None,
     );
-    fields.push(api_key("openai_compatible"));
-    for (key, title) in [
-        ("base_url_file", "Файл с адресом сервера"),
-        ("base_url_env", "Переменная с адресом сервера"),
-        ("base_url_json_key", "Поле адреса в JSON"),
-    ] {
-        fields.push(
-            Field::new(
-                key,
-                title,
-                "Используется при отсутствии явного base_url.",
-                Kind::text(),
-            )
-            .advanced(),
-        );
-    }
-    fields.push(
+    fields.push(cache(
         Field::new(
             "prompt_cache",
             "Подсказки кэширования",
             "Передавать провайдеру подсказки кэширования входного контекста. Попадание определяет сервер; это не локальное хранение готовых ответов, и включение не гарантирует cache hit.",
             Kind::Boolean {},
         )
-        .with_default(true)
-        .advanced(),
-    );
-    fields.push(
-            Field::new(
-                "max_input_tokens",
-                "Бюджет входного контекста",
-                "Локальный предел входных токенов, объявляемый адаптером. Используется для бюджета контекста в Proteus; не увеличивает окно модели на сервере. Без значения адаптер не объявляет свой предел.",
-                Kind::Integer {
-                    minimum: Some(1),
-                    maximum: Some(u32::MAX as i64),
-                },
-            )
-            .unit("токенов")
-            .advanced(),
-        );
-    fields.push(
-        Field::new(
-            REQUEST_MAX_RETRIES.key,
-            "Повторы запроса",
-            "Повторы при транспортных ошибках и HTTP 5xx; значения выше 100 ограничиваются сотней.",
-            Kind::integer(0),
-        )
-        .with_default(REQUEST_MAX_RETRIES.default)
-        .advanced(),
-    );
-    fields.push(
-        Field::new(
-            STREAM_IDLE_TIMEOUT_MS.key,
-            "Ожидание фрагмента",
-            "Срок ожидания следующего события ответа.",
-            Kind::integer(0),
-        )
-        .with_default(STREAM_IDLE_TIMEOUT_MS.default)
-        .unit("мс")
-        .advanced(),
-    );
-    fields.push(
-        Field::new(
-            "http1_only",
-            "Только HTTP/1.1",
-            "Ограничить протокол соединения с сервером.",
-            Kind::Boolean {},
-        )
-        .with_default(false)
-        .advanced(),
-    );
-    fields.push(
-        Field::new(
-            "stream_error_fallback",
-            "Повтор после ошибки потока",
-            "Диагностический режим: повторить полный запрос после ошибки SSE.",
-            Kind::Boolean {},
-        )
-        .with_default(false)
-        .advanced(),
-    );
-    fields.push(
+        .with_default(true),
+    ));
+    fields.push(cache(
         Field::new(
             "prompt_cache_key",
             "Ключ кэша",
             "При пустом значении используется ключ из запроса, когда он есть. Совпадение ключа не гарантирует попадание в кэш.",
             Kind::text(),
-        )
-        .advanced(),
+        ),
+    ));
+    fields.push(cache(Field::new(
+        "prompt_cache_retention",
+        "Хранение кэша",
+        "Значение, передаваемое провайдеру.",
+        Kind::text(),
+    )));
+
+    let response = section(
+        "response",
+        "Ответ модели",
+        "Локальный бюджет контекста и параметры ответа, принимаемые провайдером.",
+        None,
     );
-    fields.push(
+    fields.push(response(
         Field::new(
-            "prompt_cache_retention",
-            "Хранение кэша",
-            "Значение, передаваемое провайдеру.",
-            Kind::text(),
+            "max_input_tokens",
+            "Бюджет входного контекста",
+            "Локальный предел входных токенов, объявляемый адаптером. Используется для бюджета контекста в Proteus; не увеличивает окно модели на сервере. Без значения адаптер не объявляет свой предел.",
+            Kind::Integer {
+                minimum: Some(1),
+                maximum: Some(u32::MAX as i64),
+            },
         )
-        .advanced(),
+        .unit("токенов"),
+        ));
+    for (key, title) in [
+        ("verbosity", "Подробность ответа"),
+        ("default_verbosity", "Подробность по умолчанию"),
+    ] {
+        fields.push(response(
+            Field::new(
+                key,
+                title,
+                "Требует разрешения адаптера «Настройка подробности». Явная подробность ответа имеет приоритет над подробностью по умолчанию.",
+                Kind::choices(&[
+                    ("low", "Кратко"),
+                    ("medium", "Обычно"),
+                    ("high", "Подробно"),
+                ]),
+            ),
+        ));
+    }
+    fields.push(response(Field::new(
+        "service_tier",
+        "Уровень обслуживания",
+        "Значение, передаваемое провайдеру.",
+        Kind::text(),
+    )));
+
+    let api = section(
+        "api_compatibility",
+        "Совместимость API",
+        "Ручные разрешения формата запросов и инструменты сервера; возможности модели автоматически не проверяются.",
+        None,
     );
     let capabilities = config.get("capabilities").unwrap_or(&Value::Null);
     let mut nested: Vec<_> = [
-            (
-                "supports_image_input",
-                "Изображения",
-                "Разрешить адаптеру передавать изображения во входном запросе.",
-            ),
-            (
-                "supports_parallel_tool_calls",
-                "Параллельные инструменты",
-                "Разрешить параметр параллельных вызовов инструментов в запросе.",
-            ),
-            (
-                "supports_freeform_tools",
-                "Инструменты с текстовым вводом",
-                "Разрешить описание инструментов со свободным текстовым вводом вместо JSON.",
-            ),
-            (
-                "supports_json_schema",
-                "Структурированный ответ",
-                "Разрешить формат структурированного ответа по JSON Schema.",
-            ),
-            (
-                "supports_reasoning_config",
-                "Настройка рассуждений",
-                "Разрешить передачу параметров рассуждений в запросе.",
-            ),
-            (
-                "supports_compaction",
-                "Серверное сжатие контекста",
-                "Сервер возвращает зашифрованное состояние для продолжения разговора. Включайте только для поддерживающего этот протокол сервера.",
-            ),
-            (
-                "support_verbosity",
-                "Настройка подробности",
-                "Разрешить передачу verbosity и default_verbosity провайдеру.",
-            ),
-        ]
-        .into_iter()
-        .map(|(key, title, description)| {
-            // Invalid explicit settings have no presentable default, never a fallback.
-            let default = match super::openai::configured_capability_bool(config, capabilities, key) {
-                Ok(Some(value)) => Some(Value::Bool(value)),
-                Ok(None) => Some(Value::Bool(
-                    key == "supports_compaction"
-                        && super::openai::default_compaction_support(config),
-                )),
-                Err(_) => None,
-            };
-            with_presentable_default(Field::new(key, title, description, Kind::Boolean {}), default)
-        })
-        .collect();
+        (
+            "supports_image_input",
+            "Изображения",
+            "Разрешить адаптеру передавать изображения во входном запросе.",
+        ),
+        (
+            "supports_parallel_tool_calls",
+            "Параллельные инструменты",
+            "Разрешить параметр параллельных вызовов инструментов в запросе.",
+        ),
+        (
+            "supports_freeform_tools",
+            "Инструменты с текстовым вводом",
+            "Разрешить описание инструментов со свободным текстовым вводом вместо JSON.",
+        ),
+        (
+            "supports_json_schema",
+            "Структурированный ответ",
+            "Разрешить формат структурированного ответа по JSON Schema.",
+        ),
+        (
+            "supports_reasoning_config",
+            "Настройка рассуждений",
+            "Разрешить передачу параметров рассуждений в запросе.",
+        ),
+        (
+            "supports_compaction",
+            "Серверное сжатие контекста",
+            "Сервер возвращает зашифрованное состояние для продолжения разговора. Включайте только для поддерживающего этот протокол сервера.",
+        ),
+        (
+            "support_verbosity",
+            "Настройка подробности",
+            "Разрешить передачу verbosity и default_verbosity провайдеру.",
+        ),
+    ]
+    .into_iter()
+    .map(|(key, title, description)| {
+        // Invalid explicit settings have no presentable default, never a fallback.
+        let default = match super::openai::configured_capability_bool(config, capabilities, key) {
+            Ok(Some(value)) => Some(Value::Bool(value)),
+            Ok(None) => Some(Value::Bool(
+                key == "supports_compaction"
+                    && super::openai::default_compaction_support(config),
+            )),
+            Err(_) => None,
+        };
+        with_presentable_default(Field::new(key, title, description, Kind::Boolean {}), default)
+    })
+    .collect();
     let hosted_tool_choices = [
         ("web_search", "Поиск в интернете"),
         ("file_search", "Поиск в файлах"),
@@ -303,162 +321,188 @@ fn custom_server(config: &Value, mut fields: Vec<Field>) -> ModuleConfigSchema {
             .map(Value::Array),
     };
     nested.push(with_presentable_default(
-            Field::new(
-                "hosted_tools",
-                "Поддерживаемые инструменты провайдера",
-                "Вручную объявленные семейства инструментов. Их параметры задаются отдельно в разделе инструментов провайдера; доступность на сервере автоматически не проверяется.",
-                Kind::Array {
-                    items: Box::new(Kind::choices(&hosted_tool_choices)),
-                },
-            ),
-            hosted_default,
-        ));
-    fields.push(
-            Field::new(
-                "capabilities",
-                "Разрешения адаптера",
-                "Ручные настройки формата запросов адаптера. Это не автоматически определённые способности выбранной модели: включайте только параметры, которые принимает ваш сервер и модель.",
-                Kind::Object { fields: nested },
-            )
-            .advanced(),
-        );
-    for (key, title) in [
-        ("verbosity", "Подробность ответа"),
-        ("default_verbosity", "Подробность по умолчанию"),
-    ] {
-        fields.push(
-                Field::new(
-                    key,
-                    title,
-                    "Требует разрешения адаптера «Настройка подробности». Явная подробность ответа имеет приоритет над подробностью по умолчанию.",
-                    Kind::choices(&[
-                        ("low", "Кратко"),
-                        ("medium", "Обычно"),
-                        ("high", "Подробно"),
-                    ]),
-                )
-                .advanced(),
-            );
-    }
-    fields.push(
         Field::new(
-            "service_tier",
-            "Уровень обслуживания",
-            "Значение, передаваемое провайдеру.",
-            Kind::text(),
-        )
-        .advanced(),
+            "hosted_tools",
+            "Поддерживаемые инструменты провайдера",
+            "Вручную объявленные семейства инструментов. Их параметры задаются отдельно в разделе инструментов провайдера; доступность на сервере автоматически не проверяется.",
+            Kind::Array {
+                items: Box::new(Kind::choices(&hosted_tool_choices)),
+            },
+        ),
+        hosted_default,
+    ));
+    fields.push(api(
+        Field::new(
+            "capabilities",
+            "Разрешения адаптера",
+            "Ручные настройки формата запросов адаптера. Это не автоматически определённые способности выбранной модели: включайте только параметры, которые принимает ваш сервер и модель.",
+            Kind::Object { fields: nested },
+        ),
+    ));
+    fields.push(api(Field::new(
+        "hosted_tools",
+        "Инструменты провайдера",
+        "Для включения инструмента задайте его параметры и соответствующую возможность модели.",
+        Kind::Object {
+            fields: vec![
+                Field::new(
+                    "max_tool_calls",
+                    "Число вызовов",
+                    "Общий максимум вызовов инструментов провайдера за запрос.",
+                    Kind::Integer {
+                        minimum: Some(1),
+                        maximum: Some(u32::MAX as i64),
+                    },
+                ),
+                Field::new(
+                    "web_search",
+                    "Поиск в интернете",
+                    "Настройки поиска на стороне провайдера.",
+                    Kind::Object {
+                        fields: vec![
+                            Field::new(
+                                "search_context_size",
+                                "Объём поиска",
+                                "Размер поискового контекста.",
+                                Kind::choices(&[
+                                    ("low", "Небольшой"),
+                                    ("medium", "Обычный"),
+                                    ("high", "Большой"),
+                                ]),
+                            ),
+                            Field::new(
+                                "allowed_domains",
+                                "Разрешённые домены",
+                                "Ограничить поиск этими доменами.",
+                                Kind::strings(),
+                            )
+                            .with_default(serde_json::json!([])),
+                            Field::new(
+                                "blocked_domains",
+                                "Исключённые домены",
+                                "Домены, которые поиск должен пропустить.",
+                                Kind::strings(),
+                            )
+                            .with_default(serde_json::json!([])),
+                            Field::new(
+                                "external_web_access",
+                                "Внешний интернет",
+                                "Разрешить обращение к актуальным интернет-источникам.",
+                                Kind::Boolean {},
+                            ),
+                            Field::new(
+                                "include_sources",
+                                "Показывать источники",
+                                "Включать сведения об источниках в ответ.",
+                                Kind::Boolean {},
+                            )
+                            .with_default(false),
+                        ],
+                    },
+                ),
+                Field::new(
+                    "file_search",
+                    "Поиск в файлах",
+                    "Настройки поиска в хранилищах провайдера.",
+                    Kind::Object {
+                        fields: vec![
+                            Field::new(
+                                "vector_store_ids",
+                                "Хранилища",
+                                "Идентификаторы vector stores, по которым выполняется поиск.",
+                                Kind::strings(),
+                            )
+                            .required(),
+                            Field::new(
+                                "max_num_results",
+                                "Число результатов",
+                                "Максимум найденных фрагментов.",
+                                Kind::Integer {
+                                    minimum: Some(1),
+                                    maximum: Some(u32::MAX as i64),
+                                },
+                            ),
+                            Field::new(
+                                "include_results",
+                                "Включать результаты",
+                                "Возвращать найденные фрагменты в ответе.",
+                                Kind::Boolean {},
+                            )
+                            .with_default(false),
+                        ],
+                    },
+                ),
+            ],
+        },
+    )));
+
+    let network = section(
+        "network",
+        "Сеть и диагностика",
+        "Транспорт, каталог моделей и технические параметры подключения.",
+        None,
     );
-    fields.push(
+    for (key, title, description) in [
+        (
+            "user_agent",
+            "Имя клиента HTTP",
+            "User-Agent, которым это подключение представляется API-серверу.",
+        ),
+        (
+            "session_header",
+            "Заголовок сессии",
+            "Имя HTTP-заголовка для идентификатора текущей сессии. При включении запрос должен иметь client_metadata.session_id; общее значение из настроек не используется.",
+        ),
+    ] {
+        fields.push(network(Field::new(key, title, description, Kind::text())));
+    }
+    fields.push(network(
+        Field::new(
+            REQUEST_MAX_RETRIES.key,
+            "Повторы запроса",
+            "Повторы при транспортных ошибках и HTTP 5xx; значения выше 100 ограничиваются сотней.",
+            Kind::integer(0),
+        )
+        .with_default(REQUEST_MAX_RETRIES.default),
+    ));
+    fields.push(network(
+        Field::new(
+            STREAM_IDLE_TIMEOUT_MS.key,
+            "Ожидание фрагмента",
+            "Срок ожидания следующего события ответа.",
+            Kind::integer(0),
+        )
+        .with_default(STREAM_IDLE_TIMEOUT_MS.default)
+        .unit("мс"),
+    ));
+    fields.push(network(
+        Field::new(
+            "http1_only",
+            "Только HTTP/1.1",
+            "Ограничить протокол соединения с сервером.",
+            Kind::Boolean {},
+        )
+        .with_default(false),
+    ));
+    fields.push(network(
+        Field::new(
+            "stream_error_fallback",
+            "Повтор после ошибки потока",
+            "Диагностический режим: повторить полный запрос после ошибки SSE.",
+            Kind::Boolean {},
+        )
+        .with_default(false),
+    ));
+    fields.push(network(
         Field::new(
             "client_metadata",
             "Метаданные клиента",
             "Объект с произвольными строковыми значениями.",
             Kind::Json {},
         )
-        .with_default(serde_json::json!({}))
-        .advanced(),
-    );
-    fields.push(
-        Field::new(
-            "hosted_tools",
-            "Инструменты провайдера",
-            "Для включения инструмента задайте его параметры и соответствующую возможность модели.",
-            Kind::Object {
-                fields: vec![
-                    Field::new(
-                        "max_tool_calls",
-                        "Число вызовов",
-                        "Общий максимум вызовов инструментов провайдера за запрос.",
-                        Kind::Integer {
-                            minimum: Some(1),
-                            maximum: Some(u32::MAX as i64),
-                        },
-                    ),
-                    Field::new(
-                        "web_search",
-                        "Поиск в интернете",
-                        "Настройки поиска на стороне провайдера.",
-                        Kind::Object {
-                            fields: vec![
-                                Field::new(
-                                    "search_context_size",
-                                    "Объём поиска",
-                                    "Размер поискового контекста.",
-                                    Kind::choices(&[
-                                        ("low", "Небольшой"),
-                                        ("medium", "Обычный"),
-                                        ("high", "Большой"),
-                                    ]),
-                                ),
-                                Field::new(
-                                    "allowed_domains",
-                                    "Разрешённые домены",
-                                    "Ограничить поиск этими доменами.",
-                                    Kind::strings(),
-                                )
-                                .with_default(serde_json::json!([])),
-                                Field::new(
-                                    "blocked_domains",
-                                    "Исключённые домены",
-                                    "Домены, которые поиск должен пропустить.",
-                                    Kind::strings(),
-                                )
-                                .with_default(serde_json::json!([])),
-                                Field::new(
-                                    "external_web_access",
-                                    "Внешний интернет",
-                                    "Разрешить обращение к актуальным интернет-источникам.",
-                                    Kind::Boolean {},
-                                ),
-                                Field::new(
-                                    "include_sources",
-                                    "Показывать источники",
-                                    "Включать сведения об источниках в ответ.",
-                                    Kind::Boolean {},
-                                )
-                                .with_default(false),
-                            ],
-                        },
-                    ),
-                    Field::new(
-                        "file_search",
-                        "Поиск в файлах",
-                        "Настройки поиска в хранилищах провайдера.",
-                        Kind::Object {
-                            fields: vec![
-                                Field::new(
-                                    "vector_store_ids",
-                                    "Хранилища",
-                                    "Идентификаторы vector stores, по которым выполняется поиск.",
-                                    Kind::strings(),
-                                )
-                                .required(),
-                                Field::new(
-                                    "max_num_results",
-                                    "Число результатов",
-                                    "Максимум найденных фрагментов.",
-                                    Kind::Integer {
-                                        minimum: Some(1),
-                                        maximum: Some(u32::MAX as i64),
-                                    },
-                                ),
-                                Field::new(
-                                    "include_results",
-                                    "Включать результаты",
-                                    "Возвращать найденные фрагменты в ответе.",
-                                    Kind::Boolean {},
-                                )
-                                .with_default(false),
-                            ],
-                        },
-                    ),
-                ],
-            },
-        )
-        .advanced(),
-    );
-    sections::group(fields, config)
+        .with_default(serde_json::json!({})),
+    ));
+    ModuleConfigSchema { fields }
 }
 
 // A rejected presentation default neither rewrites the file nor makes an

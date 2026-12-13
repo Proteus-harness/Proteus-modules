@@ -159,26 +159,25 @@ fn run() -> Result<()> {
             JsonlAggregateV1, JsonlExecutionLogV1, SqliteAggregateV1, SqliteExecutionLogV1,
         };
         return if mode == SqliteAggregateV1.worker_control() {
-            proteus_module_sdk::run_record_store(record_store::load)
+            proteus_module_sdk::run_record_store(record_store::load(SqliteAggregateV1))
         } else if mode == JsonlAggregateV1.worker_control() {
-            proteus_module_sdk::run_jsonl_record_store(record_store::load_jsonl)
+            proteus_module_sdk::run_jsonl_record_store(record_store::load(JsonlAggregateV1))
         } else if mode == SqliteExecutionLogV1.worker_control() {
-            proteus_module_sdk::run_sqlite_execution_log(record_store::load_sqlite_execution)
+            proteus_module_sdk::run_sqlite_execution_log(record_store::load(SqliteExecutionLogV1))
         } else if mode == JsonlExecutionLogV1.worker_control() {
-            proteus_module_sdk::run_jsonl_execution_log(record_store::load_jsonl_execution)
+            proteus_module_sdk::run_jsonl_execution_log(record_store::load(JsonlExecutionLogV1))
         } else {
             Err(anyhow::anyhow!(
                 "invalid private RecordStore worker launch mode"
             ))
         };
     }
-    let arguments: Vec<_> = std::env::args_os().collect();
-    if arguments.len() == 2 && arguments[1] == "--version" {
-        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => proteus_module_sdk::run(load),
+        [flag] if flag == "--version" => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => bail!("usage: proteus-session-storage-module [--version]"),
     }
-    if arguments.len() != 1 {
-        bail!("usage: proteus-session-storage-module [--version]");
-    }
-    proteus_module_sdk::run(load)
 }

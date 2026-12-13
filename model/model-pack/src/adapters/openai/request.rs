@@ -8,16 +8,13 @@ use serde_json::{Value, json};
 
 use super::{OpenAiPromptCacheConfig, model_profile::OpenAiModelProfile};
 use crate::{
-    adapters::{
-        context_render::{
-            context_text_block, file_reference_block, instruction_text, into_instruction_text,
-            take_tool_result_text, text_block,
-        },
-        tool_view::ModelTool,
+    adapters::context_render::{
+        context_text_block, file_reference_block, instruction_text, into_instruction_text,
+        take_tool_result_text, text_block,
     },
     domain::{
         CacheHints, ContextChunk, ContextRenderMode, FileSearchHostedToolConfig, HostedToolConfig,
-        ResponseFormat, ToolCall, ToolCallSurface, ToolChoice, ToolSurface,
+        ResponseFormat, ToolCall, ToolCallSurface, ToolChoice, ToolSpec, ToolSurface,
         WebSearchHostedToolConfig,
     },
     model_standard::{
@@ -55,7 +52,7 @@ pub(super) fn encode_request(
 ) -> Result<Value> {
     match request.operation {
         ModelOperation::Complete => {}
-        ModelOperation::Compact if profile.supports_compaction => {}
+        ModelOperation::Compact if profile.capabilities.supports_compaction => {}
         ModelOperation::Compact => {
             return Err(anyhow!(
                 "openai.responses endpoint does not support native compaction"
@@ -75,7 +72,7 @@ pub(super) fn encode_request(
             ToolChoice::Required => "required",
             _ => "auto",
         },
-        "parallel_tool_calls": profile.supports_parallel_tool_calls,
+        "parallel_tool_calls": profile.capabilities.supports_parallel_tool_calls,
         // Provider response storage is off until canonical history carries provider item IDs.
         "store": false,
     });
@@ -83,8 +80,8 @@ pub(super) fn encode_request(
     // the already-built JSON array through json!.
     body["input"] = Value::Array(to_openai_input(
         &mut request.messages,
-        profile.supports_image_input,
-        profile.supports_compaction,
+        profile.capabilities.supports_image_input,
+        profile.capabilities.supports_compaction,
         keep_history,
     )?);
 
@@ -104,29 +101,32 @@ pub(super) fn encode_request(
     if !request.tools.is_empty() {
         let mut has_hosted_tools = false;
         let mut tools = Vec::with_capacity(request.tools.len());
-        for mut tool in request.tools.iter_mut().map(ModelTool::from) {
-            let declaration = to_openai_tool(&mut tool, keep_history)?;
-            if selected_tool.is_none()
-                && matches!(&request.tool_choice, ToolChoice::Tool(name) if name == tool.name)
-            {
-                selected_tool = Some(openai_named_tool_choice(&declaration));
-            }
-            tools.push(declaration);
-            if let ToolSurface::ProviderHosted { config } = tool.surface {
+        for tool in &mut request.tools {
+            let declaration = if let ToolSurface::ProviderHosted { config } = &tool.surface {
                 has_hosted_tools = true;
                 match config {
                     HostedToolConfig::FileSearch { config } => {
                         include_file_results |= config.include_results;
+                        to_openai_file_search_tool(config)
                     }
                     HostedToolConfig::WebSearch { config } => {
                         include_web_sources |= config.include_sources;
+                        to_openai_web_search_tool(config)
                     }
-                    _ => {}
+                    _ => anyhow::bail!("unsupported provider-hosted tool for openai.responses"),
                 }
+            } else {
+                to_openai_local_tool(tool, keep_history)?
+            };
+            let added = tools.push_mut(declaration);
+            if selected_tool.is_none()
+                && matches!(&request.tool_choice, ToolChoice::Tool(name) if name == &tool.name)
+            {
+                selected_tool = Some(openai_named_tool_choice(added));
             }
         }
         body["tools"] = Value::Array(tools);
-        if has_hosted_tools && let Some(max_tool_calls) = profile.hosted_tools.max_tool_calls() {
+        if has_hosted_tools && let Some(max_tool_calls) = profile.hosted_tools.max_tool_calls {
             body["max_tool_calls"] = json!(max_tool_calls);
         }
     }
@@ -150,7 +150,7 @@ pub(super) fn encode_request(
         request.operation,
         &mut request.response_format,
         keep_history,
-        profile.effective_verbosity(),
+        profile.verbosity,
     ) {
         body["text"] = text;
     }
@@ -301,8 +301,18 @@ fn apply_openai_prompt_cache(
     }
 }
 
-fn to_openai_tool(tool: &mut ModelTool<'_>, keep_history: bool) -> Result<Value> {
-    match tool.surface {
+// Only the model-facing fields belong on the wire, never policy or scheduling metadata.
+fn to_openai_local_tool(
+    ToolSpec {
+        name,
+        description,
+        input_schema,
+        surface,
+        ..
+    }: &mut ToolSpec,
+    keep_history: bool,
+) -> Result<Value> {
+    match surface {
         ToolSurface::Function {
             strict,
             output_schema,
@@ -312,17 +322,17 @@ fn to_openai_tool(tool: &mut ModelTool<'_>, keep_history: bool) -> Result<Value>
             output_schema,
         } => {
             let parameters = if keep_history {
-                tool.input_schema.clone()
+                input_schema.clone()
             } else {
-                tool.input_schema.take()
+                input_schema.take()
             };
             let mut value =
                 serde_json::Map::with_capacity(5 + usize::from(output_schema.is_some()));
             value.insert("type".into(), Value::String("function".into()));
-            value.insert("name".into(), Value::String(tool.name.into()));
+            value.insert("name".into(), Value::String(name.clone()));
             value.insert(
                 "description".into(),
-                Value::String(history_string(tool.description, keep_history)),
+                Value::String(history_string(description, keep_history)),
             );
             value.insert("parameters".into(), parameters);
             value.insert("strict".into(), Value::Bool(*strict));
@@ -333,14 +343,13 @@ fn to_openai_tool(tool: &mut ModelTool<'_>, keep_history: bool) -> Result<Value>
         }
         ToolSurface::Freeform { format } => Ok(json!({
             "type": "custom",
-            "name": tool.name,
-            "description": tool.description,
+            "name": name,
+            "description": description,
             "format": format,
         })),
-        ToolSurface::ProviderHosted { config } => to_openai_hosted_tool(config),
         _ => Err(anyhow!(
             "tool '{}' uses unsupported surface for openai.responses",
-            tool.name
+            name
         )),
     }
 }
@@ -353,16 +362,6 @@ fn openai_named_tool_choice(declaration: &Value) -> Value {
         choice["name"] = name.clone();
     }
     choice
-}
-
-fn to_openai_hosted_tool(config: &HostedToolConfig) -> Result<Value> {
-    match config {
-        HostedToolConfig::WebSearch { config } => Ok(to_openai_web_search_tool(config)),
-        HostedToolConfig::FileSearch { config } => Ok(to_openai_file_search_tool(config)),
-        _ => Err(anyhow!(
-            "unsupported provider-hosted tool for openai.responses"
-        )),
-    }
 }
 
 fn to_openai_web_search_tool(config: &WebSearchHostedToolConfig) -> Value {
@@ -439,7 +438,7 @@ fn to_openai_input(
                 continue;
             }
             flush_message_blocks(&mut input, &mut blocks, &message.role, message.phase);
-            match &mut part.payload {
+            let item = match &mut part.payload {
                 ContentPart::Context { chunk } => {
                     let chunk = if keep_history {
                         Cow::Borrowed(&*chunk)
@@ -451,46 +450,10 @@ fn to_openai_input(
                         }
                         Cow::Owned(owned)
                     };
-                    input.push(user_input_message(context_text_block("input_text", chunk)));
+                    message_item("user", vec![context_text_block("input_text", chunk)])
                 }
                 ContentPart::ToolCall { call } => {
-                    match call.surface {
-                        ToolCallSurface::Function => {
-                            // If the ID was reused, the latest call sets the surface.
-                            freeform_call_ids.remove(call.id.as_str());
-                            let mut item = json!({
-                                "type": "function_call",
-                                "call_id": call.id,
-                                "name": call.name,
-                                "arguments": null,
-                            });
-                            let arguments = match &mut call.raw_arguments {
-                                Some(raw) => history_string(raw, keep_history),
-                                None => serde_json::to_string(&call.args)?,
-                            };
-                            if !keep_history {
-                                // Only the wire string is needed while encoding later calls.
-                                call.args = Value::Null;
-                            }
-                            item["arguments"] = Value::String(arguments);
-                            input.push(item);
-                        }
-                        ToolCallSurface::Freeform => {
-                            input.push(openai_freeform_call(call, keep_history)?);
-                            // The index outlives the rendered message, but only needs its ID.
-                            freeform_call_ids.insert(if keep_history {
-                                Box::<str>::from(call.id.as_str())
-                            } else {
-                                std::mem::take(&mut call.id).into_boxed_str()
-                            });
-                        }
-                        _ => {
-                            return Err(anyhow!(
-                                "tool call '{}' uses unsupported surface for openai.responses",
-                                call.name
-                            ));
-                        }
-                    }
+                    openai_tool_call(call, &mut freeform_call_ids, keep_history)?
                 }
                 ContentPart::ToolResult { result } => {
                     let output_type = if freeform_call_ids.contains(result.call_id.as_str()) {
@@ -512,16 +475,14 @@ fn to_openai_input(
                         result.metadata = Value::Null;
                         result.output = String::new();
                     }
-                    input.push(item);
+                    item
                 }
                 ContentPart::ReasoningSummary { text } => {
-                    input.push(openai_reasoning_item(text, None, keep_history))
+                    openai_reasoning_item(text, None, keep_history)
                 }
-                ContentPart::Reasoning { text, signature } => input.push(openai_reasoning_item(
-                    text,
-                    signature.as_mut(),
-                    keep_history,
-                )),
+                ContentPart::Reasoning { text, signature } => {
+                    openai_reasoning_item(text, signature.as_mut(), keep_history)
+                }
                 ContentPart::Opaque { format, data } => {
                     if format != super::compaction::FORMAT {
                         return Err(anyhow!(
@@ -542,25 +503,22 @@ fn to_openai_input(
                         let ciphertext = history_string(ciphertext, false);
                         let mut item = data.clone();
                         item["encrypted_content"] = Value::String(ciphertext);
-                        input.push(item);
+                        item
                     } else {
-                        input.push(data.clone());
+                        data.clone()
                     }
                 }
-                ContentPart::FileRef { path, content } => {
-                    input.push(user_input_message(file_reference_block(
-                        "input_text",
-                        path,
-                        content.as_deref(),
-                    )));
-                }
-                ContentPart::Patch { patch } => input.push(json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{ "type": "output_text", "text": patch.content }]
-                })),
-                _ => {}
-            }
+                ContentPart::FileRef { path, content } => message_item(
+                    "user",
+                    vec![file_reference_block("input_text", path, content.as_deref())],
+                ),
+                ContentPart::Patch { patch } => message_item(
+                    "assistant",
+                    vec![text_block("output_text", patch.content.clone())],
+                ),
+                _ => continue,
+            };
+            input.push(item);
         }
         flush_message_blocks(&mut input, &mut blocks, &message.role, message.phase);
         if !keep_history {
@@ -572,12 +530,54 @@ fn to_openai_input(
     Ok(input)
 }
 
-fn user_input_message(block: Value) -> Value {
-    let mut message = json!({ "type": "message", "role": "user", "content": [] });
-    *message
-        .get_mut("content")
-        .expect("context message has a content slot") = Value::Array(vec![block]);
+fn message_item(role: &str, blocks: Vec<Value>) -> Value {
+    let mut message = json!({ "type": "message", "role": role, "content": null });
+    message["content"] = Value::Array(blocks);
     message
+}
+
+// The latest preceding call with this ID sets the result type. Both surfaces
+// share the same envelope but keep their own wire key and argument rules.
+fn openai_tool_call(
+    call: &mut ToolCall,
+    freeform_ids: &mut HashSet<Box<str>>,
+    keep_history: bool,
+) -> Result<Value> {
+    let item = |kind: &str, field: &str, text: String| {
+        let mut value = json!({ "type": kind, "call_id": call.id, "name": call.name });
+        value[field] = Value::String(text);
+        value
+    };
+    match call.surface {
+        ToolCallSurface::Function => {
+            freeform_ids.remove(call.id.as_str());
+            // Raw arguments are authoritative even if the JSON is malformed.
+            let arguments = match &mut call.raw_arguments {
+                Some(raw) => history_string(raw, keep_history),
+                None => serde_json::to_string(&call.args)?,
+            };
+            if !keep_history {
+                call.args = Value::Null;
+            }
+            Ok(item("function_call", "arguments", arguments))
+        }
+        ToolCallSurface::Freeform => {
+            let Some(Value::String(input)) = call.args.get_mut("input") else {
+                anyhow::bail!(
+                    "freeform tool call '{}' requires string arg 'input'",
+                    call.name
+                );
+            };
+            let text = history_string(input, keep_history);
+            let value = item("custom_tool_call", "input", text);
+            freeform_ids.insert(history_string(&mut call.id, keep_history).into_boxed_str());
+            Ok(value)
+        }
+        _ => anyhow::bail!(
+            "tool call '{}' uses unsupported surface for openai.responses",
+            call.name
+        ),
+    }
 }
 
 fn openai_tool_output(
@@ -627,12 +627,7 @@ fn flush_message_blocks(
     phase: Option<MessagePhase>,
 ) {
     let Some(blocks) = blocks.take() else { return };
-    let mut value = json!({
-        "type": "message",
-        "role": role_to_openai(role),
-        "content": null,
-    });
-    value["content"] = Value::Array(blocks);
+    let mut value = message_item(role_to_openai(role), blocks);
     if *role == MessageRole::Assistant
         && let Some(phase) = phase
     {
@@ -665,24 +660,6 @@ fn openai_reasoning_item(
         item["encrypted_content"] = Value::String(history_string(content, keep_history));
     }
     item
-}
-
-fn openai_freeform_call(call: &mut ToolCall, keep_history: bool) -> Result<Value> {
-    let Some(Value::String(input)) = call.args.get_mut("input") else {
-        return Err(anyhow!(
-            "freeform tool call '{}' requires string arg 'input'",
-            call.name
-        ));
-    };
-    let mut item = json!({
-        "type": "custom_tool_call",
-        "call_id": call.id,
-        "name": call.name,
-        "input": null,
-    });
-    *item.get_mut("input").expect("freeform input slot") =
-        Value::String(history_string(input, keep_history));
-    Ok(item)
 }
 
 fn role_to_openai(role: &MessageRole) -> &'static str {

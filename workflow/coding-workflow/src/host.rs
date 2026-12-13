@@ -37,136 +37,51 @@ pub(super) struct PreparedRequest {
     pub(super) preparation_target: Option<ContextPreparationTarget>,
 }
 
-#[derive(Clone, Copy)]
-struct RequestOptions<'a> {
-    include_dynamic_meta_tools: bool,
-    last_usage: Option<&'a LastModelUsage>,
-    context_hint: Option<u32>,
-    compaction_reason: Option<&'a str>,
-    compaction_trigger_tokens: Option<u32>,
+// A resumed first sample uses the accepted history. Only preparation stages
+// can pass estimates to the compactor; only the first sample can bypass it.
+pub(super) enum RequestStage<'a> {
+    Workflow {
+        phase: &'a str,
+        system: &'a str,
+        developer: Option<&'a str>,
+        last_usage: Option<&'a LastModelUsage>,
+    },
+    CodexPreTurn {
+        context_hint: Option<u32>,
+    },
+    CodexFirst {
+        trigger_tokens: Option<u32>,
+    },
+    CodexFollowUp {
+        last_usage: Option<&'a LastModelUsage>,
+        context_hint: Option<u32>,
+    },
 }
 
 pub(super) fn request_from_state(
     input: &WorkflowModuleInput,
     host: &WorkflowModuleHostMut<'_>,
     history: RequestHistory<'_>,
-    system_instructions: &str,
-    developer_instructions: Option<&str>,
-    phase: &str,
-    last_usage: Option<&LastModelUsage>,
+    stage: RequestStage<'_>,
 ) -> Result<PreparedRequest, ProcessModuleError> {
-    let mut instructions = vec![InstructionBlock::new(
-        InstructionKind::System,
-        system_instructions,
-        100,
-    )];
-    // Keep runtime order and priorities, including the host's continuation reason.
-    // The workflow base precedes runtime blocks; phase-specific blocks follow them.
-    instructions.extend(input.runtime.instructions.iter().cloned());
-    request_from_state_with_instruction_blocks_and_options(
-        input,
-        host,
-        history,
-        instructions,
-        developer_instructions,
-        phase,
-        RequestOptions {
-            include_dynamic_meta_tools: phase != "review",
-            last_usage,
-            context_hint: None,
-            compaction_reason: Some(phase),
-            compaction_trigger_tokens: None,
-        },
-    )
-}
-
-pub(super) fn request_from_state_with_instruction_blocks(
-    input: &WorkflowModuleInput,
-    host: &WorkflowModuleHostMut<'_>,
-    history: RequestHistory<'_>,
-    instructions: Vec<InstructionBlock>,
-    developer_instructions: Option<&str>,
-    phase: &str,
-    last_usage: Option<&LastModelUsage>,
-    context_hint: Option<u32>,
-) -> Result<PreparedRequest, ProcessModuleError> {
-    request_from_state_with_instruction_blocks_and_options(
-        input,
-        host,
-        history,
-        instructions,
-        developer_instructions,
-        phase,
-        RequestOptions {
-            include_dynamic_meta_tools: phase != "review",
-            last_usage,
-            context_hint,
-            compaction_reason: Some(phase),
-            compaction_trigger_tokens: None,
-        },
-    )
-}
-
-pub(super) fn pre_turn_request(
-    input: &WorkflowModuleInput,
-    host: &WorkflowModuleHostMut<'_>,
-    history: RequestHistory<'_>,
-    context_hint: Option<u32>,
-) -> Result<PreparedRequest, ProcessModuleError> {
-    request_from_state_with_instruction_blocks_and_options(
-        input,
-        host,
-        history,
-        input.runtime.instructions.clone(),
-        None,
-        "codex_loop",
-        RequestOptions {
-            include_dynamic_meta_tools: true,
-            last_usage: None,
-            context_hint,
-            compaction_reason: Some("codex_pre_turn"),
-            compaction_trigger_tokens: None,
-        },
-    )
-}
-
-pub(super) fn first_sampling_request(
-    input: &WorkflowModuleInput,
-    host: &WorkflowModuleHostMut<'_>,
-    history: RequestHistory<'_>,
-    compaction_trigger_tokens: Option<u32>,
-) -> Result<PreparedRequest, ProcessModuleError> {
-    request_from_state_with_instruction_blocks_and_options(
-        input,
-        host,
-        history,
-        input.runtime.instructions.clone(),
-        None,
-        "codex_loop",
-        RequestOptions {
-            include_dynamic_meta_tools: true,
-            last_usage: None,
-            context_hint: None,
-            compaction_reason: None,
-            compaction_trigger_tokens,
-        },
-    )
-}
-
-fn request_from_state_with_instruction_blocks_and_options(
-    input: &WorkflowModuleInput,
-    host: &WorkflowModuleHostMut<'_>,
-    history: RequestHistory<'_>,
-    mut instructions: Vec<InstructionBlock>,
-    developer_instructions: Option<&str>,
-    phase: &str,
-    options: RequestOptions<'_>,
-) -> Result<PreparedRequest, ProcessModuleError> {
+    let (phase, mut instructions, developer_instructions) = match stage {
+        RequestStage::Workflow {
+            phase,
+            system,
+            developer,
+            ..
+        } => {
+            // Runtime blocks keep their order between the workflow base and phase instructions.
+            let mut blocks = vec![InstructionBlock::new(InstructionKind::System, system, 100)];
+            blocks.extend(input.runtime.instructions.iter().cloned());
+            (phase, blocks, developer)
+        }
+        _ => ("codex_loop", input.runtime.instructions.clone(), None),
+    };
     if let Some(text) = super::intents::instructions(input)? {
         instructions.push(InstructionBlock::new(InstructionKind::Developer, text, 95));
     }
-    let (selection, dynamic_tools_enabled) =
-        select_request_tools(host, input, phase, options.include_dynamic_meta_tools)?;
+    let (selection, dynamic_tools_enabled) = select_request_tools(host, input, phase)?;
     if let Some(developer_instructions) = developer_instructions {
         instructions.push(InstructionBlock::new(
             InstructionKind::Developer,
@@ -201,21 +116,22 @@ fn request_from_state_with_instruction_blocks_and_options(
         mut request,
         compaction,
         preparation_target,
-    } = if let Some(reason) = options.compaction_reason {
-        compact_messages(
-            input,
-            host,
-            request,
-            reason,
-            options.last_usage,
-            options.context_hint,
-        )?
-    } else {
-        PreparedRequest {
+    } = match stage {
+        RequestStage::Workflow { last_usage, .. } => {
+            compact_messages(input, host, request, phase, last_usage, None)?
+        }
+        RequestStage::CodexPreTurn { context_hint } => {
+            compact_messages(input, host, request, "codex_pre_turn", None, context_hint)?
+        }
+        RequestStage::CodexFirst { .. } => PreparedRequest {
             request,
             compaction: None,
             preparation_target: None,
-        }
+        },
+        RequestStage::CodexFollowUp {
+            last_usage,
+            context_hint,
+        } => compact_messages(input, host, request, phase, last_usage, context_hint)?,
     };
     // Advisory estimates travel with the preparation report, never the durable
     // canonical payload. Continuations reuse their recorded report without a new
@@ -233,11 +149,11 @@ fn request_from_state_with_instruction_blocks_and_options(
     // Порог автокомпакта считает компактор (он владеет конфигом), а возвращает
     // его в отчёте. Кладём в metadata запроса, чтобы снимок взял именно его —
     // тогда метка на индикаторе контекста совпадает с реальным триггером.
-    if let Some(trigger) = compaction
-        .as_ref()
-        .and_then(|report| report.trigger_tokens)
-        .or(options.compaction_trigger_tokens)
-    {
+    let trigger = match stage {
+        RequestStage::CodexFirst { trigger_tokens } => trigger_tokens,
+        _ => compaction.as_ref().and_then(|report| report.trigger_tokens),
+    };
+    if let Some(trigger) = trigger {
         insert_metadata(
             &mut request.metadata,
             [("compaction_trigger_tokens", trigger.into())],
@@ -338,7 +254,6 @@ fn select_request_tools(
     host: &WorkflowModuleHostMut<'_>,
     input: &WorkflowModuleInput,
     phase: &str,
-    include_dynamic_meta_tools: bool,
 ) -> Result<(ToolSelectionOutput, bool), ProcessModuleError> {
     ensure_not_cancelled(host)?;
     let mut selection = {
@@ -354,7 +269,7 @@ fn select_request_tools(
             .tools
             .retain(|tool| matches!(tool.safety, proteus_contracts::domain::ToolSafety::ReadOnly));
     }
-    let dynamic = include_dynamic_meta_tools
+    let dynamic = phase != "review"
         && dynamic_tools::append_meta_tools_if_hidden(
             &mut selection.output.tools,
             &selection.candidates,

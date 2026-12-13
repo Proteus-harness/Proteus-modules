@@ -3,6 +3,7 @@ resolver = "2"
 exclude = ["research/tool-output-artifacts"]
 members = [
     "components/module-runtime",
+    "support/child-exit-wake",
     "components/model-pack-module",
     "components/coding-workflow-module",
     "components/small-batches-module",
@@ -78,13 +79,17 @@ default-members = [
     "components/sqlite-memory-module",
 ]
 
+[workspace.metadata.proteus]
+release-version = "0.1.0-alpha.3"
+
 [workspace.dependencies]
-proteus-session-semantics = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "469b7e632b8c28f3151e50ee3928b2a48dfa3ae3" }
-proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "469b7e632b8c28f3151e50ee3928b2a48dfa3ae3", default-features = false }
-proteus-contracts = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "469b7e632b8c28f3151e50ee3928b2a48dfa3ae3" }
-proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "469b7e632b8c28f3151e50ee3928b2a48dfa3ae3" }
-proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "469b7e632b8c28f3151e50ee3928b2a48dfa3ae3" }
-proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "469b7e632b8c28f3151e50ee3928b2a48dfa3ae3" }
+proteus-session-semantics = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "f39b64d1ba4894127571ffea32c156d0037a9b8b" }
+proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "f39b64d1ba4894127571ffea32c156d0037a9b8b", default-features = false }
+proteus-contracts = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "f39b64d1ba4894127571ffea32c156d0037a9b8b" }
+proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "f39b64d1ba4894127571ffea32c156d0037a9b8b" }
+proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "f39b64d1ba4894127571ffea32c156d0037a9b8b" }
+proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "f39b64d1ba4894127571ffea32c156d0037a9b8b" }
+proteus-child-exit-wake = { path = "support/child-exit-wake" }
 
 [profile.dev]
 debug = "line-tables-only"

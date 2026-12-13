@@ -114,7 +114,7 @@ fn verify_prefix(
     let mut scratch = Vec::new();
     let mut at_end = false;
     let (snapshot, fold) = conversation::replay(owner, id, &|| false, |fold, mut record| {
-        check_images(images, &record.entry)?;
+        check_images(images, &mut record.entry)?;
         objects::bind_image_paths(dir, &mut record.entry)?;
         if !at_end {
             if let Some(existing) = legacy.next_with_scratch(&mut scratch)? {
@@ -221,7 +221,7 @@ pub fn rollback_conversation(source: &Path, expected_id: SessionId) -> Result<St
     snapshot.reset_for_page(copied)?;
     while let Some(mut row) = snapshot.next()? {
         objects::bind_image_paths(&dir, &mut row.entry)?;
-        writer.append(&dir, &row)?;
+        writer.append(&dir, &row, None)?;
     }
     drop(writer);
     drop(snapshot);

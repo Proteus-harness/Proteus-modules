@@ -42,10 +42,12 @@ fn legacy_request_builder_keeps_base_runtime_and_phase_blocks_in_order() {
             &input,
             &host,
             crate::host::RequestHistory::fresh(&input.history),
-            "workflow system",
-            Some("phase instruction"),
-            "execute",
-            None,
+            crate::host::RequestStage::Workflow {
+                phase: "execute",
+                system: "workflow system",
+                developer: Some("phase instruction"),
+                last_usage: None,
+            },
         )
         .expect("request prepares");
 
