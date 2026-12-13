@@ -40,7 +40,7 @@ class MemoryVersions(unittest.TestCase):
             "providers": {"fake": {"provider": "fake", "model": "fake-tool-model"}},
             "tools": {"enabled": ["remember_fact"]},
             "modules": {"workflow": "memory_versions", "policy": "ask_write",
-                        "context": "simple", "session_storage": "jsonl"},
+                        "context": "simple", "session_storage": "conversation"},
             "components": {
                 "case": {"command": sys.executable, "args": ["-B", str(driver.resolve()), str(helpers)],
                          "exports": {"workflow": {"memory_versions": {}}}},
@@ -48,7 +48,7 @@ class MemoryVersions(unittest.TestCase):
                               "exports": {"model": {"fake": {}}, "policy": {"ask_write": {}},
                                           "context": {"simple": {}}}},
                 "storage": {"command": self.paths["SESSION_STORAGE_MODULE"],
-                            "exports": {"session_storage": {"jsonl": {}}}},
+                            "exports": {"session_storage": {"conversation": {}}}},
                 "memory": {"command": worker,
                            "exports": {"tool": {"sqlite_memory": {}},
                                        "context_provider": {"sqlite_memory": {}}}},

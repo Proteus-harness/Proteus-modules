@@ -124,8 +124,7 @@ class CatalogTests(unittest.TestCase):
         entry = next(entry for entry in value["entries"] if entry["id"] == "session-storage")
         self.assertEqual(entry["category"], "storage")
         self.assertEqual(entry["path"], "components/session-storage-module")
-        self.assertIn("session_storage/jsonl", entry["description"])
-        self.assertIn("session_storage/sqlite", entry["description"])
+        self.assertIn("session_storage/conversation", entry["description"])
         self.assertIn({"id": "storage", "title": "Хранение сессий"}, value["categories"])
 
     def test_package_author_description_changes_only_catalog_display_copy(self):

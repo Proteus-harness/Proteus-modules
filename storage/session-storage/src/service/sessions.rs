@@ -41,6 +41,14 @@ fn journal_files(
 }
 
 pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescriptor> {
+    open_selected(kind, path, false)
+}
+
+pub(super) fn open_selected(
+    kind: BackendKind,
+    path: &Path,
+    conversation_only: bool,
+) -> Result<StorageSessionDescriptor> {
     let path = if path
         .file_name()
         .and_then(BackendKind::from_journal_file_name)
@@ -56,6 +64,21 @@ pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescr
     if control.deleted || !path.try_exists()? {
         return Err(SessionStorageFailure::MissingSession.into());
     }
+    #[cfg(all(unix, feature = "private-conversation"))]
+    if conversation_only && control.conversation.is_none() {
+        // An interrupted native reservation may finish publishing its owner.
+        // Never adopt an unowned directory or resurrect a physical journal.
+        ensure!(
+            super::control::load(&path)?.conversation_birth.is_some()
+                && !path.join(crate::backend::JSONL_JOURNAL_FILE).try_exists()?
+                && !path
+                    .join(crate::backend::SQLITE_JOURNAL_FILE)
+                    .try_exists()?,
+            "only Conversation chats are supported"
+        );
+    }
+    #[cfg(not(all(unix, feature = "private-conversation")))]
+    let _ = conversation_only;
     let identity = identity::resolve_session_identity(&path)?;
     let workspace_path = workspace_dir::workspace_path_from_session_dir(&path)?;
     let meta = std::fs::metadata(&path)?;
@@ -105,6 +128,7 @@ pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescr
 /// Enumerate identities and metadata without reading canonical records.
 pub(super) fn candidates(
     kind: BackendKind,
+    conversation_only: bool,
     root: &Path,
     workspace: Option<&Path>,
     cancelled: &dyn Fn() -> bool,
@@ -112,7 +136,7 @@ pub(super) fn candidates(
     catalog::check_cancelled(cancelled)?;
     let mut result = Vec::new();
     visit_candidate_paths(root, workspace, false, cancelled, |path| {
-        if let Ok(descriptor) = open(kind, &path) {
+        if let Ok(descriptor) = open_selected(kind, &path, conversation_only) {
             result.push(descriptor);
         }
     })?;
@@ -265,7 +289,7 @@ impl State {
             parent_session_id,
             workspace_path,
             // A native receiver's physical path is not chosen until acquisition.
-            record_location: (!self.new_conversations).then(|| self.kind.description_path(&path)),
+            record_location: (!self.conversation_only).then(|| self.kind.description_path(&path)),
             local_path: Some(path),
             created_at_ms: 0,
             updated_at_ms: 0,
@@ -305,7 +329,7 @@ impl State {
         Ok(SessionStorageResponse::Session { descriptor })
     }
     pub(super) fn open(&self, path: &Path) -> Result<StorageSessionDescriptor> {
-        open(self.kind, path)
+        open_selected(self.kind, path, self.conversation_only)
     }
     pub(super) fn describe(&self, session: &SessionLocator) -> Result<StorageSessionDescriptor> {
         let path = self.checked_path(session)?;
@@ -377,7 +401,7 @@ impl State {
             {
                 control.conversation = None;
                 control.conversation_birth =
-                    self.new_conversations
+                    self.conversation_only
                         .then_some(control::ConversationBirth {
                             session_id: session.session_id,
                             backend: self.kind,
@@ -418,6 +442,7 @@ impl State {
         #[cfg(all(unix, feature = "private-conversation"))]
         let backend = match control.conversation {
             Some(owner) => conversation::WriterBackend::open(owner)?,
+            None if self.conversation_only => bail!("missing Conversation owner"),
             None => self.kind.backend(),
         };
         #[cfg(not(all(unix, feature = "private-conversation")))]

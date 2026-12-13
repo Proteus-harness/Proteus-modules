@@ -8,7 +8,17 @@ publish = false
 name = "proteus-reference-module"
 path = "src/main.rs"
 
+# Offline benchmarks that inspect physical journal bytes only.
+[[bin]]
+name = "proteus-journal-fixture"
+path = "src/journal_fixture.rs"
+test = false
+bench = false
+
 [dependencies]
+small-batches = { path = "../../agent_coordination/small-batches" }
+web-fetch = { path = "../../tool/web-fetch" }
+session-storage = { path = "../../storage/session-storage" }
 proteus-module-runtime = { path = "../module-runtime" }
 anyhow = "1"
 proteus-contracts = { workspace = true }

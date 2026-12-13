@@ -12,9 +12,8 @@ use proteus_module_sdk::{
     hosts::HostBridge,
     session_storage::{SessionStorageExport, SessionStorageModule},
 };
-use serde::Deserialize;
 use serde_json::Value;
-use session_storage::{BackendKind, StorageService};
+use session_storage::StorageService;
 
 mod display_reply;
 #[cfg(all(unix, feature = "private-conversation"))]
@@ -55,24 +54,7 @@ struct StorageExport {
 
 impl Export for StorageExport {
     fn manifest(&self) -> ProcessComponentExportManifest {
-        let manifest = self.standard.manifest();
-        #[cfg(all(unix, feature = "private-conversation"))]
-        {
-            use proteus_contracts::domain::{ConfigField, ConfigValueSchema, ModuleConfigSchema};
-            let mut manifest = manifest;
-            manifest.config_schema = Some(ModuleConfigSchema {
-                fields: vec![ConfigField::new(
-                    "new_conversations",
-                    "Новые чаты в Conversation",
-                    "Выбор действует со следующего запуска агента. Уже созданные чаты сохранят свой формат.",
-                    ConfigValueSchema::Boolean {},
-                )
-                .with_default(StorageConfig::default().new_conversations)],
-            });
-            manifest
-        }
-        #[cfg(not(all(unix, feature = "private-conversation")))]
-        manifest
+        self.standard.manifest()
     }
 
     fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
@@ -117,47 +99,25 @@ impl Export for StorageExport {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct StorageConfig {
-    #[cfg(all(unix, feature = "private-conversation"))]
-    new_conversations: bool,
-}
-
-impl Default for StorageConfig {
-    fn default() -> Self {
-        Self {
-            #[cfg(all(unix, feature = "private-conversation"))]
-            new_conversations: true,
-        }
-    }
-}
-
 fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     if binding.slot != "session_storage" {
         bail!("unsupported storage slot {}", binding.slot);
     }
-    let kind = match binding.module_id.as_str() {
-        "jsonl" => BackendKind::Jsonl,
-        "sqlite" => BackendKind::Sqlite,
-        other => bail!("unsupported storage implementation {other}"),
-    };
-    let config = match &binding.module_config {
-        Value::Null => StorageConfig::default(),
-        Value::Object(_) => StorageConfig::deserialize(&binding.module_config)?,
-        _ => bail!("storage config must be an object"),
-    };
-    #[cfg(all(unix, feature = "private-conversation"))]
-    let service = if config.new_conversations {
-        StorageService::with_new_conversations(kind)
-    } else {
-        StorageService::new(kind)
-    };
-    #[cfg(not(all(unix, feature = "private-conversation")))]
-    let service = {
-        let _ = config;
-        StorageService::new(kind)
-    };
+    if binding.module_id != "conversation" {
+        bail!(
+            "unsupported chat storage {}; select conversation",
+            binding.module_id
+        );
+    }
+    if !binding.module_config.is_null()
+        && !binding
+            .module_config
+            .as_object()
+            .is_some_and(|config| config.is_empty())
+    {
+        bail!("Conversation has no configurable storage format");
+    }
+    let service = StorageService::conversation();
     let backend = Backend(Arc::new(service));
     let standard = SessionStorageExport::new(binding, backend.clone())?;
     let features = standard.manifest().module_features;
@@ -217,70 +177,8 @@ fn run() -> Result<()> {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    #[cfg(all(unix, feature = "private-conversation"))]
-    if let Some(command @ ("--activate-conversation" | "--rollback-conversation")) =
-        arguments.get(1).and_then(|argument| argument.to_str())
-    {
-        anyhow::ensure!(
-            arguments.len() == 4,
-            "usage: {command} SESSION_DIRECTORY SESSION_UUID"
-        );
-        let id = arguments[3]
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("session UUID is not UTF-8"))?
-            .parse::<proteus_contracts::domain::SessionId>()?;
-        let dir = std::path::Path::new(&arguments[2]);
-        let revision = if command == "--activate-conversation" {
-            session_storage::activate_conversation(dir, id)?
-        } else {
-            session_storage::rollback_conversation(dir, id)?
-        };
-        println!("{}", serde_json::to_string(&revision)?);
-        return Ok(());
-    }
-    #[cfg(all(unix, feature = "private-conversation"))]
-    if let Some(command @ ("--prepare-conversation" | "--verify-conversation")) =
-        arguments.get(1).and_then(|argument| argument.to_str())
-    {
-        use session_storage::conversation_migration::{prepare, verify_prepared};
-        use std::path::Path;
-
-        let report = if command == "--prepare-conversation" {
-            anyhow::ensure!(
-                arguments.len() == 5,
-                "usage: --prepare-conversation SESSION_DIRECTORY SESSION_UUID DESTINATION"
-            );
-            let session_id = arguments[3]
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("session UUID is not UTF-8"))?
-                .parse::<proteus_contracts::domain::SessionId>()?;
-            prepare(
-                Path::new(&arguments[2]),
-                session_id,
-                Path::new(&arguments[4]),
-            )?
-        } else {
-            anyhow::ensure!(
-                arguments.len() == 3,
-                "usage: --verify-conversation DESTINATION"
-            );
-            verify_prepared(Path::new(&arguments[2]))?
-        };
-        println!("{}", serde_json::to_string(&report)?);
-        return Ok(());
-    }
-    if arguments
-        .get(1)
-        .is_some_and(|arg| arg == "--compact-archive")
-    {
-        anyhow::ensure!(
-            arguments.len() == 3,
-            "usage: --compact-archive SESSION_DIRECTORY"
-        );
-        let report =
-            session_storage::archive::compact_jsonl_archive(std::path::Path::new(&arguments[2]))?;
-        println!("{}", serde_json::to_string(&report)?);
-        return Ok(());
+    if arguments.len() != 1 {
+        bail!("usage: proteus-session-storage-module [--version]");
     }
     proteus_module_sdk::run(load)
 }

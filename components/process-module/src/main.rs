@@ -1,6 +1,7 @@
 mod config_schema;
 mod dispatch;
 mod registry;
+mod test_storage;
 
 fn main() {
     proteus_module_runtime::initialize_process();

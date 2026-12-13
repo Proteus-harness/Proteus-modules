@@ -137,10 +137,7 @@ async fn every_independent_package_preserves_manifests_and_tool_catalogs() {
                 .collect::<std::collections::BTreeSet<_>>();
             assert_eq!(
                 declared,
-                std::collections::BTreeSet::from([
-                    ("session_storage", "jsonl"),
-                    ("session_storage", "sqlite")
-                ])
+                std::collections::BTreeSet::from([("session_storage", "conversation")])
             );
             for export in &manifest.exports {
                 assert_eq!(
@@ -173,7 +170,8 @@ async fn every_independent_package_preserves_manifests_and_tool_catalogs() {
             );
             continue;
         }
-        let baseline = connect(reference, workspace.path(), &exports).unwrap();
+        let baseline = connect(reference, workspace.path(), &exports)
+            .unwrap_or_else(|error| panic!("reference {identity}: {error:#}"));
         assert_eq!(
             serde_json::to_value(&manifest).unwrap(),
             serde_json::to_value(baseline.manifest().unwrap()).unwrap(),

@@ -14,13 +14,13 @@ pub(crate) fn service(workspace: &Path) -> StorageService {
         "storage fixture executable must be absolute"
     );
     let mut config = AppConfig::default();
-    config.modules.session_storage = Some("jsonl".into());
+    config.modules.session_storage = Some("conversation".into());
     config.components.insert(
         "fixture-session-storage".into(),
         serde_json::from_value(json!({
             "command": command,
             "transport": {"max_frame_bytes": 134217728},
-            "exports": {"session_storage": {"jsonl": {}}},
+            "exports": {"session_storage": {"conversation": {}}},
         }))
         .expect("storage fixture component"),
     );

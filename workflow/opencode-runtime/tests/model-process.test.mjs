@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { existsSync } from 'node:fs';
+import { existsSync, globSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fixture, component, appServer, nativeCatalog, flash, second, core, node, worker, moduleBin } from './model-fixture.mjs';
@@ -60,7 +61,18 @@ test('one native worker keeps Go and Zen connections independent under concrete 
 
 test('model metadata, options, validation and persisted selection cross ready Core and native worker', { timeout: 45000, skip: readyCore }, async () => {
     const f = await fixture();
-    let server = await appServer(f, 'first');
+    // Selecting a model leaves an unsent draft unmaterialized. Commit a
+    // deterministic tool event before testing cold resume, without a model call.
+    const persistence = {
+        modules: { policy: 'allow_all' },
+        components: {
+            policy: { command: moduleBin('proteus-policy-pack-module'), exports: { policy: { allow_all: {} } } },
+            memory: { command: moduleBin('proteus-memory-pack-module'), exports: { tool: { jsonl_memory: {} } } },
+        },
+        module_config: { tool: { jsonl_memory: { path: join(f.dir, 'remember.jsonl') } } },
+        tools: { enabled: ['remember_fact'] },
+    };
+    let server = await appServer(f, 'first', persistence);
     let session;
     try {
         const bootstrap = await server.request('/bootstrap');
@@ -89,8 +101,12 @@ test('model metadata, options, validation and persisted selection cross ready Co
         const active = await server.request('/config' + query);
         assert.equal(active.model.name, second);
         assert.equal(active.reasoning.effort, 'low');
+        const committed = await server.request('/request' + query, {
+            type: 'remember', id: 'materialize', kind: 'fact', content: 'synthetic',
+        });
+        assert.equal(committed.error, null);
     } finally { assert.deepEqual(await server.close(), { code: 0, signal: null }); }
-    server = await appServer(f, 'restart');
+    server = await appServer(f, 'restart', persistence);
     try {
         const resumed = await server.request('/resume', { session_dir: session });
         assert.equal(resumed.error, null);
@@ -211,7 +227,7 @@ test('ready Core acknowledges native overflow compaction before resampling and p
     const profile = { modules: { workflow: 'opencode_loop', context: 'opencode_context', policy: 'opencode_policy',
         hooks: ['opencode_prompt', 'opencode_compact'] },
         components: { runtime, policy: { command: moduleBin('proteus-policy-pack-module'), exports: { policy: { opencode_policy: {} } } } },
-        module_config: { session_storage: { jsonl: { new_conversations: false } }, hook: { opencode_compact: { keep: 0 } }, policy: { opencode_policy: { rules: [{ permission: '*', action: 'allow' }] } } },
+        module_config: { hook: { opencode_compact: { keep: 0 } }, policy: { opencode_policy: { rules: [{ permission: '*', action: 'allow' }] } } },
         tools: { enabled: ['shell'] }, permissions: { mode: 'normal' } };
     let server, session;
     try {
@@ -228,15 +244,24 @@ test('ready Core acknowledges native overflow compaction before resampling and p
         assert.match(JSON.stringify(requests[4].messages), /conversation-checkpoint/);
         assert.match(JSON.stringify(requests[4].messages), /printf x >> counter/);
         assert.match(JSON.stringify(requests[4].messages), /Tool result/);
-        const journal = (await readFile(join(session, 'journal.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+        const paths = globSync('.conversation/**/conversation.sqlite', { cwd: session });
+        assert.equal(paths.length, 1);
+        const db = new DatabaseSync(join(session, paths[0]), { readOnly: true });
+        let journal;
+        try {
+            journal = db.prepare('SELECT payload FROM journal ORDER BY sequence').all()
+                .map(row => JSON.parse(Buffer.from(row.payload).subarray(48)).entry);
+        } finally {
+            db.close();
+        }
         const settled = journal.filter(row => row.kind === 'turn_settled');
-        assert.equal(settled.at(-1).payload.value.status, 'success');
+        assert.equal(settled.at(-1).payload.status, 'success');
         const results = journal.filter(row => row.kind === 'tool_result_recorded'
-            && row.payload.value.result.call_id === callID);
+            && row.payload.result.call_id === callID);
         assert.equal(results.length, 1);
         const checkpointIndex = journal.findIndex(row => row.kind === 'history_mutated'
-            && row.payload.value.mutation === 'checkpoint'
-            && row.payload.value.compaction?.reason === 'context_window_exceeded');
+            && row.payload.mutation === 'checkpoint'
+            && row.payload.compaction?.reason === 'context_window_exceeded');
         assert.ok(checkpointIndex >= 0, 'overflow replacement must be durable in the canonical journal');
         const nextSampling = journal.findIndex((row, index) => index > checkpointIndex
             && row.kind === 'model_request_recorded');

@@ -1,7 +1,7 @@
 [package]
 name = "proteus-session-storage-module"
 version = "0.1.0-alpha.3"
-description = "Хранение истории сессий в JSONL или SQLite."
+description = "История чатов Conversation."
 edition = "2024"
 license = "MIT"
 publish = false
@@ -15,6 +15,7 @@ name = "proteus-session-storage-module"
 path = "src/main.rs"
 test = false
 bench = false
+required-features = ["private-conversation"]
 
 [features]
 default = ["private-record-store", "private-conversation"]

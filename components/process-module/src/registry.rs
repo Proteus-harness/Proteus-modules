@@ -35,6 +35,7 @@ pub fn register(modules: &mut dyn ModuleRegistry, slot: &str, module_id: &str) -
         return Ok(());
     }
     let register: RegisterFn = match (slot, module_id) {
+        ("tool", "web_fetch") => web_fetch::register_modules,
         ("tool", "file_tools") => file_tools::register_modules,
         ("tool", "git_tools") => git_tools::register_modules,
         ("tool", "shell_tools") => shell_tool::register_modules,

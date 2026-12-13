@@ -82,12 +82,12 @@ export async function appServer(f, name, overrides = {}) {
     const configPath = join(f.dir, 'synthetic.json');
     const config = { active_provider: 'go',
         providers: { go: { provider: 'opencode', model: flash, stream: true, reasoning: { effort: 'high', summary: true } } },
-        modules: { session_storage: 'jsonl' },
+        modules: { session_storage: 'conversation' },
         components: {
             model: { command: node, args: [...(f.preload ? ['--import', f.preload] : []), worker],
                 env_allowlist: Object.keys(f.env), exports: { model: { opencode: {} } } },
             storage: { command: moduleBin('proteus-session-storage-module'),
-                exports: { session_storage: { jsonl: {} } } },
+                exports: { session_storage: { conversation: {} } } },
         },
         module_config: { model: { opencode: f.config } } };
     await writeFile(configPath, JSON.stringify({ ...config, ...overrides,

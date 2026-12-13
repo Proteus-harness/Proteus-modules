@@ -50,6 +50,7 @@ const MAX_SNAPSHOTS: usize = 32;
 const MAX_CATALOG_ENTRIES: usize = 1024;
 
 pub struct StorageService {
+    conversation_only: bool,
     kind: BackendKind,
     state: Mutex<State>,
     // Bound cold catalog work independently of foreground writers.
@@ -62,7 +63,7 @@ type Snapshots = hashlink::LinkedHashMap<Box<str>, SnapshotState, std::hash::Ran
 
 struct State {
     kind: BackendKind,
-    new_conversations: bool,
+    conversation_only: bool,
     writers: HashMap<SessionLocator, Writer>,
     suspended: Option<suspended::SuspendedWriter>,
     preparing_writer: Option<SessionLocator>,
@@ -86,22 +87,23 @@ impl StorageService {
         Self::configured(kind, false)
     }
 
-    /// Opt in only for newly materialized sessions. Existing owners always
-    /// come from the slot ledger, even if configuration changes on restart.
+    /// The application admits only Conversation sessions. The physical
+    /// journal constructors are for storage tests and offline tools.
     #[cfg(all(unix, feature = "private-conversation"))]
-    pub fn with_new_conversations(kind: BackendKind) -> Self {
-        Self::configured(kind, true)
+    pub fn conversation() -> Self {
+        Self::configured(BackendKind::Jsonl, true)
     }
 
-    fn configured(kind: BackendKind, new_conversations: bool) -> Self {
+    fn configured(kind: BackendKind, conversation_only: bool) -> Self {
         Self {
             kind,
+            conversation_only,
             catalog_scan: Mutex::new(()),
             display_scan: Mutex::new(()),
             retention_scan: Mutex::new(()),
             state: Mutex::new(State {
                 kind,
-                new_conversations,
+                conversation_only,
                 writers: HashMap::new(),
                 suspended: None,
                 preparing_writer: None,
@@ -136,7 +138,7 @@ impl StorageService {
                 })
             }
             Open { path } => Ok(SessionStorageResponse::Session {
-                descriptor: sessions::open(self.kind, &path)?,
+                descriptor: sessions::open_selected(self.kind, &path, self.conversation_only)?,
             }),
             ListCandidates {
                 config_root,
@@ -144,6 +146,7 @@ impl StorageService {
             } => Ok(SessionStorageResponse::Candidates {
                 sessions: sessions::candidates(
                     self.kind,
+                    self.conversation_only,
                     &config_root,
                     workspace_path.as_deref(),
                     cancelled,

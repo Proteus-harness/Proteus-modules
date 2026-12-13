@@ -1,4 +1,4 @@
-//! The integration fixtures select a real independent storage worker explicitly.
+//! Physical journal fixture exported only by the reference process.
 use std::path::{Path, PathBuf};
 
 use proteus_core::core::{
@@ -21,8 +21,8 @@ pub fn configure(config: &mut AppConfig) {
         *component = serde_json::from_value(value).expect("component without storage export");
         true
     });
-    let command = std::env::var_os("PROTEUS_TEST_SESSION_STORAGE_MODULE")
-        .expect("run scripts/test.py with the prepared session storage worker");
+    // These tests deliberately inspect and corrupt physical journal bytes.
+    let command = env!("CARGO_BIN_EXE_proteus-reference-module");
     config.modules.session_storage = Some("jsonl".into());
     config.components.insert(
         "fixture-session-storage".into(),

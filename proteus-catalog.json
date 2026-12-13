@@ -420,7 +420,7 @@
       "id": "session-storage",
       "kind": "process_module",
       "title": "session-storage",
-      "description": "Хранение истории сессий в JSONL или SQLite. Exports: session_storage/jsonl, session_storage/sqlite.",
+      "description": "История чатов Conversation. Exports: session_storage/conversation.",
       "category": "storage",
       "version": "0.1.0-alpha.3",
       "path": "components/session-storage-module",
