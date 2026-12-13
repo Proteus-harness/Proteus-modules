@@ -691,6 +691,49 @@ fn explicitly_enabled(module: &str) -> Client {
 }
 
 #[test]
+fn checkpoint_time_never_reorders_conversations_after_restart() {
+    for module in ["jsonl", "sqlite"] {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut writer = Client::new(module);
+        let chat = create(&mut writer, config.path(), workspace.path());
+        let (lease, start) = acquire(&mut writer, &chat.session);
+        let dir = chat.local_path.unwrap();
+        commit(
+            &mut writer,
+            append(
+                lease.clone(),
+                start,
+                CanonicalMessage::text(MessageRole::User, "first"),
+            ),
+        );
+        let active = open(&mut writer, &dir);
+        writer.execute(SessionStorageRequest::ReleaseWriter { lease });
+        // Simulate a checkpoint when the older tab is closed last.
+        let journal = active.record_location.unwrap();
+        let file = fs::File::options().write(true).open(&journal).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        file.set_modified(later).unwrap();
+        drop(file);
+        writer.kill();
+        let mut cold = Client::new(module);
+        let reopened = open(&mut cold, &dir);
+        assert!(active.updated_at_ms > 0);
+        assert_eq!(reopened.updated_at_ms, active.updated_at_ms);
+        let (lease, head) = acquire(&mut cold, &reopened.session);
+        commit(
+            &mut cold,
+            append(
+                lease,
+                head,
+                CanonicalMessage::text(MessageRole::User, "next"),
+            ),
+        );
+        assert!(open(&mut cold, &dir).updated_at_ms > active.updated_at_ms);
+    }
+}
+
+#[test]
 fn default_conversation_and_explicit_legacy_never_convert_existing_chats() {
     for module in ["jsonl", "sqlite"] {
         let config = tempfile::tempdir().unwrap();

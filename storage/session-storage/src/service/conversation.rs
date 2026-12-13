@@ -318,9 +318,39 @@ impl RecordSnapshot for ConversationSnapshot {
     }
 }
 
+// Checkpointing the last WAL connection can touch the database long after
+// its last append. Keep a cheap, advisory timestamp outside SQLite. A
+// directory has no mutable contents and cannot be hard-linked to another file.
+const ACTIVITY: &str = ".last-append";
+
+pub(super) fn last_append(owner: &ConversationOwner) -> Option<std::time::SystemTime> {
+    let meta = std::fs::symlink_metadata(owner.root.join(ACTIVITY)).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    meta.modified().ok()
+}
+
+fn activity_handle(root: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let path = root.join(ACTIVITY);
+    match std::fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let fd = open(
+        &path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(fd.into())
+}
+
 pub(super) struct WriterBackend {
     owner: ConversationOwner,
     writer: CanonicalWriter,
+    activity: std::sync::OnceLock<Option<std::fs::File>>,
     verified: Option<(VerifiedPrefix, StorageRevision)>,
 }
 
@@ -332,6 +362,7 @@ impl WriterBackend {
         Ok(Box::new(Self {
             owner,
             writer,
+            activity: Default::default(),
             verified: None,
         }))
     }
@@ -421,6 +452,14 @@ impl JournalBackend for WriterBackend {
             current,
             body: &bytes,
         })?;
+        // Never change the outcome of an already durable commit on a failed
+        // hint. Older sessions with no hint retain the DB/WAL fallback.
+        if let Some(handle) = self
+            .activity
+            .get_or_init(|| activity_handle(&self.owner.root).ok())
+        {
+            let _ = handle.set_modified(std::time::SystemTime::now());
+        }
         prefix.hash.update(&bytes);
         self.verified = Some((prefix, fold.revision()));
         Ok(Append {
@@ -532,6 +571,7 @@ fn suspending_a_writer_releases_only_its_own_verified_stage() {
     let writer =
         CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq).unwrap();
     let mut backend = WriterBackend {
+        activity: Default::default(),
         owner,
         writer,
         verified: None,

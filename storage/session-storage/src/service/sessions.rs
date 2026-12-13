@@ -72,6 +72,14 @@ pub(super) fn open(kind: BackendKind, path: &Path) -> Result<StorageSessionDescr
     {
         modified = modified.max(wal_modified);
     }
+    #[cfg(all(unix, feature = "private-conversation"))]
+    if let Some(append) = control
+        .conversation
+        .as_ref()
+        .and_then(conversation::last_append)
+    {
+        modified = append;
+    }
     let observed = super::control::load_locator_state(&path)?;
     ensure!(
         !observed.deleted && observed.incarnation == control.incarnation,
