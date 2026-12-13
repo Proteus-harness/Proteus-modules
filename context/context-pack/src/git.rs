@@ -16,12 +16,33 @@ use exit_wait::ChildExitWait;
 
 pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<Option<String>> {
     let mut command = Command::new("git");
+    command.current_dir(cwd);
+    capture(command, args, limit)
+}
+
+fn capture(mut command: Command, args: &[&str], limit: usize) -> anyhow::Result<Option<String>> {
     command
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    proteus_contracts::git_support::protect_readonly_git(&mut command)?;
+    if let Err(error) = proteus_contracts::git_support::protect_readonly_git(&mut command) {
+        // A global filter can make discovery require a worktree even for a
+        // plain folder. Confirm that case without running the content command.
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        let probe = command
+            .env("LC_ALL", "C")
+            .args(["rev-parse", "--git-dir"])
+            .stderr(Stdio::piped())
+            .output()?;
+        if probe.status.code() == Some(128)
+            && probe.stderr.starts_with(b"fatal: not a git repository")
+        {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
     command
         .args([
             "-c",
@@ -123,6 +144,24 @@ fn format_captured_output(bytes: Vec<u8>, truncated: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_filters_do_not_require_an_ordinary_directory_to_be_a_git_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("global.config");
+        std::fs::write(&config, "[filter \"globalprobe\"]\nclean = cat\n").unwrap();
+        for args in [
+            &["rev-parse", "--show-toplevel"],
+            &["status", "--short"],
+            &["diff", "HEAD"],
+        ] {
+            let mut git = Command::new("git");
+            git.current_dir(dir.path())
+                .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+                .env("GIT_CONFIG_GLOBAL", &config);
+            assert_eq!(capture(git, args, 1024).unwrap(), None);
+        }
+    }
 
     #[test]
     fn captured_output_preserves_trim_lossy_and_truncation_order() {
