@@ -1,4 +1,4 @@
-//! Real-process tool/v7 patch transactions with distinct direct/Codex algorithms.
+//! Real-process tool/v1 patch transactions with distinct direct/Codex algorithms.
 
 use std::{path::Path, time::Duration};
 
@@ -14,7 +14,7 @@ use proteus_contracts::{
 };
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessExportBinding,
-    v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
+    v1::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
 };
 use proteus_process_host::ProcessSpec;
 use serde_json::json;

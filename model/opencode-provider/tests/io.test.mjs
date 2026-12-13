@@ -320,7 +320,7 @@ test('a projected partial block makes EOF a stream failure even without native s
         [{ type: 'reasoning-end', id: 'one', text: 'idea' }, 'ReasoningDelta'],
         [{ type: 'tool-input-delta', id: 'one', name: 'fixture', text: '{}' }, 'ToolCallDelta'],
     ]) {
-        const adapter = modelExport({ slot: 'model', module_id: 'opencode', contract_version: 'v14',
+        const adapter = modelExport({ slot: 'model', module_id: 'opencode', contract_version: 'v1',
             module_config: { provider: 'fixture' } }, {
             runtime: { resolve: async () => ({ model }) }, credential: async () => ({}),
             stream: async (_request, _signal, accept) => { await accept(event); },

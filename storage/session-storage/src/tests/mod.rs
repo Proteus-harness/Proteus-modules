@@ -155,5 +155,5 @@ mod persisted_hooks;
 mod usage;
 
 mod prefix;
-mod seek;
 mod retention;
+mod seek;

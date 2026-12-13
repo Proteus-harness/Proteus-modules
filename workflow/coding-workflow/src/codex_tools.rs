@@ -58,10 +58,7 @@ impl CodexToolBatch {
                 };
                 batch.rejected.push((
                     index,
-                    ToolResult::error(
-                        call.id,
-                        format!("unsupported {kind}: {}", call.name),
-                    ),
+                    ToolResult::error(call.id, format!("unsupported {kind}: {}", call.name)),
                 ));
             } else {
                 if batch.calls.is_empty() {

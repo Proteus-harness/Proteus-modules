@@ -8,12 +8,12 @@ from component_runtime import ProtocolError, run_component
 
 
 def initialize(params):
-    slot = {"slot": "workflow", "module_id": "memory_versions", "contract_version": "v23"}
+    slot = {"slot": "workflow", "module_id": "memory_versions", "contract_version": "v1"}
     exports = params["exports"]
     if len(exports) != 1 or any(exports[0].get(k) != v for k, v in slot.items()):
         raise ProtocolError("unexpected memory workflow export")
     return {
-        "protocol_version": "v3",
+        "protocol_version": "proteus.component/v1",
         "component_id": params["component_id"],
         "exports": [{**slot, "composition": "select_one", "module_features": [], "config_schema": None}],
     }

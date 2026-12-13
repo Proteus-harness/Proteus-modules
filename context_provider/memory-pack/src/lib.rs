@@ -211,8 +211,10 @@ struct BorrowedMemoryItem<'a> {
 fn recall_line(text: &str, query: &str) -> serde_json::Result<Option<MemoryItem>> {
     let matches = |content: &str| query.is_empty() || content.contains(query);
     match serde_json::from_str::<BorrowedMemoryItem<'_>>(text) {
-        Ok(item) => Ok(matches(&item.content)
-            .then(|| MemoryItem::new(item.kind, item.content, item.metadata))),
+        Ok(item) => {
+            Ok(matches(&item.content)
+                .then(|| MemoryItem::new(item.kind, item.content, item.metadata)))
+        }
         // Preserve the canonical parser's errors and accepted alternate forms.
         Err(_) => serde_json::from_str::<MemoryItem>(text)
             .map(|item| matches(&item.content).then_some(item)),

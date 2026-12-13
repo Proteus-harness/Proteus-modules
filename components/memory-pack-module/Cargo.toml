@@ -1,6 +1,6 @@
 [package]
 name = "proteus-memory-pack-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 description = "Память в JSONL с инструментами и поставщиком контекста."
 edition = "2024"
 license = "MIT"

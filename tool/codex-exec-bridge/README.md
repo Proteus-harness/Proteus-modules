@@ -1,6 +1,6 @@
 # Native Codex exec bridge — research prototype
 
-This isolated crate implements `ToolModule` / the current tool/v6 callback surface,
+This isolated crate implements `ToolModule` / the current tool/v1 callback surface,
 using the actual external `codex-code-mode-host` V8 executable. It is not installed
 or included in a profile. `NativeSyncTool` is explicitly named `codex_exec_sync`.
 
@@ -26,20 +26,20 @@ little-endian length followed by JSON, negotiated protocol version 1.
 
 `black_box_yield_returns_before_new_callback_request` proves the lifetime gap with
 the real binary: `execute/initialResponse: Yielded` precedes a later tool/invoke
-delegate request from the same cell. Returning that cell from tool/v6 would end
+delegate request from the same cell. Returning that cell from tool/v1 would end
 the borrowed `ToolModuleHost` invocation before a fresh callback arrives. Keeping
 that host or transplanting the callback into a later unrelated invocation is not
-safe. The existing v6 surface also cannot enumerate the effective registry.
+safe. The existing v1 surface also cannot enumerate the effective registry.
 
-Returning live cells from tool/v6 needs an explicit Core-owned capability with an
+Returning live cells from tool/v1 needs an explicit Core-owned capability with an
 owned callback lease, original execution lineage and policy authority, session
 and turn cancellation/deadline revocation, bounded concurrency, durable settlement,
 and a defined wait/terminate authorization policy. It also needs an authorized
 registry-schema snapshot to construct the native tool definitions. These are
 contract proposals, not changes made by this prototype.
 
-The workflow/v20 alternative was subsequently checked separately:
-[WORKFLOW_BOUNDARY.md](WORKFLOW_BOUNDARY.md). It removes the tool/v6 lifetime
+The workflow/v1 alternative was subsequently checked separately:
+[WORKFLOW_BOUNDARY.md](WORKFLOW_BOUNDARY.md). It removes the tool/v1 lifetime
 constraint for **one live workflow turn**, while native freeform, causal journal,
 replay and durable across-turn state still have explicit boundaries. The test
 suite now includes five checks against current Core validators as well as seven

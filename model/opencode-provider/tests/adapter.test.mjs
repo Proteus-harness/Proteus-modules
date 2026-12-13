@@ -9,7 +9,7 @@ import { modelExport, modelFailure } from '../adapter.mjs';
 const snapshots = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     return yield* (yield* ModelsDev.Service).get();
 }).pipe(Effect.provide(LayerNode.compile(ModelsDev.configured({ fetch: false }))))));
-const binding = { slot: 'model', module_id: 'opencode', contract_version: 'v14', module_config: { provider: 'opencode-go' } };
+const binding = { slot: 'model', module_id: 'opencode', contract_version: 'v1', module_config: { provider: 'opencode-go' } };
 const request = () => ({ model: { provider: 'opencode', model: 'deepseek-v4.1-flash' }, reasoning: { effort: 'high' },
     instructions: [{ text: 'Exact Core instructions' }], tools: [], tool_choice: 'None', response_format: 'Text',
     limits: { max_output_tokens: 256 }, sampling: { temperature: null, top_p: null },

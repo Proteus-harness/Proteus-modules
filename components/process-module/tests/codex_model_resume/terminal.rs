@@ -1,4 +1,4 @@
-//! Model-issued terminal calls through real component-v3 tools, journal and replay.
+//! Model-issued terminal calls through real component-v1 tools, journal and replay.
 use super::*;
 use proteus_contracts::domain::ToolResult;
 

@@ -235,7 +235,13 @@ fn invoke_impl(call: &ToolCallDto, cwd: &Path, command_kind: GitCommand) -> Resu
         wait_with_timeout(child, Duration::from_millis(TIMEOUT_MS), max_bytes)
             .map_err(|e| format!("failed to wait for git: {e}"))?;
 
-    Ok(finish_git_result(&call, command_kind, output, timed_out, max_bytes))
+    Ok(finish_git_result(
+        &call,
+        command_kind,
+        output,
+        timed_out,
+        max_bytes,
+    ))
 }
 
 fn finish_git_result(

@@ -83,10 +83,7 @@ impl BoundedBuffer {
         let head = String::from_utf8_lossy(&head[..head_end]);
         let tail = String::from_utf8_lossy(&tail_bytes[tail_start..]);
         let omitted = original_len - head_end - (tail_bytes.len() - tail_start);
-        format!(
-            "{head}\n{}\n{tail}",
-            omitted_marker(omitted, original_len)
-        )
+        format!("{head}\n{}\n{tail}", omitted_marker(omitted, original_len))
     }
 }
 

@@ -1,7 +1,7 @@
-use proteus_contracts::domain::{ConfigField, ConfigValueSchema, ModuleConfigSchema};
 use crate::config::{
     CONFIGURED_STREAM_RETRY_LIMIT, DEFAULT_STREAM_MAX_RETRIES, REMOTE_STREAM_RETRY_LIMIT,
 };
+use proteus_contracts::domain::{ConfigField, ConfigValueSchema, ModuleConfigSchema};
 pub fn config_schema() -> ModuleConfigSchema {
     let mut trigger = ConfigField::new(
         "trigger_tokens",

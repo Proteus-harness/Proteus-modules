@@ -59,7 +59,7 @@ class OpenCodeCreationMetadata(unittest.TestCase):
             source = root / "data" / "metadata"
             source.mkdir(parents=True)
             exports = {"model": ["fixture"]}
-            version = "0.1.0-alpha.4"
+            version = "0.2.0"
             preset = {"id": "creation", "title": "Настройка", "description": "Синтетический пресет",
                       "module_id": "fixture", "module_config": {"provider": "fixture"},
                       "env_allowlist": ["HOME"]}

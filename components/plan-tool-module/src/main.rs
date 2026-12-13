@@ -44,7 +44,7 @@ impl Export for PlanExport {
                 if input.call.name != self.definition.spec.name {
                     bail!("tool module does not provide {}", input.call.name);
                 }
-                // Core normalizes raw_arguments before dispatch. The direct v7
+                // Core normalizes raw_arguments before dispatch. The direct v1
                 // export still consumes args and echoes the typed CallId.
                 let result = plan_tool::evaluate_plan(input.call.id, input.call.args);
                 Ok(serde_json::to_value(ProcessToolInvokeResponse::new(

@@ -357,7 +357,7 @@ function createExport(binding, ownership) {
     if (
         binding.module_id !== "opencode_loop" ||
         binding.slot !== "workflow" ||
-        binding.contract_version !== "v23" ||
+        binding.contract_version !== "v1" ||
         binding.composition !== "select_one" ||
         Object.keys(binding.module_config).length
     )
@@ -366,7 +366,7 @@ function createExport(binding, ownership) {
         manifest: {
             module_id: binding.module_id,
             slot: binding.slot,
-            contract_version: "v23",
+            contract_version: "v1",
             composition: "select_one",
             module_features: [],
             config_schema: null,

@@ -1,4 +1,4 @@
-// Opt-in adapter for JSON-line compactors; ordinary hook/v8 payloads are unchanged.
+// Opt-in adapter for JSON-line compactors; ordinary hook/v1 payloads are unchanged.
 const feature = "hook_shared_context_messages_v1";
 
 export function sharedContextHook(binding, hook) {

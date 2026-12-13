@@ -1,6 +1,6 @@
 [package]
 name = "proteus-shell-tool-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 description = "Запуск команд и интерактивный терминал."
 edition = "2024"
 license = "MIT"

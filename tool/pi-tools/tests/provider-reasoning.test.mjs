@@ -9,7 +9,7 @@ import { piMessages } from "../../../components/pi-runtime-js/messages.mjs";
 const model = resolveModel({ model: "deepseek-v4.1-flash" }, "opencode-go");
 const binding = {
     module_id: "pi_codex",
-    contract_version: "v14",
+    contract_version: "v1",
     module_config: { implementation: "opencode-go" },
 };
 const request = {

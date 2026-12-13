@@ -54,7 +54,11 @@ mod tests {
     fn instruction_help_explains_that_required_text_cannot_be_blank() {
         let schema = config_schema("hook.instructions");
         schema.validate().unwrap();
-        let text = schema.fields.iter().find(|field| field.key == "text").unwrap();
+        let text = schema
+            .fields
+            .iter()
+            .find(|field| field.key == "text")
+            .unwrap();
         assert!(text.required);
         assert!(text.default.is_none());
         assert!(text.description.contains("только из пробельных символов"));

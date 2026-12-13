@@ -18,7 +18,7 @@ use proteus_contracts::{
 };
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessExportBinding,
-    v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
+    v1::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
 };
 use proteus_process_host::ProcessSpec;
 use serde_json::{Value, json};

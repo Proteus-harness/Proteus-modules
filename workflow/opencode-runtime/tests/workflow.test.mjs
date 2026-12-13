@@ -17,8 +17,8 @@ const reply = (text) => ({
     usage: { input_tokens: 100, output_tokens: 8 },
 });
 test("workflow binds the selection snapshot contract and rejects the older response shape", () => {
-    const binding = { slot: "workflow", module_id: "opencode_loop", contract_version: "v23", composition: "select_one", module_config: {} };
-    assert.equal(createWorkflowExport(binding).manifest.contract_version, "v23");
+    const binding = { slot: "workflow", module_id: "opencode_loop", contract_version: "v1", composition: "select_one", module_config: {} };
+    assert.equal(createWorkflowExport(binding).manifest.contract_version, "v1");
     assert.throws(() => createWorkflowExport({ ...binding, contract_version: "v22" }), /Invalid/);
 });
 test("upstream loop dispatches the model call once through the bound registry and checkpoints before it", async () => {
@@ -289,7 +289,7 @@ for (const compactor of ["absent", "auto:false"]) {
             if (method === "host.context.prepare") {
                 const output = { messages: params.input.messages, changed: false };
                 if (compactor === "auto:false") {
-                    const hook = createCompactionExport({ slot: "hook", module_id: "opencode_compact", contract_version: "v8",
+                    const hook = createCompactionExport({ slot: "hook", module_id: "opencode_compact", contract_version: "v1",
                         composition: "ordered_many", module_config: { auto: false } });
                     const skipped = await hook.invoke("hook.invoke", { event: { event: "before_context",
                         target: null, input: params.input, output } }, invocation);

@@ -54,7 +54,7 @@ export async function runComponent(factory) {
     }
     async function initialize(request) {
         const params = object(request.params, ["protocol_version", "component_id", "exports"], ["_meta"]);
-        if (params.protocol_version !== "v3") throw new Error("Only component protocol v3 is supported");
+        if (params.protocol_version !== "proteus.component/v1") throw new Error("Only component protocol v1 is supported");
         generation = /^h:(0|[1-9]\d*):0$/.exec(request.id)?.[1];
         if (generation === undefined || typeof params.component_id !== "string" || !params.component_id.trim()) throw new Error("Invalid component identity");
         if (!Array.isArray(params.exports) || !params.exports.length) throw new Error("Explicit exports are required");
@@ -68,7 +68,7 @@ export async function runComponent(factory) {
             exports.set(key, handler);
         }
         ready = true;
-        send({ id: request.id, result: { protocol_version: "v3", component_id: params.component_id, exports: [...exports.values()].map(handler => handler.manifest) } });
+        send({ id: request.id, result: { protocol_version: "proteus.component/v1", component_id: params.component_id, exports: [...exports.values()].map(handler => handler.manifest) } });
     }
     function invoke(request) {
         hostId(request.id);

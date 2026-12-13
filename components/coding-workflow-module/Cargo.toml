@@ -1,6 +1,6 @@
 [package]
 name = "proteus-coding-workflow-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 description = "Циклы выполнения задач, планирования и проверки кода."
 edition = "2024"
 license = "MIT"

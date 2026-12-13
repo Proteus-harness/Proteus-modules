@@ -184,8 +184,8 @@ Hook и workflow используют оценку в пороге сжатия,
 checkpoint. Это совпадение эвристики encrypted item, а не точного tokenizer
 всего запроса.
 
-Контрактный переход согласованный: `model/v14`, `hook/v8`, `workflow/v23`,
-`tool/v7`. Операция обычного запроса — `Complete`; поддержка compaction по
+Контрактный переход согласованный: `model/v1`, `hook/v1`, `workflow/v1`,
+`tool/v1`. Операция обычного запроса — `Complete`; поддержка compaction по
 умолчанию выключена. Core, SDK и process exports обновляются вместе.
 Подробности происхождения и ограничений оценки токенов — в
 [UPSTREAM.md](../hook/codex-context-preparation/UPSTREAM.md).

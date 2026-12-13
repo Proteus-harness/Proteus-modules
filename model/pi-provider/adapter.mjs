@@ -1,4 +1,4 @@
-// Keep Pi's transport, authentication, GPT tool conversion and usage accounting inside model/v14.
+// Keep Pi's transport, authentication, GPT tool conversion and usage accounting inside model/v1.
 import { randomUUID } from "node:crypto";
 import { createGoQuotaReader } from "../../components/model-runtime-js/opencode-go-quota.mjs";
 import { readFile } from "node:fs/promises";
@@ -151,7 +151,7 @@ class VisibleDeltas {
 export function modelExport(binding) {
     if (
         binding.module_id !== "pi_codex" ||
-        binding.contract_version !== "v14" ||
+        binding.contract_version !== "v1" ||
         Object.keys(binding.module_config).length !== 1 ||
         typeof binding.module_config.implementation !== "string"
     )
@@ -162,7 +162,7 @@ export function modelExport(binding) {
         manifest: {
             slot: "model",
             module_id: "pi_codex",
-            contract_version: "v14",
+            contract_version: "v1",
             composition: "select_one",
             module_features: goQuota ? ["model.quota.v1"] : [],
             config_schema: null,

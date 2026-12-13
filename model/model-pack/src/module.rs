@@ -138,7 +138,8 @@ impl ModelModule for ProviderModule {
         Ok(ProcessModelDescriptor {
             adapter_id: client.id().into_owned(),
             capabilities: client.capabilities(&model).map_err(error)?,
-            hosted_tools: client.provider_hosted_tools(&model).map_err(error)?, session_options: vec![],
+            hosted_tools: client.provider_hosted_tools(&model).map_err(error)?,
+            session_options: vec![],
         })
     }
 

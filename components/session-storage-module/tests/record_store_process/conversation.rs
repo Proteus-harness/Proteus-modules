@@ -322,7 +322,7 @@ fn conversation_export_requires_the_private_exact_binding() {
     let mut mixed = Client::start_in_mode(root, Some(wire::WORKER_CONTROL));
     assert_denied(mixed.initialize(vec![
         export(&fixture.launch),
-        json!({"slot":"session_storage","module_id":"sqlite","contract_version":"v2",
+        json!({"slot":"session_storage","module_id":"sqlite","contract_version":"v1",
             "composition":"select_one","module_config":{},"host_features":[]}),
     ]));
     let mut foreign = fixture.launch.clone();

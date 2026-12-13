@@ -57,9 +57,9 @@ export async function nativeInitialContext(cwd, signal) {
 }
 
 export function createContextExport(binding) {
-    if (binding.slot !== "context" || binding.module_id !== "opencode_context" || binding.contract_version !== "v3" || binding.composition !== "select_one" || Object.keys(binding.module_config).length) throw new Error("Expected context/opencode_context v3 select_one without config");
+    if (binding.slot !== "context" || binding.module_id !== "opencode_context" || binding.contract_version !== "v1" || binding.composition !== "select_one" || Object.keys(binding.module_config).length) throw new Error("Expected context/opencode_context v1 select_one without config");
     return {
-        manifest: { slot: "context", module_id: "opencode_context", contract_version: "v3", composition: "select_one", module_features: [], config_schema: null },
+        manifest: { slot: "context", module_id: "opencode_context", contract_version: "v1", composition: "select_one", module_features: [], config_schema: null },
         async invoke(method, params, { signal }) {
             if (method !== "build") throw new Error(`Unsupported OpenCode context method ${method}`);
             const context = await nativeInitialContext(params.task.cwd, signal);

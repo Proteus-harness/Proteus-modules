@@ -1,11 +1,11 @@
 {
   "repository": "https://github.com/Proteus-harness/Proteus-core",
-  "revision": "d6939cad236fe64aed6856a98f8251675636aeb3",
+  "revision": "4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803",
   "directory": "examples/modules/hook-process",
   "sha256": {
-    "worker.mjs": "731299aafcb7cf2745c1d77e0da6287b2a3a79d612df3d572e32c33b84a4d4c2",
+    "worker.mjs": "7d1cc2c1a42573d4e0aabd824fb2aab9df224981816db8a89e4c03861982cc55",
     "hooks.mjs": "692a956bd033d69d83bf40eb855ef6cc6406b3d831db58edc44fb4de0d69c94f",
-    "ports.mjs": "bd0c2cd8ebde2421f4be474c82369a10714b6a30e09ad945d728d563ab42a543",
+    "ports.mjs": "fd5ac9e3421c8ac636a2b89b5486888bae541e0c815b3bf22c13f92e00072d17",
     "command.mjs": "b1448479b537280bd2f9bae060bbe7c2328e144945cd140f0a31a2857639eee9",
     "validation.mjs": "14dd7139012f84140edff1804c2d5325d0b0c0168471c7a3d9e221b141e4149c"
   }

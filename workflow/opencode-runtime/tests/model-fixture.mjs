@@ -68,9 +68,9 @@ export function component(f, config = f.config, connections = { opencode: config
         child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
         return result;
     }
-    return { child, exit, initialize: () => request('initialize', { protocol_version: 'v3', component_id: 'synthetic-opencode',
+    return { child, exit, initialize: () => request('initialize', { protocol_version: 'proteus.component/v1', component_id: 'synthetic-opencode',
         exports: Object.entries(connections).map(([module_id, module_config]) => ({ slot: 'model', module_id,
-            contract_version: 'v14', composition: 'select_one', module_config,
+            contract_version: 'v1', composition: 'select_one', module_config,
             host_features: ['model.catalog.v1', 'model.quota.v1'] })) }, 'h:1:0'),
     invoke(method, params = null, module_id = 'opencode') { const id = `h:1:${++seq}`; return { id, result: request(method, {
         export: { slot: 'model', module_id }, lineage: { root_invocation_id: id, parent_invocation_id: null, depth: 0 }, params }, id) }; },

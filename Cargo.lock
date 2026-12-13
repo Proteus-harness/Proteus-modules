@@ -465,7 +465,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "code-mode"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "rquickjs",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "codex-context-preparation"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "rand",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "codex-patch"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "serde",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "coding-workflow"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "rand",
@@ -527,7 +527,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "context-pack"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "proteus-child-exit-wake",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "direct-patch"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "serde_json",
@@ -815,7 +815,7 @@ checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 
 [[package]]
 name = "file-tools"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "rg-capture",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "git-tools"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-child-exit-wake",
  "proteus-contracts",
@@ -1109,7 +1109,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hook-pack"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "serde",
@@ -1655,7 +1655,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "memory-adapter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "serde",
@@ -1664,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "memory-pack"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "memory-adapter",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "model-pack"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1980,7 +1980,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "plan-tool"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "serde",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "policy-pack"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "serde",
@@ -2097,14 +2097,14 @@ dependencies = [
 
 [[package]]
 name = "proteus-child-exit-wake"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "proteus-code-mode-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "code-mode",
  "proteus-module-runtime",
@@ -2112,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-codex-context-preparation-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "codex-context-preparation",
  "proteus-module-runtime",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-codex-patch-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "codex-patch",
  "proteus-module-runtime",
@@ -2128,7 +2128,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-coding-workflow-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "coding-workflow",
  "proteus-module-runtime",
@@ -2136,8 +2136,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-content-types"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "proteus-kernel-contracts",
  "serde",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-context-pack-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "context-pack",
  "proteus-module-runtime",
@@ -2154,8 +2154,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-contracts"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2178,8 +2178,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-core"
-version = "0.1.0-alpha.3"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-direct-patch-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "direct-patch",
  "proteus-module-runtime",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-file-tools-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "file-tools",
  "proteus-module-runtime",
@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-git-tools-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "git-tools",
  "proteus-module-runtime",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-hook-pack-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "hook-pack",
  "proteus-module-runtime",
@@ -2247,8 +2247,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-kernel"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "proteus-kernel-contracts",
  "tokio",
@@ -2256,8 +2256,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-kernel-contracts"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "serde",
  "serde_json",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-memory-pack-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "memory-pack",
  "proteus-module-runtime",
@@ -2274,15 +2274,15 @@ dependencies = [
 
 [[package]]
 name = "proteus-model-contracts"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "proteus-model-pack-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "model-pack",
  "proteus-module-runtime",
@@ -2292,8 +2292,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-module-protocol"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "anyhow",
  "proteus-kernel-contracts",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-module-runtime"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "proteus-contracts",
@@ -2316,8 +2316,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-module-sdk"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "anyhow",
  "proteus-contracts",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-plan-tool-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "plan-tool",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-policy-pack-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "policy-pack",
  "proteus-module-runtime",
@@ -2347,8 +2347,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-process-host"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "anyhow",
  "libc",
@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-reference-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-rg-search-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "proteus-module-runtime",
  "rg-search",
@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-rust-lsp-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "proteus-module-runtime",
  "rust-lsp",
@@ -2413,8 +2413,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-session-semantics"
-version = "0.1.0-alpha.1"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "anyhow",
  "im",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-session-storage-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "proteus-contracts",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-shell-tool-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "proteus-module-runtime",
  "shell-tool",
@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-skill-pack-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "proteus-module-runtime",
  "skill-pack",
@@ -2459,7 +2459,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-small-batches-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "proteus-module-runtime",
  "small-batches",
@@ -2467,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-sqlite-memory-module"
-version = "0.1.0-alpha.4"
+version = "0.2.0"
 dependencies = [
  "proteus-module-runtime",
  "sqlite-memory",
@@ -2475,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-tool-selection-hook-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "proteus-module-runtime",
  "tool-selection-hook",
@@ -2483,8 +2483,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-tui"
-version = "0.1.0-alpha.3"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=f39b64d1ba4894127571ffea32c156d0037a9b8b#f39b64d1ba4894127571ffea32c156d0037a9b8b"
+version = "0.2.0"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803#4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-web-fetch-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "proteus-module-protocol",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "record-store"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "memchr",
@@ -2785,11 +2785,11 @@ dependencies = [
 
 [[package]]
 name = "rg-capture"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rg-search"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "proteus-module-protocol",
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "rust-lsp"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "proteus-contracts",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "session-storage"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3188,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "shell-tool"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "skill-pack"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "serde",
@@ -3257,7 +3257,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "small-batches"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "proteus-module-sdk",
@@ -3283,7 +3283,7 @@ dependencies = [
 
 [[package]]
 name = "sqlite-memory"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3620,7 +3620,7 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "tool-selection-hook"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-contracts",
  "serde",
@@ -3952,7 +3952,7 @@ dependencies = [
 
 [[package]]
 name = "web-fetch"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "htmd",

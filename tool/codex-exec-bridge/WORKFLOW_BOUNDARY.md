@@ -1,11 +1,11 @@
-# Workflow/v20 alternative: eligible lifetime, incomplete parity
+# Workflow/v1 alternative: eligible lifetime, incomplete parity
 
 > Historical investigation. The Workflow Replay implementation referenced
 > below has since been removed from Core. These observations are not current
 > replay guarantees.
 
 Verdict: a native runtime and turn-local exec/wait cells can live inside a single
-workflow invocation without an owned tool/v6 lease. The borrowed workflow host
+workflow invocation without an owned tool/v1 lease. The borrowed workflow host
 remains alive across all model rounds. This solves the earlier **lifetime**
 problem, but does not by itself provide full native freeform surface, causal
 nested-operation journal or replay of arbitrary native JavaScript.
@@ -57,7 +57,7 @@ That experiment is not the full Codex profile requested by native parity.
 For full parity, decisions are still needed on a workflow-owned freeform surface;
 recording/replaying native exec/wait observations and cell state; and whether
 workflow-native callbacks intentionally remain Workflow-owned or receive a
-Core-authorized causal parent operation. A new v6 lease is not required merely
+Core-authorized causal parent operation. A new v1 lease is not required merely
 to keep cells alive within the same workflow turn. No contract changes were made.
 
 Relevant Core sources:

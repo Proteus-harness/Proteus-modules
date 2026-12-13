@@ -20,8 +20,8 @@ fn optional_model_features_are_intersected_with_the_offer_without_rejecting_futu
             .unwrap();
         let mut input = child.stdin.take().unwrap();
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":"h:1:0","method":"initialize", "params":{
-            "protocol_version":"v3","component_id":"probe", "_meta":{"org.example/build":{"future":true}},
-            "exports":[{"slot":"model","module_id":"fake","contract_version":"v14","composition":"select_one",
+            "protocol_version":"proteus.component/v1","component_id":"probe", "_meta":{"org.example/build":{"future":true}},
+            "exports":[{"slot":"model","module_id":"fake","contract_version":"v1","composition":"select_one",
                 "module_config":{"implementation":"fake"},"host_features":offered}]
         }})).unwrap();
         let stdout = child.stdout.take().unwrap();

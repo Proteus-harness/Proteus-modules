@@ -188,7 +188,7 @@ Process regression проверяет tool loop, записанные резул
 
 ## OpenCode Go
 
-Реализация opencode_go обслуживает model/v14 через официальный совместимый
+Реализация opencode_go обслуживает model/v1 через официальный совместимый
 endpoint Responses в https://opencode.ai/inference/go/openai/v1. Привязку
 к сессии передают заголовки OpenCode. Поток ответов и вызовов инструментов
 обрабатывает существующий Rust-адаптер Responses. Ключ выбирается из настроек

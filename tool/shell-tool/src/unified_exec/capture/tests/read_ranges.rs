@@ -54,7 +54,10 @@ fn bounded_model_output_does_not_drop_from_source_capture_accounting() {
     session.mark_reader_ended(ReaderEnd::Eof);
     sealed(&record);
     let receipt = record.receipt();
-    assert_eq!(receipt["observed_bytes"], prefix.len() + chunks * chunk.len());
+    assert_eq!(
+        receipt["observed_bytes"],
+        prefix.len() + chunks * chunk.len()
+    );
     assert_eq!(receipt["prefix_truncated"], true);
     let view = read(&store, &context, json!({"handle": record.handle()})).unwrap();
     assert_eq!(view["envelope"]["text"], "capture-original");

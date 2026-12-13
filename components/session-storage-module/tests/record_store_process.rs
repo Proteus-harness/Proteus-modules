@@ -70,7 +70,7 @@ impl Client {
     fn initialize(&mut self, exports: Vec<Value>) -> Option<Value> {
         self.write(
             &json!({"jsonrpc":"2.0","id":"h:1:0","method":"initialize","params":{
-                "protocol_version":"v3","component_id":"record-store-private-test","exports":exports
+                "protocol_version":"proteus.component/v1","component_id":"record-store-private-test","exports":exports
             }}),
         );
         self.read()
@@ -245,7 +245,7 @@ fn private_worker_refuses_missing_binding_mixed_exports_and_wrong_incarnation() 
     let mut mixed = Client::start(root.path(), true);
     assert_denied(mixed.initialize(vec![
         binding(create),
-        json!({"slot":"session_storage","module_id":"sqlite","contract_version":"v2",
+        json!({"slot":"session_storage","module_id":"sqlite","contract_version":"v1",
             "composition":"select_one","module_config":{},"host_features":[]}),
     ]));
     assert!(!root.path().join("record-store-v1").exists());

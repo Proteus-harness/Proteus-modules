@@ -46,7 +46,7 @@
       "title": "code-mode",
       "description": "JavaScript-сценарии с вызовами инструментов и коротким итогом для модели. Exports: tool/code_mode.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/code-mode-module",
       "source": {
         "path": ".",
@@ -72,7 +72,7 @@
       "title": "codex-context-preparation",
       "description": "Подготовка и сжатие истории по правилам Codex. Exports: hook/codex_base_instructions, hook/codex_compact.",
       "category": "hook",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/codex-context-preparation-module",
       "source": {
         "path": ".",
@@ -97,7 +97,7 @@
       "title": "codex-patch",
       "description": "Применение изменений файлов в формате Codex apply_patch. Exports: tool/codex_patch.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/codex-patch-module",
       "source": {
         "path": ".",
@@ -122,7 +122,7 @@
       "title": "coding-workflow",
       "description": "Циклы выполнения задач, планирования и проверки кода. Exports: workflow/coding.codex_loop, workflow/coding.plan_execute_review, workflow/coding.project_check, workflow/coding.single_loop.",
       "category": "workflow",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/coding-workflow-module",
       "source": {
         "path": ".",
@@ -147,7 +147,7 @@
       "title": "context-pack",
       "description": "Построение контекста задачи и рабочей области. Exports: context/codex_context, context/repo_aware, context/simple.",
       "category": "context",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/context-pack-module",
       "source": {
         "path": ".",
@@ -172,7 +172,7 @@
       "title": "direct-patch",
       "description": "Применение прямых изменений файлов. Exports: tool/direct_patch.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/direct-patch-module",
       "source": {
         "path": ".",
@@ -197,7 +197,7 @@
       "title": "file-tools",
       "description": "Чтение, запись и просмотр файлов рабочей области. Exports: tool/file_tools.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/file-tools-module",
       "source": {
         "path": ".",
@@ -222,7 +222,7 @@
       "title": "git-tools",
       "description": "Инструменты работы с Git-репозиторием. Exports: tool/git_tools.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/git-tools-module",
       "source": {
         "path": ".",
@@ -247,7 +247,7 @@
       "title": "hook-pack",
       "description": "Инструкции и ограничение объёма результатов инструментов. Exports: hook/hook.instructions, hook/hook.output_budget.",
       "category": "hook",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/hook-pack-module",
       "source": {
         "path": ".",
@@ -272,7 +272,7 @@
       "title": "memory-pack",
       "description": "Память в JSONL с инструментами и поставщиком контекста. Exports: context_provider/jsonl_memory, tool/jsonl_memory.",
       "category": "context-provider",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/memory-pack-module",
       "source": {
         "path": ".",
@@ -297,7 +297,7 @@
       "title": "model-pack",
       "description": "Провайдеры моделей и авторизация. Exports: model/*.",
       "category": "model",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/model-pack-module",
       "source": {
         "path": ".",
@@ -322,7 +322,7 @@
       "title": "plan-tool",
       "description": "План задачи и состояние его шагов. Exports: tool/plan_tool.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/plan-tool-module",
       "source": {
         "path": ".",
@@ -347,7 +347,7 @@
       "title": "policy-pack",
       "description": "Политики разрешений и подтверждений инструментов. Exports: policy/allow_all, policy/ask_write, policy/codex_policy, policy/opencode_policy, tool/policy_tools.",
       "category": "policy",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/policy-pack-module",
       "source": {
         "path": ".",
@@ -372,7 +372,7 @@
       "title": "rg-search",
       "description": "Поиск по рабочей области через ripgrep. Exports: context_provider/rg_search, tool/rg_search.",
       "category": "context-provider",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/rg-search-module",
       "source": {
         "path": ".",
@@ -397,7 +397,7 @@
       "title": "rust-lsp",
       "description": "Инструменты работы с Rust language server. Exports: tool/rust_lsp.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/rust-lsp-module",
       "source": {
         "path": ".",
@@ -422,7 +422,7 @@
       "title": "session-storage",
       "description": "История чатов Conversation. Exports: session_storage/conversation.",
       "category": "storage",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/session-storage-module",
       "source": {
         "path": ".",
@@ -447,7 +447,7 @@
       "title": "shell-tool",
       "description": "Запуск команд и интерактивный терминал. Exports: tool/shell_tools.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/shell-tool-module",
       "source": {
         "path": ".",
@@ -472,7 +472,7 @@
       "title": "skill-pack",
       "description": "Обнаружение и чтение навыков агента. Exports: context_provider/skills, tool/skill_tool.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/skill-pack-module",
       "source": {
         "path": ".",
@@ -497,7 +497,7 @@
       "title": "small-batches",
       "description": "Последовательный запуск больших групп дочерних задач. Exports: agent_coordination/small_batches.",
       "category": "agent-coordination",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/small-batches-module",
       "source": {
         "path": ".",
@@ -522,7 +522,7 @@
       "title": "sqlite-memory",
       "description": "Память в SQLite с инструментами и поставщиком контекста. Exports: context_provider/sqlite_memory, tool/sqlite_memory.",
       "category": "context-provider",
-      "version": "0.1.0-alpha.4",
+      "version": "0.2.0",
       "path": "components/sqlite-memory-module",
       "source": {
         "path": ".",
@@ -547,7 +547,7 @@
       "title": "tool-selection-hook",
       "description": "Динамический отбор доступных инструментов. Exports: hook/tool_selection.dynamic.",
       "category": "hook",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/tool-selection-hook-module",
       "source": {
         "path": ".",
@@ -572,7 +572,7 @@
       "title": "web-fetch",
       "description": "Чтение одной публичной веб-страницы в Markdown, текстовом формате или HTML. Exports: tool/web_fetch.",
       "category": "tool",
-      "version": "0.1.0-alpha.3",
+      "version": "0.2.0",
       "path": "components/web-fetch-module",
       "source": {
         "path": ".",

@@ -12,7 +12,15 @@ fn circular_output_matches_append_then_drain_across_chunk_boundaries() {
         &[HEAD - 3, 1, TAIL + 2, 1, HEAD / 5, TAIL - 7, 29],
         &[3, 3 * LIMIT + 17, 5],
         &[LIMIT, TAIL, TAIL + 1, LIMIT + 2],
-        &[HEAD - 37, TAIL - 41, 4096, TAIL / 3, TAIL / 3, TAIL / 3, 32768],
+        &[
+            HEAD - 37,
+            TAIL - 41,
+            4096,
+            TAIL / 3,
+            TAIL / 3,
+            TAIL / 3,
+            32768,
+        ],
     ] {
         let mut state = BoundedOutput::default();
         let mut stock = Vec::new();

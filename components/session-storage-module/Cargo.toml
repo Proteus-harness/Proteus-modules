@@ -1,6 +1,6 @@
 [package]
 name = "proteus-session-storage-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 description = "История чатов Conversation."
 edition = "2024"
 license = "MIT"

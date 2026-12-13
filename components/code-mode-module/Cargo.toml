@@ -1,6 +1,6 @@
 [package]
 name = "proteus-code-mode-module"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 description = "JavaScript-сценарии с вызовами инструментов и коротким итогом для модели."
 edition = "2024"
 license = "MIT"

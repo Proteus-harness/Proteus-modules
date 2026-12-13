@@ -30,7 +30,7 @@ use proteus_contracts::{
 };
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessExportBinding, ProcessModuleRpcError,
-    v3::{
+    v1::{
         AsyncHostRequestDispatcher, CancelCause, ComponentBroker, ComponentBrokerOptions,
         ComponentHostRequest, HostRequestFuture, InvocationTerminal as ProcessModuleTerminal,
         NoAsyncHostRequests, WeakComponentBroker,
@@ -1077,7 +1077,7 @@ async fn same_component_callback_can_reenter_another_export() {
     let context = ProcessExportBinding::new(
         "context",
         "simple",
-        "v3",
+        "v1",
         json!({"memory_provider": "jsonl_memory"}),
     )
     .expect("context binding");
@@ -1085,7 +1085,7 @@ async fn same_component_callback_can_reenter_another_export() {
     let memory = ProcessExportBinding::new(
         "context_provider",
         "jsonl_memory",
-        "v4",
+        "v1",
         json!({"path": workspace.path().join("nested-memory.jsonl")}),
     )
     .expect("memory binding");
@@ -1203,7 +1203,7 @@ async fn targeted_cancel_keeps_concurrent_sibling_and_generation_alive() {
     .expect("workflow binding");
     let workflow_target = workflow.export_ref();
     let policy =
-        ProcessExportBinding::new("policy", "allow_all", "v2", json!({})).expect("policy binding");
+        ProcessExportBinding::new("policy", "allow_all", "v1", json!({})).expect("policy binding");
     let policy_target = policy.export_ref();
     let broker = ComponentBroker::connect(
         worker_spec(workspace.path()),

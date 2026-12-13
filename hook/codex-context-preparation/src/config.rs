@@ -36,9 +36,13 @@ impl CompactorConfig {
         let stream_max_retries = object
             .get("stream_max_retries")
             .map(|value| {
-                value.as_u64().map(|value| value.min(CONFIGURED_STREAM_RETRY_LIMIT)).ok_or_else(|| {
-                    "codex compactor stream_max_retries must be a non-negative integer".to_owned()
-                })
+                value
+                    .as_u64()
+                    .map(|value| value.min(CONFIGURED_STREAM_RETRY_LIMIT))
+                    .ok_or_else(|| {
+                        "codex compactor stream_max_retries must be a non-negative integer"
+                            .to_owned()
+                    })
             })
             .transpose()?
             .unwrap_or(DEFAULT_STREAM_MAX_RETRIES);
