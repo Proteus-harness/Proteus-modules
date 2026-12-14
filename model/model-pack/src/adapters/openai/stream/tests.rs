@@ -4,7 +4,7 @@ use crate::{
     model_standard::{CanonicalModelResponse, FinishReason, MessagePhase},
 };
 use serde_json::json;
-use std::collections::HashMap;
+use std::{collections::HashMap, iter};
 
 fn terminal(output: Value) -> Value {
     json!({
@@ -19,8 +19,8 @@ fn terminal(output: Value) -> Value {
     })
 }
 
-fn response(events: &Option<ModelStreamEvent>) -> &CanonicalModelResponse {
-    let Some(ModelStreamEvent::Response { response }) = events else {
+fn response(events: &ModelStreamEvent) -> &CanonicalModelResponse {
+    let ModelStreamEvent::Response { response } = events else {
         panic!("expected one terminal response: {events:?}");
     };
     response
@@ -62,9 +62,9 @@ fn authoritative_terminal_or_completed_items_do_not_build_streamed_items() {
             let events = finalize_completed_event(
                 parsed,
                 fallback,
-                || -> Vec<Value> {
+                iter::from_fn(|| {
                     panic!("authoritative output must not reconstruct streamed items")
-                },
+                }),
                 &ids,
             );
             let response = response(&events);
@@ -137,7 +137,7 @@ fn terminal_cache_usage_preserves_missing_and_explicit_zero_independently() {
             usage.insert("input_tokens_details".into(), details);
         }
         let events = OpenAiStreamState::default().translate(&event.to_string());
-        let usage = response(&events).usage.as_ref().unwrap();
+        let usage = response(events.as_ref().unwrap()).usage.as_ref().unwrap();
         assert_eq!(usage.cached_input_tokens, cached);
         assert_eq!(usage.cache_creation_input_tokens, created);
     }
@@ -180,10 +180,10 @@ fn missing_or_nonemittable_output_builds_streamed_items_once() {
         let events = finalize_completed_event(
             parsed,
             Vec::new(),
-            || {
+            iter::once_with(|| {
                 calls += 1;
-                vec![recovered]
-            },
+                recovered
+            }),
             &ids,
         );
         assert_eq!(calls, 1);
@@ -227,13 +227,13 @@ fn streamed_repair_preserves_first_same_id_replacement_and_append_order() {
         let events = finalize_completed_event(
             parsed,
             fallback,
-            || {
-                calls += 1;
-                vec![first.clone(), appended.clone(), last.clone(), no_id.clone()]
-            },
+            [&first, &appended, &last, &no_id]
+                .into_iter()
+                .cloned()
+                .inspect(|_| calls += 1),
             &HashMap::new(),
         );
-        assert_eq!(calls, 1);
+        assert_eq!(calls, 4);
         let response = response(&events);
         assert_eq!(response.provider_metadata.to_string(), expected.to_string());
         assert_eq!(response.messages.len(), 3);
@@ -270,10 +270,10 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
         let events = finalize_completed_event(
             parsed,
             Vec::new(),
-            || -> Vec<Value> { panic!("the unchanged emittable guard wins before parsing errors") },
+            iter::from_fn(|| panic!("the unchanged emittable guard wins before parsing errors")),
             &HashMap::new(),
         );
-        let [ModelStreamEvent::Error { failure }] = events.as_slice() else {
+        let ModelStreamEvent::Error { failure } = events else {
             panic!("terminal error");
         };
         assert_eq!(
@@ -288,17 +288,15 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
     let events = finalize_completed_event(
         parsed,
         Vec::new(),
-        || {
+        iter::from_fn(|| {
             calls += 1;
-            Vec::new()
-        },
+            None
+        }),
         &HashMap::new(),
     );
     assert_eq!(calls, 1);
-    assert!(
-        matches!(events.as_slice(), [ModelStreamEvent::Error { failure }]
-        if failure.message == "failed to parse final response: OpenAI API error: \"provider error\"")
-    );
+    assert!(matches!(events, ModelStreamEvent::Error { failure }
+        if failure.message == "failed to parse final response: OpenAI API error: \"provider error\""));
 }
 
 #[test]
@@ -345,7 +343,7 @@ fn terminal_repair_keeps_ordered_parts_across_streams() {
             .to_string(),
         );
         let end = state.translate(&terminal(json!([])).to_string());
-        let response = response(&end);
+        let response = response(end.as_ref().unwrap());
         assert_eq!(response.messages.len(), 2);
         assert_eq!(response.messages[0].id, *earlier_id);
         assert_eq!(response.messages[0].display_text(), "first");

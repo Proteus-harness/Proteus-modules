@@ -681,27 +681,20 @@ impl SnapshotState {
                 messages: state.validation.into_history(),
             });
         }
-        // Below saturation, changing messages must advance the history revision.
-        // A request for the final revision still needs metadata from its first
-        // matching record, but can take the messages after the full fold.
-        let move_final_history = matches!(
-            point,
-            StorageHistoryPoint::Revision { history_revision }
-                if history_revision != 0
-                    && history_revision != u64::MAX
-                    && history_revision == self.identity.revision.history_revision
-        );
+        // Replacing or resetting the answer also discards its pending capture.
+        struct PendingPrefix {
+            len: usize,
+            opened_after_cut: bool,
+            take_final_history: bool,
+        }
+        let last_revision = self.identity.revision.history_revision;
         let mut selected = matches!(
             point,
             StorageHistoryPoint::Revision {
                 history_revision: 0
             }
         )
-        .then(|| Fold::default().conversation());
-        // A new turn clears capture; only a checkpoint can install it again.
-        // After selection a checkpoint already forces the prefix copy below.
-        let mut opened_after_cut = false;
-        let mut prefix_len: Option<usize> = None;
+        .then(|| (Fold::default().conversation(), None::<PendingPrefix>));
         // Revision zero already has its empty answer. A reset can discard it
         // but cannot return to it; validated revisions never decrease.
         let mut context_finalized = selected.is_some();
@@ -714,35 +707,33 @@ impl SnapshotState {
                 if mutation.mutation == HistoryMutationKind::Replace && !compacted {
                     // A deliberate reset must not resurrect the discarded branch.
                     selected = None;
-                    prefix_len = None;
                 }
                 if let StorageHistoryPoint::BeforeReplacement { part_id } = point {
+                    let contains = |messages: &[CanonicalMessage]| {
+                        messages
+                            .iter()
+                            .any(|m| m.parts.iter().any(|p| p.part_id == part_id))
+                    };
                     if compacted
-                        && mutation
-                            .messages
-                            .iter()
-                            .any(|m| m.parts.iter().any(|p| p.part_id == part_id))
-                        && !state
-                            .validation
-                            .history()
-                            .iter()
-                            .any(|m| m.parts.iter().any(|p| p.part_id == part_id))
+                        && contains(&mutation.messages)
+                        && !contains(state.validation.history())
                     {
-                        selected = Some(state.conversation());
+                        selected = Some((state.conversation(), None));
                     }
                 }
             }
-            if let Some(len) = prefix_len
-                && !move_final_history
+            if let Some((answer, pending)) = &mut selected
+                && let Some(prefix) = pending
+                && !prefix.take_final_history
                 && match &record.entry {
                     JournalEntry::HistoryMutated(m) => m.mutation != HistoryMutationKind::Append,
                     JournalEntry::TurnOpened(_) => {
-                        opened_after_cut = true;
+                        prefix.opened_after_cut = true;
                         false
                     }
                     // Both can insert a captured result into the old prefix.
                     JournalEntry::ToolResultRecorded(_) | JournalEntry::TurnSettled(_) => {
-                        !opened_after_cut
+                        !prefix.opened_after_cut
                     }
                     JournalEntry::HookInvoked(_)
                     | JournalEntry::ContextRequestRecorded(_)
@@ -754,10 +745,9 @@ impl SnapshotState {
                     | JournalEntry::ToolEffectRecorded(_)
                     | JournalEntry::SubagentSessionBoundRecorded(_) => false,
                 }
-                && let Some(selected) = &mut selected
             {
-                selected.messages = state.validation.history()[..len].to_vec();
-                prefix_len = None;
+                answer.messages = state.validation.history()[..prefix.len].to_vec();
+                *pending = None;
             }
             if context_finalized {
                 // Still validate every row and apply the prefix/reset rules above.
@@ -768,9 +758,15 @@ impl SnapshotState {
                 && selected.is_none()
                 && state.validation.history_revision() == history_revision
             {
-                opened_after_cut = false;
-                prefix_len = Some(state.validation.history().len());
-                selected = Some(StorageConversation {
+                let prefix = PendingPrefix {
+                    len: state.validation.history().len(),
+                    opened_after_cut: false,
+                    // Below saturation, any later message change advances the revision.
+                    take_final_history: history_revision != 0
+                        && history_revision != u64::MAX
+                        && history_revision == last_revision,
+                };
+                let answer = StorageConversation {
                     revision: state.revision(),
                     model_context: if history_revision == u64::MAX {
                         // At saturation a reset can select the same number again.
@@ -780,23 +776,25 @@ impl SnapshotState {
                         std::mem::take(&mut state.model_context).into_snapshot()
                     },
                     messages: Vec::new(),
-                });
+                };
+                selected = Some((answer, Some(prefix)));
             }
             Ok(())
         })?;
         // Finish the immutable prefix verification before exposing a prior state.
-        if let (Some(len), Some(selected)) = (prefix_len, &mut selected) {
+        let Some((mut answer, pending)) = selected else {
+            anyhow::bail!(
+                "requested history revision/replacement is unavailable after the latest reset"
+            );
+        };
+        if let Some(prefix) = pending {
             let mut messages = state.validation.into_history();
-            if len < messages.len() {
-                messages.truncate(len);
+            if prefix.len < messages.len() {
+                messages.truncate(prefix.len);
                 messages.shrink_to_fit();
             }
-            selected.messages = messages;
+            answer.messages = messages;
         }
-        selected.ok_or_else(|| {
-            anyhow::anyhow!(
-                "requested history revision/replacement is unavailable after the latest reset"
-            )
-        })
+        Ok(answer)
     }
 }

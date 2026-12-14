@@ -192,7 +192,7 @@ impl OpenAiStreamState {
                 })
             }
             "response.completed" => {
-                let completed_items = match &mut self.completed {
+                let completed = match &mut self.completed {
                     Completed::Response(items) => std::mem::take(items),
                     Completed::Compact(checkpoint) => {
                         return match checkpoint.finish(parsed) {
@@ -203,18 +203,18 @@ impl OpenAiStreamState {
                         };
                     }
                 };
-                // HTTP ends at this terminal event. Release call ids and move
-                // buffered rows only if the response needs reconstruction.
+                // HTTP ends at this terminal event. Release call ids now;
+                // the lazy map rebuilds rows only when the terminal needs repair.
                 self.call_ids = HashMap::new();
                 let positions = std::mem::take(&mut self.text_positions);
                 let rows = std::mem::take(&mut self.streamed_items);
-                let streamed_items = || {
-                    rows.into_values().map(move |(key, parts)| {
-                        let phase = positions.get(&key).and_then(|position| position.phase);
-                        reconstruct_item(key, phase, parts.into_values())
-                    })
-                };
-                finalize_completed_event(parsed, completed_items, streamed_items, &self.ids)
+                let repairs = rows.into_values().map(move |(key, parts)| {
+                    let phase = positions.get(&key).and_then(|position| position.phase);
+                    reconstruct_item(key, phase, parts.into_values())
+                });
+                Some(finalize_completed_event(
+                    parsed, completed, repairs, &self.ids,
+                ))
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 translate_tool_call_delta(&mut parsed, &self.call_ids)

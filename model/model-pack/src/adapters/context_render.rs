@@ -86,23 +86,26 @@ pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
     let Some(first) = nonblank.next() else {
         return String::new();
     };
-    let Some(second) = nonblank.next() else {
-        return first.text.clone();
-    };
-    let mut small = [first, second, first, first];
-    for index in 2..small.len() {
-        let Some(next) = nonblank.next() else {
-            return ordered_instruction_text(&mut small[..index]);
-        };
-        small[index] = next;
+    // Keep up to four visible references inline. Only a fifth warrants a vector.
+    let mut small = [first; 4];
+    let mut len = 1;
+    for block in nonblank.by_ref().take(small.len() - 1) {
+        small[len] = block;
+        len += 1;
     }
-    let Some(extra) = nonblank.next() else {
-        return ordered_instruction_text(&mut small);
+    let mut many;
+    let blocks = if let Some(extra) = nonblank.next() {
+        many = Vec::with_capacity(instructions.len());
+        many.extend(small.into_iter().chain([extra]).chain(nonblank));
+        many.as_mut_slice()
+    } else {
+        &mut small[..len]
     };
-
-    let mut many = Vec::with_capacity(instructions.len());
-    many.extend(small.into_iter().chain([extra]).chain(nonblank));
-    ordered_instruction_text(&mut many)
+    blocks.sort_by_key(|block| priority(block));
+    join_paragraphs(
+        String::new(),
+        blocks.iter().map(|block| block.text.as_str()),
+    )
 }
 
 fn nonblank_instruction(block: &InstructionBlock) -> bool {
@@ -111,14 +114,6 @@ fn nonblank_instruction(block: &InstructionBlock) -> bool {
 
 fn priority(block: &InstructionBlock) -> std::cmp::Reverse<u8> {
     std::cmp::Reverse(block.priority)
-}
-
-fn ordered_instruction_text(instructions: &mut [&InstructionBlock]) -> String {
-    instructions.sort_by_key(|block| priority(block));
-    join_paragraphs(
-        String::new(),
-        instructions.iter().map(|block| block.text.as_str()),
-    )
 }
 
 /// Consuming encoders can reuse the first visible block as the prefix buffer.

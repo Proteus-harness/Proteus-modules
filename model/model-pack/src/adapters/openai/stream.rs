@@ -35,12 +35,12 @@ pub(super) fn translate_tool_call_delta(
 /// неполный `output` дополняется завершёнными output item-ами, затем уже
 /// полученными text deltas. Provider-specific repair остаётся в adapter-е,
 /// поэтому generic ModelService получает полный canonical Response.
-pub(super) fn finalize_completed_event<I: IntoIterator<Item = Value>>(
+pub(super) fn finalize_completed_event(
     mut parsed: Value,
     fallback_items: Vec<Value>,
-    streamed_items: impl FnOnce() -> I,
+    streamed_items: impl Iterator<Item = Value>,
     ids: &std::collections::HashMap<String, crate::domain::MessageId>,
-) -> Option<ModelStreamEvent> {
+) -> ModelStreamEvent {
     let mut response_value = parsed
         .get_mut("response")
         .map(Value::take)
@@ -54,12 +54,12 @@ pub(super) fn finalize_completed_event<I: IntoIterator<Item = Value>>(
     if !has_emittable_text_or_tool_call(&output) {
         // Reconstruct deltas only when terminal output and completed items
         // cannot supply emittable text or a tool call.
-        merge_reconstructed(&mut output, streamed_items());
+        merge_reconstructed(&mut output, streamed_items);
     } else {
         drop(streamed_items);
     }
     response_value["output"] = Value::Array(output);
-    Some(terminal_response(response_value, ids))
+    terminal_response(response_value, ids)
 }
 
 // A finished compact response already has one authoritative checkpoint.

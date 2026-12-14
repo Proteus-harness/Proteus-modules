@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, iter};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -415,7 +415,7 @@ fn incomplete_response_is_not_accepted_as_success() {
 fn empty_completed_output_recovered_from_output_item_done() {
     // Прокси отдал response.completed с пустым output, но message-item был
     // доставлен через output_item.done — финальный ответ берём из него.
-    let fallback_items = vec![json!({
+    let fallback = vec![json!({
         "type": "message",
         "role": "assistant",
         "content": [{ "type": "output_text", "text": "recovered answer" }]
@@ -426,8 +426,8 @@ fn empty_completed_output_recovered_from_output_item_done() {
             "usage": { "input_tokens": 5, "output_tokens": 3 } }
     });
 
-    let events = finalize_completed_event(completed, fallback_items, Vec::new, &Default::default());
-    let [ModelStreamEvent::Response { response }] = events.as_slice() else {
+    let events = finalize_completed_event(completed, fallback, iter::empty(), &Default::default());
+    let ModelStreamEvent::Response { response } = events else {
         panic!("expected single Response event");
     };
     assert_eq!(response.finish_reason, FinishReason::Stop);
@@ -446,7 +446,7 @@ fn empty_completed_output_recovered_from_output_item_done() {
 #[test]
 fn nonempty_completed_output_ignores_fallback_items() {
     // Когда output непустой — fallback не подставляется, дублирования нет.
-    let fallback_items = vec![json!({
+    let fallback = vec![json!({
         "type": "message", "role": "assistant",
         "content": [{ "type": "output_text", "text": "FALLBACK" }]
     })];
@@ -460,11 +460,11 @@ fn nonempty_completed_output_ignores_fallback_items() {
 
     let events = finalize_completed_event(
         completed,
-        fallback_items,
-        || -> Vec<Value> { panic!("authoritative output must not reconstruct streamed items") },
+        fallback,
+        iter::from_fn(|| panic!("authoritative output must not reconstruct streamed items")),
         &Default::default(),
     );
-    let [ModelStreamEvent::Response { response }] = events.as_slice() else {
+    let ModelStreamEvent::Response { response } = events else {
         panic!("expected single Response event");
     };
     let text: String = response
