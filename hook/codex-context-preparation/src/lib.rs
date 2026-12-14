@@ -14,6 +14,7 @@ mod remote;
 mod remote_history;
 mod remote_window;
 mod summary;
+mod working;
 
 use proteus_contracts::{
     contracts::{HookEvent, HookInput, HookResponse},
@@ -97,6 +98,22 @@ pub fn register_base_instructions(
     registry.register_hook(
         "codex_base_instructions".to_owned(),
         Box::new(base_instructions::CodexBaseInstructions),
+    )
+}
+
+pub fn register_working_context(
+    registry: &mut dyn ModuleRegistry,
+) -> Result<(), ProcessModuleError> {
+    if !registry
+        .module_config()
+        .as_object()
+        .is_some_and(|config| config.is_empty())
+    {
+        return Err(error("working_context expects an empty configuration"));
+    }
+    registry.register_hook(
+        "working_context".to_owned(),
+        Box::new(working::WorkingContext),
     )
 }
 

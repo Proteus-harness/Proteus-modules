@@ -7,8 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::managed_context::ExecShell;
 use anyhow::{Result, anyhow};
-use proteus_contracts::domain::EXEC_SHELL;
 use serde_json::Value;
 
 use crate::child_exit_wake::ChildExitWake;
@@ -136,7 +136,13 @@ fn probe_bwrap(executable: &Path, workspace: &str) -> Result<()> {
     // A login shell also tests /etc/profile and ~/.profile, which can do
     // unrelated work, fail without networking, or outlive the probe budget.
     let mut child = Command::new(executable)
-        .args(bwrap_shell_args("true", workspace, workspace, "-c"))
+        .args(bwrap_shell_args(
+            "true",
+            workspace,
+            workspace,
+            "-c",
+            &ExecShell::DEFAULT,
+        ))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -305,20 +311,21 @@ pub(crate) const EXEC_COMMAND_ENV: [(&str, &str); 10] = [
     ("PROTEUS_CI", "1"),
 ];
 
-/// argv для bwrap: read-only корень, единственный rw-bind workspace, без сети,
+/// Обычный профиль bwrap: read-only корень, единственный rw-bind workspace, без сети,
 /// с отдельным PID namespace и свежими /dev,/proc,/tmp. Внешний workdir сюда
 /// попасть не может: policy отклоняет его до spawn.
 pub(crate) fn bwrap_args(command: &str, workspace: &str, workdir: &str) -> Vec<String> {
-    bwrap_shell_args(command, workspace, workdir, "-lc")
+    bwrap_shell_args(command, workspace, workdir, "-lc", &ExecShell::DEFAULT)
 }
 
-fn bwrap_shell_args(
+pub(crate) fn bwrap_shell_args(
     command: &str,
     workspace: &str,
     workdir: &str,
     shell_flag: &str,
+    shell: &ExecShell,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "--die-with-parent".to_owned(),
         "--unshare-net".to_owned(),
         "--unshare-pid".to_owned(),
@@ -334,12 +341,18 @@ fn bwrap_shell_args(
         "--bind".to_owned(),
         workspace.to_owned(),
         workspace.to_owned(),
+    ];
+    if let Some(context) = &shell.context {
+        context.add_mounts(&mut args);
+    }
+    args.extend([
         "--chdir".to_owned(),
         workdir.to_owned(),
-        EXEC_SHELL.to_owned(),
+        shell.binary.to_owned(),
         shell_flag.to_owned(),
         command.to_owned(),
-    ]
+    ]);
+    args
 }
 
 #[cfg(test)]

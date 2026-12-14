@@ -1,6 +1,9 @@
 use proteus_contracts::{
     contracts::WorkflowFailure,
     domain::Event,
+    model_standard::{
+        CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
+    },
     process_module::{
         ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput, WorkflowModuleOutput,
     },
@@ -11,9 +14,9 @@ use crate::{
     codex_sampling::complete_sampling_request,
     codex_stream::Sample,
     codex_tools::CodexToolRun,
-    config::StreamRetryConfig,
+    config::CodexLoopConfig,
     host::{PreparedRequest, RequestStage, emit_event, request_from_state},
-    metadata::output_metadata_with_extra,
+    metadata::{output_metadata_with_extra, with_workflow_phase},
     model_context::preflight_estimate_hint,
     output_text::into_message_text,
     scaffold::{PersistentRepair, TurnScaffold},
@@ -27,7 +30,7 @@ pub(crate) fn run_codex_loop(
     module_id: &str,
 ) -> Result<WorkflowModuleOutput, WorkflowFailure> {
     super::intents::instructions(&input).map_err(WorkflowFailure::from)?;
-    let stream_retry = StreamRetryConfig::from_config(&input.config)?;
+    let config = CodexLoopConfig::from_config(&input.config)?;
     let mut turn =
         TurnScaffold::begin_without_context(host, &mut input).map_err(WorkflowFailure::from)?;
     super::codex_recovery::prepare_interrupted_turns(
@@ -35,7 +38,7 @@ pub(crate) fn run_codex_loop(
         &input.runtime.interrupted_turns,
     );
     super::history::normalize_missing_tool_outputs(&mut turn.model_messages);
-    match run_loop(&input, host, module_id, &mut turn, stream_retry) {
+    match run_loop(&input, host, module_id, &mut turn, config) {
         Ok((text, metadata)) => turn
             .finish(host, text, metadata)
             .map_err(|error| turn.failure(error)),
@@ -48,7 +51,7 @@ fn run_loop(
     host: &mut WorkflowModuleHostMut<'_>,
     module_id: &str,
     turn: &mut TurnScaffold,
-    stream_retry: StreamRetryConfig,
+    config: CodexLoopConfig,
 ) -> Result<(String, Value), ProcessModuleError> {
     let mut tools = CodexToolRun::default();
     let mut last_usage: Option<LastModelUsage> = None;
@@ -65,11 +68,19 @@ fn run_loop(
                 .ok_or_else(|| {
                     ProcessModuleError::new("pre-turn history dropped the current user message")
                 })?;
+        let manual = config.manual_compact
+            && input.runtime.intent.is_none()
+            && is_compact_command(&turn.model_messages[current_user_position]);
+        let stage = if manual {
+            RequestStage::ManualCompact { context_hint }
+        } else {
+            RequestStage::CodexPreTurn { context_hint }
+        };
         let mut prepared = request_from_state(
             input,
             host,
             crate::host::RequestHistory::fresh(&turn.model_messages[..current_user_position]),
-            RequestStage::CodexPreTurn { context_hint },
+            stage,
         )?;
         let mut compacted = std::mem::take(&mut prepared.request.messages);
         if prepared
@@ -88,6 +99,17 @@ fn run_loop(
         if changed {
             context_hint = None;
             turn.checkpoint(host, &[])?;
+        }
+        if manual {
+            // The preparation ACK is the durability boundary. Never include
+            // the receipt in the replacement or send another model request.
+            return Ok(compact_receipt(
+                input,
+                module_id,
+                turn,
+                changed,
+                current_user_position == 0,
+            ));
         }
         let context_position = if changed {
             crate::history::current_user_index(&turn.model_messages, turn.current_user_message_id)
@@ -147,7 +169,7 @@ fn run_loop(
         }
         let mut request = prepared.request;
         let response =
-            complete_sampling_request(host, input, turn, &mut request, stream_retry, &mut tools)?;
+            complete_sampling_request(host, input, turn, &mut request, config, &mut tools)?;
         // The stream validated the terminal response before accepting it;
         // usage accounting was the last consumer of the request.
         drop(request);
@@ -193,4 +215,52 @@ fn run_loop(
         );
         return Ok((text, metadata));
     }
+}
+
+fn is_compact_command(message: &CanonicalMessage) -> bool {
+    matches!(message.parts.as_slice(), [part] if
+        message.role == MessageRole::User
+            && part.provenance == PartProvenance::User
+            && part.scope == PartScope::Conversation
+            && matches!(&part.payload, ContentPart::Text { text } if text == "/compact"))
+}
+
+fn compact_receipt(
+    input: &WorkflowModuleInput,
+    module_id: &str,
+    turn: &mut TurnScaffold,
+    changed: bool,
+    empty: bool,
+) -> (String, Value) {
+    let text = match (changed, empty) {
+        (true, _) => "Контекст сжат и сохранён.",
+        (false, true) => "Пока нечего сжимать.",
+        (false, false) => "Контекст остался без изменений.",
+    };
+    // As with other deterministic workflows, finish commits a normal assistant
+    // suffix. Mark its author explicitly so later scans can identify it.
+    let receipt = CanonicalMessage::from_parts(
+        MessageRole::Assistant,
+        vec![CanonicalPart::new(
+            PartProvenance::Runtime,
+            PartScope::Conversation,
+            ContentPart::Text { text: text.into() },
+        )],
+    );
+    turn.persistent_messages
+        .push(with_workflow_phase(receipt, module_id, "manual_compact"));
+    let metadata = output_metadata_with_extra(
+        module_id,
+        input,
+        &turn.persistent_messages,
+        0,
+        None,
+        json!({
+            "tool_rounds": 0,
+            "phases": ["manual_compact"],
+            "executed_tools": [],
+            "compacted": changed,
+        }),
+    );
+    (text.into(), metadata)
 }

@@ -478,9 +478,15 @@ dependencies = [
 name = "codex-context-preparation"
 version = "0.2.0"
 dependencies = [
+ "hex",
+ "libc",
  "proteus-contracts",
+ "proteus-working-context",
  "rand",
+ "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -2519,6 +2525,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "proteus-working-context"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "rustix",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2794,8 +2810,11 @@ dependencies = [
  "proteus-contracts",
  "proteus-module-protocol",
  "proteus-process-host",
+ "proteus-working-context",
  "rg-capture",
+ "rustix",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3196,6 +3215,8 @@ dependencies = [
  "portable-pty",
  "proteus-child-exit-wake",
  "proteus-contracts",
+ "proteus-working-context",
+ "rustix",
  "serde_json",
  "tempfile",
 ]

@@ -122,6 +122,29 @@ parallel capability относятся к этой реализации и её 
 Ошибочный ToolSpec по-прежнему приводит к ошибке list; проверка schema,
 policy/approval и authority остаётся на прежних границах.
 
+## Рабочий контекст Proteus
+
+Пакет `codex-context-preparation` экспортирует `working_context`. В основном
+профиле Core он подписан на `before_context` и `before_model`. Для файлов
+служит `exec_command` с `managed_context = true` у `shell_tools`. Это Bash
+с исходными правилами запуска и тремя путями в окружении.
+
+- `PROTEUS_CONTEXT` ведёт в каталог сеанса. В `index.jsonl` видны доступные блоки. В `meter.json` лежат оценка запроса и, если есть, данные провайдера о предыдущем вызове.
+- `PROTEUS_MEMORY` указывает на редактируемый `work/memory.json`. Агент меняет строку `notes` и массив `exclude`, сохраняя `version`, `sessionID` и `baseRevision`. Лимит заметок 64 КиБ, файла 512 КиБ. Ошибочная правка восстанавливается из `last-good.json`.
+- `PROTEUS_ARCHIVES` указывает на каталог проекта. Поиск ведётся по `*/archive/blocks/*.txt`. Для роли без оболочки `rg_search` с `project_archive = true` добавляет в `search` область `archive` с буквальным поиском.
+
+Сначала хук сохраняет исключаемые блоки, затем меняет представление истории
+в запросе. Из журнала ничего не удаляется. Блок объединяет завершённые
+вызовы и их результаты. Индекс пропускает сообщения пользователя, незавершённые
+действия, запросы разрешений и непрозрачные данные. При работе с архивом
+учитывайте, что обычный вывод программ может содержать чувствительные данные.
+
+`manual_compact = true` в `coding.codex_loop` включает отдельную команду
+`/compact`. Она создаёт штатную контрольную точку. Для клиента с каталогом
+команд профиль объявляет `commands.compact`. Перед сжатием хук архивирует
+доступные блоки. На следующем запросе сохраняет заметки и убирает устаревшие
+ID. При достижении 90% окна действует та же страховка.
+
 ## Codex Base Instructions И Patch Surface
 
 Пакет `codex-context-preparation` дополнительно экспортирует
@@ -139,8 +162,9 @@ policy/approval и authority остаётся на прежних граница
 upstream Lark grammar этой версии. Canonical input имеет `{input: string}`;
 проверка schema, policy и workspace выполняется до применения patch.
 Default `freeform=false` сохраняет function binding `{patch: string}`.
-Основной профиль Core `config.toml` сохраняет function binding для
-`tools.call` в CodeMode.
+В основном профиле Core для работы с файлами служит Bash.
+В профилях с включённым `apply_patch` Code Mode использует форму аргументов
+из зарегистрированной схемы.
 
 Внутренний parser `codex_patch` отдаёт streaming preview заимствованным slice,
 а завершение потребляет parser и передаёт готовые hunks и `environment_id`

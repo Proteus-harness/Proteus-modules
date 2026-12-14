@@ -34,6 +34,7 @@ mod child_exit_wake;
 #[cfg(unix)]
 mod child_status;
 mod execution;
+mod managed_context;
 #[cfg(unix)]
 mod pipe_io;
 #[cfg(all(test, target_os = "linux"))]
@@ -300,7 +301,12 @@ fn spawn_shell(
 }
 
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
-    // Parse the sole existing bound config path before registering any tools.
+    // The binding selects the shell. Model-supplied arguments cannot enable it.
+    let managed_context = match registry.module_config().get("managed_context") {
+        Some(Value::Bool(enabled)) => *enabled,
+        None => false,
+        _ => return Err(ProcessModuleError::new("managed_context must be a boolean")),
+    };
     let capture = capture_config::CaptureConfig::parse(registry.module_config())
         .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?
         .map(unified_exec::CaptureStore::new);
@@ -308,6 +314,7 @@ pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), Process
     registry.register_tool(tool)?;
 
     let exec: ToolModuleObject = Box::new(unified_exec::ExecCommandTool {
+        managed_context,
         capture: capture.clone(),
     });
     registry.register_tool(exec)?;

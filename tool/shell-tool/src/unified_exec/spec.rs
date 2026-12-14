@@ -1,11 +1,12 @@
 //! Model-visible terminal specifications and process tool entrypoints.
 use super::CaptureStore;
-use super::{EXEC_SPEC_TIMEOUT_MS, WRITE_SPEC_TIMEOUT_MS, exec_command_impl, write_stdin_impl};
+use super::{EXEC_SPEC_TIMEOUT_MS, WRITE_SPEC_TIMEOUT_MS, exec_with_profile, write_stdin_impl};
 use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut};
 use serde_json::json;
 use std::sync::Arc;
 
 pub(crate) struct ExecCommandTool {
+    pub(crate) managed_context: bool,
     pub(crate) capture: Option<Arc<CaptureStore>>,
 }
 
@@ -65,6 +66,11 @@ impl ToolModule for ExecCommandTool {
                 "aliases": ["interactive shell", "repl", "long-running command"]
             }
         });
+        if self.managed_context {
+            spec["description"] = "Runs a Bash command (/bin/bash -lc) in the workspace with closed stdin and output pipes. Set `tty: true` for interactive input. If still running after `yield_time_ms`, use the returned session ID with `write_stdin`. In chat, $PROTEUS_CONTEXT contains index.jsonl, meter.json and archive/blocks/. $PROTEUS_ARCHIVES holds project sessions. Save working memory by atomically replacing $PROTEUS_MEMORY in this session's work/ directory. Sandboxed commands require bwrap, a workspace workdir and isolated PID and network namespaces. Persistent writes are limited to the workspace and that work/ directory. Request an unsandboxed command with `with_escalated_permissions: true` and a short `justification` only when needed, subject to approval. Safety: RunsCommands.".into();
+            spec["input_schema"]["properties"]["cmd"]["description"] =
+                "Bash command to execute.".into();
+        }
         if self.capture.is_some() {
             let description = spec["description"].as_str().unwrap().to_owned();
             spec["description"] = format!("{description} This binding explicitly retains a bounded raw output prefix in ephemeral local storage. Capture admission failure prevents command launch. After launch, capture overflow or storage failure does not change the command's outcome. Results include a source capture handle for read_exec_capture; incomplete streams are never declared complete.").into();
@@ -78,7 +84,8 @@ impl ToolModule for ExecCommandTool {
         context_json: String,
         host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        match exec_command_impl(
+        match exec_with_profile(
+            self.managed_context,
             call_json.as_str(),
             context_json.as_str(),
             self.capture.as_ref(),

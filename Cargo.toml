@@ -4,6 +4,7 @@ exclude = ["research/tool-output-artifacts"]
 members = [
     "components/module-runtime",
     "support/child-exit-wake",
+    "support/working-context",
     "components/model-pack-module",
     "components/coding-workflow-module",
     "components/small-batches-module",

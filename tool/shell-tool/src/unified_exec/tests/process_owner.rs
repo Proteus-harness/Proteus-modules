@@ -22,7 +22,8 @@ fn startup_receiver_loss_terminates_and_reaps_both_process_backends() {
         };
         let owner = ExecSessionOwner::from_context(&context, root.path().to_str().unwrap());
         let launch = Launch {
-            program: EXEC_SHELL.into(),
+            program: ExecShell::DEFAULT.binary.into(),
+            context: None,
             args: vec!["-lc".into(), "sleep 20".into()],
             workdir: root.path().to_string_lossy().into_owned(),
             sandbox: None,

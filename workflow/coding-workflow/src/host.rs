@@ -49,6 +49,9 @@ pub(super) enum RequestStage<'a> {
     CodexPreTurn {
         context_hint: Option<u32>,
     },
+    ManualCompact {
+        context_hint: Option<u32>,
+    },
     CodexFirst {
         trigger_tokens: Option<u32>,
     },
@@ -123,6 +126,9 @@ pub(super) fn request_from_state(
         RequestStage::CodexPreTurn { context_hint } => {
             compact_messages(input, host, request, "codex_pre_turn", None, context_hint)?
         }
+        RequestStage::ManualCompact { context_hint } => {
+            compact_messages(input, host, request, "manual", None, context_hint)?
+        }
         RequestStage::CodexFirst { .. } => PreparedRequest {
             request,
             compaction: None,
@@ -157,6 +163,26 @@ pub(super) fn request_from_state(
         insert_metadata(
             &mut request.metadata,
             [("compaction_trigger_tokens", trigger.into())],
+        );
+    }
+    // Request-local telemetry for context hooks. Client metadata would send
+    // these counters to the provider, so keep them on the internal request.
+    if let RequestStage::CodexFollowUp {
+        last_usage: Some(last),
+        ..
+    } = stage
+    {
+        insert_metadata(
+            &mut request.metadata,
+            [(
+                "previous_model_usage",
+                serde_json::json!({
+                    "inputTokens": last.usage.input_tokens,
+                    "outputTokens": last.usage.output_tokens,
+                    "cachedInputTokens": last.usage.cached_input_tokens,
+                    "reasoningOutputTokens": last.usage.reasoning_output_tokens,
+                }),
+            )],
         );
     }
     // Telemetry селектора (hidden count, saved schema tokens и т.п.) не должна

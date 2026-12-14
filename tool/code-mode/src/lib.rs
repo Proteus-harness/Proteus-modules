@@ -39,7 +39,7 @@ impl ToolModule for CodeModeTool {
             "Exceptions do not roll back earlier effects: inspect current state before retrying mutations. Script success alone does not prove task completion. ",
             "The model receives one result after the script finishes, not a stream of child outputs. Only text(value) and console.log(...values) contribute to that output; raw child results remain in the execution journal. ",
             "Use existing tool descriptions; workflow-owned discovery tools cannot be called from this script. ",
-            "Pass registered argument objects, e.g. tools.call('apply_patch', {patch:patchText}). ",
+            "Pass only arguments from the selected tool's schema. ",
             "No filesystem, network, process, imports, timers, persistent state or background jobs are available in JavaScript. ",
             "Every delegated tool goes through normal policy/approval. Await every delegated operation. ",
             "Default limits: 30s, 32 MiB JS heap, 256 calls, 4 concurrent callbacks, 32 KiB printed output."

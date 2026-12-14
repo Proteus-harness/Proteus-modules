@@ -8,11 +8,13 @@ use std::{
 };
 
 use proteus_contracts::{
-    domain::{ContextChunk, SearchQuery},
+    domain::{ConfigField, ConfigValueSchema, ContextChunk, ModuleConfigSchema, SearchQuery},
     process_module::{ModuleRegistry, ProcessModuleError},
 };
 use serde_json::{Value, json};
 
+#[cfg(target_os = "linux")]
+mod archive;
 mod provider;
 mod tool;
 const RG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -236,8 +238,24 @@ fn normalize_rg_path(path: &str) -> &str {
     path.strip_prefix("./").unwrap_or(path)
 }
 
+pub fn config_schema() -> ModuleConfigSchema {
+    ModuleConfigSchema {
+        fields: vec![
+            ConfigField::new(
+                "project_archive",
+                "Поиск по архиву проекта",
+                "Разрешить поиск текста в блоках прошлых и текущих сессий этого проекта на Linux.",
+                ConfigValueSchema::Boolean {},
+            )
+            .advanced()
+            .with_default(false),
+        ],
+    }
+}
+
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
-    registry.register_tool(Box::new(tool::SearchTool))?;
+    let search = tool::SearchTool::configured(registry.module_config())?;
+    registry.register_tool(Box::new(search))?;
     registry.register_context_provider("rg_search".into(), Box::new(provider::SearchProvider))
 }
 

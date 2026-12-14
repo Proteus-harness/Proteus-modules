@@ -13,7 +13,7 @@ use rand::Rng;
 use crate::{
     codex_stream::Sample,
     codex_tools::CodexToolRun,
-    config::StreamRetryConfig,
+    config::CodexLoopConfig,
     host::{emit_event, emit_token_usage, ensure_not_cancelled},
     scaffold::TurnScaffold,
 };
@@ -23,7 +23,7 @@ pub(crate) fn complete_sampling_request(
     input: &WorkflowModuleInput,
     turn: &mut TurnScaffold,
     request: &mut CanonicalModelRequest,
-    config: StreamRetryConfig,
+    config: CodexLoopConfig,
     tools: &mut CodexToolRun,
 ) -> Result<Sample, ProcessModuleError> {
     // Budget belongs to this sampling request, not to the whole turn and not

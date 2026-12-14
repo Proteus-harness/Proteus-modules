@@ -201,6 +201,7 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
         ("context", "codex_context"),
         ("context_provider", "skills"),
         ("hook", "codex_compact"),
+        ("hook", "working_context"),
         ("hook", "tool_selection.dynamic"),
         ("hook", "hook.instructions"),
         ("hook", "hook.output_budget"),
@@ -267,7 +268,10 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
         use proteus_contracts::contracts::{
             HookEvent, HookInput, HookResponse, ModelCallOrigin, ProcessHookResponse,
         };
-        let event = if target.module_id == "codex_compact" {
+        let event = if matches!(
+            target.module_id.as_str(),
+            "codex_compact" | "working_context"
+        ) {
             HookEvent::BeforeContext {
                 model_capabilities: None,
                 input: proteus_contracts::contracts::ContextPreparationInput::new(vec![], None),
@@ -317,6 +321,7 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
             continue;
         }
         match response.result {
+            HookResponse::Continue if target.module_id == "working_context" => {}
             HookResponse::ModelInstructions { instructions } => {
                 assert_eq!(instructions.last().unwrap().text, "Verify assumptions");
             }

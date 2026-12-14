@@ -137,7 +137,10 @@ fn invalid_optin_rejects_before_partial_tool_registration() {
 fn schema_describes_optional_object_without_silently_enabling_defaults() {
     let schema = config_schema();
     schema.validate().unwrap();
-    assert_eq!(schema.fields.len(), 1);
+    assert_eq!(schema.fields.len(), 2);
+    let managed = &schema.fields[1];
+    assert_eq!(managed.key, "managed_context");
+    assert_eq!(managed.default, Some(json!(false)));
     let capture = &schema.fields[0];
     assert_eq!(capture.key, "source_capture");
     assert!(!capture.required);
@@ -151,4 +154,33 @@ fn schema_describes_optional_object_without_silently_enabling_defaults() {
             .iter()
             .all(|field| field.required && field.default.is_none())
     );
+}
+
+#[test]
+fn only_explicitly_managed_bindings_advertise_bash_and_working_memory() {
+    for enabled in [false, true] {
+        let mut registry = Registry {
+            config: json!({"managed_context": enabled}),
+            tools: vec![],
+        };
+        crate::register_modules(&mut registry).unwrap();
+        let spec: Value = serde_json::from_str(&registry.tools[1].spec_json()).unwrap();
+        let description = spec["description"].as_str().unwrap();
+        assert_eq!(description.contains("/bin/bash -lc"), enabled);
+        assert_eq!(description.contains("(sh -lc)"), !enabled);
+        assert_eq!(description.contains("PROTEUS_MEMORY"), enabled);
+        assert_eq!(spec["safety"], "RunsCommands");
+        assert_eq!(registry.tools.len(), 3);
+        assert!(
+            spec["input_schema"]["properties"]
+                .get("managed_context")
+                .is_none()
+        );
+    }
+    let mut registry = Registry {
+        config: json!({"managed_context": "true"}),
+        tools: vec![],
+    };
+    assert!(crate::register_modules(&mut registry).is_err());
+    assert!(registry.tools.is_empty());
 }

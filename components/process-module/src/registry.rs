@@ -9,6 +9,8 @@ pub fn register(modules: &mut dyn ModuleRegistry, slot: &str, module_id: &str) -
             codex_context_preparation::register_modules(modules)?;
         } else if module_id == "codex_base_instructions" {
             codex_context_preparation::register_base_instructions(modules)?;
+        } else if module_id == "working_context" {
+            codex_context_preparation::register_working_context(modules)?;
         } else if module_id == "tool_selection.dynamic" {
             tool_selection_hook::register_modules(modules)?;
         } else {

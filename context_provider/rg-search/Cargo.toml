@@ -9,6 +9,11 @@ rg-capture = { path = "../rg-capture" }
 proteus-contracts = { workspace = true }
 serde_json = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+proteus-working-context = { path = "../../support/working-context" }
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
+tempfile = "3"
 proteus-module-protocol = { workspace = true }
 proteus-process-host = { workspace = true }

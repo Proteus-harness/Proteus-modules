@@ -46,7 +46,18 @@ use process::spawn_session;
 use session::*;
 pub(crate) use spec::{ExecCommandTool, WriteStdinTool};
 
+#[cfg(test)]
 fn exec_command_impl(
+    call_json: &str,
+    context_json: &str,
+    capture: Option<&Arc<CaptureStore>>,
+    host: &mut ToolModuleHostMut<'_>,
+) -> Result<String> {
+    exec_with_profile(false, call_json, context_json, capture, host)
+}
+
+fn exec_with_profile(
+    managed_context: bool,
     call_json: &str,
     context_json: &str,
     capture: Option<&Arc<CaptureStore>>,
@@ -83,6 +94,7 @@ fn exec_command_impl(
         &context,
         escalated,
         sandbox_policy,
+        managed_context,
         capture,
         host,
     )
@@ -95,6 +107,7 @@ fn execute_command(
     context: &ToolModuleInvocationContext,
     escalated: bool,
     sandbox_policy: SandboxPolicy,
+    managed_context: bool,
     capture: Option<&Arc<CaptureStore>>,
     host: &mut ToolModuleHostMut<'_>,
 ) -> Result<String> {
@@ -118,6 +131,8 @@ fn execute_command(
         .unwrap_or(false);
     let sandbox = sandbox_policy.select(escalated, false)?;
 
+    let shell =
+        crate::managed_context::ExecShell::resolve(managed_context, context, &resolved.workspace)?;
     let owner = ExecSessionOwner::from_context(context, &resolved.workspace);
     // Capture admission must precede session pruning as well as OS spawn.
     let started = Instant::now();
@@ -126,6 +141,7 @@ fn execute_command(
             ensure_not_cancelled(host)?;
         }
         spawn_session(
+            shell,
             cmd,
             tty,
             &resolved.workspace,

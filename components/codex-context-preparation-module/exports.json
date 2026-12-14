@@ -1,6 +1,7 @@
 {
   "hook": [
     "codex_compact",
-    "codex_base_instructions"
+    "codex_base_instructions",
+    "working_context"
   ]
 }

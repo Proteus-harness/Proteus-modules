@@ -92,7 +92,11 @@ pub fn config_schema() -> ModuleConfigSchema {
             ConfigField::new("max_captures", "Captures на binding", "Включает active/pending/retired handles; не process-wide quota.", bounded(1, 16)).required(),
             ConfigField::new("retention_seconds", "Логический TTL", "После завершения writer; cleanup lazy, не deletion SLA.", bounded(1, 1800)).required(),
         ] },
-    ).advanced()] }
+    ).advanced(), ConfigField::new(
+        "managed_context", "Bash и рабочая память",
+        "Запускать exec_command в Bash. В чате подключать архивы проекта для чтения и рабочую память текущей сессии для записи.",
+        ConfigValueSchema::Boolean {},
+    ).advanced().with_default(false)] }
 }
 
 #[cfg(test)]

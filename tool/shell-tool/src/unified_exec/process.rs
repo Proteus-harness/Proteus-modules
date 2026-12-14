@@ -6,9 +6,9 @@ use std::{
     time::Duration,
 };
 
+use crate::managed_context::{ExecShell, ManagedContext};
 use anyhow::{Context, Result, anyhow};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
-use proteus_contracts::domain::EXEC_SHELL;
 
 use super::capture::PreparedCapture;
 use super::pipe_lifetime::PipeLifetime;
@@ -20,9 +20,10 @@ use super::session::{
 use crate::child_exit_wake::ChildExitWake;
 #[cfg(unix)]
 use crate::pipe_io::set_nonblocking;
-use crate::sandbox::{EXEC_COMMAND_ENV, SandboxKind, bwrap_args};
+use crate::sandbox::{EXEC_COMMAND_ENV, SandboxKind, bwrap_shell_args};
 
 pub(super) fn spawn_session(
+    shell: ExecShell,
     command: &str,
     tty: bool,
     workspace: &str,
@@ -35,9 +36,9 @@ pub(super) fn spawn_session(
     let (program, args) = match sandbox.as_ref() {
         Some(sandbox @ SandboxKind::Bwrap(_)) => (
             sandbox.executable().display().to_string(),
-            bwrap_args(command, workspace, workdir),
+            bwrap_shell_args(command, workspace, workdir, "-lc", &shell),
         ),
-        None => (EXEC_SHELL.to_owned(), vec!["-lc".into(), command.into()]),
+        None => (shell.binary.to_owned(), vec!["-lc".into(), command.into()]),
     };
     let mut sessions = lock(sessions());
     register_session(&mut sessions, || {
@@ -49,6 +50,7 @@ pub(super) fn spawn_session(
                 args,
                 workdir: workdir.to_owned(),
                 sandbox,
+                context: shell.context,
                 owner,
                 capture,
                 terminal: terminal.record(),
@@ -66,6 +68,7 @@ struct Launch {
     args: Vec<String>,
     workdir: String,
     sandbox: Option<SandboxKind>,
+    context: Option<ManagedContext>,
     owner: ExecSessionOwner,
     capture: Option<PreparedCapture>,
     terminal: Arc<super::terminal::TerminalRecord>,
@@ -145,12 +148,73 @@ impl ProcessControl for PtyControl {
     }
 }
 
+// portable-pty closes every auxiliary descriptor before exec. Only the managed
+// backend needs two descriptors for bwrap. Use the same allocated PTY and retain
+// the usual controlling terminal and process-group semantics.
+#[cfg(target_os = "linux")]
+fn managed_terminal(command: &mut Command, master: &dyn MasterPty) -> Result<()> {
+    use std::{
+        fs::File,
+        os::{fd::FromRawFd, unix::process::CommandExt},
+    };
+    let fd = master.as_raw_fd().context("missing PTY master")?;
+    // TIOCGPTPEER returns an owned descriptor for this precise master.
+    let peer = unsafe {
+        libc::ioctl(
+            fd,
+            libc::TIOCGPTPEER,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if peer < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let peer = unsafe { File::from_raw_fd(peer) };
+    command
+        .stdin(peer.try_clone()?)
+        .stdout(peer.try_clone()?)
+        .stderr(peer);
+    // Only async-signal-safe operations in the child. Mark unrelated descriptors
+    // close-on-exec before ManagedContext opts its pinned mounts back in.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut empty) == -1
+                || libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) == -1
+                || libc::setsid() == -1
+                || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1
+                || libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
 fn run_pty(launch: Launch, ready: &Started) -> Result<()> {
     let Launch {
         program,
         args,
         workdir,
         sandbox,
+        context,
         owner,
         mut capture,
         terminal,
@@ -172,16 +236,35 @@ fn run_pty(launch: Launch, ready: &Started) -> Result<()> {
         .master
         .take_writer()
         .map_err(|error| anyhow!("failed to take PTY writer: {error}"))?;
-    let mut builder = CommandBuilder::new(&program);
-    builder.args(args);
-    builder.cwd(&workdir);
-    for (key, value) in EXEC_COMMAND_ENV {
-        builder.env(key, value);
-    }
-    let child = pair
-        .slave
-        .spawn_command(builder)
-        .map_err(|error| anyhow!("failed to spawn command in PTY: {error}"))?;
+    let child: Box<dyn portable_pty::Child + Send + Sync> = if let Some(context) = context {
+        #[cfg(target_os = "linux")]
+        {
+            let mut command = Command::new(program);
+            command
+                .args(args)
+                .current_dir(workdir)
+                .envs(EXEC_COMMAND_ENV);
+            managed_terminal(&mut command, pair.master.as_ref())?;
+            context.configure(&mut command, sandbox.is_some());
+            Box::new(
+                command
+                    .spawn()
+                    .context("failed to spawn managed Bash PTY")?,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("managed working context requires Linux")
+    } else {
+        let mut builder = CommandBuilder::new(&program);
+        builder.args(args);
+        builder.cwd(&workdir);
+        for (key, value) in EXEC_COMMAND_ENV {
+            builder.env(key, value);
+        }
+        pair.slave
+            .spawn_command(builder)
+            .map_err(|error| anyhow!("failed to spawn command in PTY: {error}"))?
+    };
     if let Some(capture) = &mut capture {
         capture.process_started();
     }
@@ -264,6 +347,7 @@ fn run_pipes(launch: Launch, ready: &Started) -> Result<()> {
         args,
         workdir,
         sandbox,
+        context,
         owner,
         mut capture,
         terminal,
@@ -275,8 +359,9 @@ fn run_pipes(launch: Launch, ready: &Started) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, value) in EXEC_COMMAND_ENV {
-        command.env(key, value);
+    command.envs(EXEC_COMMAND_ENV);
+    if let Some(context) = context {
+        context.configure(&mut command, sandbox.is_some());
     }
     #[cfg(unix)]
     {

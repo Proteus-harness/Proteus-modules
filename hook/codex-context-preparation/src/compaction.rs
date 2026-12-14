@@ -15,10 +15,24 @@ use crate::{
 };
 
 pub(crate) fn compact(
+    input: ContextPreparationInput,
+    config: &crate::config::CompactorConfig,
+    remote: bool,
+    host: &mut dyn HookModuleHost,
+) -> Result<ContextPreparationOutput, ProcessModuleError> {
+    compact_with_archive(input, config, remote, host, |_| Ok(()))
+}
+
+/// Allow an opt-in working set to archive visible blocks just before a
+/// checkpoint. Ordinary codex_compact profiles never touch the filesystem.
+pub(crate) fn compact_with_archive(
     mut input: ContextPreparationInput,
     config: &crate::config::CompactorConfig,
     remote: bool,
     host: &mut dyn HookModuleHost,
+    archive: impl FnOnce(
+        &[proteus_contracts::model_standard::CanonicalMessage],
+    ) -> Result<(), ProcessModuleError>,
 ) -> Result<ContextPreparationOutput, ProcessModuleError> {
     let estimates = if remote {
         match input.request.as_ref() {
@@ -84,6 +98,7 @@ pub(crate) fn compact(
         )));
     }
 
+    archive(&input.messages)?;
     let history = split_history(std::mem::take(&mut input.messages));
     if history.compactable_message_count == 0 {
         return Ok(unchanged(unchanged_with_diagnostics(

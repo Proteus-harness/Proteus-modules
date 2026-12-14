@@ -129,6 +129,14 @@ async fn every_independent_package_preserves_manifests_and_tool_catalogs() {
         let manifest = worker
             .manifest()
             .unwrap_or_else(|error| panic!("{identity}: {error:#}"));
+        if identity == "codex-context-preparation" {
+            let hook = manifest
+                .exports
+                .iter()
+                .find(|export| export.slot == "hook" && export.module_id == "working_context")
+                .expect("the preparation package must publish working_context");
+            assert_eq!(hook.config_schema, Some(Default::default()));
+        }
         if identity == "session-storage" {
             let declared = manifest
                 .exports
@@ -194,6 +202,35 @@ async fn every_independent_package_preserves_manifests_and_tool_catalogs() {
                     invoke(&worker, &target, "describe", params.clone()).await,
                     invoke(&baseline, &target, "describe", params).await,
                     "{identity}"
+                );
+            }
+            if export.slot == "hook" && export.module_id == "working_context" {
+                use proteus_contracts::contracts::{
+                    HookEvent, HookInput, ModelCallOrigin, ProcessHookResponse,
+                };
+                use proteus_contracts::{domain::ModelRef, model_standard::CanonicalModelRequest};
+
+                // A manifest alone does not prove the selected hook was registered.
+                // Detached calls have no session-specific working context to add.
+                let input = HookInput {
+                    event: HookEvent::BeforeModel {
+                        origin: ModelCallOrigin::Direct,
+                        request: CanonicalModelRequest::new(ModelRef::new("fake", "probe"), vec![]),
+                    },
+                    attribution: ExecutionAttribution::detached(new_execution_id()),
+                    cwd: workspace.path().into(),
+                    conversation: None,
+                };
+                let params = serde_json::to_value(&input).unwrap();
+                let response = invoke(&worker, &target, "hook.invoke", params.clone()).await;
+                assert_eq!(
+                    response,
+                    invoke(&baseline, &target, "hook.invoke", params).await
+                );
+                let response: ProcessHookResponse = serde_json::from_value(response).unwrap();
+                assert_eq!(
+                    response.result,
+                    proteus_contracts::contracts::HookResponse::Continue
                 );
             }
             if export.module_id == "plan_tool" {

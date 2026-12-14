@@ -14,6 +14,8 @@ use super::*;
 use proteus_contracts::process_module::ProcessModuleError;
 
 #[cfg(target_os = "linux")]
+mod managed;
+#[cfg(target_os = "linux")]
 mod sandbox_parent;
 
 struct TestToolHost {
@@ -387,6 +389,7 @@ fn exec_command_fails_closed_without_bwrap() {
             &context,
             false,
             SandboxPolicy::unavailable_for_test(),
+            false,
             None,
             host,
         )

@@ -16,6 +16,7 @@ mod failure_history;
 mod final_result;
 mod instruction_propagation;
 mod intents;
+mod manual_compact;
 mod output_helpers;
 mod plan_execute_review;
 mod preparation;
