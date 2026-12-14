@@ -10,6 +10,7 @@ use super::hosted_tools::{OpenAiHostedToolsProfile, parse_supported_kinds};
 #[derive(Debug, Clone)]
 pub(super) struct OpenAiModelProfile {
     pub capabilities: ModelCapabilities,
+    pub public_api: bool,
     pub verbosity: Option<&'static str>,
     pub service_tier: Option<String>,
     pub client_metadata: BTreeMap<String, String>,
@@ -19,10 +20,13 @@ pub(super) struct OpenAiModelProfile {
 impl OpenAiModelProfile {
     #[cfg(test)]
     pub(super) fn from_provider_config(config: &Value) -> Result<Self> {
-        Self::take_from_config(&mut config.clone())
+        let base = config["base_url"]
+            .as_str()
+            .unwrap_or(super::OPENAI_BASE_URL);
+        Self::take_from_config(&mut config.clone(), base)
     }
 
-    pub(super) fn take_from_config(config: &mut Value) -> Result<Self> {
+    pub(super) fn take_from_config(config: &mut Value, base_url: &str) -> Result<Self> {
         let capabilities = config.get("capabilities").unwrap_or(&Value::Null);
         if !capabilities.is_null() && !capabilities.is_object() {
             bail!("openai capabilities must be an object");
@@ -61,6 +65,7 @@ impl OpenAiModelProfile {
 
         Ok(Self {
             capabilities,
+            public_api: super::is_public_api(base_url),
             verbosity: verbosity.or(default_verbosity),
             service_tier: optional_non_empty_string(config, "service_tier")?.map(str::to_owned),
             client_metadata: take_string_map(config, "client_metadata")?,

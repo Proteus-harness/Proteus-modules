@@ -49,6 +49,7 @@ mod image_tests;
 mod input_estimate;
 mod model_profile;
 pub(super) use model_profile::effective_capability;
+mod reasoning;
 mod request;
 #[cfg(test)]
 mod request_tests;
@@ -65,6 +66,14 @@ mod tests;
 mod transport;
 
 pub(super) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+
+fn is_public_api(base: &str) -> bool {
+    reqwest::Url::parse(base).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("api.openai.com")
+            && url.path().trim_end_matches('/') == "/v1"
+    })
+}
 
 /// One source for the settings form and the adapter's absent-value defaults.
 pub(super) struct TransportCount {
@@ -183,7 +192,7 @@ impl OpenAiResponsesClient {
         let stream_error_fallback =
             model_profile::optional_bool(&config, "stream_error_fallback")?.unwrap_or(false);
         let prompt_cache = OpenAiPromptCacheConfig::from_provider_config(&config);
-        let model_profile = OpenAiModelProfile::take_from_config(&mut config)?;
+        let model_profile = OpenAiModelProfile::take_from_config(&mut config, &base_url)?;
         let request_retry = RequestRetry::from_config(&config)?;
         let stream_idle_timeout = SseIdleTimeout::from_config(&config)?;
         // The caller selects the final transport policy before this single build.

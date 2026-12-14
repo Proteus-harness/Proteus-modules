@@ -9,11 +9,7 @@ pub(crate) fn default_support(config: &Value) -> bool {
         .get("base_url")
         .and_then(Value::as_str)
         .unwrap_or(super::OPENAI_BASE_URL);
-    reqwest::Url::parse(base).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("api.openai.com")
-            && url.path().trim_end_matches('/') == "/v1"
-    })
+    super::is_public_api(base)
 }
 
 pub(super) fn is_checkpoint(item: &Value) -> bool {

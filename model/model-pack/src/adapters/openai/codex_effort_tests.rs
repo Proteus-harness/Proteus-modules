@@ -52,7 +52,7 @@ fn catalog(models: Vec<Value>) -> (u16, &'static str, String) {
 }
 
 #[tokio::test]
-async fn persistent_only_changes_the_subscription_effort_across_stream_and_replay() {
+async fn persistent_keeps_the_selection_and_adds_subscription_hint_on_the_wire() {
     let root = tempfile::tempdir().unwrap();
     let (url, server) = test_http::server(vec![complete(), complete(), complete()]).await;
     let client = OpenAiResponsesClient::from_codex_config(json!({
@@ -71,10 +71,17 @@ async fn persistent_only_changes_the_subscription_effort_across_stream_and_repla
     summary_only.reasoning.effort = None;
     run(&client, summary_only, true).await;
     let requests = server.await.unwrap();
-    let mut expected = client.request_body(&request, true).unwrap();
+    let expected = client.request_body(&request, true).unwrap();
     assert_eq!(request.reasoning.effort.as_deref(), Some("persistent"));
-    expected["reasoning"]["effort"] = json!("disabled");
-    assert_eq!(expected["input"][0]["encrypted_content"], "opaque+/=");
+    assert_eq!(expected["reasoning"]["effort"], "disabled");
+    assert_eq!(expected["input"][0]["role"], "developer");
+    assert!(
+        expected["input"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("<persistent_mode>")
+    );
+    assert_eq!(expected["input"][1]["encrypted_content"], "opaque+/=");
     assert_eq!(expected["reasoning"]["summary"], "auto");
     assert_eq!(expected["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(body(&requests[0]), expected);
@@ -103,6 +110,12 @@ async fn ultra_uses_supported_preferences_then_max_then_last_non_ultra_or_medium
         ),
         ("custom", &["future", "max"], Some("future"), "future"),
         ("last", &["xhigh", "low", "ultra"], None, "low"),
+        (
+            "alias",
+            &["high", "persistent", "ultra"],
+            Some("persistent"),
+            "high",
+        ),
         ("alone", &["ultra"], None, "medium"),
         ("empty", &[], None, "medium"),
     ];
@@ -231,4 +244,136 @@ async fn compatible_api_keeps_both_aliases_and_subscription_preserves_ordinary_v
     for (expected, sent) in ordinary.into_iter().chain(api).zip(sent) {
         assert_eq!(body(&sent)["reasoning"]["effort"], expected);
     }
+}
+
+fn with_agents(request: CanonicalModelRequest) -> CanonicalModelRequest {
+    request.with_tools(vec![ToolSpec::new(
+        "spawn_agent",
+        "Delegate a task",
+        json!({"type":"object","properties":{}}),
+        crate::domain::ToolSafety::WritesFiles,
+    )])
+}
+
+#[tokio::test]
+async fn public_astra_clock_and_deadline_survive_streamed_history_and_complete() {
+    let timing = json!([
+        {"type":"reasoning_deadline","id":"rd","deadline":"2026-12-08T14:00:00Z","reason":"activated"},
+        {"type":"current_time_reminder","id":"ctr","current_time":"2026-12-07T14:00:00Z"},
+        {"type":"clock_call","id":"cc","call_id":"clock_1"},
+        {"type":"clock_call_output","id":"cco","call_id":"clock_1","output":"2026-12-07T14:20:00Z"}
+    ]);
+    let (url, server) = test_http::server(vec![
+        test_http::sse(json!({"status":"completed","output":timing})),
+        (
+            200,
+            "application/json",
+            json!({"status":"completed","output":[]}).to_string(),
+        ),
+    ])
+    .await;
+    // Resolve the official API profile, then redirect only the socket to our fixture.
+    let mut client = OpenAiResponsesClient::from_provider_config(json!({
+        "api_key":"fixture-key", "base_url":"https://api.openai.com/v1/"
+    }))
+    .unwrap();
+    client.base_url = url;
+    let request = request("gpt-6.3-astra", "persistent");
+    let mut stream = client
+        .stream_with_mode(request.clone(), true)
+        .await
+        .unwrap();
+    let ModelStreamEvent::Response { response } = stream.next().await.unwrap().unwrap() else {
+        panic!("expected completed response");
+    };
+    assert_eq!(response.messages.len(), 4);
+    let mut next = with_agents(request);
+    next.messages.extend(response.messages);
+    let replay: CanonicalModelRequest =
+        serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
+    assert_eq!(replay.reasoning.effort.as_deref(), Some("persistent"));
+    run(&client, replay, false).await;
+
+    let sent = server.await.unwrap();
+    for request in &sent {
+        let body = body(request);
+        assert_eq!(
+            body["reasoning"],
+            json!({"experimental":{"persistent":{"deadline":"24h"}},"summary":"auto"})
+        );
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["store"], false);
+        assert_eq!(body["input"][0]["encrypted_content"], "opaque+/=");
+    }
+    assert_eq!(body(&sent[0])["tools"], json!([{"type":"clock"}]));
+    let resumed = body(&sent[1]);
+    assert_eq!(resumed["tools"][0]["name"], "spawn_agent");
+    assert_eq!(resumed["tools"][1], json!({"type":"clock"}));
+    assert_eq!(
+        &resumed["input"].as_array().unwrap()[2..],
+        timing.as_array().unwrap()
+    );
+    next.model.model = "other".into();
+    assert!(
+        client
+            .request_body(&next, true)
+            .unwrap_err()
+            .to_string()
+            .contains("gpt-6.3-astra")
+    );
+    next.reasoning.effort = Some("high".into());
+    assert_eq!(
+        client.request_body(&next, true).unwrap()["input"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn ultra_prompts_only_with_available_delegation_and_preserves_regular_efforts() {
+    let root = tempfile::tempdir().unwrap();
+    let (url, server) = test_http::server(vec![
+        catalog(vec![remote_model("a", 0, false, &["high", "ultra"])]),
+        complete(),
+        complete(),
+        complete(),
+        complete(),
+        complete(),
+    ])
+    .await;
+    let subscription = OpenAiResponsesClient::from_codex_config(json!({
+        "auth_file":auth_file(root.path()), "base_url":url,
+    }))
+    .unwrap();
+    let mut api =
+        OpenAiResponsesClient::from_provider_config(json!({"api_key":"fixture-key"})).unwrap();
+    api.base_url = url;
+    run(&subscription, with_agents(request("a", "ultra")), true).await;
+    run(&api, with_agents(request("gpt-6.3-astra", "ultra")), true).await;
+    run(&api, request("gpt-6.3-astra", "ultra"), true).await;
+    run(&api, with_agents(request("gpt-6.3-astra", "max")), true).await;
+    let mut other = with_agents(request("other", "ultra"));
+    other.reasoning.summary = false;
+    other.tool_choice = ToolChoice::None;
+    run(&api, other, true).await;
+    let sent = server.await.unwrap();
+    for (i, effort) in [(1, "high"), (2, "max"), (3, "max"), (4, "max")] {
+        let body = body(&sent[i]);
+        assert_eq!(body["reasoning"]["effort"], effort);
+        if i < 3 {
+            assert_eq!(body["input"][0]["role"], "developer");
+            assert!(
+                body["input"][0]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("<multi_agent_mode>")
+            );
+        } else {
+            assert_eq!(body["input"][0]["type"], "reasoning");
+        }
+    }
+    assert!(body(&sent[5]).get("reasoning").is_none());
+    assert_eq!(body(&sent[5])["input"][0]["type"], "reasoning");
 }

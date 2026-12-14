@@ -4,31 +4,64 @@
 Responses endpoint. Это адаптация сетевого пути, а не копия всего runtime
 Codex или OpenCode.
 
-## Уровни рассуждения в подписке
+## Уровни и режимы рассуждения OpenAI
 
-В профиле, каталоге для интерфейса и сохранённом запросе остаётся выбранное
-значение. Только перед отправкой `openai_codex` преобразует поле
-`reasoning.effort` в теле `POST /responses` по
-[правилам Codex](https://github.com/openai/codex/blob/48056df0e4609ead93c7224c0a0d15f8aa107ecb/codex-rs/protocol/src/openai_models/reasoning_effort.rs).
+В профиле и истории сохраняется выбор пользователя. `ultra` и `persistent`
+обрабатываются при сборке запроса. Обычные уровни, в том числе `max`,
+и настройка `reasoning.summary` передаются без подмены. Другие серверы
+с совместимым API продолжают получать исходные значения.
 
-- При выборе `persistent` уходит `disabled`. Для этого каталог не требуется.
-- Для `ultra` используется `multi_agent_reasoning_effort` выбранной модели,
-  если он входит в её `supported_reasoning_levels` и отличается от `ultra`.
-  Иначе выбирается `max`, если он доступен, затем последний уровень кроме
-  `ultra` в порядке каталога. Если подходящего уровня или самой модели в
-  полученном каталоге нет, используется `medium`.
-- Только `ultra` требует метаданных при отправке. Клиент использует тот же
-  пятиминутный кэш `/models`, что и при показе списка моделей. Разные
-  подключения не делят этот кэш. Если каталог не удалось обновить, клиент
-  возвращает ошибку до отправки задачи. Транспортный повтор использует те же
-  сериализованные байты.
+### Подписка ChatGPT
 
-Преобразование сохраняет `reasoning.summary` и контекст запроса. Оно не
-меняет инструкции, время работы задачи, управление подагентами и доступность
-режимов у других провайдеров. У Codex есть отдельные
-[ограничения поставщиков](https://github.com/openai/codex/blob/48056df0e4609ead93c7224c0a0d15f8aa107ecb/codex-rs/model-provider/src/capabilities.rs).
-Здесь преобразование ограничено подпиской ChatGPT. Обычный OpenAI API и
-совместимые серверы получают выбранное значение без изменений.
+Доступные пункты меню определяет каталог конкретной модели. Преобразование
+опирается на [реализацию Codex](https://github.com/openai/codex/blob/4a0dc511098c2890dc31eedc744a61a3845dc4bc/codex-rs/protocol/src/openai_models/reasoning_effort.rs#L11-L38).
+
+- `persistent` отправляет `reasoning.effort = "disabled"` и локальную инструкцию
+  разработчика `<persistent_mode>` для продолжения и проверки работы в пределах
+  задания. Такое сочетание [проверяет Codex](https://github.com/openai/codex/blob/4a0dc511098c2890dc31eedc744a61a3845dc4bc/codex-rs/core/tests/suite/remote_models.rs#L641-L753).
+  Proteus не импортирует удалённые инструкции каталога и не запускает таймер
+  или дополнительный цикл после завершения задачи.
+- Для `ultra` используется доступный `multi_agent_reasoning_effort`, затем
+  `max`, затем последний уровень в порядке каталога. При выборе исключаются
+  оба локальных режима, чтобы не отправить их как уровень. Если подходящего
+  уровня или модели в каталоге нет, используется `medium`.
+  Клиент использует общий с меню пятиминутный кэш `/models` данного
+  подключения. Ошибка обновления останавливает отправку задачи.
+  Транспортный повтор использует те же сериализованные байты.
+
+### Публичный Responses API
+
+Для настроенного подключения `openai` с `supports_reasoning_config = true`
+на `https://api.openai.com/v1` можно добавить в профиль такой пресет.
+
+```toml
+[providers.astra]
+provider = "openai"
+model = "gpt-6.3-astra"
+stream = true
+reasoning_efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+
+[providers.astra.reasoning]
+effort = "high"
+summary = true
+```
+
+Для [Persistent на Astra](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+адаптер убирает `reasoning.effort`, устанавливает
+`reasoning.experimental.persistent.deadline = "24h"` и добавляет инструмент
+`clock`. При `store = false` история сохраняет `reasoning_deadline`,
+`current_time_reminder`, `clock_call` и `clock_call_output` в порядке ответа.
+Повторная отправка этих элементов сохраняет срок при продолжении работы.
+Автоматического продления нет. Для других моделей адаптер возвращает ошибку
+до отправки запроса с `persistent`.
+
+В режиме `ultra` Astra получает [уровень `max`](https://developers.openai.com/api/docs/models/gpt-6.3-astra).
+У других моделей публичного API уровень выбирает сам сервер. Для обоих
+подключений OpenAI при доступном `spawn_agent` адаптер добавляет к запросу
+краткую локальную инструкцию `<multi_agent_mode>` по образцу
+[режима Codex](https://github.com/openai/codex/blob/4a0dc511098c2890dc31eedc744a61a3845dc4bc/codex-rs/core/src/session/multi_agents.rs#L111-L140).
+Она предлагает делегировать независимую работу. Права инструментов, доступные
+роли и лимиты параллелизма по-прежнему задаёт профиль Proteus.
 
 ## Серверное Сжатие Контекста
 

@@ -26,6 +26,10 @@ pub(crate) fn parse_output_item(
             }
             ContentPart::Reasoning { text, signature }
         }
+        _ if super::super::reasoning::is_timing_item(item) => ContentPart::Opaque {
+            format: super::super::reasoning::TIMING_FORMAT.to_owned(),
+            data: item.clone(),
+        },
         Some("compaction" | "compaction_summary") => ContentPart::Opaque {
             format: super::super::compaction::FORMAT.to_owned(),
             data: super::super::compaction::canonical_item(item)?,

@@ -51,7 +51,7 @@ impl Catalog {
         };
         let levels = &entry.reasoning_efforts;
         if let Some(preferred) = self.multi_agent_efforts.get(model)
-            && preferred != "ultra"
+            && !matches!(preferred.as_str(), "ultra" | "persistent")
             && levels.contains(preferred)
         {
             return preferred;
@@ -61,7 +61,7 @@ impl Catalog {
         }
         levels
             .iter()
-            .rfind(|level| *level != "ultra")
+            .rfind(|level| !matches!(level.as_str(), "ultra" | "persistent"))
             .map_or("medium", String::as_str)
     }
 }

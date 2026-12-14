@@ -81,6 +81,7 @@ pub(super) fn encode_request(
         &mut request.messages,
         profile.capabilities.supports_image_input,
         profile.capabilities.supports_compaction,
+        profile.public_api && super::reasoning::supports_persistent(&request.model.model),
         keep_history,
     )?);
 
@@ -393,6 +394,7 @@ fn to_openai_input(
     messages: &mut [CanonicalMessage],
     supports_image_input: bool,
     supports_compaction: bool,
+    replay_timing: bool,
     keep_history: bool,
 ) -> Result<Vec<Value>> {
     let mut input: Vec<Value> = Vec::new();
@@ -480,6 +482,18 @@ fn to_openai_input(
                 }
                 ContentPart::Reasoning { text, signature } => {
                     openai_reasoning_item(text, signature.as_mut(), keep_history)
+                }
+                ContentPart::Opaque { format, data }
+                    if format == super::reasoning::TIMING_FORMAT =>
+                {
+                    // A model switch can retain API timing history in the journal.
+                    if !replay_timing {
+                        continue;
+                    }
+                    if !super::reasoning::is_timing_item(data) {
+                        return Err(anyhow!("invalid OpenAI persistent timing item"));
+                    }
+                    history_field(data, keep_history)
                 }
                 ContentPart::Opaque { format, data } => {
                     if format != super::compaction::FORMAT {

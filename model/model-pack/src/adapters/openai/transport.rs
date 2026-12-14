@@ -158,6 +158,9 @@ impl OpenAiResponsesClient {
             &self.model_profile,
             mode == ResponseMode::StreamWithFallback,
         )?;
+        if self.codex.is_some() || self.model_profile.public_api {
+            super::reasoning::apply_mode(&mut body, self.codex.is_some())?;
+        }
         if let Some(go) = &self.go {
             go.filter_sampling(&request.model.model, &mut body)?;
         }
@@ -225,17 +228,11 @@ impl OpenAiResponsesClient {
         let url = format!("{}/responses", self.base_url);
         let (headers, refresh) = if let Some(codex) = &self.codex {
             let auth = &codex.auth;
-            // Resolve local selections only on the subscription wire. The
-            // canonical request, reasoning history and public catalog retain
-            // their original values. HTTP retries reuse the encoded bytes.
-            match body["reasoning"]["effort"].as_str() {
-                Some("persistent") => body["reasoning"]["effort"] = json!("disabled"),
-                Some("ultra") => {
-                    let model = body["model"].as_str().context("missing Codex model")?;
-                    let catalog = self.subscription_catalog(codex).await?;
-                    body["reasoning"]["effort"] = json!(catalog.ultra_effort(model));
-                }
-                _ => {}
+            // Only this mode needs asynchronous subscription metadata.
+            if body["reasoning"]["effort"] == "ultra" {
+                let model = body["model"].as_str().context("missing Codex model")?;
+                let catalog = self.subscription_catalog(codex).await?;
+                body["reasoning"]["effort"] = json!(catalog.ultra_effort(model));
             }
             let access = auth.access(None).await?;
             (access.headers, Some((auth, access.token)))
