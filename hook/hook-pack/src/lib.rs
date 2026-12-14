@@ -138,21 +138,48 @@ impl HookModule for OutputBudget {
         Ok(self.apply(&checked.event))
     }
 }
-pub fn register_hook(
-    registry: &mut dyn ModuleRegistry,
+
+// A catalog install declares both exports before the user enables or
+// configures either. Allow schema discovery without inventing instructions
+// or a budget. A call still requires a configured hook.
+struct Unconfigured(String);
+
+impl HookModule for Unconfigured {
+    fn needs_conversation(&self) -> bool {
+        false
+    }
+
+    fn invoke_json(
+        &self,
+        _input_json: String,
+        _host: &mut dyn HookModuleHost,
+    ) -> ProcessModuleResult<String> {
+        Err(error(format!(
+            "{}: заполните обязательные поля хука перед запуском",
+            self.0
+        )))
+    }
+}
+
+fn load_hook(
     module_id: &str,
-) -> ProcessModuleResult<()> {
+    config: &serde_json::Value,
+) -> ProcessModuleResult<Box<dyn HookModule>> {
     let hook: Box<dyn HookModule> = match module_id {
+        "hook.instructions" | "hook.output_budget"
+            if config.as_object().is_some_and(|map| map.is_empty()) =>
+        {
+            Box::new(Unconfigured(module_id.to_owned()))
+        }
         "hook.instructions" => {
-            let config =
-                InstructionsConfig::deserialize(registry.module_config()).map_err(error)?;
+            let config = InstructionsConfig::deserialize(config).map_err(error)?;
             if config.text.trim().is_empty() {
                 return Err(error("hook.instructions text must not be blank"));
             }
             Box::new(Instructions(config))
         }
         "hook.output_budget" => {
-            let config = BudgetConfig::deserialize(registry.module_config()).map_err(error)?;
+            let config = BudgetConfig::deserialize(config).map_err(error)?;
             if config.max_bytes == 0 || config.head_bytes > config.max_bytes {
                 return Err(error(
                     "hook.output_budget requires max_bytes > 0 and head_bytes <= max_bytes",
@@ -162,6 +189,14 @@ pub fn register_hook(
         }
         _ => return Err(error(format!("unknown hook module {module_id}"))),
     };
+    Ok(hook)
+}
+
+pub fn register_hook(
+    registry: &mut dyn ModuleRegistry,
+    module_id: &str,
+) -> ProcessModuleResult<()> {
+    let hook = load_hook(module_id, registry.module_config())?;
     registry.register_hook(module_id.to_owned(), hook)
 }
 
@@ -177,6 +212,32 @@ mod tests {
         fn is_cancelled(&self) -> ProcessModuleResult<bool> {
             Ok(false)
         }
+    }
+    #[test]
+    fn new_catalog_install_exposes_schemas_without_enabling_empty_hooks() {
+        for id in ["hook.instructions", "hook.output_budget"] {
+            let hook = load_hook(id, &serde_json::json!({})).unwrap();
+            assert!(!hook.needs_conversation());
+            let error = hook.invoke_json("{}".to_owned(), &mut NoHost).unwrap_err();
+            assert!(error.to_string().contains(id));
+            assert!(config_schema(id).fields.iter().all(|field| field.required));
+        }
+        assert!(load_hook("unknown", &serde_json::json!({})).is_err());
+        assert!(
+            load_hook(
+                "hook.instructions",
+                &serde_json::json!({"text":" ", "placement":"append"})
+            )
+            .is_err()
+        );
+        assert!(
+            load_hook(
+                "hook.output_budget",
+                &serde_json::json!({"max_bytes":2,"head_bytes":3})
+            )
+            .is_err()
+        );
+        assert!(load_hook("hook.output_budget", &serde_json::json!({"head_bytes":1})).is_err());
     }
     #[test]
     fn budget_preserves_utf8_and_strict_byte_limit() {
