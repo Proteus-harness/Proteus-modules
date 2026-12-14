@@ -59,7 +59,34 @@ fn metadata_request_error(operation: &str, error: reqwest::Error) -> anyhow::Err
     anyhow::anyhow!("ChatGPT {operation} request failed: {cause:#}")
 }
 
+pub(super) async fn metadata_bytes(
+    operation: &str,
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    ensure!(
+        response.status().is_success(),
+        "{operation} returned HTTP {}",
+        response.status().as_u16()
+    );
+    let mut raw = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| e.without_url())?;
+        ensure!(
+            chunk.len() <= limit - raw.len(),
+            "{operation} exceeds size limit"
+        );
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
 impl OpenAiResponsesClient {
+    pub(super) fn api_key(&self) -> Result<String> {
+        read_secret_from_config(&self.secret_config, "OPENAI_API_KEY", "openai_api_key")
+    }
+
     pub(crate) fn from_codex_config(mut config: Value) -> Result<Self> {
         let base_url = validate_endpoint(super::codex_config::prepare(&mut config)?)?;
         let auth = CodexAuth::from_config(&config)?;
@@ -239,11 +266,7 @@ impl OpenAiResponsesClient {
         } else {
             let key = match &self.go {
                 Some(go) => go.key(&self.secret_config)?,
-                None => read_secret_from_config(
-                    &self.secret_config,
-                    "OPENAI_API_KEY",
-                    "openai_api_key",
-                )?,
+                None => self.api_key()?,
             };
             let mut bearer = HeaderValue::from_str(&format!("Bearer {key}"))?;
             bearer.set_sensitive(true);

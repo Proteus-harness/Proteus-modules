@@ -23,6 +23,7 @@ use crate::{
     model_standard::{CanonicalMessage, ContentPart, FinishReason, MessageRole},
 };
 
+mod api_catalog;
 mod api_identity;
 mod codex_catalog;
 #[cfg(test)]
@@ -264,7 +265,10 @@ impl Model for OpenAiResponsesClient {
         if let Some(go) = &self.go {
             return Ok(Some(go.catalog(&self.http).await));
         }
-        self.codex_catalog().await
+        if let Some(codex) = &self.codex {
+            return Ok(Some(self.subscription_catalog(codex).await?.public.clone()));
+        }
+        self.api_catalog().await
     }
 
     fn id(&self) -> std::borrow::Cow<'static, str> {

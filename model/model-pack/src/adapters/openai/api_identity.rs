@@ -34,11 +34,16 @@ impl ApiIdentity {
         })
     }
 
-    pub(super) fn headers(&self, client_metadata: &BTreeMap<String, String>) -> Result<HeaderMap> {
+    pub(super) fn metadata_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         if let Some(value) = &self.user_agent {
             headers.insert(USER_AGENT, value.clone());
         }
+        headers
+    }
+
+    pub(super) fn headers(&self, client_metadata: &BTreeMap<String, String>) -> Result<HeaderMap> {
+        let mut headers = self.metadata_headers();
         if let Some(name) = &self.session_header {
             let session = client_metadata
                 .get("session_id")

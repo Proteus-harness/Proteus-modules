@@ -122,7 +122,7 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
     let base_url = Field::new(
         "base_url",
         "Адрес сервера",
-        "Базовый адрес API для этого подключения; не определяет выбранную модель.",
+        "Например, https://host/v1. К адресу добавляются /models для списка моделей и /responses для чата.",
         Kind::text(),
     )
     .with_default(super::openai::OPENAI_BASE_URL);
@@ -171,9 +171,11 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
             "Имя поля в файле с ключом.",
             Kind::text(),
         )
-        .with_default("api_key"),
+        .with_default("openai_api_key"),
     ));
-    fields.push(auth(api_key(OPENAI_HINT)));
+    fields.push(auth(api_key(
+        "Для списка моделей укажите ключ или его источник явно. Для чата по умолчанию используется OPENAI_API_KEY.",
+    )));
 
     let cache = section(
         "cache",

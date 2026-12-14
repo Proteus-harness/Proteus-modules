@@ -1,0 +1,213 @@
+//! API-key endpoints publish selection metadata independently of Codex OAuth.
+use std::{collections::HashSet, time::Duration};
+
+use anyhow::{Result, anyhow};
+use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
+use reqwest::StatusCode;
+use serde::Deserialize;
+
+use super::{OpenAiResponsesClient, catalog_display_name, transport::metadata_bytes};
+
+#[derive(Deserialize)]
+struct Models {
+    data: Vec<Row>,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    id: String,
+    display_name: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+}
+
+impl OpenAiResponsesClient {
+    pub(super) async fn api_catalog(&self) -> Result<Option<ModelCatalog>> {
+        let mut request = self
+            .http
+            .get(format!("{}/models", self.base_url))
+            .headers(self.api_identity.metadata_headers())
+            .timeout(Duration::from_secs(10));
+        // Automatic discovery must not send an ambient OpenAI key to a
+        // third-party endpoint. An explicit key source still fails if missing.
+        if self.model_profile.public_api
+            || ["api_key", "api_key_file", "api_key_env"]
+                .iter()
+                .any(|key| self.secret_config[*key].is_string())
+        {
+            let key = self.api_key()?;
+            if !key.trim().is_empty() {
+                request = request.bearer_auth(key);
+            }
+        }
+        let response = request.send().await.map_err(|e| e.without_url())?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::NOT_IMPLEMENTED
+                | StatusCode::NO_CONTENT
+        ) {
+            return Ok(None);
+        }
+        let raw = metadata_bytes("OpenAI model catalog", response, 8 * 1024 * 1024).await?;
+        let response: Models = serde_json::from_slice(&raw).map_err(|_| {
+            anyhow!("invalid OpenAI model catalog response: expected data with model IDs")
+        })?;
+        // Gateways can list the same ID via several upstreams. Keep the
+        // provider's first label and ordering without importing capabilities.
+        let mut seen = HashSet::new();
+        let mut models = Vec::with_capacity(response.data.len());
+        for row in response.data {
+            if row.id.trim().is_empty() || !seen.insert(row.id.clone()) {
+                continue;
+            }
+            let label = row
+                .display_name
+                .filter(|name| !name.trim().is_empty())
+                .or(row.name);
+            models.push(ModelCatalogEntry {
+                display_name: catalog_display_name(label, &row.id),
+                id: row.id,
+                description: row.description,
+                hidden: false,
+                reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+            });
+        }
+        let catalog = ModelCatalog { models };
+        catalog.validate().map_err(anyhow::Error::msg)?;
+        Ok(Some(catalog))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{adapters::test_http, contracts::Model};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn compatible_catalog_preserves_prefix_and_uses_api_identity_without_session_or_oauth() {
+        let body = json!({"object":"list","data":[
+            {"id":"vendor/alpha", "object":"model", "owned_by":"org", "base_instructions":"ignore"},
+            {"id":"beta", "name":"B", "description":"fixture", "reasoning_efforts":["unknown"]},
+            {"id":"vendor/alpha", "name":"duplicate"},
+            {"id":"   "},
+            {"id":"gamma","display_name":"G","name":"unused"}
+        ]});
+        let (url, server) =
+            test_http::server(vec![(200, "application/json", body.to_string())]).await;
+        let client = OpenAiResponsesClient::from_provider_config(json!({
+            "implementation":"openai_compatible", "api_key":"fixture",
+            "base_url":format!("{url}/gateway/v1///"),
+            "user_agent":"test-client", "session_header":"X-Session"
+        }))
+        .unwrap();
+        let catalog = client.catalog().await.unwrap().unwrap();
+        catalog.validate().unwrap();
+        let labels: Vec<_> = catalog
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.display_name.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("vendor/alpha", "vendor/alpha"),
+                ("beta", "B"),
+                ("gamma", "G")
+            ]
+        );
+        assert_eq!(catalog.models[1].description.as_deref(), Some("fixture"));
+        assert!(
+            catalog
+                .models
+                .iter()
+                .all(|m| !m.hidden && m.reasoning_efforts.is_empty())
+        );
+        let sent = server.await.unwrap();
+        assert_eq!(sent[0].target, "GET /gateway/v1/models HTTP/1.1");
+        assert_eq!(sent[0].headers["authorization"], "Bearer fixture");
+        assert_eq!(sent[0].headers["user-agent"], "test-client");
+        assert!(!sent[0].headers.contains_key("x-session"));
+        assert!(!sent[0].headers.contains_key("chatgpt-account-id"));
+        assert!(sent[0].body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_catalog_uses_profile_files_and_rereads_key_on_refresh() {
+        let (url, server) = test_http::server(vec![
+            (401, "application/json", "never-log-this".into()),
+            (200, "application/json", r#"{"data":[]}"#.into()),
+        ])
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("fixture.json");
+        let save = |key: &str| {
+            std::fs::write(
+                &file,
+                json!({"url":format!("{url}/v1"), "token":key}).to_string(),
+            )
+            .unwrap()
+        };
+        save("old");
+        let client = OpenAiResponsesClient::from_provider_config(json!({
+            "implementation":"openai", "base_url_file":file,"base_url_json_key":"url",
+            "api_key_file":file,"api_key_json_key":"token"
+        }))
+        .unwrap();
+        let error = format!("{:#}", client.catalog().await.unwrap_err());
+        assert!(error.contains("401"));
+        assert!(!error.contains("never-log-this"));
+        save("new");
+        assert!(client.catalog().await.unwrap().unwrap().models.is_empty());
+        let sent = server.await.unwrap();
+        assert_eq!(sent[0].target, "GET /v1/models HTTP/1.1");
+        assert_eq!(sent[0].headers["authorization"], "Bearer old");
+        assert_eq!(sent[1].headers["authorization"], "Bearer new");
+    }
+
+    #[tokio::test]
+    async fn compatible_catalog_can_be_anonymous_or_unsupported() {
+        let (url, server) = test_http::server(vec![
+            (404, "text/plain", "unknown endpoint".into()),
+            (
+                200,
+                "application/json",
+                r#"{"data":[{"id":"local"}]}"#.into(),
+            ),
+        ])
+        .await;
+        let client = OpenAiResponsesClient::from_provider_config(json!({
+            "implementation":"openai_compatible", "base_url":url
+        }))
+        .unwrap();
+        assert_eq!(client.catalog().await.unwrap(), None);
+        assert_eq!(
+            client.catalog().await.unwrap().unwrap().models[0].id,
+            "local"
+        );
+        for request in server.await.unwrap() {
+            assert!(!request.headers.contains_key("authorization"));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_api_catalog_does_not_echo_response() {
+        let (url, server) = test_http::server(vec![(
+            200,
+            "application/json",
+            r#"{"data":"never-log-this"}"#.into(),
+        )])
+        .await;
+        let client = OpenAiResponsesClient::from_provider_config(json!({
+            "base_url":url, "api_key":"fixture"
+        }))
+        .unwrap();
+        let error = format!("{:#}", client.catalog().await.unwrap_err());
+        assert!(error.contains("invalid OpenAI model catalog"));
+        assert!(!error.contains("never-log-this"));
+        assert_eq!(server.await.unwrap()[0].target, "GET /models HTTP/1.1");
+    }
+}

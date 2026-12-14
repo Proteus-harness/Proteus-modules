@@ -163,9 +163,7 @@ async fn catalog_refreshes_rejected_auth_and_reports_failures_without_stale_fall
 }
 
 #[tokio::test]
-async fn catalog_rejects_invalid_metadata_and_api_adapter_does_not_read_oauth() {
-    let api = OpenAiResponsesClient::from_provider_config(json!({})).unwrap();
-    assert_eq!(api.catalog().await.unwrap(), None);
+async fn catalog_rejects_invalid_metadata() {
     let root = tempfile::tempdir().unwrap();
     let auth_file = super::codex_tests::auth_file(root.path());
     let mut invalid = remote_model("model", 0, false, &["high"]);

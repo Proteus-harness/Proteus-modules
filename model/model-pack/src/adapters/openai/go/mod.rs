@@ -5,9 +5,8 @@ mod quota;
 #[cfg(test)]
 mod tests;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use catalog::Models;
-use futures_util::StreamExt;
 use proteus_contracts::{
     contracts::{ModelCatalog, ModelQuotaSnapshot},
     model_standard::ModelCapabilities,
@@ -228,20 +227,5 @@ fn write_catalog_snapshot(path: &Path, data: &[u8]) -> Result<()> {
 }
 async fn bytes(request: RequestBuilder, limit: usize) -> Result<Vec<u8>> {
     let response = request.send().await.map_err(|e| e.without_url())?;
-    ensure!(
-        response.status().is_success(),
-        "OpenCode metadata returned HTTP {}",
-        response.status().as_u16()
-    );
-    let mut raw = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(chunk) = chunks.next().await {
-        let chunk = chunk.map_err(|e| e.without_url())?;
-        ensure!(
-            chunk.len() <= limit - raw.len(),
-            "OpenCode metadata exceeds size limit"
-        );
-        raw.extend_from_slice(&chunk);
-    }
-    Ok(raw)
+    super::transport::metadata_bytes("OpenCode metadata", response, limit).await
 }

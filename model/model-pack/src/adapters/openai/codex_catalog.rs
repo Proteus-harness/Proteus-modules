@@ -128,13 +128,6 @@ struct RemoteEffort {
 }
 
 impl OpenAiResponsesClient {
-    pub(super) async fn codex_catalog(&self) -> Result<Option<ModelCatalog>> {
-        let Some(codex) = &self.codex else {
-            return Ok(None);
-        };
-        Ok(Some(self.subscription_catalog(codex).await?.public.clone()))
-    }
-
     pub(super) async fn subscription_catalog(
         &self,
         codex: &super::Subscription,
