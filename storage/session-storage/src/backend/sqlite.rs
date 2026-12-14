@@ -67,55 +67,52 @@ fn open_source(dir: &Path, id: SessionId) -> Result<(Option<Connection>, u64)> {
     Ok((conn, end))
 }
 
-fn snapshot_source(
-    conn: Option<Connection>,
-    id: SessionId,
-    mut end: u64,
-    hint: Option<&PrefixHint>,
-) -> Result<SqliteSnapshot> {
+fn hash_prefix(
+    conn: Option<&Connection>,
+    end: u64,
+    observe: impl Fn(usize),
+) -> Result<(HashContext, u64)> {
     let mut hash = HashContext::new(&SHA256);
-    if let Some(conn) = &conn {
-        if let Some(hint) = hint {
-            ensure!(
-                end >= hint.extent,
-                "SQLite journal shortened below cached prefix"
-            );
-            end = hint.extent;
-        } else {
-            let mut stmt =
-                conn.prepare("SELECT payload FROM journal WHERE sequence<=?1 ORDER BY sequence")?;
-            let mut rows = stmt.query([i64::try_from(end)?])?;
-            while let Some(row) = rows.next()? {
-                let bytes = payload_bytes(row, 0)?;
-                crate::diagnostics::fingerprint(bytes.len());
-                hash.update(bytes);
-            }
+    let mut count = 0;
+    if let Some(conn) = conn {
+        let mut stmt =
+            conn.prepare("SELECT payload FROM journal WHERE sequence<=?1 ORDER BY sequence")?;
+        let mut rows = stmt.query([i64::try_from(end)?])?;
+        while let Some(row) = rows.next()? {
+            let bytes = payload_bytes(row, 0)?;
+            observe(bytes.len());
+            hash.update(bytes);
+            count += 1;
         }
     }
-    let fingerprint = if let Some(hint) = hint {
-        hint.fingerprint.clone()
-    } else {
-        crate::io::digest_hex(hash.finish())
-    };
+    Ok((hash, count))
+}
+
+fn snapshot_source(conn: Option<Connection>, id: SessionId, end: u64) -> Result<SqliteSnapshot> {
+    let (hash, _) = hash_prefix(conn.as_ref(), end, crate::diagnostics::fingerprint)?;
+    let fingerprint = crate::io::digest_hex(hash.finish());
     Ok(SqliteSnapshot::at_start(conn, id, end, fingerprint, None))
 }
 
 impl Sqlite {
-    fn projected_head(dir: &Path, id: SessionId) -> Result<Option<(Connection, projection::Head)>> {
+    fn projected_head(
+        dir: &Path,
+        id: SessionId,
+    ) -> Result<Option<(Connection, projection::Index)>> {
         let (conn, end) = open_source(dir, id)?;
         let Some(conn) = conn else {
             return Ok(None);
         };
-        Ok(projection::read_head(&conn, end)?.map(|head| (conn, head)))
+        Ok(projection::read_head(&conn, end)?.map(|index| (conn, index)))
     }
 
     pub(crate) fn indexed_snapshot(
         dir: &Path,
         id: SessionId,
     ) -> Result<Option<(Box<dyn RecordSnapshot>, StorageRevision)>> {
-        Ok(Self::projected_head(dir, id)?.map(|(conn, head)| {
-            let revision = head.revision;
-            let source = SqliteSnapshot::projected(conn, id, head);
+        Ok(Self::projected_head(dir, id)?.map(|(conn, index)| {
+            let revision = index.head.revision;
+            let source = SqliteSnapshot::projected(conn, id, index);
             (Box::new(source) as Box<dyn RecordSnapshot>, revision)
         }))
     }
@@ -132,13 +129,14 @@ impl Sqlite {
             crate::display::DisplayRecords,
         )>,
     > {
-        let Some((conn, head)) = Self::projected_head(dir, id)? else {
+        let Some((conn, index)) = Self::projected_head(dir, id)? else {
             return Ok(None);
         };
+        let head = &index.head;
         if head.checkpoint_seq == 0 || budget == 0 {
             return Ok(None);
         }
-        let Some(fold) = projection::restore(&conn, id, &head)? else {
+        let Some(fold) = projection::restore(&conn, id, head)? else {
             return Ok(None);
         };
         // Only the resume state must survive the independent display scan.
@@ -152,7 +150,7 @@ impl Sqlite {
         if display.bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64 {
             let _ = conn.release_memory();
         }
-        let source = SqliteSnapshot::projected(conn, id, head);
+        let source = SqliteSnapshot::projected(conn, id, index);
         Ok(Some((Box::new(source), state, display)))
     }
 
@@ -162,20 +160,20 @@ impl Sqlite {
         cached: Option<&proteus_contracts::contracts::StorageSnapshot>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<JournalRecord>, bool)> {
-        let Some((conn, head)) = Self::projected_head(dir, session.session_id)? else {
+        let Some((conn, index)) = Self::projected_head(dir, session.session_id)? else {
             return Ok((Vec::new(), false));
         };
         if cached.is_some_and(|cached| {
             &cached.session == session
-                && cached.revision == head.revision
-                && cached.content_sha256 == head.fingerprint
+                && cached.revision == index.head.revision
+                && cached.content_sha256 == index.fingerprint
         }) {
             return Ok((Vec::new(), true));
         }
         let records = projection::display_tail(
             &conn,
             session.session_id,
-            head.revision.session_seq,
+            index.head.revision.session_seq,
             cancelled,
         )?;
         Ok((records, false))
@@ -209,10 +207,12 @@ impl Sqlite {
                     conn,
                     end,
                     id,
-                    after: end,
+                    cursor: PageCursor {
+                        position: end,
+                        hash,
+                    },
                     fingerprint,
                     projection: None,
-                    current_hash: hash,
                 }),
                 folded,
             ));
@@ -255,13 +255,13 @@ impl Sqlite {
         initialize: impl Fn() -> T,
         visit: impl Fn(&mut T, JournalRecord, Option<String>) -> Result<()>,
     ) -> Result<(Box<dyn RecordSnapshot>, T)> {
-        let mut source = snapshot_source(conn, id, end, None)?;
+        let mut source = snapshot_source(conn, id, end)?;
         let mut folded = initialize();
         if !source.try_visit_rows(cut, &mut |record, boundary| {
             visit(&mut folded, record, boundary)
         })? {
             while let Some(record) = source.next()? {
-                let boundary = boundary_digest(&source.current_hash, cut, record.session_seq);
+                let boundary = boundary_digest(&source.cursor.hash, cut, record.session_seq);
                 visit(&mut folded, record, boundary)?;
             }
         }
@@ -282,7 +282,7 @@ impl Sqlite {
 
         // Unexpected ordering falls back on the same pinned transaction.
         // Start a new fold: no partial result can escape the cursor path.
-        let mut source = snapshot_source(conn, id, end, None)?;
+        let mut source = snapshot_source(conn, id, end)?;
         let mut folded = T::default();
         while let Some(record) = source.next()? {
             apply(&mut folded, record)?;
@@ -351,7 +351,7 @@ fn replay_catalog_rows<T: Default>(
 impl JournalBackend for Sqlite {
     fn snapshot(&mut self, dir: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
         let (conn, end) = open_source(dir, id)?;
-        Ok(Box::new(snapshot_source(conn, id, end, None)?))
+        Ok(Box::new(snapshot_source(conn, id, end)?))
     }
     fn snapshot_warm(
         &mut self,
@@ -363,13 +363,24 @@ impl JournalBackend for Sqlite {
         let head = if let Some(conn) = &conn
             && end == hint.extent
         {
-            projection::read_head(conn, end)?.filter(|head| head.fingerprint == hint.fingerprint)
+            projection::read_head(conn, end)?
+                .filter(|index| index.fingerprint == hint.fingerprint)
+                .map(|index| index.head)
         } else {
             None
         };
-        let mut source = snapshot_source(conn, id, end, Some(hint))?;
-        source.projection = head;
-        Ok(Box::new(source))
+        ensure!(
+            conn.is_none() || end >= hint.extent,
+            "SQLite journal shortened below cached prefix"
+        );
+        let extent = if conn.is_some() { hint.extent } else { end };
+        Ok(Box::new(SqliteSnapshot::at_start(
+            conn,
+            id,
+            extent,
+            hint.fingerprint.clone(),
+            head,
+        )))
     }
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()> {
         ensure!(
@@ -398,8 +409,8 @@ impl JournalBackend for Sqlite {
         let conn = self.writer.as_ref().expect("writer opened");
         let tx = conn.unchecked_transaction()?;
         let seq = encoded_rows::max_sequence(&tx)?;
-        if let Some(head) = projection::read_head(&tx, seq)?
-            && let Some(fold) = projection::restore(&tx, id, &head)?
+        if let Some(index) = projection::read_head(&tx, seq)?
+            && let Some(fold) = projection::restore(&tx, id, &index.head)?
         {
             tx.commit()?;
             return Ok(Some(fold));
@@ -463,20 +474,19 @@ impl JournalBackend for Sqlite {
 struct SqliteSnapshot {
     conn: Option<Connection>,
     end: u64,
-    after: u64,
+    cursor: PageCursor,
     id: SessionId,
     fingerprint: String,
-    current_hash: HashContext,
     projection: Option<projection::Head>,
 }
 impl SqliteSnapshot {
-    fn projected(conn: Connection, id: SessionId, head: projection::Head) -> Self {
+    fn projected(conn: Connection, id: SessionId, index: projection::Index) -> Self {
         Self::at_start(
             Some(conn),
             id,
-            head.revision.session_seq,
-            head.fingerprint.clone(),
-            Some(head),
+            index.head.revision.session_seq,
+            index.fingerprint,
+            Some(index.head),
         )
     }
 
@@ -491,9 +501,8 @@ impl SqliteSnapshot {
             conn,
             id,
             end,
-            after: 0,
+            cursor: PageCursor::fresh(0),
             fingerprint,
-            current_hash: HashContext::new(&SHA256),
             projection,
         }
     }
@@ -502,7 +511,7 @@ impl SqliteSnapshot {
     // digest directly when the caller does not need another string.
     fn verify_consumed_fingerprint(&self) -> Result<()> {
         ensure!(
-            crate::io::digest_matches(self.current_hash.clone().finish(), &self.fingerprint),
+            crate::io::digest_matches(self.cursor.hash.clone().finish(), &self.fingerprint),
             "SQLite snapshot prefix changed"
         );
         Ok(())
@@ -510,23 +519,14 @@ impl SqliteSnapshot {
 }
 
 impl RecordSnapshot for SqliteSnapshot {
-    fn page_cursor(&self) -> super::PageCursor {
-        super::PageCursor {
-            position: self.after,
-            hash: self.current_hash.clone(),
-        }
+    fn page_cursor(&self) -> PageCursor {
+        self.cursor.clone()
     }
-    fn restore_page_cursor(&mut self, cursor: super::PageCursor) -> Result<()> {
-        self.after = cursor.position;
-        self.current_hash = cursor.hash;
+    fn restore_page_cursor(&mut self, cursor: PageCursor) -> Result<()> {
+        self.cursor = cursor;
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<()> {
-        self.after = 0;
-        self.current_hash = HashContext::new(&SHA256);
-        Ok(())
-    }
     fn next(&mut self) -> Result<Option<JournalRecord>> {
         let Some(conn) = &self.conn else {
             return Ok(None);
@@ -535,7 +535,7 @@ impl RecordSnapshot for SqliteSnapshot {
             "SELECT sequence,payload FROM journal WHERE sequence>?1 AND sequence<=?2 ORDER BY sequence LIMIT 1",
         )?;
         let mut rows = stmt.query(params![
-            i64::try_from(self.after)?,
+            i64::try_from(self.cursor.position)?,
             i64::try_from(self.end)?
         ])?;
         let Some(row) = rows.next()? else {
@@ -544,10 +544,10 @@ impl RecordSnapshot for SqliteSnapshot {
         };
         let sequence: i64 = row.get(0)?;
         let bytes = payload_bytes(row, 1)?;
-        self.current_hash.update(bytes);
+        self.cursor.hash.update(bytes);
         let sequence = u64::try_from(sequence)?;
         let record = record::decode_for_session(self.id, sequence, bytes)?;
-        self.after = sequence;
+        self.cursor.position = sequence;
         Ok(Some(record))
     }
     fn try_visit_rows(
@@ -558,12 +558,11 @@ impl RecordSnapshot for SqliteSnapshot {
         let Some(conn) = &self.conn else {
             return Ok(false);
         };
-        if conn.is_autocommit() || self.after != 0 || !is_writer_journal(conn) {
+        if conn.is_autocommit() || self.cursor.position != 0 || !is_writer_journal(conn) {
             return Ok(false);
         }
 
-        let mut hash = HashContext::new(&SHA256);
-        let mut after = 0;
+        let mut cursor = PageCursor::fresh(0);
         {
             // Preserve the compatibility cursor's bounds and error precedence.
             let mut stmt = conn.prepare(
@@ -573,14 +572,13 @@ impl RecordSnapshot for SqliteSnapshot {
             while let Some(row) = rows.next()? {
                 let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
                 let bytes = payload_bytes(row, 1)?;
-                hash.update(bytes);
+                cursor.hash.update(bytes);
                 let record = record::decode_for_session(self.id, sequence, bytes)?;
-                visit(record, boundary_digest(&hash, cut, sequence))?;
-                after = sequence;
+                visit(record, boundary_digest(&cursor.hash, cut, sequence))?;
+                cursor.position = sequence;
             }
         }
-        self.current_hash = hash;
-        self.after = after;
+        self.cursor = cursor;
         self.verify_consumed_fingerprint()?;
         Ok(true)
     }
@@ -598,21 +596,11 @@ impl RecordSnapshot for SqliteSnapshot {
         if sequence > self.end {
             return Ok(None);
         }
-        let mut hash = HashContext::new(&SHA256);
-        if let Some(conn) = &self.conn {
-            let mut stmt =
-                conn.prepare("SELECT payload FROM journal WHERE sequence<=?1 ORDER BY sequence")?;
-            let mut rows = stmt.query([i64::try_from(sequence)?])?;
-            let mut count = 0;
-            while let Some(row) = rows.next()? {
-                hash.update(payload_bytes(row, 0)?);
-                count += 1;
-            }
-            ensure!(
-                count == sequence,
-                "SQLite journal prefix has a sequence gap"
-            );
-        }
+        let (hash, count) = hash_prefix(self.conn.as_ref(), sequence, |_| {})?;
+        ensure!(
+            self.conn.is_none() || count == sequence,
+            "SQLite journal prefix has a sequence gap"
+        );
         Ok(Some(crate::io::digest_hex(hash.finish())))
     }
     fn projected_usage(&self) -> Result<Option<proteus_contracts::domain::SessionUsageSnapshot>> {

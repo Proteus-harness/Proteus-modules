@@ -5,7 +5,7 @@ use super::AnthropicPromptCacheConfig;
 use crate::{
     adapters::context_render::{
         context_text_block, file_reference_block, into_instruction_text, join_paragraphs,
-        take_tool_result_text, text_block,
+        take_tool_result_text, text_block, tool_result_content,
     },
     domain::{ToolCallSurface, ToolChoice, ToolSurface},
     model_standard::{
@@ -38,11 +38,19 @@ pub(super) fn to_anthropic_request_with_cache(
     let (messages, system_parts) = to_anthropic_messages(request.messages)?;
     body["messages"] = Value::Array(messages);
 
-    // Exactly one breakpoint: system prefix, last tool, then request-level context.
+    // One breakpoint, claimed in order: system prefix, last tool, then full context.
     let mut cache = prompt_cache.enabled.then_some(prompt_cache);
+    let mut claim = |eligible| cache.take_if(|_| eligible).map(anthropic_cache_control);
     if let Some(system) = joined_instructions(request.instructions, system_parts) {
-        body["system"] =
-            anthropic_system_value(system, cache.take_if(|_| request.cache.cache_instructions));
+        body["system"] = if let Some(control) = claim(request.cache.cache_instructions) {
+            let mut block = serde_json::Map::with_capacity(3);
+            block.insert("type".into(), "text".into());
+            block.insert("text".into(), Value::String(system));
+            block.insert("cache_control".into(), control);
+            Value::Array(vec![Value::Object(block)])
+        } else {
+            Value::String(system)
+        };
     }
 
     let mut unoffered = match &request.tool_choice {
@@ -58,8 +66,24 @@ pub(super) fn to_anthropic_request_with_cache(
             if unoffered == Some(tool.name.as_str()) {
                 unoffered = None;
             }
-            let hint = cache.take_if(|_| request.cache.cache_instructions && index + 1 == count);
-            to_anthropic_tool(tool, hint)
+            // Unknown declarations stay unsupported even if a later SDK maps them to Function.
+            let surface = match tool.surface {
+                ToolSurface::Function { .. }
+                | ToolSurface::WorkflowFunction { .. }
+                | ToolSurface::Freeform { .. } => tool.surface.call_surface(),
+                _ => None,
+            };
+            validate_tool_surface("tool", &tool.name, surface)?;
+            // Move only provider-facing fields. Scheduling and policy stay local.
+            let hint = claim(request.cache.cache_instructions && index + 1 == count);
+            let mut value = serde_json::Map::with_capacity(3 + usize::from(hint.is_some()));
+            value.insert("name".into(), Value::String(tool.name));
+            value.insert("description".into(), Value::String(tool.description));
+            value.insert("input_schema".into(), tool.input_schema);
+            if let Some(control) = hint {
+                value.insert("cache_control".into(), control);
+            }
+            Ok(Value::Object(value))
         })
         .collect::<Result<Vec<_>>>()?;
     if let Some(name) = unoffered {
@@ -74,10 +98,8 @@ pub(super) fn to_anthropic_request_with_cache(
             _ => json!({ "type": "auto" }),
         };
     }
-    if request.cache.cache_context
-        && let Some(cache) = cache
-    {
-        body["cache_control"] = anthropic_cache_control(cache);
+    if let Some(control) = claim(request.cache.cache_context) {
+        body["cache_control"] = control;
     }
 
     let thinking_requested = request.reasoning.budget_tokens.is_some() || request.reasoning.summary;
@@ -125,18 +147,6 @@ fn anthropic_cache_control(prompt_cache: &AnthropicPromptCacheConfig) -> Value {
     Value::Object(cache)
 }
 
-fn anthropic_system_value(system: String, cache: Option<&AnthropicPromptCacheConfig>) -> Value {
-    if let Some(cache) = cache {
-        let mut block = serde_json::Map::with_capacity(3);
-        block.insert("type".to_owned(), Value::String("text".to_owned()));
-        block.insert("text".to_owned(), Value::String(system));
-        block.insert("cache_control".to_owned(), anthropic_cache_control(cache));
-        Value::Array(vec![Value::Object(block)])
-    } else {
-        Value::String(system)
-    }
-}
-
 fn joined_instructions(
     instructions: Vec<InstructionBlock>,
     mut systems: Vec<String>,
@@ -152,27 +162,14 @@ fn joined_instructions(
     (!system.is_empty()).then_some(system)
 }
 
-fn to_anthropic_tool(
-    tool: crate::domain::ToolSpec,
-    cache: Option<&AnthropicPromptCacheConfig>,
-) -> Result<Value> {
-    let name = tool.name;
-    match tool.surface {
-        ToolSurface::Function { .. } | ToolSurface::WorkflowFunction { .. } => {}
-        ToolSurface::Freeform { .. } => anyhow::bail!(
-            "tool '{name}' uses freeform surface, which anthropic.messages does not support"
+fn validate_tool_surface(kind: &str, name: &str, surface: Option<ToolCallSurface>) -> Result<()> {
+    match surface {
+        Some(ToolCallSurface::Function) => Ok(()),
+        Some(ToolCallSurface::Freeform) => anyhow::bail!(
+            "{kind} '{name}' uses freeform surface, which anthropic.messages does not support"
         ),
-        _ => anyhow::bail!("tool '{name}' uses unsupported surface for anthropic.messages"),
+        _ => anyhow::bail!("{kind} '{name}' uses unsupported surface for anthropic.messages"),
     }
-    // Move only provider-facing fields. Scheduling and policy stay local.
-    let mut value = serde_json::Map::with_capacity(3 + usize::from(cache.is_some()));
-    value.insert("name".into(), Value::String(name));
-    value.insert("description".into(), Value::String(tool.description));
-    value.insert("input_schema".into(), tool.input_schema);
-    if let Some(cache) = cache {
-        value.insert("cache_control".into(), anthropic_cache_control(cache));
-    }
-    Ok(Value::Object(value))
 }
 
 fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>, Vec<String>)> {
@@ -263,28 +260,15 @@ fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> 
             ContentPart::Context { chunk } => {
                 blocks.push(context_text_block("text", std::borrow::Cow::Owned(chunk)))
             }
-            ContentPart::ToolCall { call } => match call.surface {
-                ToolCallSurface::Function => {
-                    let mut block = serde_json::Map::with_capacity(4);
-                    block.insert("type".into(), Value::String("tool_use".into()));
-                    block.insert("id".into(), Value::String(call.id));
-                    block.insert("name".into(), Value::String(call.name));
-                    block.insert("input".into(), call.args);
-                    blocks.push(Value::Object(block));
-                }
-                ToolCallSurface::Freeform => {
-                    return Err(anyhow!(
-                        "tool call '{}' uses freeform surface, which anthropic.messages does not support",
-                        call.name
-                    ));
-                }
-                _ => {
-                    return Err(anyhow!(
-                        "tool call '{}' uses unsupported surface for anthropic.messages",
-                        call.name
-                    ));
-                }
-            },
+            ContentPart::ToolCall { call } => {
+                validate_tool_surface("tool call", &call.name, Some(call.surface))?;
+                let mut block = serde_json::Map::with_capacity(4);
+                block.insert("type".into(), Value::String("tool_use".into()));
+                block.insert("id".into(), Value::String(call.id));
+                block.insert("name".into(), Value::String(call.name));
+                block.insert("input".into(), call.args);
+                blocks.push(Value::Object(block));
+            }
             ContentPart::ReasoningSummary { text } => {
                 blocks.push(text_block("text", format!("Reasoning summary: {text}")));
             }
@@ -358,32 +342,19 @@ fn image_block_moves_the_encoded_payload_and_keeps_the_wire_layout() {
 fn tool_result_block(mut result: crate::domain::ToolResult) -> Value {
     let text = take_tool_result_text(&mut result);
     // This encoder owns the history. Keep inline image bytes instead of cloning them.
-    let mut images = result
-        .content
-        .into_iter()
-        .filter_map(|part| match part {
-            crate::domain::ToolContent::Image { mime_type, data } => Some((mime_type, data)),
-            _ => None,
-        })
-        .peekable();
-    let content = if images.peek().is_some() {
-        // Retain the existing text/error projection, then preserve inline images.
-        let mut blocks = vec![text_block("text", text)];
-        for (mime_type, data) in images {
-            blocks.push(image_block(&mime_type, data.into_boxed_str().into_string()));
+    let images = result.content.into_iter().filter_map(|part| match part {
+        crate::domain::ToolContent::Image { mime_type, data } => {
+            Some(image_block(&mime_type, data.into_boxed_str().into_string()))
         }
-        Value::Array(blocks)
-    } else {
-        Value::String(text)
-    };
-    let mut block = json!({
-        "type": "tool_result",
-        "tool_use_id": result.call_id,
-        "content": null,
-        "is_error": !result.ok,
+        _ => None,
     });
-    block["content"] = content;
-    block
+    let mut block = serde_json::Map::with_capacity(4);
+    block.insert("type".into(), "tool_result".into());
+    let id = result.call_id.into_boxed_str().into_string();
+    block.insert("tool_use_id".into(), Value::String(id));
+    block.insert("content".into(), tool_result_content("text", text, images));
+    block.insert("is_error".into(), Value::Bool(!result.ok));
+    Value::Object(block)
 }
 
 #[test]

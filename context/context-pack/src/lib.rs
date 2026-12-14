@@ -172,12 +172,11 @@ fn build_ordered_context(
     for provider in providers {
         let start = chunks.len();
         match (provider.as_str(), profile) {
-            ("project_instructions", Repo(config)) => {
-                chunks.extend(project_instruction_chunks(cwd, config)?)
-            }
-            ("project_instructions", Codex(config)) => chunks.extend(
-                codex::codex_project_instruction_chunks(cwd, config, project_instruction_root)?,
-            ),
+            ("project_instructions", _) => chunks.extend(project_instruction_chunks(
+                cwd,
+                profile,
+                project_instruction_root,
+            )?),
             ("environment", Repo(_)) => chunks.push(environment_chunk(cwd)),
             ("environment", Codex(_)) => {
                 chunks.push(environment_chunk(cwd).with_render_mode(ContextRenderMode::Verbatim))
@@ -233,10 +232,17 @@ fn build_ordered_context(
 
 fn project_instruction_chunks(
     cwd: &Path,
-    config: &RepoAwareContextConfig,
+    profile: ProjectProfile<'_>,
+    resolve_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let root = project_instruction_root(cwd)?;
-    project_instruction_chunks_from_root(cwd, &root, config)
+    let root = resolve_root(cwd)?;
+    let mut chunks = project_instruction_chunks_from_root(cwd, &root, profile)?;
+    if let ProjectProfile::Codex(_) = profile {
+        for chunk in &mut chunks {
+            codex::shape_codex_project_instructions(chunk, &root);
+        }
+    }
+    Ok(chunks)
 }
 
 fn project_instruction_root(cwd: &Path) -> anyhow::Result<PathBuf> {
@@ -253,23 +259,47 @@ fn project_instruction_root(cwd: &Path) -> anyhow::Result<PathBuf> {
 fn project_instruction_chunks_from_root(
     cwd: &Path,
     root: &Path,
-    config: &RepoAwareContextConfig,
+    profile: ProjectProfile<'_>,
 ) -> anyhow::Result<Vec<ContextChunk>> {
+    use ProjectProfile::{Codex, Repo};
+
     let root = root.canonicalize()?;
+    let (files, mut limit) = match profile {
+        Repo(c) => (&c.project_instruction_files, c.max_bytes_per_file),
+        Codex(c) => (&c.project_instruction_files, c.project_doc_max_bytes),
+    };
     let mut chunks = Vec::new();
     for dir in project_instruction_dirs(&root, cwd)? {
-        if let Some(chunk) = project_instruction_chunk_for_dir(
-            &root,
-            &dir,
-            &config.project_instruction_files,
-            |path| {
-                Ok(
-                    read_bounded_workspace_utf8_file(&root, path, config.max_bytes_per_file)?
-                        .filter(|content| !content.trim().is_empty()),
-                )
-            },
-        )? {
-            chunks.push(chunk);
+        if matches!(profile, Codex(_)) && limit == 0 {
+            break;
+        }
+        for relative in files.iter().filter_map(|file| safe_relative_path(file)) {
+            let path = dir.join(relative);
+            // Repo's limit is per file. Only Codex spends a shared budget,
+            // including any bytes dropped from an incomplete UTF-8 suffix.
+            let read = match profile {
+                Repo(_) => {
+                    read_bounded_workspace_utf8_file(&root, &path, limit)?.map(|text| (text, 0))
+                }
+                Codex(_) => {
+                    workspace_files::read_bounded_workspace_utf8_prefix(&root, &path, limit)?
+                        .map(|prefix| (prefix.content, prefix.bytes_read))
+                }
+            };
+            let Some((content, spent)) = read.filter(|(text, _)| !text.trim().is_empty()) else {
+                continue;
+            };
+            limit = limit.saturating_sub(spent);
+            let display_path = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
+            chunks.push(chunk(
+                "repo_aware:project_instructions",
+                Some(display_path),
+                content,
+                0.95,
+                "project_instructions",
+                "project instruction file",
+            ));
+            break;
         }
     }
     Ok(chunks)
@@ -294,33 +324,6 @@ fn project_instruction_dirs(root: &Path, cwd: &Path) -> anyhow::Result<Vec<PathB
         }
     }
     Ok(dirs)
-}
-
-fn project_instruction_chunk_for_dir(
-    root: &Path,
-    dir: &Path,
-    files: &[String],
-    mut read_nonblank: impl FnMut(&Path) -> anyhow::Result<Option<String>>,
-) -> anyhow::Result<Option<ContextChunk>> {
-    for file in files {
-        let Some(relative_path) = safe_relative_path(file) else {
-            continue;
-        };
-        let path = dir.join(&relative_path);
-        let Some(content) = read_nonblank(&path)? else {
-            continue;
-        };
-        let display_path = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-        return Ok(Some(chunk(
-            "repo_aware:project_instructions",
-            Some(display_path),
-            content,
-            0.95,
-            "project_instructions",
-            "project instruction file",
-        )));
-    }
-    Ok(None)
 }
 
 fn manifest_chunks(
@@ -473,18 +476,16 @@ fn token_estimate(chunks: &[ContextChunk]) -> u32 {
         .sum::<usize>() as u32
 }
 
-fn config_or_default<T>(value: Value) -> anyhow::Result<T>
-where
-    T: Default + DeserializeOwned,
-{
-    if value.is_null() {
-        Ok(T::default())
+fn config_or_default<T: DeserializeOwned>(value: Value) -> serde_json::Result<T> {
+    // Missing and null profiles use the same field defaults as a partial object.
+    serde_json::from_value(if value.is_null() {
+        Value::Object(Default::default())
     } else {
-        Ok(serde_json::from_value(value)?)
-    }
+        value
+    })
 }
 
-fn build_json<T: Default + DeserializeOwned>(
+fn build_json<T: DeserializeOwned>(
     input_json: String,
     host: &mut ContextBuilderModuleHostMut<'_>,
     build: impl FnOnce(

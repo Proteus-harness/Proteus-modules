@@ -118,7 +118,8 @@ fn catalog_omits_non_chat_and_sampling_uses_model_flags() {
         ["low", "high"]
     );
     let entry = models.get("g").unwrap();
-    assert_eq!(entry.sampling(), (false, false));
+    assert!(!entry.temperature);
+    assert!(!entry.top_p);
     assert_eq!(entry.descriptor().max_output_tokens, Some(12));
 }
 

@@ -89,7 +89,7 @@ impl Checkpoint {
         };
     }
 
-    pub(super) fn finish(&mut self, envelope: &mut Value) -> Result<()> {
+    pub(super) fn finish(&mut self, mut envelope: Value) -> Result<Value> {
         let item = match self {
             Self::Missing => {
                 bail!("OpenAI compaction expected exactly one completed checkpoint, got 0")
@@ -113,6 +113,6 @@ impl Checkpoint {
             "OpenAI compaction terminal response was not completed"
         );
         response["output"] = Value::Array(vec![normalize_checkpoint(item)]);
-        Ok(())
+        Ok(response.take())
     }
 }

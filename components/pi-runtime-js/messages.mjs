@@ -44,7 +44,6 @@ export function piMessages(messages, model) {
 export function piMessage(message, model, names, onLocalUserImage) {
     const content = [];
     let hasToolCall = false;
-    let hasClonedOpaque = false;
     const native = message.role === "Assistant" ? message.metadata?.pi_native : null;
     for (const [i, { payload }] of message.parts.entries()) {
         if (payload.Text) content.push({ type: "text", text: payload.Text.text });
@@ -83,8 +82,9 @@ export function piMessage(message, model, names, onLocalUserImage) {
             const { format, data } = payload.Opaque;
             if (format === "pi/thinking" && data?.type === "thinking"
                 && data.redacted === true && typeof data.thinking === "string") {
-                content.push(structuredClone(data));
-                hasClonedOpaque = true;
+                const block = structuredClone(data);
+                content.push(block);
+                hasToolCall ||= block.type === "toolCall";
             }
         } else if (payload.Image?.image) {
             const { image } = payload.Image;
@@ -110,8 +110,7 @@ export function piMessage(message, model, names, onLocalUserImage) {
             model: model.id,
             timestamp: 0,
             usage: usage(message.metadata?.pi_usage),
-            stopReason: (hasClonedOpaque ? content.some((p) => p.type === "toolCall") : hasToolCall)
-                ? "toolUse" : "stop",
+            stopReason: hasToolCall ? "toolUse" : "stop",
             ...(native?.header ??
                 (native?.content
                     ? legacyHeader(native)

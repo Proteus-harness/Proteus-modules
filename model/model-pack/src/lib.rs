@@ -7,5 +7,11 @@ mod module;
 
 pub use module::register_model;
 
+fn response_once(response: model_standard::CanonicalModelResponse) -> contracts::ModelEventStream {
+    Box::pin(futures_util::stream::once(async move {
+        Ok(model_standard::ModelStreamEvent::Response { response })
+    }))
+}
+
 #[cfg(test)]
 mod test_storage;

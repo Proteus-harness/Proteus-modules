@@ -3,7 +3,7 @@ use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
 use proteus_contracts::model_standard::ModelCapabilities;
 use serde::Deserialize;
 
-use super::super::catalog_display_name;
+use super::super::{catalog_display_name, responses_capabilities};
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -33,11 +33,29 @@ mod wire {
     ) -> Result<(Vec<ModelCatalogEntry>, Vec<super::Entry>), D::Error> {
         let (mut models, mut entries) = (Vec::new(), Vec::new());
         super::super::read_rows(deserializer, |row: Entry<'de>| {
-            if row.kind == "chat" {
-                let (model, entry) = row.project();
-                models.push(model);
-                entries.push(entry);
+            if row.kind != "chat" {
+                return;
             }
+            let display_name = super::catalog_display_name(row.name, &row.id);
+            // Release wire-only data before either vector grows.
+            drop((row.kind, row.capabilities.tools.effort));
+            models.push(ModelCatalogEntry {
+                id: row.id,
+                display_name,
+                description: row.description,
+                hidden: row.status.is_some_and(|status| status.0 == "deprecated"),
+                reasoning_efforts: row.capabilities.reasoning.effort,
+                default_reasoning_effort: None,
+            });
+            entries.push(super::Entry {
+                supports_tools: row.capabilities.tools.supported,
+                supports_reasoning: row.capabilities.reasoning.supported,
+                temperature: row.capabilities.temperature,
+                top_p: row.capabilities.top_p,
+                supports_image_input: row.modalities.supports_image_input,
+                max_input_tokens: row.limit.input.or(row.limit.context),
+                max_output_tokens: row.limit.output,
+            });
         })?;
         models.shrink_to_fit();
         entries.shrink_to_fit();
@@ -45,29 +63,29 @@ mod wire {
     }
 
     #[derive(Debug, Deserialize)]
-    pub(super) struct Entry<'a> {
-        pub(super) id: String,
-        pub(super) name: Option<String>,
-        pub(super) description: Option<String>,
+    struct Entry<'a> {
+        id: String,
+        name: Option<String>,
+        description: Option<String>,
         #[serde(rename = "type", borrow)]
-        pub(super) kind: std::borrow::Cow<'a, str>,
+        kind: std::borrow::Cow<'a, str>,
         #[serde(borrow)]
-        pub(super) status: Option<WireText<'a>>,
+        status: Option<WireText<'a>>,
         #[serde(default)]
-        pub(super) capabilities: Capabilities,
+        capabilities: Capabilities,
         #[serde(default)]
-        pub(super) modalities: Modalities,
+        modalities: Modalities,
         #[serde(default)]
-        pub(super) limit: Limits,
+        limit: Limits,
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Entry {
     supports_tools: bool,
     supports_reasoning: bool,
-    temperature: bool,
-    top_p: bool,
+    pub(super) temperature: bool,
+    pub(super) top_p: bool,
     supports_image_input: bool,
     max_input_tokens: Option<u32>,
     max_output_tokens: Option<u32>,
@@ -139,48 +157,16 @@ impl Models {
     }
 }
 
-impl wire::Entry<'_> {
-    fn project(self) -> (ModelCatalogEntry, Entry) {
-        let display_name = catalog_display_name(self.name, &self.id);
-        let model = ModelCatalogEntry {
-            id: self.id,
-            display_name,
-            description: self.description,
-            hidden: self.status.is_some_and(|status| status.0 == "deprecated"),
-            reasoning_efforts: self.capabilities.reasoning.effort,
-            default_reasoning_effort: None,
-        };
-        let entry = Entry {
-            supports_tools: self.capabilities.tools.supported,
-            supports_reasoning: self.capabilities.reasoning.supported,
-            temperature: self.capabilities.temperature,
-            top_p: self.capabilities.top_p,
-            supports_image_input: self.modalities.supports_image_input,
-            max_input_tokens: self.limit.input.or(self.limit.context),
-            max_output_tokens: self.limit.output,
-        };
-        (model, entry)
-    }
-}
-
 impl Entry {
-    pub(super) fn descriptor(&self) -> ModelCapabilities {
+    pub(super) fn descriptor(self) -> ModelCapabilities {
         let tools = self.supports_tools;
-        let mut caps = ModelCapabilities::empty()
+        responses_capabilities()
             .with_tools(tools)
             .with_parallel_tool_calls(tools)
             .with_image_input(self.supports_image_input)
-            .with_streaming(true)
-            .with_system_role(true)
-            .with_developer_role(true)
-            .with_cache_hints(true)
             .with_reasoning_config(self.supports_reasoning)
-            .with_max_input_tokens(self.max_input_tokens);
-        caps.max_output_tokens = self.max_output_tokens;
-        caps
-    }
-    pub(super) fn sampling(&self) -> (bool, bool) {
-        (self.temperature, self.top_p)
+            .with_max_input_tokens(self.max_input_tokens)
+            .with_max_output_tokens(self.max_output_tokens)
     }
 }
 

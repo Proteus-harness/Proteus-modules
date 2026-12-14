@@ -244,7 +244,7 @@ fn pending(f: &Fixture) -> (PathBuf, CatalogRead, Projection) {
     let descriptor = sessions::open(f.service.kind, &dir).unwrap();
     let read = CatalogRead {
         descriptor,
-        stamps: source_stamp(&dir, f.service.kind).unwrap(),
+        stamps: Arc::new(source_stamp(&dir, f.service.kind).unwrap()),
         blobs: durable::blob_stamps(&dir),
     };
     let result = read.replay(f.service.kind, &dir, &|| false).unwrap();
@@ -317,7 +317,8 @@ fn intervening_commit_revalidates_before_publishing_a_cold_catalog() {
         let mut f = Fixture::new(kind);
         f.append(vec![text("old")]);
         let (dir, read, old) = pending(&f);
-        assert_eq!(old.facts.message_count, 1);
+        assert_eq!(old.0.message_count, 1);
+        assert!(Arc::ptr_eq(&old.1.stamps, &read.stamps));
         f.append(vec![text("new")]);
         let current = f
             .service
@@ -412,7 +413,9 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
     let (dir, read, projection) = pending(&fixture);
     let service = StorageService::new(BackendKind::Jsonl);
     let mut state = service.lock_state().unwrap();
-    let summary = read.publish(&mut state, &dir, projection, true);
+    let summary = read
+        .finish_locked(&mut state, &dir, Some(projection), true, &|| false)
+        .unwrap();
     let prefix = state.prefixes.remove(&summary.descriptor.session).unwrap();
     assert!(state.prefixes.entries.is_empty());
     let key = |i: usize| SessionLocator {

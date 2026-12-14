@@ -58,54 +58,7 @@ fn finish_git_diff(mut text: String, total: usize, limit: usize) -> String {
     text
 }
 
-pub(super) fn codex_project_instruction_chunks(
-    cwd: &Path,
-    config: &CodexContextConfig,
-    resolve_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
-) -> anyhow::Result<Vec<ContextChunk>> {
-    let root = resolve_root(cwd)?;
-    let mut chunks = codex_project_instruction_chunks_from_root(cwd, &root, config)?;
-    for chunk in &mut chunks {
-        shape_codex_project_instructions(chunk, &root);
-    }
-    Ok(chunks)
-}
-
-fn codex_project_instruction_chunks_from_root(
-    cwd: &Path,
-    root: &Path,
-    config: &CodexContextConfig,
-) -> anyhow::Result<Vec<ContextChunk>> {
-    let root = root.canonicalize()?;
-    let mut remaining = config.project_doc_max_bytes;
-    let mut chunks = Vec::new();
-
-    for dir in project_instruction_dirs(&root, cwd)? {
-        if remaining == 0 {
-            break;
-        }
-        if let Some(chunk) = project_instruction_chunk_for_dir(
-            &root,
-            &dir,
-            &config.project_instruction_files,
-            |path| {
-                let Some(prefix) =
-                    workspace_files::read_bounded_workspace_utf8_prefix(&root, path, remaining)?
-                        .filter(|prefix| !prefix.content.trim().is_empty())
-                else {
-                    return Ok(None);
-                };
-                remaining = remaining.saturating_sub(prefix.bytes_read);
-                Ok(Some(prefix.content))
-            },
-        )? {
-            chunks.push(chunk);
-        }
-    }
-    Ok(chunks)
-}
-
-fn shape_codex_project_instructions(chunk: &mut ContextChunk, root: &Path) {
+pub(super) fn shape_codex_project_instructions(chunk: &mut ContextChunk, root: &Path) {
     let directory = chunk
         .path
         .as_deref()
@@ -179,9 +132,9 @@ mod tests {
         std::fs::write(cwd.join("AGENTS.override.md"), "child rules\n")
             .expect("child instructions");
         let mut resolutions = 0;
-        let chunks = codex_project_instruction_chunks(
+        let chunks = project_instruction_chunks(
             &cwd,
-            &CodexContextConfig::default(),
+            ProjectProfile::Codex(&config_or_default(Value::Null).unwrap()),
             |requested_cwd| {
                 resolutions += 1;
                 assert_eq!(requested_cwd, cwd.as_path());
@@ -211,7 +164,9 @@ mod tests {
     #[test]
     fn codex_project_instruction_default_budget_is_32_kib() {
         assert_eq!(
-            CodexContextConfig::default().project_doc_max_bytes,
+            config_or_default::<CodexContextConfig>(Value::Null)
+                .unwrap()
+                .project_doc_max_bytes,
             32 * 1024
         );
     }
@@ -222,10 +177,10 @@ mod tests {
         let agents = "a".repeat(20 * 1024);
         std::fs::write(dir.path().join("AGENTS.md"), &agents).expect("agents");
 
-        let chunks = codex_project_instruction_chunks_from_root(
+        let chunks = project_instruction_chunks_from_root(
             dir.path(),
             dir.path(),
-            &CodexContextConfig::default(),
+            ProjectProfile::Codex(&config_or_default(Value::Null).unwrap()),
         )
         .expect("chunks");
 
@@ -239,10 +194,10 @@ mod tests {
         std::fs::write(dir.path().join("AGENTS.override.md"), "override rules").expect("override");
         std::fs::write(dir.path().join("AGENTS.md"), "base rules").expect("agents");
 
-        let chunks = codex_project_instruction_chunks_from_root(
+        let chunks = project_instruction_chunks_from_root(
             dir.path(),
             dir.path(),
-            &CodexContextConfig::default(),
+            ProjectProfile::Codex(&config_or_default(Value::Null).unwrap()),
         )
         .expect("chunks");
 
@@ -263,11 +218,12 @@ mod tests {
         std::fs::write(cwd.join("AGENTS.md"), "abcdef").expect("child agents");
         let config = CodexContextConfig {
             project_doc_max_bytes: 7,
-            ..CodexContextConfig::default()
+            ..config_or_default(Value::Null).unwrap()
         };
 
         let chunks =
-            codex_project_instruction_chunks_from_root(&cwd, dir.path(), &config).expect("chunks");
+            project_instruction_chunks_from_root(&cwd, dir.path(), ProjectProfile::Codex(&config))
+                .expect("chunks");
 
         assert_eq!(
             chunks
@@ -298,8 +254,12 @@ mod tests {
         }))
         .expect("profile config");
 
-        let chunks = codex_project_instruction_chunks_from_root(dir.path(), dir.path(), &config)
-            .expect("chunks");
+        let chunks = project_instruction_chunks_from_root(
+            dir.path(),
+            dir.path(),
+            ProjectProfile::Codex(&config),
+        )
+        .expect("chunks");
 
         assert_eq!(chunks[0].content, "abc");
     }
@@ -313,11 +273,12 @@ mod tests {
         std::fs::write(cwd.join("AGENTS.md"), "z").expect("child agents");
         let config = CodexContextConfig {
             project_doc_max_bytes: 7,
-            ..CodexContextConfig::default()
+            ..config_or_default(Value::Null).unwrap()
         };
 
         let chunks =
-            codex_project_instruction_chunks_from_root(&cwd, dir.path(), &config).expect("chunks");
+            project_instruction_chunks_from_root(&cwd, dir.path(), ProjectProfile::Codex(&config))
+                .expect("chunks");
 
         assert_eq!(chunks[0].content, "При");
         assert_eq!(

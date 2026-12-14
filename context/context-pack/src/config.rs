@@ -11,16 +11,6 @@ pub(crate) struct SimpleContextConfig {
     pub(crate) max_search_results: usize,
 }
 
-impl Default for SimpleContextConfig {
-    fn default() -> Self {
-        Self {
-            search_provider: None,
-            memory_provider: None,
-            max_search_results: default_max_context_search_results(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RepoAwareContextConfig {
@@ -48,25 +38,6 @@ pub(crate) struct RepoAwareContextConfig {
     pub(crate) project_instruction_files: Vec<String>,
     #[serde(default = "default_manifest_files")]
     pub(crate) manifest_files: Vec<String>,
-}
-
-impl Default for RepoAwareContextConfig {
-    fn default() -> Self {
-        Self {
-            search_provider: None,
-            memory_provider: None,
-            providers: default_repo_aware_providers(),
-            max_context_bytes: default_repo_aware_max_context_bytes(),
-            max_bytes_per_file: default_repo_aware_max_bytes_per_file(),
-            max_search_results: default_max_context_search_results(),
-            memory_limit: default_repo_aware_memory_limit(),
-            repo_tree_max_entries: default_repo_tree_max_entries(),
-            repo_tree_max_depth: default_repo_tree_max_depth(),
-            repo_tree_skip_entries: default_repo_tree_skip_entries(),
-            project_instruction_files: default_project_instruction_files(),
-            manifest_files: default_manifest_files(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,27 +71,6 @@ pub(crate) struct CodexContextConfig {
     pub(crate) manifest_files: Vec<String>,
     #[serde(default = "default_codex_context_git_diff_max_bytes")]
     pub(crate) git_diff_max_bytes: usize,
-}
-
-impl Default for CodexContextConfig {
-    fn default() -> Self {
-        Self {
-            search_provider: None,
-            memory_provider: None,
-            providers: default_codex_context_providers(),
-            max_context_bytes: default_codex_context_max_context_bytes(),
-            max_bytes_per_file: default_codex_context_max_bytes_per_file(),
-            project_doc_max_bytes: default_codex_context_project_doc_max_bytes(),
-            max_search_results: default_codex_context_max_search_results(),
-            memory_limit: default_repo_aware_memory_limit(),
-            repo_tree_max_entries: default_codex_context_repo_tree_max_entries(),
-            repo_tree_max_depth: default_codex_context_repo_tree_max_depth(),
-            repo_tree_skip_entries: default_codex_context_repo_tree_skip_entries(),
-            project_instruction_files: default_codex_context_project_instruction_files(),
-            manifest_files: default_codex_context_manifest_files(),
-            git_diff_max_bytes: default_codex_context_git_diff_max_bytes(),
-        }
-    }
 }
 
 fn default_max_context_search_results() -> usize {

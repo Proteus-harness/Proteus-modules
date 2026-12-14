@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use ring::digest::{Context as HashContext, Digest, SHA256};
 use std::path::Path;
 
-pub(super) struct PinnedFrames {
+pub(crate) struct PinnedFrames {
     source: PinnedLfFrames,
     hash: HashContext,
 }
@@ -48,6 +48,10 @@ impl PinnedFrames {
 
     pub(super) fn length(&self) -> u64 {
         self.source.length()
+    }
+
+    pub(crate) fn writer_head(&self) -> (u64, HashContext) {
+        (self.length(), self.hash.clone())
     }
 
     pub(super) fn cursor(&self) -> PageCursor {

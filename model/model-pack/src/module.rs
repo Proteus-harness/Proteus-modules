@@ -3,8 +3,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use proteus_contracts::{
     contracts::{
-        Model, ModelEventStream, ProcessModelDescriptor, ProcessModelEvent, ProcessModelInput,
-        ProcessModelOutput, ProcessModelTerminal,
+        Model, ModelCatalog, ModelEventStream, ModelQuotaSnapshot, ProcessModelDescriptor,
+        ProcessModelEvent, ProcessModelInput, ProcessModelOutput, ProcessModelTerminal,
     },
     domain::ModelRef,
     model_standard::{ModelFailure, ModelStreamEvent},
@@ -111,6 +111,23 @@ fn build(id: &str, config: &Value) -> ProcessModuleResult<Provider> {
     }
 }
 
+impl ProviderModule {
+    // Create the query inside the runtime. Unlike stream, metadata reads are unbiased.
+    fn metadata<T, F: Future<Output = anyhow::Result<T>>>(
+        &self,
+        host: &dyn ModelModuleHost,
+        canceled: &'static str,
+        query: impl FnOnce() -> F,
+    ) -> ProcessModuleResult<T> {
+        self.runtime.block_on(async {
+            tokio::select! {
+                result = query() => result.map_err(error),
+                _ = wait_for_cancellation(host) => Err(ProcessModuleError::new(canceled)),
+            }
+        })
+    }
+}
+
 impl ModelModule for ProviderModule {
     fn supports_input_estimate(&self) -> bool {
         // Advertise the optional method handler; unsupported providers return None.
@@ -143,31 +160,15 @@ impl ModelModule for ProviderModule {
         })
     }
 
-    fn catalog(
-        &self,
-        host: &dyn ModelModuleHost,
-    ) -> ProcessModuleResult<Option<proteus_contracts::contracts::ModelCatalog>> {
-        self.runtime.block_on(async {
-            tokio::select! {
-                result = self.provider.model().catalog() => result.map_err(error),
-                _ = wait_for_cancellation(host) => {
-                    Err(ProcessModuleError::new("model catalog canceled"))
-                }
-            }
+    fn catalog(&self, host: &dyn ModelModuleHost) -> ProcessModuleResult<Option<ModelCatalog>> {
+        self.metadata(host, "model catalog canceled", || {
+            self.provider.model().catalog()
         })
     }
 
-    fn quota(
-        &self,
-        host: &dyn ModelModuleHost,
-    ) -> ProcessModuleResult<Option<proteus_contracts::contracts::ModelQuotaSnapshot>> {
-        self.runtime.block_on(async {
-            tokio::select! {
-                result = self.provider.model().quota() => result.map_err(error),
-                _ = wait_for_cancellation(host) => {
-                    Err(ProcessModuleError::new("model quota canceled"))
-                }
-            }
+    fn quota(&self, host: &dyn ModelModuleHost) -> ProcessModuleResult<Option<ModelQuotaSnapshot>> {
+        self.metadata(host, "model quota canceled", || {
+            self.provider.model().quota()
         })
     }
 

@@ -1,7 +1,7 @@
 //! ChatGPT quota HTTP/DTO details stay inside the provider implementation.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use proteus_contracts::contracts::{
     ModelQuotaBucket, ModelQuotaCredits, ModelQuotaSnapshot, ModelQuotaWindow,
 };
@@ -113,21 +113,19 @@ impl QuotaResponse {
 
 impl OpenAiResponsesClient {
     pub(super) async fn codex_quota(&self) -> Result<Option<ModelQuotaSnapshot>> {
-        let Some(auth) = &self.codex_auth else {
+        let Some(codex) = &self.codex else {
             return Ok(None);
         };
-        let url = self
-            .quota_url
-            .as_ref()
-            .context("ChatGPT quota endpoint is not configured")?;
         super::codex_metadata::get_or_refresh(
-            &self.quota_cache,
+            &codex.quota,
             CACHE_TTL,
             "ChatGPT quota timed out",
             async {
                 let response =
-                    super::transport::send_metadata_request(auth, "quota", || self.http.get(url))
-                        .await?;
+                    super::transport::send_metadata_request(&codex.auth, "quota", || {
+                        self.http.get(&codex.quota_url)
+                    })
+                    .await?;
                 let response: QuotaResponse = response
                     .json()
                     .await

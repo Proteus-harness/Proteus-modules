@@ -186,20 +186,6 @@ impl State {
         Some((dir, prefix, &cached.summary))
     }
 
-    pub(super) fn load_catalog_head(
-        &mut self,
-        dir: &Path,
-        descriptor: &StorageSessionDescriptor,
-        stamps: &SourceStamp,
-    ) -> Option<&super::views::PrefixCache> {
-        let (summary, prefix) = durable::load(self.kind, dir, descriptor, stamps)?;
-        let observed = Arc::clone(&prefix.stamps);
-        self.prefixes
-            .remember(Cow::Borrowed(&descriptor.session), prefix);
-        self.remember_summary(observed, summary);
-        self.prefixes.get(&descriptor.session)
-    }
-
     pub(super) fn save_catalog_head(
         &mut self,
         dir: &Path,
@@ -208,17 +194,18 @@ impl State {
         blobs: &durable::BlobStamps,
     ) {
         durable::save(self.kind, dir, &summary, prefix, blobs);
-        self.remember_catalog_head(summary, prefix);
+        self.remember_catalog_head(Cow::Owned(summary), prefix.clone());
     }
 
     pub(super) fn remember_catalog_head(
         &mut self,
-        summary: StorageSessionSummary,
-        prefix: &super::views::PrefixCache,
+        summary: Cow<'_, StorageSessionSummary>,
+        prefix: super::views::PrefixCache,
     ) {
+        let stamps = Arc::clone(&prefix.stamps);
         self.prefixes
-            .remember(Cow::Borrowed(&summary.descriptor.session), prefix.clone());
-        self.remember_summary(prefix.stamps.clone(), summary);
+            .remember(Cow::Borrowed(&summary.descriptor.session), prefix);
+        self.remember_summary(stamps, summary.into_owned());
     }
 
     pub(super) fn resident_catalog_paths(&self) -> HashSet<PathBuf> {
@@ -306,16 +293,12 @@ impl<V> CatalogCache<V> {
 // The readonly replay owns no service handles and publishes no state or files.
 struct CatalogRead {
     descriptor: StorageSessionDescriptor,
-    stamps: SourceStamp,
+    stamps: Arc<SourceStamp>,
     blobs: Option<durable::BlobStamps>,
 }
 
-struct Projection {
-    facts: SessionListFacts,
-    revision: StorageRevision,
-    hint: crate::backend::PrefixHint,
-    blob_digest: Option<durable::BlobStampDigest>,
-}
+// Both replay and a verified sidecar yield the same descriptor-free head.
+pub(super) type Projection = (SessionListFacts, super::views::PrefixCache);
 
 impl CatalogRead {
     fn replay(
@@ -353,39 +336,46 @@ impl CatalogRead {
             }
         };
         check_cancelled(cancelled)?;
-        Ok(Projection {
-            facts: SessionListFacts::from_history(fold.validation.history()),
-            revision: fold.revision(),
-            hint,
-            blob_digest: self.blobs.as_ref().map(durable::blob_stamp_digest),
-        })
+        Ok((
+            SessionListFacts::from_history(fold.validation.history()),
+            super::views::PrefixCache {
+                stamps: Arc::clone(&self.stamps),
+                revision: fold.revision(),
+                hint,
+                blob_digest: self.blobs.as_ref().map(durable::blob_stamp_digest),
+            },
+        ))
     }
 
-    fn publish(
+    fn finish_locked(
         self,
         state: &mut State,
         dir: &Path,
-        result: Projection,
+        prepared: Option<Projection>,
         audit: bool,
-    ) -> StorageSessionSummary {
-        let summary = result.facts.with_descriptor(self.descriptor);
-        let prefix = super::views::PrefixCache {
-            stamps: Arc::new(self.stamps),
-            revision: result.revision,
-            hint: result.hint,
-            blob_digest: result.blob_digest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<StorageSessionSummary> {
+        // An unfenced inventory or a stale result needs one replay under this lock.
+        let (facts, prefix) = match prepared {
+            Some(projection) => projection,
+            None => {
+                let projection = self.replay(state.kind, dir, cancelled)?;
+                check_cancelled(cancelled)?;
+                projection
+            }
         };
+        let summary = facts.with_descriptor(self.descriptor);
         if !audit && let Some(blobs) = self.blobs {
             durable::save(state.kind, dir, &summary, &prefix, &blobs);
         }
-        let summary_stamps = (!audit).then(|| prefix.stamps.clone());
-        state
-            .prefixes
-            .remember(Cow::Borrowed(&summary.descriptor.session), prefix);
-        if let Some(stamps) = summary_stamps {
-            state.remember_summary(stamps, summary.clone());
+        if audit {
+            state
+                .prefixes
+                .remember(Cow::Borrowed(&summary.descriptor.session), prefix);
+        } else {
+            state.remember_catalog_head(Cow::Borrowed(&summary), prefix);
         }
-        summary
+        Ok(summary)
     }
 }
 
@@ -461,12 +451,8 @@ impl StorageService {
                 &stamps,
                 cancelled,
             ) {
-                let observed = Arc::clone(&prefix.stamps);
-                state
-                    .prefixes
-                    .remember(Cow::Borrowed(&descriptor.session), prefix);
                 let summary = facts.with_descriptor(descriptor);
-                state.remember_summary(observed, summary.clone());
+                state.remember_catalog_head(Cow::Borrowed(&summary), prefix);
                 return Ok(summary);
             }
         }
@@ -474,15 +460,13 @@ impl StorageService {
         let dir = dir.to_path_buf();
         let read = CatalogRead {
             descriptor,
-            stamps,
+            stamps: Arc::new(stamps),
             blobs: durable::blob_stamps_with_cancellation(&dir, cancelled),
         };
         check_cancelled(cancelled)?;
         if read.blobs.is_none() {
             // Without a bounded inventory we cannot fence a detached replay.
-            let projection = read.replay(self.kind, &dir, cancelled)?;
-            check_cancelled(cancelled)?;
-            return Ok(read.publish(&mut state, &dir, projection, audit));
+            return read.finish_locked(&mut state, &dir, None, audit, cancelled);
         }
         drop(state);
         let projection = read.replay(self.kind, &dir, cancelled);
@@ -504,39 +488,28 @@ impl StorageService {
             "catalog session incarnation changed"
         );
         let stamps = source_stamp(dir, self.kind)?;
-        let unchanged = if stamps == read.stamps {
-            match read.blobs.as_mut() {
-                Some(previous) => match durable::refresh_blob_stamps(dir, previous, cancelled) {
-                    Some(unchanged) => unchanged,
-                    None => {
-                        read.blobs = None;
-                        false
-                    }
-                },
+        let same_source = stamps == *read.stamps;
+        let unchanged = if same_source && let Some(previous) = &mut read.blobs {
+            match durable::refresh_blob_stamps(dir, previous, cancelled) {
+                Some(unchanged) => unchanged,
                 None => {
-                    read.blobs = durable::blob_stamps_with_cancellation(dir, cancelled);
-                    read.blobs.is_none()
+                    read.blobs = None;
+                    false
                 }
             }
         } else {
             read.blobs = durable::blob_stamps_with_cancellation(dir, cancelled);
-            false
+            same_source && read.blobs.is_none()
         };
         check_cancelled(cancelled)?;
-        if !unchanged {
-            // The same session changed during replay. Re-read this candidate
-            // once under the ordinary writer fence, never the entire catalog.
-            let current = CatalogRead {
-                descriptor,
-                stamps,
-                blobs: read.blobs,
-            };
-            let result = current.replay(self.kind, dir, cancelled)?;
-            check_cancelled(cancelled)?;
-            return Ok(current.publish(&mut state, dir, result, audit));
-        }
-        let projection = projection?;
+        let prepared = if unchanged {
+            Some(projection?)
+        } else {
+            // Only retry this candidate; its inventory was refreshed above.
+            read.stamps = Arc::new(stamps);
+            None
+        };
         read.descriptor = descriptor;
-        Ok(read.publish(&mut state, dir, projection, audit))
+        read.finish_locked(&mut state, dir, prepared, audit, cancelled)
     }
 }

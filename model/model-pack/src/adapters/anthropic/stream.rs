@@ -1,10 +1,11 @@
 use serde_json::Value;
 
-use super::sanitize::{DsmlStreamFilter, sanitize_provider_text};
-use super::stop::StopReason;
+use super::sanitize::DsmlStreamFilter;
+use super::stop::{StopReason, context_window_failure};
 use super::thinking::{RedactedThinking, thinking_part};
 use super::usage::AnthropicUsage;
 use crate::{
+    adapters::sse::take_string,
     domain::ToolCall,
     model_standard::{
         CanonicalMessage, CanonicalModelResponse, ContentPart, FinishReason, MessageRole,
@@ -31,7 +32,7 @@ impl Default for AnthropicStreamState {
             message_id: crate::domain::new_message_id(),
             blocks: Vec::new(),
             usage: AnthropicUsage::default(),
-            stop_reason: StopReason::Unknown,
+            stop_reason: StopReason::Finish(FinishReason::Unknown),
         }
     }
 }
@@ -50,9 +51,14 @@ enum AnthropicBlock {
     ToolUse {
         id: String,
         name: String,
-        initial_input: Value,
-        input_json: String,
+        input: ToolInput,
     },
+}
+
+#[derive(Debug)]
+enum ToolInput {
+    Initial(Value),
+    Partial(String),
 }
 
 impl AnthropicStreamState {
@@ -99,7 +105,7 @@ impl AnthropicStreamState {
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(Value::as_str)
                 {
-                    self.stop_reason = StopReason::parse(stop);
+                    self.stop_reason = StopReason::parse(stop, self.http_status);
                 }
                 self.usage.merge_from(&parsed);
                 None
@@ -136,8 +142,7 @@ impl AnthropicStreamState {
             "tool_use" => AnthropicBlock::ToolUse {
                 id: take_string(block, "id").unwrap_or_default(),
                 name: take_string(block, "name").unwrap_or_default(),
-                initial_input: block.get_mut("input").map_or(Value::Null, Value::take),
-                input_json: String::new(),
+                input: ToolInput::Initial(block.get_mut("input").map_or(Value::Null, Value::take)),
             },
             _ => return None,
         };
@@ -174,19 +179,18 @@ impl AnthropicStreamState {
                 }
                 None
             }
-            (
-                "input_json_delta",
-                AnthropicBlock::ToolUse {
-                    id,
-                    initial_input,
-                    input_json,
-                    ..
-                },
-            ) => {
+            ("input_json_delta", AnthropicBlock::ToolUse { id, input, .. }) => {
                 let partial = take_string(delta, "partial_json").filter(|part| !part.is_empty())?;
-                // Only a nonempty JSON fragment replaces the start input.
-                *initial_input = Value::Null;
-                input_json.push_str(&partial);
+                match input {
+                    ToolInput::Initial(initial) => {
+                        // Release the start input before copying the first nonempty fragment.
+                        *initial = Value::Null;
+                        let mut buffer = String::new();
+                        buffer.push_str(&partial);
+                        *input = ToolInput::Partial(buffer);
+                    }
+                    ToolInput::Partial(buffer) => buffer.push_str(&partial),
+                }
                 Some(ModelStreamEvent::ToolCallDelta {
                     call_id: id.clone(),
                     name: None,
@@ -219,13 +223,15 @@ impl AnthropicStreamState {
     }
 
     fn finalise(&mut self) -> ModelStreamEvent {
-        if let Some(failure) = self.stop_reason.context_window_failure(self.http_status) {
-            return ModelStreamEvent::Error { failure };
-        }
+        let StopReason::Finish(mut finish_reason) = self.stop_reason.clone() else {
+            return ModelStreamEvent::Error {
+                failure: context_window_failure(),
+            };
+        };
 
         let mut parts = Vec::new();
         let mut tool_calls = Vec::new();
-        let accept_tool_calls = self.stop_reason == StopReason::ToolUse;
+        let accept_tool_calls = finish_reason == FinishReason::ToolCalls;
         for block in self.blocks.drain(..) {
             match block {
                 AnthropicBlock::Redacted(block) => parts.push(block.into_part()),
@@ -238,25 +244,15 @@ impl AnthropicStreamState {
                 } => {
                     // Tolerate a missing block_stop without moving its suffix to another block.
                     text.push_str(&filter.finish());
-                    let text = sanitize_provider_text(text);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    parts.push(ContentPart::Text { text });
+                    parts.extend(super::text_part(text));
                 }
-                AnthropicBlock::ToolUse {
-                    id,
-                    name,
-                    initial_input,
-                    input_json,
-                } => {
+                AnthropicBlock::ToolUse { id, name, input } => {
                     if !accept_tool_calls {
                         continue;
                     }
-                    let args = if input_json.is_empty() {
-                        initial_input
-                    } else {
-                        match serde_json::from_str(&input_json) {
+                    let args = match input {
+                        ToolInput::Initial(value) => value,
+                        ToolInput::Partial(json) => match serde_json::from_str(&json) {
                             Ok(args) => args,
                             Err(error) => {
                                 return ModelStreamEvent::Error {
@@ -265,11 +261,8 @@ impl AnthropicStreamState {
                                     )),
                                 };
                             }
-                        }
+                        },
                     };
-                    // Parsed arguments now own the data; do not keep their wire copy
-                    // while cloning the required canonical tool-call representation.
-                    drop(input_json);
                     let call = ToolCall::new(id, name, args);
                     parts.push(ContentPart::ToolCall { call: call.clone() });
                     tool_calls.push(call);
@@ -278,11 +271,9 @@ impl AnthropicStreamState {
         }
 
         // ToolCall parts and tool_calls are populated together, only for tool_use.
-        let finish_reason = if accept_tool_calls && tool_calls.is_empty() {
-            FinishReason::Unknown
-        } else {
-            self.stop_reason.finish_reason()
-        };
+        if accept_tool_calls && tool_calls.is_empty() {
+            finish_reason = FinishReason::Unknown;
+        }
         let mut message = CanonicalMessage::new(MessageRole::Assistant, parts);
         message.id = self.message_id;
         let mut resp = CanonicalModelResponse::new(message, tool_calls, finish_reason);
@@ -299,14 +290,6 @@ fn empty_text() -> AnthropicBlock {
     AnthropicBlock::Text {
         text: String::new(),
         filter: DsmlStreamFilter::default(),
-    }
-}
-
-// The parsed event is local to translate_frame(); these fields have no second owner.
-fn take_string(value: &mut Value, key: &str) -> Option<String> {
-    match value.get_mut(key)?.take() {
-        Value::String(text) => Some(text),
-        _ => None,
     }
 }
 

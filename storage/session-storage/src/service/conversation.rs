@@ -88,19 +88,25 @@ pub(super) fn replay_with_head(
     cancelled: &dyn Fn() -> bool,
     apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
 ) -> Result<(ConversationSnapshot, Fold)> {
+    let (prefix, tail, hash, fold) = replay_pinned(owner, id, cancelled, apply)?;
+    Ok((ConversationSnapshot::new(prefix, tail, id, hash), fold))
+}
+
+// Readers finalize the digest; the writer resumes it without opening a read handle.
+fn replay_pinned(
+    owner: &ConversationOwner,
+    id: SessionId,
+    cancelled: &dyn Fn() -> bool,
+    apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
+) -> Result<(VerifiedPrefix, CanonicalSnapshot, HashContext, Fold)> {
     let mut hash = HashContext::new(&SHA256);
     let (stage, tail, fold) = replay_rows(owner, id, cancelled, apply, |body| hash.update(body))?;
-    let source = ConversationSnapshot::new(
-        VerifiedPrefix {
-            stage: Arc::new(StageMutex::new(stage)),
-            root: Arc::from(owner.root.as_path()),
-            rows: owner.source_revision.session_seq,
-            hash,
-        },
-        tail,
-        id,
-    );
-    Ok((source, fold))
+    let prefix = VerifiedPrefix {
+        stage: Arc::new(StageMutex::new(stage)),
+        root: Arc::from(owner.root.as_path()),
+        rows: owner.source_revision.session_seq,
+    };
+    Ok((prefix, tail, hash, fold))
 }
 
 fn replay_rows(
@@ -183,7 +189,6 @@ struct VerifiedPrefix {
     stage: Arc<StageMutex<PinnedStage>>,
     root: Arc<Path>,
     rows: u64,
-    hash: HashContext,
 }
 
 pub(super) struct ConversationSnapshot {
@@ -191,20 +196,23 @@ pub(super) struct ConversationSnapshot {
     tail: CanonicalSnapshot,
     id: SessionId,
     fingerprint: String,
-    position: u64,
-    hash: HashContext,
+    cursor: PageCursor,
 }
 
 impl ConversationSnapshot {
-    fn new(prefix: VerifiedPrefix, tail: CanonicalSnapshot, id: SessionId) -> Self {
-        let fingerprint = crate::io::digest_hex(prefix.hash.clone().finish());
+    fn new(
+        prefix: VerifiedPrefix,
+        tail: CanonicalSnapshot,
+        id: SessionId,
+        hash: HashContext,
+    ) -> Self {
+        let fingerprint = crate::io::digest_hex(hash.finish());
         Self {
             prefix,
             tail,
             id,
             fingerprint,
-            position: 0,
-            hash: HashContext::new(&SHA256),
+            cursor: PageCursor::fresh(0),
         }
     }
 
@@ -238,14 +246,11 @@ impl ConversationSnapshot {
 
 impl RecordSnapshot for ConversationSnapshot {
     fn page_cursor(&self) -> PageCursor {
-        PageCursor {
-            position: self.position,
-            hash: self.hash.clone(),
-        }
+        self.cursor.clone()
     }
 
     fn at_pinned_end(&self) -> bool {
-        self.position == self.extent()
+        self.cursor.position == self.extent()
     }
 
     fn restore_page_cursor(&mut self, cursor: PageCursor) -> Result<()> {
@@ -253,20 +258,12 @@ impl RecordSnapshot for ConversationSnapshot {
             cursor.position <= self.extent(),
             "invalid Conversation cursor"
         );
-        self.position = cursor.position;
-        self.hash = cursor.hash;
+        self.cursor = cursor;
         Ok(())
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        self.reset_for_page(0)
     }
 
     fn reset_for_page(&mut self, after: u64) -> Result<()> {
-        ensure!(after <= self.extent(), "invalid Conversation cursor");
-        self.position = after;
-        self.hash = HashContext::new(&SHA256);
-        Ok(())
+        self.restore_page_cursor(PageCursor::fresh(after))
     }
 
     fn confirm_verified_data(&self) -> Result<bool> {
@@ -277,14 +274,14 @@ impl RecordSnapshot for ConversationSnapshot {
         if self.at_pinned_end() {
             return Ok(None);
         }
-        let sequence = self.position + 1;
-        let mut hash = self.hash.clone();
+        let sequence = self.cursor.position + 1;
+        let mut cursor = self.cursor.clone();
         let record = self.visit_row(sequence, |key, body| {
-            hash.update(body);
+            cursor.hash.update(body);
             decode(&self.prefix.root, self.id, sequence, key, body)
         })?;
-        self.hash = hash;
-        self.position = sequence;
+        cursor.position = sequence;
+        self.cursor = cursor;
         Ok(Some(record))
     }
 
@@ -347,7 +344,7 @@ pub(super) struct WriterBackend {
     owner: ConversationOwner,
     writer: CanonicalWriter,
     activity: std::sync::OnceLock<Option<std::fs::File>>,
-    verified: Option<(VerifiedPrefix, StorageRevision)>,
+    verified: Option<(VerifiedPrefix, StorageRevision, HashContext)>,
 }
 
 impl WriterBackend {
@@ -366,7 +363,7 @@ impl WriterBackend {
 
 impl JournalBackend for WriterBackend {
     fn snapshot(&mut self, _: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
-        if let Some((prefix, previous)) = &self.verified {
+        if let Some((prefix, previous, hash)) = &self.verified {
             let tail = CanonicalSnapshot::open(
                 &self.owner.root,
                 &conversation_migration::carrier(&self.owner.launch),
@@ -380,6 +377,7 @@ impl JournalBackend for WriterBackend {
                 prefix.clone(),
                 tail,
                 id,
+                hash.clone(),
             )));
         }
         replay(&self.owner, id, &|| false, |fold, record| {
@@ -415,10 +413,11 @@ impl JournalBackend for WriterBackend {
     }
 
     fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
-        let (snapshot, fold) = replay(&self.owner, id, &|| false, |fold, record| {
-            fold.apply_replayed(id, record.into())
-        })?;
-        self.verified = Some((snapshot.prefix, fold.revision()));
+        let (prefix, _tail, hash, fold) =
+            replay_pinned(&self.owner, id, &|| false, |fold, record, _| {
+                fold.apply_replayed(id, record.into())
+            })?;
+        self.verified = Some((prefix, fold.revision(), hash));
         Ok(Some(fold))
     }
 
@@ -432,7 +431,7 @@ impl JournalBackend for WriterBackend {
             current.session_seq == record.session_seq,
             "Conversation append revision mismatch"
         );
-        let (mut prefix, checked) = self
+        let (prefix, checked, mut hash) = self
             .verified
             .take()
             .context("Conversation writer was not validated")?;
@@ -450,8 +449,8 @@ impl JournalBackend for WriterBackend {
         {
             let _ = handle.set_modified(std::time::SystemTime::now());
         }
-        prefix.hash.update(&bytes);
-        self.verified = Some((prefix, fold.revision()));
+        hash.update(&bytes);
+        self.verified = Some((prefix, fold.revision(), hash));
         Ok(Append {
             extent: current.session_seq,
             bytes,

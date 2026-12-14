@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     adapters::{
-        codex_auth::{CODEX_BASE_URL, CodexAuth, validate_endpoint},
+        codex_auth::{CodexAuth, validate_endpoint},
         secrets::read_secret_from_config,
     },
     model_standard::{
@@ -61,27 +61,7 @@ fn metadata_request_error(operation: &str, error: reqwest::Error) -> anyhow::Err
 
 impl OpenAiResponsesClient {
     pub(crate) fn from_codex_config(mut config: Value) -> Result<Self> {
-        super::codex_config::validate(&config)?;
-        let object = config
-            .as_object_mut()
-            .context("openai_codex config must be an object")?;
-        if object
-            .get("stream_error_fallback")
-            .is_some_and(|value| value != &json!(false))
-        {
-            bail!("openai_codex does not support stream_error_fallback");
-        }
-        object
-            .entry("base_url")
-            .or_insert_with(|| json!(CODEX_BASE_URL));
-        object
-            .entry("supports_compaction")
-            .or_insert_with(|| json!(true));
-        let base_url = validate_endpoint(
-            object["base_url"]
-                .as_str()
-                .context("openai_codex base_url must be a string")?,
-        )?;
+        let base_url = validate_endpoint(super::codex_config::prepare(&mut config)?)?;
         let auth = CodexAuth::from_config(&config)?;
         let quota_url = validate_endpoint(match config.get("quota_url") {
             Some(value) => value
@@ -89,25 +69,20 @@ impl OpenAiResponsesClient {
                 .context("openai_codex quota_url must be a string")?,
             None => super::codex_quota::DEFAULT_QUOTA_URL,
         })?;
-        if let Some(version) = config.get("client_version") {
-            super::codex_catalog::validate_client_version(
-                version
-                    .as_str()
-                    .context("openai_codex client_version must be a string")?,
-            )?;
-        }
+        let client_version = super::codex_catalog::take_client_version(&mut config)?;
         let mut client = Self::from_provider_config_with_http(
             config,
             reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
         )?;
         client.base_url = base_url;
-        client.codex_auth = Some(auth);
-        client.quota_url = Some(quota_url);
-        // Codex owns its parsed settings. Only the catalog version is still
-        // read from the raw profile; move that pair out and release the tree.
-        if let Some(raw) = client.secret_config.as_object_mut() {
-            *raw = raw.remove_entry("client_version").into_iter().collect();
-        }
+        client.secret_config = Value::Null;
+        client.codex = Some(Arc::new(super::Subscription {
+            auth,
+            quota_url,
+            client_version,
+            catalog: Default::default(),
+            quota: Default::default(),
+        }));
         Ok(client)
     }
 
@@ -189,7 +164,7 @@ impl OpenAiResponsesClient {
         if mode != ResponseMode::Complete {
             body["stream"] = json!(true);
         }
-        if self.codex_auth.is_some() {
+        if self.codex.is_some() {
             body.as_object_mut().unwrap().remove("temperature");
             body.as_object_mut().unwrap().remove("top_p");
             // Codex's subscription Responses endpoint is streaming-only and
@@ -209,7 +184,7 @@ impl OpenAiResponsesClient {
         &self,
         client_metadata: &BTreeMap<String, String>,
     ) -> Result<HeaderMap> {
-        if self.codex_auth.is_none() {
+        if self.codex.is_none() {
             let mut headers = self.api_identity.headers(client_metadata)?;
             if self.go.is_some() {
                 let session = headers["x-opencode-session"].clone();
@@ -248,7 +223,8 @@ impl OpenAiResponsesClient {
         identity_headers: &HeaderMap,
     ) -> Result<reqwest::Response> {
         let url = format!("{}/responses", self.base_url);
-        let (headers, refresh) = if let Some(auth) = &self.codex_auth {
+        let (headers, refresh) = if let Some(codex) = &self.codex {
+            let auth = &codex.auth;
             // Resolve local selections only on the subscription wire. The
             // canonical request, reasoning history and public catalog retain
             // their original values. HTTP retries reuse the encoded bytes.
@@ -256,7 +232,7 @@ impl OpenAiResponsesClient {
                 Some("persistent") => body["reasoning"]["effort"] = json!("disabled"),
                 Some("ultra") => {
                     let model = body["model"].as_str().context("missing Codex model")?;
-                    let catalog = self.subscription_catalog(auth).await?;
+                    let catalog = self.subscription_catalog(codex).await?;
                     body["reasoning"]["effort"] = json!(catalog.ultra_effort(model));
                 }
                 _ => {}

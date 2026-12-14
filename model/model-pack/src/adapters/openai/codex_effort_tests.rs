@@ -80,7 +80,8 @@ async fn persistent_only_changes_the_subscription_effort_across_stream_and_repla
     assert_eq!(body(&requests[0]), expected);
     assert_eq!(body(&requests[1]), expected);
     assert_eq!(body(&requests[2])["reasoning"], json!({"summary":"auto"}));
-    assert!(client.catalog_cache.lock().await.is_none());
+    let codex = client.codex.as_ref().unwrap();
+    assert!(codex.catalog.lock().await.is_none());
 }
 
 #[tokio::test]
@@ -184,10 +185,11 @@ async fn profiles_do_not_share_effort_metadata_and_failed_refresh_never_uses_sta
     first.catalog().await.unwrap();
     run(&first, request("a", "ultra"), true).await;
     run(&second, request("a", "ultra"), false).await;
-    first.catalog_cache.lock().await.as_mut().unwrap().0 -= Duration::from_secs(301);
+    let codex = first.codex.as_ref().unwrap();
+    codex.catalog.lock().await.as_mut().unwrap().0 -= Duration::from_secs(301);
     let error = first.stream(request("a", "ultra")).await.err().unwrap();
     assert!(error.to_string().contains("429"));
-    assert!(first.catalog_cache.lock().await.is_none());
+    assert!(codex.catalog.lock().await.is_none());
     run(&second, request("a", "ultra"), true).await;
     let sent = server.await.unwrap();
     assert_eq!(sent[0].target, "GET /models?client_version=1.0.0 HTTP/1.1");

@@ -2,7 +2,7 @@ use crate::{backend::RecordSnapshot, codec::ExternalWitness};
 use anyhow::{Result, ensure};
 use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_MAX_RECORD_BYTES, SESSION_STORAGE_PAGE_BYTE_BUDGET, StorageConversation,
-    StorageHistoryPoint, StorageRecordPage, StorageResumeState, StorageRevision, StorageSnapshot,
+    StorageHistoryPoint, StorageResumeState, StorageRevision, StorageSnapshot,
 };
 use proteus_contracts::domain::SessionId;
 use proteus_contracts::model_standard::{CanonicalMessage, ContentPart};
@@ -10,7 +10,6 @@ use proteus_contracts::storage::journal::{
     HistoryMutationKind, JournalEntry, JournalReadRecord, JournalRecord,
 };
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
-use std::borrow::Cow;
 
 // Raw UTF-8 bytes provide a lower bound, not an estimate of the full JSON:
 // escaping can only add bytes, and non-text fields are not counted here.
@@ -177,16 +176,8 @@ impl Fold {
             .ok_or_else(|| anyhow::anyhow!("journal sequence overflow"))
     }
 
-    /// Borrow a returned terminal row; other decoded rows can transfer ownership.
-    fn apply_read<const MODEL_CONTEXT: bool, const USAGE: bool>(
-        &mut self,
-        id: SessionId,
-        record: Cow<'_, JournalRecord>,
-    ) -> Result<()> {
-        let Cow::Owned(record) = record else {
-            return self.apply_projected::<MODEL_CONTEXT, USAGE>(id, &record);
-        };
-        self.apply_owned_projected::<MODEL_CONTEXT, USAGE>(id, record.into(), |_| {})
+    fn apply_context(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
+        self.apply_owned_projected::<true, false>(id, record.into(), |_| {})
     }
 
     pub fn revision(&self) -> StorageRevision {
@@ -369,7 +360,9 @@ impl SnapshotState {
         let mut completed = None;
         let id = self.identity.session.session_id;
         let end = self.identity.revision.session_seq;
-        let mut validate = |record: JournalRecord| -> Result<()> {
+        // Validate only the requested prefix semantically, but decode the
+        // whole pinned source and check its fingerprint as before.
+        self.visit_rows(false, |record, _| {
             if record.session_seq <= prefix.revision.session_seq {
                 state.apply_validated_owned(id, record)?;
                 if state.session_seq == prefix.revision.session_seq && state.session_seq < end {
@@ -380,19 +373,7 @@ impl SnapshotState {
                 }
             }
             Ok(())
-        };
-        // Validate only the requested prefix semantically, but decode the
-        // whole pinned source and check its fingerprint as before.
-        if self.identity.revision.session_seq <= 1
-            || !self
-                .source
-                .try_visit_rows(None, &mut |record, _| validate(record))?
-        {
-            let mut line = Vec::new();
-            while let Some(record) = self.source.next_with_scratch(&mut line)? {
-                validate(record)?;
-            }
-        }
+        })?;
         let revision = completed.unwrap_or_else(|| state.revision());
         let matches = revision == prefix.revision;
         if matches && revision.session_seq < self.identity.revision.session_seq {
@@ -406,17 +387,17 @@ impl SnapshotState {
     ) -> Result<Option<Vec<proteus_contracts::contracts::ModelContextObservation>>> {
         let mut reached = false;
         let mut observations = None;
-        self.fold_snapshot(false, |state, id, record| {
+        self.fold_rows(false, &|| false, |state, id, record, _| {
             let opening = match &record.entry {
                 JournalEntry::TurnOpened(_) => record.turn_id,
                 _ => None,
             };
             if !reached && opening != Some(turn_id) {
-                return state.apply_read::<true, false>(id, record);
+                return state.apply_context(id, record);
             }
             // Validate the entire suffix without projecting it. A later
             // opening invalidates the answer; duplicate turn IDs are rejected.
-            state.apply_read::<false, false>(id, record)?;
+            state.apply_validated_owned(id, record)?;
             if let Some(turn) = opening {
                 reached = true;
                 observations = (turn == turn_id)
@@ -430,12 +411,36 @@ impl SnapshotState {
     /// Usage has no dependency on the separate model-context projection.
     /// Both paths still validate the same complete fixed canonical prefix.
     pub fn fold_usage(&mut self, cancelled: &dyn Fn() -> bool) -> Result<UsageProjection> {
-        self.fold_snapshot_until(false, Fold::apply_read::<false, true>, cancelled)
-            .map(|(fold, _)| fold.usage)
+        self.fold_rows(false, cancelled, |state, id, record, _| {
+            state.apply_owned_projected::<false, true>(id, record.into(), |_| {})
+        })
+        .map(|fold| fold.usage)
     }
 
     fn fold_canonical_read(&mut self, capture: bool) -> Result<Option<Terminal>> {
-        let (fold, mut terminal) = self.fold_snapshot(capture, Fold::apply_read::<false, false>)?;
+        let boundary = self.identity.revision.session_seq;
+        let mut terminal = None;
+        let fold = self.fold_rows(capture, &|| false, |state, id, record, external| {
+            if !capture || record.session_seq != boundary {
+                return state.apply_validated_owned(id, record);
+            }
+            // Only this page can return a row after validation. Borrow that
+            // row unless the final history can be recovered from the fold.
+            let (record, moved_history_start) =
+                if let Some((envelope, start)) = state.terminal_history_envelope(&record, true) {
+                    state.apply_validated_owned(id, record)?;
+                    (envelope, Some(start))
+                } else {
+                    state.apply_projected::<false, false>(id, &record)?;
+                    (record, None)
+                };
+            terminal = Some(Terminal {
+                record,
+                moved_history_start,
+                external,
+            });
+            Ok(())
+        })?;
         // Return only the final mutation, never the preceding conversation.
         // No row can be exposed until the complete pinned fold has succeeded.
         if let Some(Terminal {
@@ -455,20 +460,42 @@ impl SnapshotState {
         Ok(terminal)
     }
 
-    fn fold_snapshot(
+    // Always drain the pinned source. Only a singleton canonical page
+    // captures an external witness for the caller's second read.
+    fn visit_rows(
         &mut self,
         capture: bool,
-        apply: impl FnMut(&mut Fold, SessionId, Cow<'_, JournalRecord>) -> Result<()>,
-    ) -> Result<(Fold, Option<Terminal>)> {
-        self.fold_snapshot_until(capture, apply, &|| false)
+        mut visit: impl FnMut(JournalRecord, Option<ExternalWitness>) -> Result<()>,
+    ) -> Result<()> {
+        let end = self.identity.revision.session_seq;
+        let source = self.source.as_mut();
+        if end > 1 && source.try_visit_rows(None, &mut |record, _| visit(record, None))? {
+            return Ok(());
+        }
+        let mut line = Vec::new();
+        loop {
+            let mut external = None;
+            let next = if capture && end == 1 {
+                source.next_capturing_external(&mut line, &mut external)?
+            } else {
+                source.next_with_scratch(&mut line)?
+            };
+            let Some(record) = next else { return Ok(()) };
+            visit(record, external)?;
+        }
     }
 
-    fn fold_snapshot_until(
+    fn fold_rows(
         &mut self,
         capture: bool,
-        mut apply: impl FnMut(&mut Fold, SessionId, Cow<'_, JournalRecord>) -> Result<()>,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(Fold, Option<Terminal>)> {
+        mut apply: impl FnMut(
+            &mut Fold,
+            SessionId,
+            JournalRecord,
+            Option<ExternalWitness>,
+        ) -> Result<()>,
+    ) -> Result<Fold> {
         ensure!(!cancelled(), "storage read canceled");
         self.reset_page_cursor();
         self.verified = false;
@@ -480,51 +507,11 @@ impl SnapshotState {
             model_context: ModelContextProjection::current_only(),
             ..Fold::default()
         };
-        let mut terminal = None;
-        let mut line = Vec::new();
-        let singleton = capture && self.identity.revision.session_seq == 1;
         let id = self.identity.session.session_id;
-        let boundary = self.identity.revision.session_seq;
-        let mut visit = |record: JournalRecord, external| -> Result<()> {
+        self.visit_rows(capture, |record, external| {
             ensure!(!cancelled(), "storage read canceled");
-            if capture && record.session_seq == boundary {
-                let (record, moved_history_start) = if let Some((envelope, start)) =
-                    state.terminal_history_envelope(&record, true)
-                {
-                    apply(&mut state, id, Cow::Owned(record))?;
-                    (envelope, Some(start))
-                } else {
-                    apply(&mut state, id, Cow::Borrowed(&record))?;
-                    (record, None)
-                };
-                terminal = Some(Terminal {
-                    record,
-                    moved_history_start,
-                    external,
-                });
-            } else {
-                apply(&mut state, id, Cow::Owned(record))?;
-            }
-            Ok(())
-        };
-        if boundary <= 1
-            || !self
-                .source
-                .try_visit_rows(None, &mut |record, _| visit(record, None))?
-        {
-            loop {
-                let mut external = None;
-                let next = if singleton {
-                    self.source
-                        .next_capturing_external(&mut line, &mut external)?
-                } else {
-                    self.source.next_with_scratch(&mut line)?
-                };
-                let Some(record) = next else { break };
-                visit(record, external)?;
-            }
-        }
-        drop(line);
+            apply(&mut state, id, record, external)
+        })?;
         ensure!(!cancelled(), "storage read canceled");
         ensure!(
             state.revision() == self.identity.revision,
@@ -540,7 +527,7 @@ impl SnapshotState {
         } else {
             self.recheck_version(observed, true)?;
         }
-        Ok((state, terminal))
+        Ok(state)
     }
     pub fn page(
         &mut self,
@@ -662,31 +649,6 @@ impl SnapshotState {
         let next_after_seq = (last < self.identity.revision.session_seq).then_some(last);
         Ok((records, next_after_seq))
     }
-    pub(crate) fn record_page(
-        &self,
-        snapshot: StorageSnapshot,
-        records: Vec<JournalRecord>,
-        next_after_seq: Option<u64>,
-    ) -> StorageRecordPage {
-        // The service already checked this live handle exactly. Do not keep
-        // spare capacity carried by an in-process caller in the response.
-        let compact = [
-            &snapshot.snapshot_id,
-            &snapshot.session.key,
-            &snapshot.content_sha256,
-        ]
-        .into_iter()
-        .all(|text| text.capacity() == text.len());
-        StorageRecordPage {
-            snapshot: if compact {
-                snapshot
-            } else {
-                self.identity.clone()
-            },
-            records,
-            next_after_seq,
-        }
-    }
     pub fn display_page(
         &mut self,
         after: u64,
@@ -710,9 +672,9 @@ impl SnapshotState {
     pub fn conversation_at(&mut self, point: StorageHistoryPoint) -> Result<StorageConversation> {
         if point == StorageHistoryPoint::Current {
             // The pinned conversation response needs model context, not usage.
-            let state = self
-                .fold_snapshot(false, Fold::apply_read::<true, false>)?
-                .0;
+            let state = self.fold_rows(false, &|| false, |state, id, record, _| {
+                state.apply_context(id, record)
+            })?;
             return Ok(StorageConversation {
                 revision: state.revision(),
                 model_context: state.model_context.into_snapshot(),
@@ -743,7 +705,7 @@ impl SnapshotState {
         // Revision zero already has its empty answer. A reset can discard it
         // but cannot return to it; validated revisions never decrease.
         let mut context_finalized = selected.is_some();
-        let (state, _) = self.fold_snapshot(false, |state, id, record| {
+        let state = self.fold_rows(false, &|| false, |state, id, record, _| {
             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
                 let compacted = mutation
                     .compaction
@@ -799,9 +761,9 @@ impl SnapshotState {
             }
             if context_finalized {
                 // Still validate every row and apply the prefix/reset rules above.
-                return state.apply_read::<false, false>(id, record);
+                return state.apply_validated_owned(id, record);
             }
-            state.apply_read::<true, false>(id, record)?;
+            state.apply_context(id, record)?;
             if let StorageHistoryPoint::Revision { history_revision } = point
                 && selected.is_none()
                 && state.validation.history_revision() == history_revision

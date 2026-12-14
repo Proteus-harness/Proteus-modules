@@ -7,11 +7,15 @@ use proteus_contracts::domain::{
 };
 use serde_json::Value;
 
+fn defaults<T: serde::de::DeserializeOwned + serde::Serialize>() -> serde_json::Result<Value> {
+    serde_json::to_value(crate::config_or_default::<T>(Value::Null)?)
+}
+
 pub fn config_schema(id: &str) -> ModuleConfigSchema {
     let mut defaults = match id {
-        SIMPLE_MODULE_ID => serde_json::to_value(SimpleContextConfig::default()),
-        REPO_AWARE_MODULE_ID => serde_json::to_value(RepoAwareContextConfig::default()),
-        CODEX_CONTEXT_MODULE_ID => serde_json::to_value(CodexContextConfig::default()),
+        SIMPLE_MODULE_ID => defaults::<SimpleContextConfig>(),
+        REPO_AWARE_MODULE_ID => defaults::<RepoAwareContextConfig>(),
+        CODEX_CONTEXT_MODULE_ID => defaults::<CodexContextConfig>(),
         _ => return ModuleConfigSchema::default(),
     }
     .expect("context defaults");

@@ -49,11 +49,8 @@ pub(crate) fn parse_output_item(
             }
             ContentPart::ToolCall { call }
         }
-        Some("web_search_call") => ContentPart::HostedToolActivity {
-            activity: parse_web_search_activity(item)?,
-        },
-        Some("file_search_call") => ContentPart::HostedToolActivity {
-            activity: parse_file_search_activity(item)?,
+        Some(kind @ ("web_search_call" | "file_search_call")) => ContentPart::HostedToolActivity {
+            activity: parse_hosted_activity(item, kind)?,
         },
         _ => return Ok(None),
     };
@@ -155,20 +152,6 @@ fn parse_annotations(content: &Value, parts: &mut Vec<ContentPart>) -> Result<()
     Ok(())
 }
 
-fn parse_web_search_activity(item: &Value) -> Result<HostedToolActivity> {
-    let id = required_string(item, "id", "web_search_call")?;
-    let status = parse_hosted_status(item.get("status").and_then(Value::as_str));
-    let action = match item.get("action") {
-        Some(action @ Value::Object(_)) => parse_web_search_action(action)?,
-        None | Some(Value::Null) => WebSearchAction::Unknown {
-            name: "missing".to_owned(),
-            raw: Value::Null,
-        },
-        Some(_) => return Err(anyhow!("web_search_call action must be an object or null")),
-    };
-    Ok(HostedToolActivity::WebSearch { id, status, action })
-}
-
 fn parse_web_search_action(action: &Value) -> Result<WebSearchAction> {
     match action["type"].as_str().unwrap_or("unknown") {
         "search" => Ok(WebSearchAction::Search {
@@ -227,10 +210,29 @@ fn web_search_source(source: &Value) -> Result<WebSearchSource> {
     ))
 }
 
-fn parse_file_search_activity(item: &Value) -> Result<HostedToolActivity> {
+fn parse_hosted_activity(item: &Value, kind: &str) -> Result<HostedToolActivity> {
+    let id = required_string(item, "id", kind)?;
+    let status = match item["status"].as_str().unwrap_or("unknown") {
+        "in_progress" => HostedToolStatus::InProgress,
+        "searching" => HostedToolStatus::Searching,
+        "completed" => HostedToolStatus::Completed,
+        "failed" => HostedToolStatus::Failed,
+        other => HostedToolStatus::Unknown(other.to_owned()),
+    };
+    if kind == "web_search_call" {
+        let action = match item.get("action") {
+            Some(action @ Value::Object(_)) => parse_web_search_action(action)?,
+            None | Some(Value::Null) => WebSearchAction::Unknown {
+                name: "missing".to_owned(),
+                raw: Value::Null,
+            },
+            Some(_) => return Err(anyhow!("web_search_call action must be an object or null")),
+        };
+        return Ok(HostedToolActivity::WebSearch { id, status, action });
+    }
     Ok(HostedToolActivity::FileSearch {
-        id: required_string(item, "id", "file_search_call")?,
-        status: parse_hosted_status(item["status"].as_str()),
+        id,
+        status,
         queries: hosted_rows(
             &item["queries"],
             "file_search_call queries must be an array or null",
@@ -264,16 +266,6 @@ fn file_search_result(result: &Value) -> Result<FileSearchResult> {
         optional_string(result, "text", "file_search result")?,
         result["attributes"].clone(),
     ))
-}
-
-fn parse_hosted_status(status: Option<&str>) -> HostedToolStatus {
-    match status.unwrap_or("unknown") {
-        "in_progress" => HostedToolStatus::InProgress,
-        "searching" => HostedToolStatus::Searching,
-        "completed" => HostedToolStatus::Completed,
-        "failed" => HostedToolStatus::Failed,
-        other => HostedToolStatus::Unknown(other.to_owned()),
-    }
 }
 
 // These optional arrays allow both omission and null, but never skip a malformed entry.

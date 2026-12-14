@@ -28,8 +28,7 @@ impl OpenAiModelProfile {
             bail!("openai capabilities must be an object");
         }
 
-        let supports =
-            |key| configured_bool(config, capabilities, key).map(Option::unwrap_or_default);
+        let supports = |key| effective_capability(config, capabilities, key);
         let support_verbosity = supports("support_verbosity")?;
         let verbosity = verbosity_setting(config, "verbosity")?;
         let default_verbosity = verbosity_setting(config, "default_verbosity")?;
@@ -49,21 +48,14 @@ impl OpenAiModelProfile {
         let hosted_tools =
             OpenAiHostedToolsProfile::from_provider_config(config, &supported_kinds)?;
         // Encode requests and describe this endpoint from the same capability set.
-        let capabilities = ModelCapabilities::empty()
+        let capabilities = super::responses_capabilities()
             .with_tools(true)
             .with_image_input(supports("supports_image_input")?)
             .with_parallel_tool_calls(supports("supports_parallel_tool_calls")?)
             .with_freeform_tools(supports("supports_freeform_tools")?)
             .with_json_schema(supports("supports_json_schema")?)
             .with_reasoning_config(supports("supports_reasoning_config")?)
-            .with_compaction(
-                configured_bool(config, capabilities, "supports_compaction")?
-                    .unwrap_or_else(|| super::default_compaction_support(config)),
-            )
-            .with_system_role(true)
-            .with_developer_role(true)
-            .with_cache_hints(true)
-            .with_streaming(true)
+            .with_compaction(supports("supports_compaction")?)
             .with_provider_hosted_tools(supported_kinds)
             .with_max_input_tokens(config.get("max_input_tokens").and_then(input_token_limit));
 
@@ -82,18 +74,19 @@ pub(super) fn input_token_limit(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok().filter(|n| *n > 0)
 }
 
-pub(in crate::adapters) fn configured_bool(
+pub(in crate::adapters) fn effective_capability(
     config: &Value,
     capabilities: &Value,
     key: &str,
-) -> Result<Option<bool>> {
+) -> Result<bool> {
     if let Some(value) = capabilities.get(key) {
         return value
             .as_bool()
-            .map(Some)
             .ok_or_else(|| anyhow::anyhow!("openai capabilities.{key} must be a boolean"));
     }
-    optional_bool(config, key)
+    Ok(optional_bool(config, key)?.unwrap_or_else(|| {
+        key == "supports_compaction" && super::compaction::default_support(config)
+    }))
 }
 
 pub(super) fn optional_bool(config: &Value, key: &str) -> Result<Option<bool>> {

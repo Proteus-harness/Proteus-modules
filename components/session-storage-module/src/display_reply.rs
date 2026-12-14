@@ -50,7 +50,7 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
                 let key = mem::take(&mut row.session.key);
                 let mut value = serde_json::to_value(row)?;
                 restore_string(
-                    value.get_mut("session").and_then(|s| s.get_mut("key")),
+                    slot_at(&mut value, &["session", "key"]),
                     key,
                     "serialized candidate omitted its locator key",
                     "serialized candidate key changed",
@@ -65,9 +65,7 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
             // Serialize the small envelope, not a second copy of the tree.
             let payload = mem::take(&mut document.value);
             let mut result = serde_json::to_value(response)?;
-            let slot = result
-                .get_mut("document")
-                .and_then(|value| value.get_mut("value"))
+            let slot = slot_at(&mut result, &["document", "value"])
                 .context("serialized cache document omitted its value slot")?;
             ensure!(slot.is_null(), "serialized cache value slot changed");
             *slot = payload;
@@ -99,15 +97,7 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
         SessionStorageResponse::Committed { ack }
         | SessionStorageResponse::CommitStatus { ack: Some(ack) } => {
             let payload = RecordPayload::take(&mut ack.record.entry);
-            let mut value = serde_json::to_value(response)?;
-            if let Some(payload) = payload {
-                let record = value
-                    .get_mut("ack")
-                    .and_then(|ack| ack.get_mut("record"))
-                    .context("serialized acknowledgement omitted its record")?;
-                payload.restore(record)?;
-            }
-            return Ok(value);
+            return RecordPayload::encode(response, &["ack", "record"], payload);
         }
         SessionStorageResponse::Records { page } => {
             let records = mem::take(&mut page.records);
@@ -134,9 +124,7 @@ fn rows_into_value<T>(
 ) -> Result<Value> {
     let mut result = serde_json::to_value(response)?;
     let field = path.last().context("missing storage array path")?;
-    let output = path
-        .iter()
-        .try_fold(&mut result, |node, field| node.get_mut(*field))
+    let output = slot_at(&mut result, path)
         .and_then(Value::as_array_mut)
         .with_context(|| format!("serialized storage reply omitted its {field} array"))?;
     ensure!(output.is_empty(), "serialized candidate count changed");
@@ -202,10 +190,14 @@ impl RecordPayload {
         })
     }
 
-    fn restore(self, record: &mut Value) -> Result<()> {
+    fn encode(shell: impl serde::Serialize, path: &[&str], moved: Option<Self>) -> Result<Value> {
+        let mut value = serde_json::to_value(shell)?;
+        let Some(moved) = moved else { return Ok(value) };
+        let record =
+            slot_at(&mut value, path).context("serialized acknowledgement omitted its record")?;
         let payload = slot_at(record, &["entry", "payload"])
             .context("serialized journal record omitted its payload")?;
-        match self {
+        match moved {
             Self::Messages(slot) => restore_messages(payload, slot),
             Self::Parts(parts) => {
                 let message = payload
@@ -215,17 +207,14 @@ impl RecordPayload {
             }
             Self::Call(call) => call.restore(payload.get_mut("call")),
             Self::Result(result) => result.restore(payload, &["result"]),
-        }
+        }?;
+        Ok(value)
     }
 }
 
 fn record_into_value(mut record: JournalRecord) -> Result<Value> {
     let payload = RecordPayload::take(&mut record.entry);
-    let mut value = serde_json::to_value(record)?;
-    if let Some(payload) = payload {
-        payload.restore(&mut value)?;
-    }
-    Ok(value)
+    RecordPayload::encode(record, &[], payload)
 }
 
 const MIN_COMPACT_LEAF_BYTES: usize = 4 * 1024;

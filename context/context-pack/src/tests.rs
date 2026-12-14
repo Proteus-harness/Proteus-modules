@@ -31,7 +31,8 @@ fn first_task_chunk_reuses_the_input_allocation() {
     let mut host = FixtureHost(std::sync::atomic::AtomicUsize::new(0));
     let simple = input();
     let pointer = simple.text.as_ptr();
-    let bundle = build_simple_context(simple, &mut host, SimpleContextConfig::default()).unwrap();
+    let bundle =
+        build_simple_context(simple, &mut host, config_or_default(Value::Null).unwrap()).unwrap();
     assert_eq!(bundle.chunks[0].content.as_ptr(), pointer);
     assert_eq!(bundle.chunks[0].content, text);
 
@@ -43,7 +44,7 @@ fn first_task_chunk_reuses_the_input_allocation() {
         RepoAwareContextConfig {
             providers: vec!["fixture-provider".into()],
             max_context_bytes: len,
-            ..RepoAwareContextConfig::default()
+            ..config_or_default(Value::Null).unwrap()
         },
     )
     .unwrap();
@@ -161,7 +162,7 @@ fn zero_search_limit_skips_host_search_in_all_builders() {
         SimpleContextConfig {
             max_search_results: 0,
             search_provider: Some("search-fixture".into()),
-            ..Default::default()
+            ..config_or_default(Value::Null).unwrap()
         },
     )
     .unwrap();
@@ -173,7 +174,7 @@ fn zero_search_limit_skips_host_search_in_all_builders() {
             providers: vec!["search".into()],
             max_search_results: 0,
             search_provider: Some("search-fixture".into()),
-            ..Default::default()
+            ..config_or_default(Value::Null).unwrap()
         },
     )
     .unwrap();
@@ -185,7 +186,7 @@ fn zero_search_limit_skips_host_search_in_all_builders() {
             providers: vec!["search".into()],
             max_search_results: 0,
             search_provider: Some("search-fixture".into()),
-            ..Default::default()
+            ..config_or_default(Value::Null).unwrap()
         },
     )
     .unwrap();
@@ -377,9 +378,10 @@ fn project_instruction_chunks_layer_root_to_cwd_and_use_override_first() {
     std::fs::write(cwd.join("AGENTS.md"), "base payment rules\n").expect("cwd agents");
     std::fs::write(cwd.join("AGENTS.override.md"), "override payment rules\n")
         .expect("cwd override");
-    let config = RepoAwareContextConfig::default();
+    let config = config_or_default(Value::Null).unwrap();
 
-    let chunks = project_instruction_chunks_from_root(&cwd, root, &config).expect("chunks");
+    let chunks = project_instruction_chunks_from_root(&cwd, root, ProjectProfile::Repo(&config))
+        .expect("chunks");
 
     assert_eq!(
         chunks
@@ -410,10 +412,11 @@ fn project_instruction_chunks_skip_empty_override_for_fallback_file() {
     let dir = tempfile::tempdir().expect("workspace");
     std::fs::write(dir.path().join("AGENTS.override.md"), "").expect("empty override");
     std::fs::write(dir.path().join("AGENTS.md"), "fallback rules\n").expect("agents");
-    let config = RepoAwareContextConfig::default();
+    let config = config_or_default(Value::Null).unwrap();
 
     let chunks =
-        project_instruction_chunks_from_root(dir.path(), dir.path(), &config).expect("chunks");
+        project_instruction_chunks_from_root(dir.path(), dir.path(), ProjectProfile::Repo(&config))
+            .expect("chunks");
 
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].path.as_deref(), Some(Path::new("AGENTS.md")));

@@ -1,33 +1,28 @@
 use serde_json::Value;
 
 use super::response::from_openai_response_with_ids;
+use crate::adapters::sse::take_string;
 use crate::model_standard::{ModelFailure, ModelStreamEvent};
 
 #[cfg(test)]
 mod tests;
 
-// A decoded frame is disposable. Move its owned strings into the event.
-pub(super) fn take_string(field: &mut Value) -> Option<String> {
-    match field.take() {
-        Value::String(text) => Some(text),
-        _ => None,
-    }
-}
-
 pub(super) fn translate_tool_call_delta(
     parsed: &mut Value,
     call_ids: &std::collections::HashMap<String, String>,
 ) -> Option<ModelStreamEvent> {
-    let args_delta = take_string(parsed.get_mut("delta")?).filter(|delta| !delta.is_empty())?;
-    let item_id = parsed.get_mut("item_id").and_then(take_string);
+    let args_delta = take_string(parsed, "delta").filter(|delta| !delta.is_empty())?;
+    let item_id = take_string(parsed, "item_id");
     // A registered mapping wins. Only an absent call_id permits item_id
     // as fallback; null, invalid and empty explicit IDs are not aliases.
     let call_id = if let Some(id) = item_id.as_ref().and_then(|id| call_ids.get(id)) {
         id.clone()
-    } else if let Some(id) = parsed.get_mut("call_id") {
-        take_string(id)?
     } else {
-        item_id?
+        match parsed.get_mut("call_id").map(Value::take) {
+            None => item_id?,
+            Some(Value::String(id)) => id,
+            Some(_) => return None,
+        }
     };
     (!call_id.is_empty()).then_some(ModelStreamEvent::ToolCallDelta {
         call_id,
@@ -64,11 +59,19 @@ pub(super) fn finalize_completed_event<I: IntoIterator<Item = Value>>(
         drop(streamed_items);
     }
     response_value["output"] = Value::Array(output);
-    match from_openai_response_with_ids(response_value, ids) {
-        Ok(response) => Some(ModelStreamEvent::Response { response }),
-        Err(error) => Some(ModelStreamEvent::Error {
+    Some(terminal_response(response_value, ids))
+}
+
+// A finished compact response already has one authoritative checkpoint.
+pub(super) fn terminal_response(
+    response: Value,
+    ids: &std::collections::HashMap<String, crate::domain::MessageId>,
+) -> ModelStreamEvent {
+    match from_openai_response_with_ids(response, ids) {
+        Ok(response) => ModelStreamEvent::Response { response },
+        Err(error) => ModelStreamEvent::Error {
             failure: ModelFailure::other(format!("failed to parse final response: {error}")),
-        }),
+        },
     }
 }
 

@@ -84,10 +84,11 @@ async fn quota_refreshes_once_and_reports_errors_without_stale_or_body_leaks() {
     )
     .unwrap();
     client.quota().await.unwrap();
-    client.quota_cache.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(31);
+    let codex = client.codex.as_ref().unwrap();
+    codex.quota.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(31);
     let error = format!("{:#}", client.quota().await.unwrap_err());
     assert!(error.contains("429"));
-    assert!(client.quota_cache.lock().await.is_none());
+    assert!(codex.quota.lock().await.is_none());
     assert!(!error.contains("do-not-leak"));
     let snapshot = client.quota().await.unwrap().unwrap();
     assert_eq!(snapshot.plan.as_deref(), Some("free"));

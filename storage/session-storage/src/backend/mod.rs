@@ -157,6 +157,17 @@ pub(crate) struct PageCursor {
     pub(crate) hash: ring::digest::Context,
 }
 
+impl PageCursor {
+    // A fresh read hashes only the rows consumed from this position.
+    // Restoring a saved cursor instead resumes its existing digest.
+    pub(crate) fn fresh(position: u64) -> Self {
+        Self {
+            position,
+            hash: ring::digest::Context::new(&ring::digest::SHA256),
+        }
+    }
+}
+
 pub(crate) trait RecordSnapshot: Send {
     fn page_cursor(&self) -> PageCursor;
     /// Position in a pinned complete extent, not a substitute for EOF checks.
@@ -173,7 +184,9 @@ pub(crate) trait RecordSnapshot: Send {
     fn verify_fixed_prefix(&self) -> Result<()> {
         Ok(())
     }
-    fn reset(&mut self) -> Result<()>;
+    fn reset(&mut self) -> Result<()> {
+        self.restore_page_cursor(PageCursor::fresh(0))
+    }
     /// One boundary recorded during a full validation of this immutable source.
     fn remember_page_boundary(&mut self, _after: u64) {}
     fn reset_for_page(&mut self, _after: u64) -> Result<()> {

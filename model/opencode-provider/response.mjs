@@ -93,27 +93,24 @@ export class NativeResponseCollector {
         }
         const suffix = event.text;
         if (suffix !== undefined && typeof suffix !== 'string') throw malformed('Native text must be a string');
-        let delta = '';
-        if (suffix !== undefined) {
-            if (ended) {
-                // Native end events may carry an authoritative completed value.
-                // A correction is published by MessageCompleted at finish.
-                if (suffix.length > block.text.length && suffix.startsWith(block.text)) delta = suffix.slice(block.text.length);
-                block.text = suffix;
-            } else { delta = suffix; block.text += suffix; }
-        }
+        const previous = block.text;
+        if (suffix !== undefined) block.text = ended ? suffix : previous + suffix;
         if (ended) block.ended = true;
-        // Core joins only nonblank blocks. Keep leading whitespace in block.text
-        // until there is something to show; an end can replace an unseen prefix.
+        // Visibility advances even when the caller suppresses this delta.
+        let delta;
         if (!block.visible) {
             if (!suffix || !/\P{White_Space}/u.test(suffix)) return [];
             const seen = type === 'text' ? this.#seenText : this.#seenReasoning;
-            delta = seen ? '\n' + block.text : block.text;
             if (type === 'text') this.#seenText = true;
             else this.#seenReasoning = true;
             block.visible = true;
-        } else if (!delta) return [];
-        if (!projectDelta) return [];
+            if (projectDelta) delta = seen ? '\n' + block.text : block.text;
+        } else if (projectDelta && suffix) {
+            // An authoritative correction belongs to MessageCompleted, not a second delta.
+            if (!ended) delta = suffix;
+            else if (suffix.length > previous.length && suffix.startsWith(previous)) delta = suffix.slice(previous.length);
+        }
+        if (!delta) return [];
         return type === 'text'
             ? [{ TextDelta: { message_id: this.messageId, phase: null, text: delta } }]
             : [{ ReasoningDelta: { message_id: this.messageId, text: delta } }];
@@ -195,12 +192,12 @@ export class NativeResponseCollector {
             nativeParts.push(extra);
             parts.push({ part_id: block.partId, provenance: 'model', scope: 'conversation', payload });
         }
-        if ((finish_reason === 'Stop' && calls.length) || (finish_reason === 'ToolCalls' && !calls.length))
+        const end_turn = finish_reason === 'Stop' ? true : finish_reason === 'ToolCalls' ? false : null;
+        if (end_turn !== null && end_turn !== (calls.length === 0))
             throw malformed('Native finish reason does not match tool calls');
         const message = { id: this.messageId, role: 'Assistant', phase: null, parts, name: null, tool_call_id: null,
             metadata: { opencode_native: { parts: nativeParts } } };
-        return { messages: [message], tool_calls: calls, finish_reason, usage: canonicalUsage(this.usage),
-            end_turn: finish_reason === 'Stop' ? true : finish_reason === 'ToolCalls' ? false : null,
+        return { messages: [message], tool_calls: calls, finish_reason, usage: canonicalUsage(this.usage), end_turn,
             provider_metadata: { finish_reason: reason,
                 ...(this.providerMetadata !== undefined ? { providerMetadata: this.providerMetadata } : {}),
                 ...(this.usage?.providerMetadata !== undefined ? { usage: this.usage.providerMetadata } : {}),

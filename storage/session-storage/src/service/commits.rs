@@ -14,6 +14,15 @@ fn canonicalize_entry(entry: JournalEntry) -> Result<JournalEntry> {
     JournalEntry::from_kind_and_payload(kind, payload).map_err(Into::into)
 }
 
+// Acknowledgements for fresh and replayed commits both name the accepted row.
+fn commit_ack(revision: StorageRevision, record: JournalRecord) -> StorageCommitAck {
+    StorageCommitAck {
+        operation_id: record.record_id,
+        revision,
+        record,
+    }
+}
+
 impl State {
     pub(super) fn commit(&mut self, commit: StorageCommit) -> Result<SessionStorageResponse> {
         let mut record = JournalRecord {
@@ -36,7 +45,7 @@ impl State {
         }
         record.entry = canonicalize_entry(record.entry)?;
         #[cfg(all(unix, feature = "private-conversation"))]
-        if let Some(root) = &self.writer(&commit.lease)?.conversation_root {
+        if let Some(root) = &leased_writer(&mut self.writers, &commit.lease)?.conversation_root {
             objects::bind_image_paths(root, &mut record.entry)?;
         }
         let fold = self.writer_fold(&commit.lease)?;
@@ -51,7 +60,9 @@ impl State {
                 );
                 #[cfg(all(unix, feature = "private-conversation"))]
                 if ack.record.entry != record.entry
-                    && self.writer(&commit.lease)?.conversation_root.is_none()
+                    && leased_writer(&mut self.writers, &commit.lease)?
+                        .conversation_root
+                        .is_none()
                 {
                     let dir = self.writer_path(&commit.lease)?;
                     objects::legacy_retry_paths(&dir, &mut record.entry)?;
@@ -74,7 +85,7 @@ impl State {
         }
         let dir = self.writer_path(&commit.lease)?;
         let kind = self.kind;
-        let writer = self.writer(&commit.lease)?;
+        let writer = leased_writer(&mut self.writers, &commit.lease)?;
         if let Some(head) = writer.head.as_ref()
             && !head.matches_source(&dir, kind)
         {
@@ -103,11 +114,7 @@ impl State {
         };
         let fold = writer.fold.as_ref().expect("writer initialized");
         Ok(SessionStorageResponse::Committed {
-            ack: StorageCommitAck {
-                operation_id: commit.operation_id,
-                revision: fold.revision(),
-                record,
-            },
+            ack: commit_ack(fold.revision(), record),
         })
     }
     pub(super) fn inspect_commit(
@@ -127,14 +134,7 @@ impl State {
             if record.record_id == id {
                 let before = fold.revision();
                 fold.apply_validated_replayed_ref(session.session_id, &record)?;
-                *found = Some((
-                    before,
-                    StorageCommitAck {
-                        operation_id: id,
-                        revision: fold.revision(),
-                        record: record.into_record(),
-                    },
-                ));
+                *found = Some((before, commit_ack(fold.revision(), record.into_record())));
             } else {
                 fold.apply_validated_replayed(session.session_id, record)?;
             }
@@ -162,14 +162,7 @@ impl State {
                         let before = fold.revision();
                         fold.apply_validated_owned(session.session_id, record)?;
                         *recover = true;
-                        *found = Some((
-                            before,
-                            StorageCommitAck {
-                                operation_id: id,
-                                revision: fold.revision(),
-                                record: envelope,
-                            },
-                        ));
+                        *found = Some((before, commit_ack(fold.revision(), envelope)));
                         Ok(())
                     } else {
                         apply(fold, found, record.into())

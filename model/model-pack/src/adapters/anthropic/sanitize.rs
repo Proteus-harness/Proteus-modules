@@ -50,17 +50,12 @@ pub(super) struct DsmlStreamFilter {
 
 impl DsmlStreamFilter {
     pub(super) fn filter(&mut self, mut text: String) -> String {
-        if self.markup == Markup::LooseTag {
-            let Some((_, rest)) = text.split_once('>') else {
-                return String::new();
-            };
-            self.markup = Markup::Text;
-            return self.process(rest);
-        }
-        // Markers need a fullwidth bar. Without one, only a trailing '<'
-        // or '</' can join a marker in the next delta.
-        if self.pending.is_empty() && (!text.contains('<') || !text.contains('｜')) {
-            // Keep only the ambiguous suffix; the visible prefix is already owned.
+        if !self.pending.is_empty() {
+            self.pending.push_str(&text);
+            text = std::mem::take(&mut self.pending);
+        } else if self.markup != Markup::LooseTag && (!text.contains('<') || !text.contains('｜'))
+        {
+            // Without a fullwidth bar only '<' and '</' can start a split marker.
             let keep = if text.ends_with("</") {
                 2
             } else {
@@ -77,39 +72,23 @@ impl DsmlStreamFilter {
                 text
             };
         }
-        let mut input = std::mem::take(&mut self.pending);
-        let text = if input.is_empty() {
-            &text
-        } else {
-            input.push_str(&text);
-            &input
-        };
-        self.process(text)
-    }
-
-    pub(super) fn finish(&mut self) -> String {
-        let pending = std::mem::take(&mut self.pending);
-        if std::mem::take(&mut self.markup) != Markup::Text
-            || pending.starts_with("<｜")
-            || pending.starts_with("</｜")
-        {
-            String::new()
-        } else {
-            pending
-        }
-    }
-
-    fn process(&mut self, mut rest: &str) -> String {
+        let mut rest = text.as_str();
         let mut out = String::new();
         let pending = loop {
-            if self.markup == Markup::ToolBlock {
-                let Some((_, tail)) = rest.split_once(CLOSE_BLOCK) else {
-                    break split_marker_suffix(rest, &[CLOSE_BLOCK]).1;
-                };
-                rest = tail;
-                self.markup = Markup::Text;
-                continue;
-            }
+            // A delimiter can end in this delta or a later one. Only the
+            // multi-byte block closer needs a possible partial suffix.
+            rest = match self.markup {
+                Markup::Text => rest,
+                Markup::LooseTag => match rest.split_once('>') {
+                    Some((_, tail)) => tail,
+                    None => break "",
+                },
+                Markup::ToolBlock => match rest.split_once(CLOSE_BLOCK) {
+                    Some((_, tail)) => tail,
+                    None => break split_marker_suffix(rest, &[CLOSE_BLOCK]).1,
+                },
+            };
+            self.markup = Markup::Text;
 
             let Some((start, end_marker)) = next_dsml_tag(rest) else {
                 // Loose tag prefixes are also prefixes of the block markers.
@@ -123,19 +102,27 @@ impl DsmlStreamFilter {
             if let Some(tail) = tag.strip_prefix(OPEN_BLOCK) {
                 rest = tail;
                 self.markup = Markup::ToolBlock;
-                continue;
-            }
-            let Some((_, tail)) = rest[end_marker..].split_once('>') else {
-                if OPEN_BLOCK.starts_with(tag) {
-                    break tag;
-                }
+            } else if OPEN_BLOCK.starts_with(tag) {
+                break tag;
+            } else {
+                rest = &rest[end_marker..];
                 self.markup = Markup::LooseTag;
-                break "";
-            };
-            rest = tail;
+            }
         };
         self.pending = pending.to_owned();
         out
+    }
+
+    pub(super) fn finish(&mut self) -> String {
+        let pending = std::mem::take(&mut self.pending);
+        if std::mem::take(&mut self.markup) != Markup::Text
+            || pending.starts_with("<｜")
+            || pending.starts_with("</｜")
+        {
+            String::new()
+        } else {
+            pending
+        }
     }
 }
 

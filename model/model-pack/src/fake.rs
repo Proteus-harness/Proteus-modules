@@ -2,7 +2,6 @@ use std::{borrow::Cow, time::Duration};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use futures_util::stream;
 use serde_json::json;
 
 use crate::{
@@ -72,9 +71,7 @@ impl FakeModelClient {
         let response = fake_response(request);
         let Some(chunking) = self.stream_chunking.as_ref().filter(|_| stream) else {
             // Обычное поведение: всё одним Response-event'ом.
-            return Ok(Box::pin(stream::once(async move {
-                Ok(ModelStreamEvent::Response { response })
-            })));
+            return Ok(crate::response_once(response));
         };
         let delay = chunking.delay;
 

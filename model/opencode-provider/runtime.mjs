@@ -6,6 +6,7 @@ import * as KV from '../../workflow/opencode-runtime/node_modules/@opencode/core
 import * as Bus from '../../workflow/opencode-runtime/node_modules/@opencode/core/dist/bus.js';
 import { mergeOverlay } from '../../workflow/opencode-runtime/node_modules/@opencode/core/dist/provider.js';
 import { hasPackageCatalogSeed, readPackageCatalogSeed } from './catalog-seed.mjs';
+import { chatDescriptor } from '../../components/model-runtime-js/descriptor.mjs';
 import { catalogEntry, reasoningFields } from './catalog-presentation.mjs';
 
 export { catalogEntry };
@@ -83,15 +84,14 @@ function cacheable(value) {
 const supportsChat = model => model.capabilities.input.includes('text') &&
     model.capabilities.output.includes('text') && model.limit.context > 0 && model.limit.output > 0;
 export function descriptor(model) {
-    return { adapter_id: 'opencode', hosted_tools: [], capabilities: {
-        supports_tools: model.capabilities.tools, supports_parallel_tool_calls: model.capabilities.tools,
-        supports_freeform_tools: false, supports_streaming: true, supports_json_schema: false,
-        supports_system_role: true, supports_developer_role: true, supports_cache_hints: true,
-        supports_reasoning_config: model.variants.length > 0 || !!model.compatibility?.reasoningField,
-        supports_compaction: false,
-        supports_image_input: model.capabilities.input.includes('image'), supports_file_input: false,
-        provider_hosted_tools: [], max_input_tokens: model.limit.input ?? model.limit.context, max_output_tokens: model.limit.output,
-    } };
+    return chatDescriptor('opencode', {
+        tools: model.capabilities.tools,
+        parallel: model.capabilities.tools,
+        reasoning: model.variants.length > 0 || !!model.compatibility?.reasoningField,
+        image: model.capabilities.input.includes('image'),
+        inputLimit: model.limit.input ?? model.limit.context,
+        outputLimit: model.limit.output,
+    });
 }
 // Private path token: only the in-memory scoped FSUtil below can open it.
 const seedFile = 'proteus:opencode:packaged-model-catalog';
@@ -185,16 +185,11 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
     });
     const snapshot = snapshotReader(providerID, load, now, cacheMs, false, retainedSeed);
     const eligible = (model, id) => model.id === id && model.providerID === providerID && supportsChat(model);
-    async function modelSnapshot(id, signal) {
-        if (seed && id !== undefined) {
-            const local = await seed(signal);
-            if (local.models.some(model => eligible(model, id))) return local;
-        }
-        return snapshot(signal);
-    }
-    async function projectModel(id, signal, project) {
+    async function lookup(id, signal, project) {
         let snap = seed && id !== undefined ? await seed(signal) : undefined;
         let model = snap?.models.find(model => eligible(model, id));
+        // Environment lookup only needs the provider generation, even on a live model miss.
+        if (!project) return model ? snap : snapshot(signal);
         if (!model) {
             snap = await snapshot(signal);
             model = snap.models.find(model => model.id === id);
@@ -207,7 +202,7 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
         return { ...model, package: model.package ?? provider.package,
             settings: mergeOverlay(provider.settings, model.settings) };
     }
-    function info(id, signal) { return projectModel(id, signal, effectiveInfo); }
+    function info(id, signal) { return lookup(id, signal, effectiveInfo); }
     return {
         async catalog(signal) {
             const live = await snapshot(signal);
@@ -234,8 +229,8 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
             }
             return { models };
         },
-        describe(id, signal) { return projectModel(id, signal, descriptor); },
-        async environment(signal, id) { return (await modelSnapshot(id, signal)).environment; },
+        describe(id, signal) { return lookup(id, signal, descriptor); },
+        async environment(signal, id) { return (await lookup(id, signal)).environment; },
         info,
         async resolve(id, effort, credential, signal) {
             const modelInfo = await info(id, signal);

@@ -1,8 +1,7 @@
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
-use super::sanitize::sanitize_provider_text;
-use super::stop::StopReason;
+use super::stop::{StopReason, context_window_failure};
 use super::thinking::{RedactedThinking, thinking_part};
 use super::usage::AnthropicUsage;
 use crate::{
@@ -25,22 +24,21 @@ pub(super) fn decode_response(
         return Err(anyhow!("Anthropic API error: {error}"));
     }
 
-    let stop = StopReason::parse(response["stop_reason"].as_str().unwrap_or_default());
+    let stop = StopReason::parse(response["stop_reason"].as_str().unwrap_or_default(), status);
     let content = response["content"]
         .as_array()
         .ok_or_else(|| anyhow!("Anthropic response did not contain content array"))?;
 
     // Invalid opaque blocks outrank recovery. No other content survives a context stop.
-    if let Some(failure) = stop.context_window_failure(status) {
+    let StopReason::Finish(finish_reason) = stop else {
         for item in content {
             if item["type"] == "redacted_thinking" {
                 RedactedThinking::validate(item).map_err(anyhow::Error::msg)?;
             }
         }
-        return Err(failure.into());
-    }
+        return Err(context_window_failure().into());
+    };
 
-    let finish_reason = stop.finish_reason();
     let mut parts = Vec::new();
     let mut tool_calls = Vec::new();
     for item in content {
@@ -56,13 +54,7 @@ pub(super) fn decode_response(
                     .map_err(anyhow::Error::msg)?;
                 parts.push(block.into_part());
             }
-            Some("text") => {
-                if let Some(text) = field("text").map(sanitize_provider_text)
-                    && !text.is_empty()
-                {
-                    parts.push(ContentPart::Text { text });
-                }
-            }
+            Some("text") => parts.extend(field("text").and_then(super::text_part)),
             Some("tool_use") if finish_reason == FinishReason::ToolCalls => {
                 let required = |key| field(key).ok_or_else(|| anyhow!("tool_use missing {key}"));
                 let call = ToolCall::new(required("id")?, required("name")?, item["input"].clone());

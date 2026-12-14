@@ -19,6 +19,12 @@ sys.modules[spec.name] = package
 spec.loader.exec_module(package)
 
 
+def cargo_artifact(item, executable, *, manifest=None):
+    return {"reason": "compiler-artifact", "manifest_path": str(item.manifest if manifest is None else manifest),
+            "target": {"name": item.binary, "kind": ["bin"]}, "profile": {"test": False},
+            "executable": str(executable)}
+
+
 class PackageTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="independent module tests ")
@@ -45,9 +51,7 @@ class PackageTests(unittest.TestCase):
     def build(self, identities, status=0, records=None):
         selected = [self.packages[identity] for identity in identities]
         if records is None:
-            records = [{"reason": "compiler-artifact", "manifest_path": str(item.manifest),
-                        "target": {"name": item.binary, "kind": ["bin"]}, "profile": {"test": False},
-                        "executable": str(self.outputs[item.identity])} for item in selected]
+            records = [cargo_artifact(item, self.outputs[item.identity]) for item in selected]
             records.append({"reason": "build-finished", "success": True})
         result = subprocess.CompletedProcess(["cargo"], status, "\n".join(map(json.dumps, records)))
         with patch.object(package.subprocess, "run", return_value=result) as run:
@@ -74,11 +78,8 @@ class PackageTests(unittest.TestCase):
 
     def test_cargo_stdout_observation_has_no_build_or_publication_side_effects(self):
         selected = self.packages["one"]
-        emitted = {"reason": "compiler-artifact",
-                   "manifest_path": str(selected.manifest.relative_to(self.root)),
-                   "target": {"name": selected.binary, "kind": ["bin"]},
-                   "profile": {"test": False},
-                   "executable": str(self.outputs["one"].relative_to(self.root))}
+        emitted = cargo_artifact(selected, self.outputs["one"].relative_to(self.root),
+                                 manifest=selected.manifest.relative_to(self.root))
         diagnostics = StringIO()
         lines = [
             json.dumps({"reason": "compiler-message", "message": {"rendered": "first diagnostic\n"}}),
@@ -105,9 +106,7 @@ class PackageTests(unittest.TestCase):
         rendered = "warning\u2028here\u2029" + "x" * (3 * 64 * 1024) + "\n"
         records = [
             {"reason": "compiler-message", "message": {"rendered": rendered}},
-            {"reason": "compiler-artifact", "manifest_path": str(item.manifest),
-             "target": {"name": item.binary, "kind": ["bin"]}, "profile": {"test": False},
-             "executable": str(name)},
+            cargo_artifact(item, name),
             {"reason": "build-finished", "success": True},
         ]
         diagnostics = StringIO()
@@ -128,9 +127,7 @@ class PackageTests(unittest.TestCase):
 
     def test_missing_duplicate_wrong_or_incomplete_artifacts_are_rejected(self):
         item = self.packages["one"]
-        event = {"reason":"compiler-artifact", "manifest_path": str(item.manifest),
-                 "target":{"name":item.binary,"kind":["bin"]}, "profile":{"test":False},
-                 "executable":str(self.outputs["one"])}
+        event = cargo_artifact(item, self.outputs["one"])
         finished = {"reason":"build-finished","success":True}
         for records in ([finished], [event, event, finished], [event],
                         [dict(event, manifest_path=str(self.packages["two"].manifest)), finished],

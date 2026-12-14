@@ -88,32 +88,32 @@ impl Go {
     fn contains(&self, id: &str) -> bool {
         self.models.read().unwrap().get(id).is_some()
     }
-    fn model_property<T>(&self, id: &str, property: fn(&catalog::Entry) -> T) -> Option<T> {
-        if let Some(value) = self.models.read().unwrap().get(id).map(property) {
-            return Some(value);
+    fn model_entry(&self, id: &str) -> Option<catalog::Entry> {
+        if let Some(&entry) = self.models.read().unwrap().get(id) {
+            return Some(entry);
         }
-        // Another catalog worker may have published a snapshot since startup.
-        // Return the property from the exact generation we install, not a
-        // second lookup after a concurrent refresh could replace it.
+        // Another worker may have published a snapshot. Copy the row from
+        // the generation we install; never look it up again after a refresh.
         let models = read_catalog_snapshot(self.catalog_snapshot.as_deref()?)?;
-        let value = property(models.get(id)?);
+        let entry = *models.get(id)?;
         *self.models.write().unwrap() = models;
-        Some(value)
+        Some(entry)
     }
 
     pub(super) fn capabilities(&self, id: &str) -> Result<ModelCapabilities> {
-        self.model_property(id, catalog::Entry::descriptor)
+        self.model_entry(id)
+            .map(catalog::Entry::descriptor)
             .context("unknown OpenCode Go chat model; refresh the model catalog")
     }
     pub(super) fn filter_sampling(&self, id: &str, body: &mut Value) -> Result<()> {
-        let (temperature, top_p) = self
-            .model_property(id, catalog::Entry::sampling)
+        let entry = self
+            .model_entry(id)
             .context("unknown OpenCode Go chat model")?;
         let object = body.as_object_mut().unwrap();
-        if !temperature {
+        if !entry.temperature {
             object.remove("temperature");
         }
-        if !top_p {
+        if !entry.top_p {
             object.remove("top_p");
         }
         Ok(())

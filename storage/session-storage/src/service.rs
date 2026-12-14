@@ -12,8 +12,9 @@ use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_MAX_BLOB_BYTES, SESSION_STORAGE_MAX_CACHE_BYTES,
     SESSION_STORAGE_PAGE_BYTE_BUDGET, SessionLocator, SessionStorageFailure, SessionStorageRequest,
     SessionStorageResponse, StorageBlobRef, StorageCommit, StorageCommitAck, StorageCommittedTurn,
-    StorageDisplaySnapshot, StorageMetadataDocument, StorageRevision, StorageSessionDescriptor,
-    StorageSessionSummary, StorageSnapshot, StorageWriterLease, storage_value_etag,
+    StorageDisplaySnapshot, StorageMetadataDocument, StorageRecordPage, StorageRevision,
+    StorageSessionDescriptor, StorageSessionSummary, StorageSnapshot, StorageWriterLease,
+    storage_value_etag,
 };
 use proteus_contracts::domain::SessionId;
 use proteus_contracts::storage::journal::{
@@ -161,9 +162,10 @@ impl StorageService {
             ReadDisplayTail { session, source } => {
                 self.read_display_tail(session, source, cancelled)
             }
-            ReadUsage { snapshot } => {
-                display::lock_for_read(&self.state, cancelled)?.read_usage(snapshot, cancelled)
-            }
+            ReadUsage { snapshot } => Ok(SessionStorageResponse::Usage {
+                usage: display::lock_for_read(&self.state, cancelled)?
+                    .read_usage(snapshot, cancelled)?,
+            }),
             CommitStatus {
                 session,
                 operation_id,
@@ -176,7 +178,9 @@ impl StorageService {
                 session,
                 key,
                 source,
-            } => cache::read_cache(session, key, source),
+            } => Ok(SessionStorageResponse::Metadata {
+                document: cache::read_cache(&session, &key, source)?,
+            }),
             AcquireWriter { session } => {
                 let mut state = self.lock_state()?;
                 // A cold display pass for this same session can supply the
@@ -203,7 +207,8 @@ impl StorageService {
             ReleaseSnapshot { snapshot } => {
                 let mut state = self.lock_state()?;
                 let released_large_payload =
-                    state.get_snapshot(&snapshot)?.released_large_payload();
+                    views::checked_snapshot(&mut state.snapshots, &snapshot)?
+                        .released_large_payload();
                 state.snapshots.remove(snapshot.snapshot_id.as_str());
                 drop(state);
                 // Large snapshot replies have left the wire by the time their
@@ -269,6 +274,7 @@ fn release_allocator_pages() {
 impl State {
     fn execute(&mut self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
         use SessionStorageRequest::*;
+        let display_page = matches!(&request, ReadDisplayRecords { .. });
         match request {
             Create {
                 config_root,
@@ -280,7 +286,7 @@ impl State {
                 descriptor: self.describe(&session)?,
             }),
             ReleaseWriter { lease } => {
-                let writer = self.writer(&lease)?;
+                let writer = leased_writer(&mut self.writers, &lease)?;
                 writer.tokens.remove(&lease.token);
                 if writer.tokens.is_empty() {
                     let mut writer = self.writers.remove(&lease.session).expect("writer exists");
@@ -293,38 +299,58 @@ impl State {
             }
             Commit { commit } => self.commit(commit),
             OpenSnapshot { session } => {
-                let snapshot = self.snapshot(session)?;
+                let prepared = self.prepare_snapshot(session)?;
+                let snapshot = prepared.identity.clone();
+                self.remember_snapshot(prepared);
                 Ok(SessionStorageResponse::Snapshot { snapshot })
             }
             CompareSnapshots { snapshot, prefix } => {
-                let matches = self.get_snapshot(&snapshot)?.matches_prefix(&prefix)?;
+                let matches = views::checked_snapshot(&mut self.snapshots, &snapshot)?
+                    .matches_prefix(&prefix)?;
                 Ok(SessionStorageResponse::SnapshotPrefix { matches })
             }
             ReadRecords {
                 snapshot,
                 after_seq,
                 limit,
-            } => {
-                let sole_snapshot = self.snapshots.len() == 1;
-                let state = self.get_snapshot(&snapshot)?;
-                let (records, next_after_seq) = state.page(after_seq, limit, sole_snapshot)?;
-                Ok(SessionStorageResponse::Records {
-                    page: state.record_page(snapshot, records, next_after_seq),
-                })
             }
-            ReadDisplayRecords {
+            | ReadDisplayRecords {
                 snapshot,
                 after_seq,
                 limit,
             } => {
-                let state = self.get_snapshot(&snapshot)?;
-                let (records, next_after_seq) = state.display_page(after_seq, limit)?;
+                let sole_snapshot = !display_page && self.snapshots.len() == 1;
+                let state = views::checked_snapshot(&mut self.snapshots, &snapshot)?;
+                let (records, next_after_seq) = if display_page {
+                    state.display_page(after_seq, limit)?
+                } else {
+                    state.page(after_seq, limit, sole_snapshot)?
+                };
+                // Reuse the checked handle without retaining spare capacity
+                // carried by an in-process caller.
+                let compact = [
+                    &snapshot.snapshot_id,
+                    &snapshot.session.key,
+                    &snapshot.content_sha256,
+                ]
+                .into_iter()
+                .all(|text| text.capacity() == text.len());
+                let snapshot = if compact {
+                    snapshot
+                } else {
+                    state.identity.clone()
+                };
                 Ok(SessionStorageResponse::Records {
-                    page: state.record_page(snapshot, records, next_after_seq),
+                    page: StorageRecordPage {
+                        snapshot,
+                        records,
+                        next_after_seq,
+                    },
                 })
             }
             ReadConversation { snapshot, point } => Ok(SessionStorageResponse::Conversation {
-                conversation: self.get_snapshot(&snapshot)?.conversation_at(point)?,
+                conversation: views::checked_snapshot(&mut self.snapshots, &snapshot)?
+                    .conversation_at(point)?,
             }),
             Resume { lease } => {
                 let id = lease.session.session_id;
@@ -356,7 +382,9 @@ impl State {
                 })
             }
             ReadModelContextBeforeTurn { snapshot, turn_id } => {
-                self.read_model_context_before_turn(snapshot, turn_id)
+                Ok(SessionStorageResponse::ModelContext {
+                    observations: self.read_model_context_before_turn(snapshot, turn_id)?,
+                })
             }
             ReadWriterModelContextBeforeTurn { lease, turn_id } => {
                 let observations = self
@@ -400,15 +428,7 @@ impl State {
                 value,
             } => {
                 let dir = self.writer_path(&lease)?;
-                Ok(SessionStorageResponse::Metadata {
-                    document: crate::metadata::compare_exchange(
-                        &dir,
-                        operation_id,
-                        key,
-                        expected_etag,
-                        value,
-                    )?,
-                })
+                exchange_metadata(&dir, operation_id, key, expected_etag, value)
             }
             CompareExchangeSessionMetadata {
                 session,
@@ -442,15 +462,7 @@ impl State {
                     );
                     dir
                 };
-                Ok(SessionStorageResponse::Metadata {
-                    document: crate::metadata::compare_exchange(
-                        &dir,
-                        operation_id,
-                        key,
-                        expected_etag,
-                        value,
-                    )?,
-                })
+                exchange_metadata(&dir, operation_id, key, expected_etag, value)
             }
             PutBlob {
                 lease,
@@ -458,12 +470,14 @@ impl State {
                 data_base64,
                 expected,
             } => self.put_blob(lease, operation_id, data_base64, expected),
-            ReadBlob { session, blob } => self.read_blob(session, blob),
+            ReadBlob { session, blob } => {
+                objects::read_blob(session, blob.sha256, objects::ReadSize::Exact(blob.bytes))
+            }
             ReadBlobByHash {
                 session,
                 sha256,
                 max_bytes,
-            } => self.read_blob_by_hash(session, sha256, max_bytes),
+            } => objects::read_blob(session, sha256, objects::ReadSize::UpTo(max_bytes)),
             Delete {
                 lease,
                 operation_id,
@@ -507,57 +521,52 @@ impl State {
         }
     }
 
-    fn writer(&mut self, lease: &StorageWriterLease) -> Result<&mut Writer> {
-        let writer = self
-            .writers
-            .get_mut(&lease.session)
-            .ok_or(SessionStorageFailure::InvalidWriterLease)?;
-        ensure!(
-            writer.generation == lease.generation && writer.tokens.contains(&lease.token),
-            SessionStorageFailure::InvalidWriterLease
-        );
-        Ok(writer)
-    }
     fn writer_path(&mut self, lease: &StorageWriterLease) -> Result<PathBuf> {
-        self.writer(lease)?;
+        leased_writer(&mut self.writers, lease)?;
         self.checked_path(&lease.session)
     }
     fn writer_fold(&mut self, lease: &StorageWriterLease) -> Result<&mut Fold> {
-        self.writer(lease)?;
-        self.recover_writer(&lease.session)
+        leased_writer(&mut self.writers, lease)?.recovered_fold(
+            &lease.session,
+            self.kind,
+            &mut self.suspended,
+        )
     }
+}
 
-    fn recover_writer(&mut self, session: &SessionLocator) -> Result<&mut Fold> {
-        let kind = self.kind;
-        let dir = checked_path(session)?;
-        let writer = self.writers.get_mut(session).expect("writer exists");
-        if writer.fold.is_none()
-            && self
-                .suspended
-                .as_ref()
-                .is_some_and(|saved| saved.session() == session)
-        {
-            writer.backend.recover(&dir, session.session_id)?;
-            if let Some((head, fold)) = self
-                .suspended
-                .take()
-                .and_then(|saved| saved.restore(&dir, kind))
-            {
-                writer.fold = Some(fold);
-                writer.head = Some(head);
-            }
-        }
-        writer.recovered_fold(&dir, kind, session.session_id)
-    }
+fn leased_writer<'a>(
+    writers: &'a mut HashMap<SessionLocator, Writer>,
+    lease: &StorageWriterLease,
+) -> Result<&'a mut Writer> {
+    writers
+        .get_mut(&lease.session)
+        .filter(|writer| {
+            writer.generation == lease.generation && writer.tokens.contains(&lease.token)
+        })
+        .ok_or_else(|| SessionStorageFailure::InvalidWriterLease.into())
 }
 
 impl Writer {
     fn recovered_fold(
         &mut self,
-        dir: &Path,
+        session: &SessionLocator,
         kind: BackendKind,
-        id: SessionId,
+        suspended: &mut Option<suspended::SuspendedWriter>,
     ) -> Result<&mut Fold> {
+        let dir = &checked_path(session)?;
+        let id = session.session_id;
+        if self.fold.is_none()
+            && suspended
+                .as_ref()
+                .is_some_and(|saved| saved.session() == session)
+        {
+            self.backend.recover(dir, id)?;
+            if let Some((head, fold)) = suspended.take().and_then(|saved| saved.restore(dir, kind))
+            {
+                self.fold = Some(fold);
+                self.head = Some(head);
+            }
+        }
         if self.fold.is_none() {
             self.backend.recover(dir, id)?;
             if let Some(fold) = self.backend.restore_fold(id)? {
@@ -593,6 +602,17 @@ impl Writer {
         }
         Ok(self.fold.as_mut().expect("writer fold initialized"))
     }
+}
+
+fn exchange_metadata(
+    dir: &Path,
+    operation_id: Uuid,
+    key: String,
+    expected_etag: Option<String>,
+    value: Option<serde_json::Value>,
+) -> Result<SessionStorageResponse> {
+    let document = crate::metadata::compare_exchange(dir, operation_id, key, expected_etag, value)?;
+    Ok(SessionStorageResponse::Metadata { document })
 }
 
 fn checked_path(session: &SessionLocator) -> Result<PathBuf> {

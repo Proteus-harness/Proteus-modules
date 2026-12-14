@@ -3,6 +3,14 @@ use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt, stream};
 use std::task::{Poll, ready};
 
+// Move strings out of disposable frames. Interpretation stays with each provider.
+pub(super) fn take_string(frame: &mut serde_json::Value, key: &str) -> Option<String> {
+    match frame.get_mut(key)?.take() {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
 pub(super) fn events(
     response: reqwest::Response,
 ) -> impl Stream<Item = Result<Event, EventStreamError<reqwest::Error>>> + Unpin {

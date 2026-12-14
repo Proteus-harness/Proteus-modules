@@ -423,8 +423,9 @@ async fn metadata_reads_refresh_once_and_never_use_inference_retries() {
                     assert_eq!(requests[2].headers["authorization"], "Bearer rotated");
                     assert_eq!(requests[2].headers["chatgpt-account-id"], "fixture-account");
                 }
-                assert!(client.catalog_cache.lock().await.is_none());
-                assert!(client.quota_cache.lock().await.is_none());
+                let codex = client.codex.as_ref().unwrap();
+                assert!(codex.catalog.lock().await.is_none());
+                assert!(codex.quota.lock().await.is_none());
             }
         }
     })

@@ -14,6 +14,13 @@ REFERENCE_MODULE = "proteus-reference-module"
 MODEL_PACK = "model-pack"
 # These packages invoke fixtures from the pinned Core source checkout.
 CORE_SOURCE_FIXTURES = {MODEL_PACK, "rg-search", REFERENCE_MODULE}
+_REFERENCE_FLAGS = {"--locked", "--offline", "--frozen", "--release", "-r",
+                    "--no-fail-fast", "-q", "--quiet", "-v", "-vv", "--verbose"}
+_REFERENCE_TARGETS = {
+    "--test": {"patch_transaction", "model_exports", "context_preparation_interop",
+               "project_check_workflow", "conformance"},
+    "--bin": {REFERENCE_MODULE},
+}
 
 
 def fixture_scope(args):
@@ -21,14 +28,13 @@ def fixture_scope(args):
     selectors = {"--workspace", "--all", "--exclude", "--manifest-path"}
     packages = set()
     broad = False
-    normalized = []
+    selected = []
     args = iter(args)
     for arg in args:
         if arg in ("-p", "--package"):
             arg = "--package=" + next(args, "")
         elif arg.startswith("-p"):
             arg = "--package=" + arg[2:]
-        normalized.append(arg)
         option, _, value = arg.partition("=")
         if option in selectors:
             broad = True
@@ -37,32 +43,20 @@ def fixture_scope(args):
                 packages.add(value)
             else:
                 broad = True
-    target = None
-    if not broad and packages == {REFERENCE_MODULE}:
-        target = reference_own_fixture_target(normalized)
-    return packages, broad, target
 
-
-def reference_own_fixture_target(args):
-    """Only one Reference selection plus one known target can narrow the setup."""
-    flags = {"--locked", "--offline", "--frozen", "--release", "-r",
-             "--no-fail-fast", "-q", "--quiet", "-v", "-vv", "--verbose"}
-    targets = {"--test": {"patch_transaction", "model_exports", "context_preparation_interop",
-                         "project_check_workflow", "conformance"},
-               "--bin": {REFERENCE_MODULE}}
-    args = iter(args)
-    selected = []
-    for arg in args:
-        if arg in targets:
-            arg += "=" + next(args, "")
-        if arg not in flags:
+        # Track package scope even when a target consumes the same token.
+        # An option following a bare --test/--bin is its value, not a free flag.
+        if selected and selected[-1] in _REFERENCE_TARGETS:
+            selected[-1] += "=" + arg
+        elif arg not in _REFERENCE_FLAGS:
             selected.append(arg)
+
     package = f"--package={REFERENCE_MODULE}"
-    if len(selected) != 2 or package not in selected:
-        return None
+    if broad or packages != {REFERENCE_MODULE} or len(selected) != 2 or package not in selected:
+        return packages, broad, None
     selected.remove(package)
     option, _, value = selected[0].partition("=")
-    return value if value in targets.get(option, ()) else None
+    return packages, broad, value if value in _REFERENCE_TARGETS.get(option, ()) else None
 
 
 def pinned_harness_root(env, *, plain_full):

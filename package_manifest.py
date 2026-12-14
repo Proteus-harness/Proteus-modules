@@ -1,5 +1,6 @@
 """Shared source-package metadata, validation and atomic JSON publication."""
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -61,6 +62,16 @@ def model_connections(path, exports):
             raise ValueError(f"Model connection preset is not exported: {path}")
         identities.add(entry["id"])
     return tuple(entries)
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def installed_manifest(identity, version, binary, exports, digest):
+    return {"id": identity, "version": version, "command": [f"bin/{binary}"],
+            "exports": exports, "sha256": digest}
 
 
 def atomic_json(value, destination):

@@ -16,6 +16,10 @@ pub use openai::*;
 mod images;
 
 // Cache hints are optional provider metadata, not required config fields.
+fn cache_hint_enabled(value: Option<&serde_json::Value>) -> bool {
+    value.and_then(serde_json::Value::as_bool).unwrap_or(true)
+}
+
 fn cache_hint_text(value: Option<&serde_json::Value>) -> Option<String> {
     value?
         .as_str()

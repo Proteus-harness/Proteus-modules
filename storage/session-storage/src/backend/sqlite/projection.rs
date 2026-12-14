@@ -42,11 +42,16 @@ const INVALIDATORS: [(&str, &str); 3] = [
     ),
 ];
 
+// A pinned reader needs only the verified replay range for projected usage.
 pub(super) struct Head {
     pub revision: StorageRevision,
+    pub checkpoint_seq: u64,
+}
+
+pub(super) struct Index {
+    pub head: Head,
     pub fingerprint: String,
     hash: Sha256,
-    pub(super) checkpoint_seq: u64,
     suffix_bytes: usize,
 }
 
@@ -67,7 +72,7 @@ fn has_invalidation_triggers(conn: &Connection) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn read_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
+pub(super) fn read_head(conn: &Connection, end: u64) -> Result<Option<Index>> {
     if !is_writer_journal(conn) {
         return Ok(None);
     }
@@ -79,7 +84,7 @@ pub(super) fn read_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
 pub(super) fn read_append_head(
     tx: &rusqlite::Transaction<'_>,
     next_seq: u64,
-) -> Result<Option<Head>> {
+) -> Result<Option<Index>> {
     if !is_writer_journal(tx) {
         return Ok(None);
     }
@@ -88,7 +93,7 @@ pub(super) fn read_append_head(
     )?))
 }
 
-fn read_writer_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
+fn read_writer_head(conn: &Connection, end: u64) -> Result<Option<Index>> {
     if !has_invalidation_triggers(conn)? {
         return Ok(None);
     }
@@ -130,14 +135,17 @@ fn read_writer_head(conn: &Connection, end: u64) -> Result<Option<Head>> {
     {
         return Ok(None);
     }
-    Ok(Some(Head {
-        revision: StorageRevision {
-            session_seq: end,
-            history_revision,
+    let revision = StorageRevision {
+        session_seq: end,
+        history_revision,
+    };
+    Ok(Some(Index {
+        head: Head {
+            revision,
+            checkpoint_seq,
         },
         fingerprint,
         hash,
-        checkpoint_seq,
         suffix_bytes,
     }))
 }
@@ -214,8 +222,18 @@ fn checkpoint_digest(id: SessionId, seq: u64, bytes: &[u8]) -> ring::digest::Dig
     hash.finish()
 }
 
-fn checkpoint_matches(expected: &str, id: SessionId, seq: u64, bytes: &[u8]) -> bool {
-    crate::io::digest_matches(checkpoint_digest(id, seq, bytes), expected)
+fn decode_checkpoint<T: serde::de::DeserializeOwned>(
+    id: SessionId,
+    head: &Head,
+    seq: u64,
+    bytes: &[u8],
+    checksum: rusqlite::types::ValueRef<'_>,
+) -> rusqlite::Result<Option<T>> {
+    let matches = |expected| crate::io::digest_matches(checkpoint_digest(id, seq, bytes), expected);
+    if seq != head.checkpoint_seq || !matches(checksum.as_str()?) {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(bytes).ok())
 }
 
 fn bounded_json(fold: &Fold) -> Result<Option<Vec<u8>>> {
@@ -271,14 +289,8 @@ pub(super) fn restore(conn: &Connection, id: SessionId, head: &Head) -> Result<O
                 let seq = row.get::<_, i64>(0)? as u64;
                 let bytes = payload_bytes(row, 1)?;
                 let checksum = row.get_ref(2)?;
-                if seq != head.checkpoint_seq
-                    || !checkpoint_matches(checksum.as_str()?, id, seq, bytes)
-                {
-                    return Ok(None);
-                }
-                Ok(serde_json::from_slice::<Fold>(bytes)
-                    .ok()
-                    .filter(|fold| fold.session_seq == seq))
+                let fold = decode_checkpoint::<Fold>(id, head, seq, bytes, checksum)?;
+                Ok(fold.filter(|fold| fold.session_seq == seq))
             },
         )
         .optional()?
@@ -323,13 +335,8 @@ pub(super) fn usage(
             let bytes = payload_bytes(row, 1)?;
             let checksum = row.get_ref(2)?;
             let seq = row.get::<_, i64>(0)? as u64;
-            if seq != head.checkpoint_seq || !checkpoint_matches(checksum.as_str()?, id, seq, bytes)
-            {
-                return Ok(None);
-            }
-            Ok(serde_json::from_slice::<SessionUsageSnapshot>(bytes)
-                .ok()
-                .filter(|usage| usage.session_id == id))
+            let usage = decode_checkpoint::<SessionUsageSnapshot>(id, head, seq, bytes, checksum)?;
+            Ok(usage.filter(|usage| usage.session_id == id))
         },
     )
     .optional()
@@ -538,7 +545,7 @@ fn display_history_flag(kind: JournalKind) -> Option<bool> {
 
 pub(super) fn advance(
     conn: &Connection,
-    head: Head,
+    index: Index,
     record: &JournalRecord,
     bytes: &[u8],
     fold: &Fold,
@@ -549,15 +556,15 @@ pub(super) fn advance(
             params![i64::try_from(record.session_seq)?, history],
         )?;
     }
-    let mut suffix_bytes = head.suffix_bytes.saturating_add(bytes.len());
-    if record.session_seq.saturating_sub(head.checkpoint_seq) >= CHECKPOINT_INTERVAL
+    let mut suffix_bytes = index.suffix_bytes.saturating_add(bytes.len());
+    if record.session_seq.saturating_sub(index.head.checkpoint_seq) >= CHECKPOINT_INTERVAL
         || suffix_bytes >= CHECKPOINT_SUFFIX_BYTES
         || matches!(record.entry, JournalEntry::TurnSettled(_))
     {
         save_checkpoint(conn, record.session_id, fold)?;
         suffix_bytes = 0;
     }
-    let mut hash = head.hash;
+    let mut hash = index.hash;
     hash.update(bytes);
     save_head(conn, fold.revision(), &hash, suffix_bytes)
 }

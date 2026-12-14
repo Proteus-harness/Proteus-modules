@@ -5,23 +5,28 @@ use proteus_contracts::domain::{
 };
 use serde_json::Value;
 
+const OPENAI_HINT: &str = "Без явного ключа используется файл ключа или OPENAI_API_KEY.";
+const ANTHROPIC_HINT: &str = "Без явного ключа используется файл ключа или ANTHROPIC_API_KEY.";
+const GO_HINT: &str = "Необязательно. Без этого ключа используется авторизация OpenCode.";
+
+enum Form {
+    Custom,
+    Login,
+    Key(&'static str),
+    Fake,
+}
+
 pub fn config_schema(config: &Value) -> ModuleConfigSchema {
-    let implementation = config
-        .get("implementation")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let implementations = [
-        ("openai", "OpenAI API"),
-        ("openai_compatible", "OpenAI-совместимый API"),
-        ("openai_codex", "Подписка ChatGPT"),
-        ("anthropic", "Anthropic API"),
-        ("opencode_go", "OpenCode Go"),
-        ("fake", "Тестовая модель"),
+    let implementation = config["implementation"].as_str().unwrap_or_default();
+    let forms = [
+        ("openai", "OpenAI API", Form::Key(OPENAI_HINT)),
+        ("openai_compatible", "OpenAI-совместимый API", Form::Custom),
+        ("openai_codex", "Подписка ChatGPT", Form::Login),
+        ("anthropic", "Anthropic API", Form::Key(ANTHROPIC_HINT)),
+        ("opencode_go", "OpenCode Go", Form::Key(GO_HINT)),
+        ("fake", "Тестовая модель", Form::Fake),
     ];
-    let Some(&identity) = implementations
-        .iter()
-        .find(|(key, _)| *key == implementation)
-    else {
+    let Some((_, title, form)) = forms.iter().find(|(id, ..)| *id == implementation) else {
         // Only an incomplete binding needs the initial choice. Its credentials
         // and endpoints belong to the adapter selected after saving.
         return ModuleConfigSchema {
@@ -30,7 +35,7 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
                     "implementation",
                     "Способ подключения",
                     "Выберите тип подключения и сохраните профиль.",
-                    Kind::choices(&implementations),
+                    Kind::choices(&forms.map(|(id, title, _)| (id, title))),
                 )
                 .required(),
             ],
@@ -42,19 +47,17 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
         "implementation",
         "Тип подключения",
         "",
-        Kind::choices(&[identity]),
+        Kind::choices(&[(implementation, title)]),
     )
     .required()
     .advanced()
     .with_default(implementation);
-    if implementation == "openai_compatible" {
-        return custom_server(config, identity);
-    }
-    let mut fields = vec![identity];
-    match implementation {
-        "openai_codex" => {} // Login is supplied by the package's auth action.
-        "openai" | "anthropic" | "opencode_go" => fields.push(api_key(implementation)),
-        "fake" => fields.push(
+    let fields = match form {
+        Form::Custom => return custom_server(config, identity),
+        Form::Login => vec![identity], // Login belongs to the package action.
+        Form::Key(hint) => vec![identity, api_key(hint)],
+        Form::Fake => vec![
+            identity,
             Field::new(
                 "stream_delay_ms",
                 "Задержка ответа",
@@ -62,18 +65,12 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
                 Kind::integer(0),
             )
             .unit("мс"),
-        ),
-        _ => unreachable!("all declared adapters have a form"),
-    }
+        ],
+    };
     ModuleConfigSchema { fields }
 }
 
-fn api_key(implementation: &str) -> Field {
-    let hint = match implementation {
-        "opencode_go" => "Необязательно. Без этого ключа используется авторизация OpenCode.",
-        "anthropic" => "Без явного ключа используется файл ключа или ANTHROPIC_API_KEY.",
-        _ => "Без явного ключа используется файл ключа или OPENAI_API_KEY.",
-    };
+fn api_key(hint: &str) -> Field {
     Field::new(
         "api_key",
         "Ключ API",
@@ -176,7 +173,7 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
         )
         .with_default("api_key"),
     ));
-    fields.push(auth(api_key("openai_compatible")));
+    fields.push(auth(api_key(OPENAI_HINT)));
 
     let cache = section(
         "cache",
@@ -297,14 +294,9 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
     .into_iter()
     .map(|(key, title, description)| {
         // Invalid explicit settings have no presentable default, never a fallback.
-        let default = match super::openai::configured_capability_bool(config, capabilities, key) {
-            Ok(Some(value)) => Some(Value::Bool(value)),
-            Ok(None) => Some(Value::Bool(
-                key == "supports_compaction"
-                    && super::openai::default_compaction_support(config),
-            )),
-            Err(_) => None,
-        };
+        let default = super::openai::effective_capability(config, capabilities, key)
+            .ok()
+            .map(Value::Bool);
         with_presentable_default(Field::new(key, title, description, Kind::Boolean {}), default)
     })
     .collect();

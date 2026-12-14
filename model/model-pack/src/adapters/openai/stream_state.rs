@@ -6,9 +6,10 @@ use super::{
     compaction::Checkpoint,
     errors::{failure_from_sse_error, failure_from_sse_failed, incomplete_response_message},
     response::{item_key, parse_message_phase, parse_output_item},
-    stream::{finalize_completed_event, take_string, translate_tool_call_delta},
+    stream::{finalize_completed_event, translate_tool_call_delta},
 };
 use crate::{
+    adapters::sse::take_string,
     domain::{MessageId, new_message_id},
     model_standard::{MessagePhase, ModelFailure, ModelStreamEvent},
 };
@@ -135,10 +136,8 @@ impl OpenAiStreamState {
                 let refusal = event_type.starts_with("response.refusal.");
                 let done = event_type == "response.refusal.done";
                 let field = if done { "refusal" } else { "delta" };
-                let text = take_string(parsed.get_mut(field)?)?;
-                let key = parsed
-                    .get_mut("item_id")
-                    .and_then(take_string)
+                let text = take_string(&mut parsed, field)?;
+                let key = take_string(&mut parsed, "item_id")
                     .unwrap_or_else(|| super::response::indexed_item_key(index));
                 if matches!(self.completed, Completed::Compact(_)) {
                     // Compact exposes only terminal responses/errors, and uses the
@@ -189,17 +188,19 @@ impl OpenAiStreamState {
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_summary.delta" => {
                 Some(ModelStreamEvent::ReasoningSummaryDelta {
-                    text: take_string(parsed.get_mut("delta")?)?,
+                    text: take_string(&mut parsed, "delta")?,
                 })
             }
             "response.completed" => {
                 let completed_items = match &mut self.completed {
                     Completed::Response(items) => std::mem::take(items),
                     Completed::Compact(checkpoint) => {
-                        if let Err(error) = checkpoint.finish(&mut parsed) {
-                            return invalid(error);
-                        }
-                        return finalize_completed_event(parsed, Vec::new(), Vec::new, &self.ids);
+                        return match checkpoint.finish(parsed) {
+                            Ok(response) => {
+                                Some(super::stream::terminal_response(response, &self.ids))
+                            }
+                            Err(error) => invalid(error),
+                        };
                     }
                 };
                 // HTTP ends at this terminal event. Release call ids and move

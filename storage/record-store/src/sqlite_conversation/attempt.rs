@@ -14,6 +14,7 @@ pub(super) const FACT_SCHEMA: &str = "CREATE TABLE conversation_fact (
     ordinal INTEGER NOT NULL CHECK(ordinal>0), payload BLOB NOT NULL,
     PRIMARY KEY(open_seq,ordinal)
 )";
+const INVALID_UUID_KEY: &str = "invalid Conversation UUID key";
 const MAX_FACTS: u64 = 4_096;
 const MAX_FACT_BYTES: u64 = 16 << 20;
 const OPEN_COLUMNS: &str =
@@ -529,9 +530,9 @@ fn select_owner(
 
 fn opening<'a>(row: &'a rusqlite::Row<'_>, binding: &ConversationBinding) -> Result<Opening<'a>> {
     let owner = AttemptOwner {
-        opened_id: uuid_key(row.get_ref(1)?.as_str()?)?,
-        execution_id: uuid_key(row.get_ref(2)?.as_str()?)?,
-        terminal_operation_id: uuid_key(row.get_ref(3)?.as_str()?)?,
+        opened_id: uuid_key(row, 1, INVALID_UUID_KEY)?,
+        execution_id: uuid_key(row, 2, INVALID_UUID_KEY)?,
+        terminal_operation_id: uuid_key(row, 3, INVALID_UUID_KEY)?,
     };
     validate_owner(owner)?;
     let previous = Boundary {
@@ -585,7 +586,7 @@ fn verify_facts(
             ordinal <= open.fact_count && number(row, 1)? == ordinal,
             "noncontiguous Conversation fact prefix"
         );
-        let id = uuid_key(row.get_ref(0)?.as_str()?)?;
+        let id = uuid_key(row, 0, INVALID_UUID_KEY)?;
         let packed = sqlite_rows::payload_bytes(row, 2)?;
         bytes += packed.len() as u64;
         ensure!(
@@ -626,7 +627,7 @@ fn status(
     let mut stmt = db.prepare("SELECT record_id,payload FROM journal WHERE sequence=?1")?;
     let mut rows = stmt.query([i64::try_from(seq)?])?;
     let row = rows.next()?.context("missing Conversation terminal row")?;
-    let id = uuid_key(row.get_ref(0)?.as_str()?)?;
+    let id = uuid_key(row, 0, INVALID_UUID_KEY)?;
     ensure!(
         id == open.owner.terminal_operation_id,
         "wrong Conversation terminal operation"
@@ -653,15 +654,6 @@ pub(super) fn validate_owner(owner: AttemptOwner) -> Result<()> {
         "invalid Conversation attempt identity"
     );
     Ok(())
-}
-
-fn uuid_key(raw: &str) -> Result<Uuid> {
-    let id = Uuid::parse_str(raw)?;
-    ensure!(
-        !id.is_nil() && matches_uuid_text(raw, id),
-        "invalid Conversation UUID key"
-    );
-    Ok(id)
 }
 
 fn number(row: &rusqlite::Row<'_>, col: usize) -> Result<u64> {

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use futures_util::{StreamExt, stream as futures_stream};
+use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{Value, json};
 
@@ -14,16 +14,15 @@ use crate::{
     contracts::{Model, ModelEventStream},
     domain::ModelRef,
     model_standard::{
-        CanonicalModelRequest, ModelCapabilities, ModelFailure, ModelFailureKind, ModelStreamEvent,
+        CanonicalModelRequest, ContentPart, ModelCapabilities, ModelFailure, ModelFailureKind,
+        ModelStreamEvent,
     },
 };
 
 #[cfg(test)]
 use crate::{
     domain::{ToolCall, ToolCallSurface, ToolSpec, ToolSurface},
-    model_standard::{
-        CanonicalMessage, CanonicalModelResponse, ContentPart, FinishReason, MessageRole,
-    },
+    model_standard::{CanonicalMessage, CanonicalModelResponse, FinishReason, MessageRole},
 };
 
 mod errors;
@@ -52,9 +51,13 @@ use request::to_anthropic_request;
 use request::to_anthropic_request_with_cache;
 #[cfg(test)]
 use response::from_anthropic_response;
-#[cfg(test)]
 use sanitize::sanitize_provider_text;
 use stream::AnthropicStreamState;
+
+fn text_part<'a>(raw: impl Into<std::borrow::Cow<'a, str>>) -> Option<ContentPart> {
+    let text = sanitize_provider_text(raw);
+    (!text.is_empty()).then_some(ContentPart::Text { text })
+}
 
 #[derive(Debug, Clone)]
 pub struct AnthropicMessagesClient {
@@ -114,21 +117,15 @@ struct AnthropicPromptCacheConfig {
     ttl: Option<String>,
 }
 
-// The editable field and the adapter use the same fallback when the canonical key is absent.
-pub(super) fn prompt_cache_default(config: &Value) -> bool {
-    config
-        .get("prompt_caching")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-}
-
 impl AnthropicPromptCacheConfig {
     fn from_provider_config(config: &Value) -> Self {
         Self {
-            enabled: match config.get("prompt_cache") {
-                Some(value) => value.as_bool().unwrap_or(true),
-                None => prompt_cache_default(config),
-            },
+            // Only omission, not null or an invalid value, admits the legacy spelling.
+            enabled: super::cache_hint_enabled(
+                config
+                    .get("prompt_cache")
+                    .or_else(|| config.get("prompt_caching")),
+            ),
             ttl: super::cache_hint_text(config.get("prompt_cache_ttl")),
         }
     }
@@ -196,9 +193,7 @@ impl AnthropicMessagesClient {
         // The parsed Value owns provider metadata; drop the wire copy before projection.
         drop(text);
         let response = response::decode_response(status, raw)?;
-        Ok(Box::pin(futures_stream::once(async move {
-            Ok(ModelStreamEvent::Response { response })
-        })))
+        Ok(crate::response_once(response))
     }
 
     fn sse_events(response: reqwest::Response) -> ModelEventStream {

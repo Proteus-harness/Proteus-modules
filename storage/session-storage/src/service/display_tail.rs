@@ -53,26 +53,29 @@ impl StorageService {
         check_cancelled(cancelled)?;
         // Neither this read nor its final identity check needs the writer lock.
         let dir = checked_path(&session)?;
+        let publish = |tail, observed: Option<&catalog::SourceStamp>| {
+            check_cancelled(cancelled)?;
+            checked_path(&session)?;
+            let (records, source_matches) = match observed {
+                Some(stamps) if !catalog::source_matches(&dir, self.kind, stamps)? => {
+                    (Vec::new(), false)
+                }
+                _ => tail,
+            };
+            Ok(SessionStorageResponse::DisplayTail {
+                records,
+                source_matches,
+            })
+        };
         #[cfg(all(unix, feature = "private-conversation"))]
         if let Some(owner) = conversation::owner(&dir)? {
             let records = conversation_tail(&owner, session.session_id, cancelled)?;
-            check_cancelled(cancelled)?;
-            checked_path(&session)?;
-            return Ok(SessionStorageResponse::DisplayTail {
-                records,
-                // Only a full capture verifies the seal and the entire prefix.
-                source_matches: false,
-            });
+            // Only a full capture verifies the seal and the entire prefix.
+            return publish((records, false), None);
         }
         if matches!(self.kind, BackendKind::Sqlite) {
-            let (records, source_matches) =
-                Sqlite::indexed_tail(&dir, &session, source.as_ref(), cancelled)?;
-            check_cancelled(cancelled)?;
-            checked_path(&session)?;
-            return Ok(SessionStorageResponse::DisplayTail {
-                records,
-                source_matches,
-            });
+            let tail = Sqlite::indexed_tail(&dir, &session, source.as_ref(), cancelled)?;
+            return publish(tail, None);
         }
         ensure!(
             !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
@@ -98,18 +101,7 @@ impl StorageService {
             let bytes = read_window(&dir.join(JSONL_JOURNAL_FILE), &mut window)?;
             project_tail(&dir, session.session_id, bytes, cancelled)?
         };
-        check_cancelled(cancelled)?;
-        checked_path(&session)?;
-        if !catalog::source_matches(&dir, self.kind, &stamps)? {
-            return Ok(SessionStorageResponse::DisplayTail {
-                records: Vec::new(),
-                source_matches: false,
-            });
-        }
-        Ok(SessionStorageResponse::DisplayTail {
-            records,
-            source_matches,
-        })
+        publish((records, source_matches), Some(&stamps))
     }
 }
 

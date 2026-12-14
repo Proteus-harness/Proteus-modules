@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build and deliver independent backend processes, without Core or Desktop."""
 import argparse
-import hashlib
 import importlib.util
 import json
 import os
@@ -22,6 +21,7 @@ _package_manifest = importlib.util.module_from_spec(_manifest_spec)
 _manifest_spec.loader.exec_module(_package_manifest)
 Package = _package_manifest.Package
 atomic_json = _package_manifest.atomic_json
+file_sha256 = _package_manifest.file_sha256
 model_connections = _package_manifest.model_connections
 packages = _package_manifest.packages
 package_index = _package_manifest.package_index
@@ -30,11 +30,6 @@ load_package = _package_manifest.load_package
 
 def index_path(profile, root=ROOT):
     return root / "dist/.artifacts" / f"{profile}.json"
-
-
-def file_sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def artifact_record(package, executable):
@@ -230,9 +225,8 @@ def _stage_module(package, binary, destination, root, allocate, expected_sha256)
                          "rebuild that package without --no-build")
     staged[metadata] = allocate(metadata)
     with staged[metadata].open("w") as stream:
-        manifest = {"id": package.identity, "version": package.version,
-                    "command": [f"bin/{package.binary}"], "exports": package.exports,
-                    "sha256": digest}
+        manifest = _package_manifest.installed_manifest(
+            package.identity, package.version, package.binary, package.exports, digest)
         if package.model_connections:
             manifest["model_connections"] = package.model_connections
         json.dump(manifest, stream, ensure_ascii=False, indent=2)

@@ -1,21 +1,22 @@
 //! Metadata CAS and its operation receipt commit in one atomic document.
 use crate::io::{
-    atomic_write, bounded_file_eq, bounded_read, bounded_read_with_size_hint, digest_hex,
-    sha256_hex,
+    BorrowedText, atomic_write, bounded_file_eq, bounded_read, bounded_read_with_size_hint,
+    digest_hex, sha256_hex,
 };
 use anyhow::{Result, ensure};
 use proteus_contracts::contracts::session_storage::{
-    SESSION_STORAGE_MAX_METADATA_BYTES, StorageMetadataDocument,
+    SESSION_STORAGE_MAX_METADATA_BYTES, StorageBlobRef, StorageMetadataDocument,
 };
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
-    borrow::{Borrow, Cow},
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
 const FILE: &str = ".storage-metadata.json";
+const UPLOAD_PREFIX: &str = ".blob-operation-";
 const MAX_ENVELOPE: usize = 16 * 1024 * 1024;
 // Capacity hint only for ordinary small ledgers; the read still enforces MAX_ENVELOPE.
 const ENVELOPE_READ_HINT: usize = 64 * 1024;
@@ -45,18 +46,6 @@ struct Receipt<Text = String> {
 // Reads still validate every receipt, but do not need an operation index.
 type CheckedReceipts<'a> = crate::io::CheckedMap<Uuid, Receipt<BorrowedText<'a>>>;
 
-// Read-only envelope fields usually borrow the JSON input. Escaped keys and
-// values still use Serde's owning fallback. The writer still uses String.
-#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(transparent)]
-struct BorrowedText<'a>(#[serde(borrow)] Cow<'a, str>);
-
-impl Borrow<str> for BorrowedText<'_> {
-    fn borrow(&self) -> &str {
-        self.0.as_ref()
-    }
-}
-
 fn missing(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
@@ -77,20 +66,21 @@ fn load(dir: &Path) -> Result<Envelope> {
     }
 }
 
-fn lookup_document(dir: &Path, key: &str) -> Result<Option<Option<StoredDocument>>> {
-    let Some(bytes) = envelope_bytes(dir)? else {
-        return Ok(None);
-    };
-    let mut envelope: Envelope<CheckedReceipts<'_>, BorrowedText<'_>> =
-        serde_json::from_slice(&bytes)?;
-    // Retain only the selected entry (including its tombstone) before dropping
-    // the index and JSON input. Hydration need not hold either allocation.
-    Ok(envelope.documents.remove(key).map(|document| {
-        document.map(|stored| StoredDocument {
-            etag: stored.etag.0.into_owned(),
-            object_sha256: stored.object_sha256.0.into_owned(),
+pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
+    // Drop the validated ledger and input bytes before opening the selected object.
+    let entry = if let Some(bytes) = envelope_bytes(dir)? {
+        let mut envelope: Envelope<CheckedReceipts<'_>, BorrowedText<'_>> =
+            serde_json::from_slice(&bytes)?;
+        envelope.documents.remove(key).map(|document| {
+            document.map(|stored| StoredDocument {
+                etag: stored.etag.0.into_owned(),
+                object_sha256: stored.object_sha256.0.into_owned(),
+            })
         })
-    }))
+    } else {
+        None
+    };
+    current_document(dir, key, entry)
 }
 // Both callers supply a single ASCII hex component.
 fn metadata_object_path(dir: &Path, hash: &str) -> PathBuf {
@@ -128,12 +118,23 @@ fn hydrate(dir: &Path, stored: Option<StoredDocument>) -> Result<Option<StorageM
         })
         .transpose()
 }
+fn upload_key(id: Uuid) -> String {
+    format!("{UPLOAD_PREFIX}{id}")
+}
+
+pub(crate) fn record_upload(dir: &Path, id: Uuid, blob: &StorageBlobRef) -> Result<()> {
+    let key = upload_key(id);
+    let value = serde_json::to_value(blob)?;
+    compare_exchange(dir, id, key, None, Some(value))?;
+    Ok(())
+}
+
 /// A successful PutBlob is a durable root before any chat message exists.
 /// Even a later metadata tombstone does not remove the original receipt.
 pub(crate) fn visit_blob_receipts(
     dir: &Path,
     cancelled: &dyn Fn() -> bool,
-    mut visit: impl FnMut(proteus_contracts::contracts::StorageBlobRef) -> Result<()>,
+    mut visit: impl FnMut(StorageBlobRef) -> Result<()>,
 ) -> Result<()> {
     let objects = dir.join(".metadata-objects");
     match std::fs::symlink_metadata(dir.join(FILE)) {
@@ -149,7 +150,7 @@ pub(crate) fn visit_blob_receipts(
     let ledger = load(dir)?;
     let mut remaining = MAX_ENVELOPE;
     for (key, current) in &ledger.documents {
-        let Some(raw) = key.strip_prefix(".blob-operation-") else {
+        let Some(raw) = key.strip_prefix(UPLOAD_PREFIX) else {
             continue;
         };
         let id = Uuid::parse_str(raw)?;
@@ -199,9 +200,9 @@ pub(crate) fn visit_blob_receipts(
                 && digest_hex(tag.finish()) == stored.etag,
             "metadata receipt content changed"
         );
-        let key = format!(".blob-operation-{id}");
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let is_upload = hash_request(&(&key, None::<String>, &value))? == receipt.request_sha256;
+        let key = upload_key(*id);
+        let value: Value = serde_json::from_slice(&bytes)?;
+        let is_upload = hash_request(&key, None, Some(&value))? == receipt.request_sha256;
         ensure!(
             ledger.documents.contains_key(&key) == is_upload,
             "inconsistent upload receipt"
@@ -265,8 +266,15 @@ fn prepare_metadata(
         },
     ))
 }
-/// Import compatibility stays inside storage. No consumer guesses local files.
-fn legacy(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
+/// Only an absent entry may import an old file. Some(None) is a tombstone.
+fn current_document(
+    dir: &Path,
+    key: &str,
+    entry: Option<Option<StoredDocument>>,
+) -> Result<Option<StorageMetadataDocument>> {
+    if let Some(document) = entry {
+        return hydrate(dir, document);
+    }
     if !key.ends_with(".json") || key.starts_with(".storage-") {
         return Ok(None);
     }
@@ -279,17 +287,10 @@ fn legacy(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
         Err(error) => Err(error),
     }
 }
-pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
-    if let Some(document) = lookup_document(dir, key)? {
-        hydrate(dir, document)
-    } else {
-        legacy(dir, key)
-    }
-}
 // Keep hashing the original compact JSON tuple, without retaining its bytes.
-fn hash_request(request: &impl Serialize) -> Result<String> {
+fn hash_request(key: &str, expected: Option<&str>, value: Option<&Value>) -> Result<String> {
     let mut writer = crate::io::Sha256Writer::new();
-    serde_json::to_writer(&mut writer, request)?;
+    serde_json::to_writer(&mut writer, &(key, expected, value))?;
     Ok(writer.finish_hex())
 }
 
@@ -300,7 +301,7 @@ pub(crate) fn compare_exchange(
     expected: Option<String>,
     value: Option<serde_json::Value>,
 ) -> Result<Option<StorageMetadataDocument>> {
-    let request_hash = hash_request(&(&key, &expected, &value))?;
+    let request_hash = hash_request(&key, expected.as_deref(), value.as_ref())?;
     let mut envelope: Envelope = load(dir)?;
     if let Some(receipt) = envelope.receipts.remove(&operation_id) {
         ensure!(
@@ -314,11 +315,8 @@ pub(crate) fn compare_exchange(
     }
     // This private ledger is published only after CAS succeeds; on success the
     // slot is overwritten anyway. Move its old pointer into verification.
-    let actual = if let Some(document) = envelope.documents.get_mut(&key) {
-        hydrate(dir, document.take())?
-    } else {
-        legacy(dir, &key)?
-    };
+    let entry = envelope.documents.get_mut(&key).map(Option::take);
+    let actual = current_document(dir, &key, entry)?;
     // Consume the verified old document before serializing its replacement.
     ensure!(actual.map(|d| d.etag) == expected, "metadata etag conflict");
     let (prepared, stored) = value
@@ -374,8 +372,7 @@ mod tests {
         // absent key (expected etag and response both stay None). Seed them
         // directly to avoid writing a growing ledger for every test operation.
         let absent = "fixture-tombstone";
-        let delete_hash =
-            hash_request(&(absent, None::<String>, None::<serde_json::Value>)).unwrap();
+        let delete_hash = hash_request(absent, None, None).unwrap();
         let deleted = || Receipt {
             request_sha256: delete_hash.clone(),
             document: None,

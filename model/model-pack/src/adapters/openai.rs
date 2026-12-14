@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use futures_util::stream as futures_stream;
 use proteus_contracts::contracts::{ModelCatalog, ModelQuotaSnapshot};
 use serde_json::Value;
 #[cfg(test)]
@@ -33,12 +32,11 @@ mod codex_config;
 mod codex_effort_tests;
 mod codex_metadata;
 mod codex_quota;
-mod compaction;
-pub(super) use compaction::default_support as default_compaction_support;
 #[cfg(test)]
 mod codex_quota_tests;
 #[cfg(test)]
 mod codex_tests;
+mod compaction;
 #[cfg(test)]
 mod compaction_tests;
 mod errors;
@@ -50,7 +48,7 @@ mod http_retry;
 mod image_tests;
 mod input_estimate;
 mod model_profile;
-pub(super) use model_profile::configured_bool as configured_capability_bool;
+pub(super) use model_profile::effective_capability;
 mod request;
 #[cfg(test)]
 mod request_tests;
@@ -106,6 +104,14 @@ use stream_state::OpenAiStreamState;
 #[cfg(test)]
 use stream_state::translate_sse_event;
 
+fn responses_capabilities() -> ModelCapabilities {
+    ModelCapabilities::empty()
+        .with_streaming(true)
+        .with_system_role(true)
+        .with_developer_role(true)
+        .with_cache_hints(true)
+}
+
 // A catalog name is presentation only; keep usable provider spelling verbatim.
 fn catalog_display_name(label: Option<String>, model_id: &str) -> String {
     label
@@ -113,16 +119,26 @@ fn catalog_display_name(label: Option<String>, model_id: &str) -> String {
         .unwrap_or_else(|| model_id.to_owned())
 }
 
+// Only a subscription owns Codex metadata. Clones share its identity;
+// catalog and quota still have independent locks, deadlines and lifetimes.
+#[derive(Debug)]
+struct Subscription {
+    auth: CodexAuth,
+    quota_url: String,
+    client_version: std::borrow::Cow<'static, str>,
+    catalog: codex_metadata::Cache<Arc<codex_catalog::Catalog>>,
+    quota: codex_metadata::Cache<ModelQuotaSnapshot>,
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenAiResponsesClient {
     http: reqwest::Client,
     api_identity: api_identity::ApiIdentity,
     secret_config: Value,
-    codex_auth: Option<CodexAuth>,
+    codex: Option<Arc<Subscription>>,
     go: Option<Arc<go::Go>>,
-    catalog_cache: Arc<codex_metadata::Cache<Arc<codex_catalog::Catalog>>>,
-    quota_cache: Arc<codex_metadata::Cache<ModelQuotaSnapshot>>,
-    quota_url: Option<String>,
+    #[cfg(test)]
+    client_lifetime: Arc<()>,
     base_url: String,
     /// Включает SSE-стрим на `/responses`. Управляется через поле
     /// `stream` в provider config. Provider profiles по умолчанию включают
@@ -180,11 +196,10 @@ impl OpenAiResponsesClient {
             http: http.build()?,
             api_identity: api_identity::ApiIdentity::from_config(&config)?,
             secret_config: config,
-            codex_auth: None,
+            codex: None,
             go: None,
-            catalog_cache: Arc::default(),
-            quota_cache: Arc::default(),
-            quota_url: None,
+            #[cfg(test)]
+            client_lifetime: Arc::default(),
             base_url,
             stream_enabled,
             stream_error_fallback,
@@ -209,10 +224,7 @@ pub fn build_openai_responses_adapter(config: Value) -> Result<Arc<dyn Model>> {
 impl OpenAiPromptCacheConfig {
     fn from_provider_config(config: &Value) -> Self {
         Self {
-            enabled: config
-                .get("prompt_cache")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
+            enabled: super::cache_hint_enabled(config.get("prompt_cache")),
             key: super::cache_hint_text(config.get("prompt_cache_key")),
             retention: super::cache_hint_text(config.get("prompt_cache_retention")),
         }
@@ -250,7 +262,7 @@ impl Model for OpenAiResponsesClient {
         if self.go.is_some() {
             return "opencode".into();
         }
-        if self.codex_auth.is_some() {
+        if self.codex.is_some() {
             "openai.codex_subscription".into()
         } else {
             "openai.responses".into()
@@ -294,14 +306,12 @@ impl OpenAiResponsesClient {
         if stream || request.operation == ModelOperation::Compact {
             self.stream_response(request).await
         } else {
-            let response = if self.codex_auth.is_some() {
+            let response = if self.codex.is_some() {
                 self.collect_codex_response(request).await?
             } else {
                 self.complete_response(request).await?
             };
-            Ok(Box::pin(futures_stream::once(async move {
-                Ok(ModelStreamEvent::Response { response })
-            })))
+            Ok(crate::response_once(response))
         }
     }
 

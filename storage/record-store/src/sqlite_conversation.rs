@@ -240,6 +240,34 @@ impl SqliteConversationWriter {
     }
 }
 
+// Both formats store physical ordinals, not the canonical session sequence.
+// The caller owns admission, digest format, retries, commit and acknowledgement.
+fn insert_journal_row(
+    tx: &Transaction<'_>,
+    ordinal: u64,
+    key: &str,
+    previous: u64,
+    current: u64,
+    hash: &digest::Digest,
+    body: &[u8],
+) -> Result<usize> {
+    let mut bytes = Vec::with_capacity(HEADER + body.len());
+    bytes.extend_from_slice(&previous.to_be_bytes());
+    bytes.extend_from_slice(&current.to_be_bytes());
+    bytes.extend_from_slice(hash.as_ref());
+    bytes.extend_from_slice(body);
+    sqlite_rows::insert_next(tx, ordinal, key, &bytes)?;
+    // insert_next verified that this ordinal follows the physical tail.
+    let ordinal = i64::try_from(ordinal)?;
+    let current = i64::try_from(current)?;
+    let previous = i64::try_from(previous)?;
+    Ok(tx.execute(
+        "UPDATE conversation_head SET sequence=?1,history_revision=?2
+         WHERE singleton=1 AND sequence=?3 AND history_revision=?4",
+        [ordinal, current, ordinal - 1, previous],
+    )?)
+}
+
 fn commit_terminal(
     tx: &Transaction<'_>,
     binding: &ConversationBinding,
@@ -276,40 +304,22 @@ fn commit_terminal(
         "stale Conversation expected boundary"
     );
     let sequence = head.sequence + 1;
-    let hash = row_digest(
-        binding,
-        sequence,
-        request.operation_id,
-        head.history_revision,
-        request.history_revision,
-        request.body,
-    );
-    let mut bytes = Vec::with_capacity(HEADER + request.body.len());
-    bytes.extend_from_slice(&head.history_revision.to_be_bytes());
-    bytes.extend_from_slice(&request.history_revision.to_be_bytes());
-    bytes.extend_from_slice(hash.as_ref());
-    bytes.extend_from_slice(request.body);
-    sqlite_rows::insert_next(tx, sequence, &key, &bytes)?;
+    let operation_id = request.operation_id;
+    let previous = head.history_revision;
+    let current = request.history_revision;
+    let body = request.body;
+    let hash = row_digest(binding, sequence, operation_id, previous, current, body);
     ensure!(
-        tx.execute(
-            "UPDATE conversation_head SET sequence=?1,history_revision=?2
-                 WHERE singleton=1 AND sequence=?3 AND history_revision=?4",
-            params![
-                i64::try_from(sequence)?,
-                i64::try_from(request.history_revision)?,
-                i64::try_from(head.sequence)?,
-                i64::try_from(head.history_revision)?
-            ],
-        )? == 1,
+        insert_journal_row(tx, sequence, &key, previous, current, &hash, body)? == 1,
         "Conversation head changed during commit"
     );
     Ok(CheckedTurn {
-        operation_id: request.operation_id,
+        operation_id,
         generation: binding.generation,
         previous: head,
         current: Boundary {
             sequence,
-            history_revision: request.history_revision,
+            history_revision: current,
         },
         hash,
     }
@@ -457,12 +467,7 @@ fn verify_terminal_prefix<T>(
     let mut project = Some(project);
     let outcome =
         sqlite_rows::visit_strict_prefix(db, head.sequence, PrefixRows::AllWithKey, |seq, row| {
-            let raw = row.get_ref(1)?.as_str()?;
-            let key = Uuid::parse_str(raw)?;
-            ensure!(
-                !key.is_nil() && matches_uuid_text(raw, key),
-                "invalid Conversation operation key"
-            );
+            let key = uuid_key(row, 1, "invalid Conversation operation key")?;
             let (receipt, body) = decode(binding, seq, key, sqlite_rows::payload_bytes(row, 2)?)?;
             ensure!(
                 receipt.previous.history_revision == rev,
@@ -534,6 +539,13 @@ fn verify_schema_for(db: &Connection, canonical_schema: Option<&str>) -> Result<
         "unsupported Conversation schema"
     );
     Ok(())
+}
+
+fn uuid_key(row: &rusqlite::Row<'_>, col: usize, invalid: &'static str) -> Result<Uuid> {
+    let raw = row.get_ref(col)?.as_str()?;
+    let id = Uuid::parse_str(raw)?;
+    ensure!(!id.is_nil() && matches_uuid_text(raw, id), invalid);
+    Ok(id)
 }
 
 fn matches_uuid_text(raw: &str, id: Uuid) -> bool {

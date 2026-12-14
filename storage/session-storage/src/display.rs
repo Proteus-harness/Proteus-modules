@@ -1,4 +1,5 @@
 //! Snapshot-local display records captured during the complete semantic fold.
+use crate::io::Limited;
 use anyhow::{Result, ensure};
 use proteus_contracts::{
     contracts::{
@@ -24,9 +25,8 @@ const MAX_REUSABLE_LINE_CAPACITY: usize = 8 * 1024;
 const MAX_CHECKPOINT_BASELINE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(crate) struct DisplayWriter {
-    writer: BufWriter<File>,
+    writer: Limited<BufWriter<File>>,
     budget: u64,
-    remaining: u64,
     append_records: u64,
     last_staged_seq: u64,
     checkpoint: Option<CheckpointBaseline>,
@@ -78,9 +78,12 @@ impl DisplayWriter {
             None => BufWriter::new(file),
         };
         Some(Self {
-            writer,
+            writer: Limited {
+                out: writer,
+                remaining: budget,
+                exceeded: "display staging exceeds byte budget",
+            },
             budget,
-            remaining: budget,
             append_records: 0,
             last_staged_seq: 0,
             checkpoint: None,
@@ -103,7 +106,7 @@ impl DisplayWriter {
         }
         // Appends never elide a checkpoint prefix. Text alone is a lower
         // bound for the last line; earlier bytes include the line endings.
-        let staged = self.budget - self.remaining;
+        let staged = self.budget - self.writer.remaining;
         let missing = (SESSION_STORAGE_PAGE_BYTE_BUDGET as u64).saturating_sub(staged);
         missing == 0 || crate::snapshot::history_text_at_least(&change.messages, missing as usize)
     }
@@ -123,7 +126,7 @@ impl DisplayWriter {
         let JournalEntry::HistoryMutated(change) = &record.entry else {
             return false;
         };
-        self.remaining > SESSION_STORAGE_MAX_RECORD_BYTES as u64
+        self.writer.remaining > SESSION_STORAGE_MAX_RECORD_BYTES as u64
             && record.session_seq.checked_sub(1) == Some(self.append_records)
             && change.mutation == HistoryMutationKind::Append
             && crate::snapshot::history_text_at_least(
@@ -171,7 +174,7 @@ impl DisplayWriter {
             }
             _ => None,
         };
-        let before = self.remaining;
+        let before = self.writer.remaining;
         let prefix = checkpoint
             .and_then(|(owner, mutation)| {
                 self.checkpoint
@@ -204,18 +207,18 @@ impl DisplayWriter {
                 tool_results: &mutation.tool_results,
             };
             serde_json::to_writer(
-                &mut *self,
+                &mut self.writer,
                 &crate::backend::Record::with_payload(record, suffix),
             )?;
         } else {
-            serde_json::to_writer(&mut *self, record)?;
+            serde_json::to_writer(&mut self.writer, record)?;
         }
-        let record_bytes = before - self.remaining;
+        let record_bytes = before - self.writer.remaining;
         ensure!(
             record_bytes <= SESSION_STORAGE_MAX_RECORD_BYTES as u64,
             "display record exceeds maximum"
         );
-        self.write_all(b"\n")?;
+        self.writer.write_all(b"\n")?;
         self.last_staged_seq = record.session_seq;
         if matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.mutation == HistoryMutationKind::Append)
         {
@@ -286,19 +289,19 @@ impl DisplayWriter {
         let canonical_has_same_payload = self.append_records == revision.session_seq
             || (revision.session_seq == 1 && revision.history_revision == 1);
         if canonical_has_same_payload
-            && self.budget - self.remaining >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64
+            && self.budget - self.writer.remaining >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64
         {
             // This private stage is being discarded, not published. Do not
             // write its remaining buffer just to close the temporary file.
-            drop(self.writer.into_parts());
+            drop(self.writer.out.into_parts());
             return None;
         }
         self.finish()
     }
 
     fn finish(self) -> Option<DisplayRecords> {
-        let bytes = self.budget - self.remaining;
-        let file = self.writer.into_inner().ok()?;
+        let bytes = self.budget - self.writer.remaining;
+        let file = self.writer.out.into_inner().ok()?;
         // This private stage is complete. Small snapshots need no more read
         // buffer than their entire contents; retain normal buffering for larger ones.
         let reader = if bytes < 8 * 1024 {
@@ -319,21 +322,6 @@ impl DisplayWriter {
             }),
             last_staged_seq: self.last_staged_seq,
         })
-    }
-}
-
-impl Write for DisplayWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::other("display staging exceeds byte budget"));
-        }
-        let written = self.writer.write(bytes)?;
-        self.remaining -= written as u64;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
     }
 }
 
@@ -471,7 +459,7 @@ fn finished_small_stages_bound_their_reader_without_losing_bytes() {
     for size in [0, 1, 317, 8191, 8192, 12_345] {
         let expected = vec![b'x'; size];
         let mut writer = DisplayWriter::new(MAX_STAGING_BYTES).unwrap();
-        writer.write_all(&expected).unwrap();
+        writer.writer.write_all(&expected).unwrap();
         let mut stage = writer.finish().unwrap();
         assert_eq!(stage.bytes, size as u64);
         let capacity = if size < 8192 { size.max(1) } else { default };
@@ -489,11 +477,13 @@ fn display_writer_batches_large_jsonl_and_keeps_small_default() {
     let small = DisplayWriter::new(MAX_STAGING_BYTES)
         .unwrap()
         .writer
+        .out
         .capacity();
     assert_eq!(
         DisplayWriter::for_jsonl(MAX_STAGING_BYTES, LARGE_JSONL_STAGE_MIN_SOURCE_BYTES - 1)
             .unwrap()
             .writer
+            .out
             .capacity(),
         small
     );
@@ -504,6 +494,7 @@ fn display_writer_batches_large_jsonl_and_keeps_small_default() {
         )
         .unwrap()
         .writer
+        .out
         .capacity(),
         small
     );
@@ -511,6 +502,7 @@ fn display_writer_batches_large_jsonl_and_keeps_small_default() {
         DisplayWriter::for_jsonl(MAX_STAGING_BYTES, LARGE_JSONL_STAGE_MIN_SOURCE_BYTES)
             .unwrap()
             .writer
+            .out
             .capacity(),
         LARGE_JSONL_STAGE_BUFFER_BYTES
     );
@@ -581,17 +573,11 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
     let cap = DisplayWriter::new(MAX_STAGING_BYTES)
         .unwrap()
         .writer
+        .out
         .capacity();
     for capacity in [cap, LARGE_JSONL_STAGE_BUFFER_BYTES] {
-        let mut failing = DisplayWriter {
-            writer: BufWriter::with_capacity(capacity, File::open(file.path()).unwrap()),
-            budget: MAX_STAGING_BYTES,
-            remaining: MAX_STAGING_BYTES,
-            append_records: 0,
-            last_staged_seq: 0,
-            checkpoint: None,
-            large_lines: Vec::new(),
-        };
+        let mut failing = DisplayWriter::new(MAX_STAGING_BYTES).unwrap();
+        failing.writer.out = BufWriter::with_capacity(capacity, File::open(file.path()).unwrap());
         let projection = failing
             .push(&record, false)
             .ok()

@@ -55,26 +55,20 @@ impl SuspendedWriter {
         // needed for the post-replay check and the restored writer head.
         drop(self.head.blobs);
         let id = self.session.session_id;
-        let (source, fold) = Jsonl::replay_after_prefix(
-            dir,
-            id,
-            self.head.extent,
-            self.head.hash,
-            fold,
-            |fold: &mut Fold, record| fold.apply_replayed(id, record),
-        )
-        .ok()?;
+        let (frames, fold) =
+            Jsonl::replay_after_prefix(dir, id, self.head.extent, self.head.hash, fold).ok()?;
         if !catalog::source_matches(dir, kind, &stamps).ok()?
             || catalog::durable::matches_blob_stamps(dir, &blobs) != Some(true)
         {
             return None;
         }
+        let (extent, hash) = frames.writer_head();
         Some((
             catalog::WriterHead {
                 stamps: Box::new(stamps),
                 blobs,
-                extent: source.extent(),
-                hash: source.read_hash(),
+                extent,
+                hash,
             },
             fold,
         ))
@@ -152,7 +146,7 @@ impl State {
     }
 
     pub(super) fn suspend_writer(&mut self, lease: &StorageWriterLease) -> Result<bool> {
-        let writer = self.writer(lease)?;
+        let writer = leased_writer(&mut self.writers, lease)?;
         let fold = writer.fold.take();
         let head = writer.head.take();
         let had_fold = fold.is_some();

@@ -320,6 +320,7 @@ fn checksum(mut bytes: Vec<u8>, index: &Index) -> Option<String> {
     Some(writer.finish_hex())
 }
 
+#[cfg(test)]
 pub(super) fn load(
     kind: BackendKind,
     dir: &Path,
@@ -338,7 +339,7 @@ pub(in crate::service) fn load_facts_with_cancellation(
     session: &SessionLocator,
     stamps: &SourceStamp,
     cancelled: &dyn Fn() -> bool,
-) -> Option<(SessionListFacts, super::super::views::PrefixCache)> {
+) -> Option<Projection> {
     let index = verified_index(kind, dir, session, stamps, cancelled)?;
     let prefix = super::super::views::PrefixCache {
         stamps: Arc::new(index.stamps),

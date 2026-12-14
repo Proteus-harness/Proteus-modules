@@ -1,3 +1,4 @@
+use super::catalog::durable::load_facts_with_cancellation;
 use super::*;
 use crate::backend::PrefixHint;
 
@@ -83,6 +84,11 @@ impl State {
             );
             Ok((source, cached.revision))
         };
+        // Publish before warming, even if opening the pinned source later fails.
+        let remember_and_warm = |state: &mut Self, summary, prefix: PrefixCache| {
+            state.remember_catalog_head(std::borrow::Cow::Owned(summary), prefix.clone());
+            warm(&prefix)
+        };
         let mut verified = false;
         let mut previous_boundary = None;
         let (mut source, revision) = if let Some(cached) = cached {
@@ -101,11 +107,12 @@ impl State {
             let summary = catalog::SessionListFacts::from_history(fold.validation.history())
                 .with_descriptor(descriptor);
             catalog::durable::save(kind, &dir, &summary, &prefix, &head.blobs);
-            self.remember_catalog_head(summary, &prefix);
             verified = true;
-            warm(&prefix)?
-        } else if let Some(cached) = self.load_catalog_head(&dir, &descriptor, &stamps) {
-            warm(cached)?
+            remember_and_warm(self, summary, prefix)?
+        } else if let Some((facts, prefix)) =
+            load_facts_with_cancellation(kind, &dir, &descriptor.session, &stamps, &|| false)
+        {
+            remember_and_warm(self, facts.with_descriptor(descriptor), prefix)?
         } else if matches!(kind, BackendKind::Sqlite)
             && let Some(indexed) = Sqlite::indexed_snapshot(&dir, session_id)?
         {
@@ -161,12 +168,6 @@ impl State {
         source.reset()?;
         SnapshotState::new(identity, source, verified, previous_boundary)
     }
-    pub(super) fn snapshot(&mut self, session: SessionLocator) -> Result<StorageSnapshot> {
-        let prepared = self.prepare_snapshot(session)?;
-        let identity = prepared.identity.clone();
-        self.remember_snapshot(prepared);
-        Ok(identity)
-    }
     pub(super) fn remember_snapshot(&mut self, prepared: SnapshotState) {
         let id: Box<str> = prepared.identity.snapshot_id.as_str().into();
         self.snapshots.insert(id, prepared);
@@ -178,12 +179,12 @@ impl State {
         &mut self,
         snapshot: StorageSnapshot,
         turn_id: proteus_contracts::domain::TurnId,
-    ) -> Result<SessionStorageResponse> {
+    ) -> Result<Vec<proteus_contracts::contracts::ModelContextObservation>> {
         // Validate the caller's exact live handle before considering resident
         // state. A writer can be newer than an older pinned snapshot.
         let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
         let verified = source.is_verified_unchanged()?;
-        let observations = if verified
+        if verified
             && let Some(writer) = self.writers.get(&snapshot.session)
             && let Some((fold, _)) = writer.fold_at(snapshot.revision, &snapshot.content_sha256)
         {
@@ -191,19 +192,18 @@ impl State {
         } else {
             source.model_context_before_turn(turn_id)?
         }
-        .context("model context requested outside the latest admitted turn")?;
-        Ok(SessionStorageResponse::ModelContext { observations })
+        .context("model context requested outside the latest admitted turn")
     }
 
     pub(super) fn read_usage(
         &mut self,
         snapshot: StorageSnapshot,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<SessionStorageResponse> {
+    ) -> Result<proteus_contracts::domain::SessionUsageSnapshot> {
         let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
         if let Some(usage) = source.source.projected_usage()? {
             ensure!(!cancelled(), "storage read canceled");
-            return Ok(SessionStorageResponse::Usage { usage });
+            return Ok(usage);
         }
         let source_unchanged = source.source_is_unchanged()?;
         let id = snapshot.session.session_id;
@@ -220,21 +220,10 @@ impl State {
                 && catalog::durable::matches_blob_stamps(&dir, &head.blobs) == Some(true)
             {
                 ensure!(!cancelled(), "storage read canceled");
-                return Ok(SessionStorageResponse::Usage {
-                    usage: fold.usage.snapshot(id),
-                });
+                return Ok(fold.usage.snapshot(id));
             }
         }
-        let usage = source.fold_usage(cancelled)?;
-        Ok(SessionStorageResponse::Usage {
-            usage: usage.into_snapshot(id),
-        })
-    }
-    pub(super) fn get_snapshot(
-        &mut self,
-        snapshot: &StorageSnapshot,
-    ) -> Result<&mut SnapshotState> {
-        checked_snapshot(&mut self.snapshots, snapshot)
+        Ok(source.fold_usage(cancelled)?.into_snapshot(id))
     }
 }
 
@@ -252,7 +241,7 @@ impl Writer {
     }
 }
 
-fn checked_snapshot<'a>(
+pub(super) fn checked_snapshot<'a>(
     snapshots: &'a mut Snapshots,
     snapshot: &StorageSnapshot,
 ) -> Result<&'a mut SnapshotState> {

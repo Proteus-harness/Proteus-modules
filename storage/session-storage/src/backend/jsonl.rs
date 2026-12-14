@@ -3,7 +3,7 @@ use crate::codec;
 use ::record_store::jsonl_frames::{append_complete_frame, complete_jsonl_offset, restore_offset};
 use anyhow::{Context, ensure};
 use proteus_contracts::storage::journal::JournalKind;
-use ring::digest::{Context as HashContext, SHA256};
+use ring::digest::Context as HashContext;
 use std::{fs::File, path::PathBuf};
 
 mod frames;
@@ -129,14 +129,14 @@ impl Jsonl {
         Ok(Box::new(source))
     }
 
-    pub(crate) fn replay_after_prefix<T>(
+    // Suffix recovery resumes the live digest, not a sealed read snapshot.
+    pub(crate) fn replay_after_prefix(
         dir: &Path,
         id: SessionId,
         extent: u64,
         hash: HashContext,
-        fold: T,
-        apply: impl Fn(&mut T, JournalReadRecord) -> Result<()>,
-    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
+        fold: Fold,
+    ) -> Result<(PinnedFrames, Fold)> {
         let (mut source, version) = JsonlSnapshot::pin(dir, id, None)?;
         ensure!(
             source.extent() >= extent,
@@ -148,14 +148,13 @@ impl Jsonl {
         );
         source.frames.position(extent, hash)?;
         let fold = replay_records_with(&mut source, None, fold, &|fold, record, _, _| {
-            apply(fold, record)
+            fold.apply_replayed(id, record)
         })?;
         ensure!(
             source.source_version()? == version,
             "journal changed during suffix recovery"
         );
-        source.fingerprint = Some(source.consumed_fingerprint());
-        Ok((Box::new(source), fold))
+        Ok((source.frames, fold))
     }
 }
 
@@ -302,9 +301,6 @@ impl RecordSnapshot for JsonlSnapshot {
             "journal complete prefix changed during snapshot read"
         );
         Ok(())
-    }
-    fn reset(&mut self) -> Result<()> {
-        self.frames.position(0, HashContext::new(&SHA256))
     }
     fn remember_page_boundary(&mut self, after: u64) {
         self.page_boundary = Some((after, self.page_cursor()));

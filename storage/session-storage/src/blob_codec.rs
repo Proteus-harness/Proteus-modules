@@ -469,44 +469,42 @@ fn unpack_checked<'a>(
     let mut path = chunk_directory(session);
     for chunk in &manifest.chunks {
         let end = chunk_end(chunk, start, manifest.bytes)?;
-        let vacant = match verified.entry(chunk.sha256.as_ref()) {
+        let observed = match verified.entry(chunk.sha256.as_ref()) {
             Entry::Occupied(entry) => {
                 let (offset, len): (usize, usize) = *entry.get();
                 ensure!(len == chunk.bytes, "shared blob chunk size mismatch");
                 let range = offset..offset + len;
-                if bytes.is_none() && requested.get(start..end) != Some(&requested[range.clone()]) {
-                    let mut observed = Vec::with_capacity(manifest.bytes);
-                    observed.extend_from_slice(&requested[..start]);
-                    bytes = Some(observed);
-                }
                 if let Some(bytes) = &mut bytes {
                     bytes.extend_from_within(range);
+                    None
+                } else {
+                    Some(&requested[range])
                 }
-                start = end;
-                continue;
             }
-            Entry::Vacant(entry) => entry,
+            Entry::Vacant(entry) => {
+                let comparing = bytes.is_none();
+                let content = if let Some(bytes) = &mut bytes {
+                    bytes.resize(end, 0);
+                    &mut bytes[start..end]
+                } else {
+                    if scratch.is_empty() {
+                        scratch.resize(MAX_CHUNK.min(manifest.bytes), 0);
+                    }
+                    &mut scratch[..chunk.bytes]
+                };
+                read_verified_chunk(&mut path, chunk, content)?;
+                entry.insert((start, chunk.bytes));
+                comparing.then_some(&*content)
+            }
         };
-        let content = if let Some(bytes) = &mut bytes {
-            bytes.resize(end, 0);
-            &mut bytes[start..end]
-        } else {
-            if scratch.is_empty() {
-                scratch.resize(MAX_CHUNK.min(manifest.bytes), 0);
-            }
-            &mut scratch[..chunk.bytes]
-        };
-        read_verified_chunk(&mut path, chunk, content)?;
-        if bytes.is_none() {
-            let content = &scratch[..chunk.bytes];
-            if requested.get(start..end) != Some(content) {
-                let mut observed = Vec::with_capacity(manifest.bytes);
-                observed.extend_from_slice(&requested[..start]);
-                observed.extend_from_slice(content);
-                bytes = Some(observed);
-            }
+        if let Some(content) = observed
+            && requested.get(start..end) != Some(content)
+        {
+            let mut owned = Vec::with_capacity(manifest.bytes);
+            owned.extend_from_slice(&requested[..start]);
+            owned.extend_from_slice(content);
+            bytes = Some(owned);
         }
-        vacant.insert((start, chunk.bytes));
         start = end;
     }
     ensure!(start == manifest.bytes, "shared blob size mismatch");

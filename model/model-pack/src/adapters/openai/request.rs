@@ -10,7 +10,7 @@ use super::{OpenAiPromptCacheConfig, model_profile::OpenAiModelProfile};
 use crate::{
     adapters::context_render::{
         context_text_block, file_reference_block, instruction_text, into_instruction_text,
-        take_tool_result_text, text_block,
+        take_tool_result_text, text_block, tool_result_content,
     },
     domain::{
         CacheHints, ContextChunk, ContextRenderMode, FileSearchHostedToolConfig, HostedToolConfig,
@@ -18,8 +18,7 @@ use crate::{
         WebSearchHostedToolConfig,
     },
     model_standard::{
-        CanonicalMessage, CanonicalModelRequest, ContentPart, MessagePhase, MessageRole,
-        ModelOperation,
+        CanonicalMessage, CanonicalModelRequest, ContentPart, MessageRole, ModelOperation,
     },
 };
 
@@ -192,11 +191,8 @@ pub(super) fn encode_request(
     }
 
     if request.operation == ModelOperation::Compact {
-        if let Some(text) = body.get_mut("text").and_then(Value::as_object_mut) {
-            text.remove("format");
-            if text.is_empty() {
-                body.as_object_mut().unwrap().remove("text");
-            }
+        if body["text"].as_object().is_some_and(|text| text.is_empty()) {
+            body.as_object_mut().unwrap().remove("text");
         }
         body["input"]
             .as_array_mut()
@@ -218,12 +214,12 @@ fn openai_text_controls(
         controls.insert("verbosity".to_owned(), Value::String(verbosity.to_owned()));
     }
     let format = match response_format {
-        // The compact encoder removes this slot after assembling the body. Keep
-        // its position for preserve_order builds, without copying a discarded schema.
+        // Compact keeps verbosity, never format. Retain even an empty text slot
+        // until body assembly finishes: removing it earlier changes preserve_order.
         ResponseFormat::Json | ResponseFormat::JsonSchema { .. }
             if operation == ModelOperation::Compact =>
         {
-            Some(Value::Null)
+            return Some(Value::Object(controls));
         }
         ResponseFormat::Json => Some(json!({ "type": "json_object" })),
         ResponseFormat::JsonSchema {
@@ -236,11 +232,7 @@ fn openai_text_controls(
                 "type": "json_schema", "name": null, "schema": null, "strict": *strict,
             });
             format["name"] = Value::String(history_string(name, keep_history));
-            format["schema"] = if keep_history {
-                schema.clone()
-            } else {
-                schema.take()
-            };
+            format["schema"] = history_field(schema, keep_history);
             Some(format)
         }
         _ => None,
@@ -302,17 +294,16 @@ fn apply_openai_prompt_cache(
 }
 
 // Only the model-facing fields belong on the wire, never policy or scheduling metadata.
-fn to_openai_local_tool(
-    ToolSpec {
-        name,
-        description,
-        input_schema,
-        surface,
-        ..
-    }: &mut ToolSpec,
-    keep_history: bool,
-) -> Result<Value> {
-    match surface {
+fn to_openai_local_tool(tool: &mut ToolSpec, keep_history: bool) -> Result<Value> {
+    let mut declaration = |kind: &str, capacity| {
+        let mut value = serde_json::Map::with_capacity(capacity);
+        let text = history_string(&mut tool.description, keep_history);
+        value.insert("type".into(), kind.into());
+        value.insert("name".into(), tool.name.clone().into());
+        value.insert("description".into(), text.into());
+        value
+    };
+    match &mut tool.surface {
         ToolSurface::Function {
             strict,
             output_schema,
@@ -321,35 +312,23 @@ fn to_openai_local_tool(
             strict,
             output_schema,
         } => {
-            let parameters = if keep_history {
-                input_schema.clone()
-            } else {
-                input_schema.take()
-            };
-            let mut value =
-                serde_json::Map::with_capacity(5 + usize::from(output_schema.is_some()));
-            value.insert("type".into(), Value::String("function".into()));
-            value.insert("name".into(), Value::String(name.clone()));
-            value.insert(
-                "description".into(),
-                Value::String(history_string(description, keep_history)),
-            );
+            let parameters = history_field(&mut tool.input_schema, keep_history);
+            let mut value = declaration("function", 5 + usize::from(output_schema.is_some()));
             value.insert("parameters".into(), parameters);
             value.insert("strict".into(), Value::Bool(*strict));
-            if let Some(output_schema) = output_schema {
-                value.insert("output_schema".into(), output_schema.clone());
+            if let Some(schema) = output_schema {
+                value.insert("output_schema".into(), history_field(schema, keep_history));
             }
             Ok(Value::Object(value))
         }
-        ToolSurface::Freeform { format } => Ok(json!({
-            "type": "custom",
-            "name": name,
-            "description": description,
-            "format": format,
-        })),
+        ToolSurface::Freeform { format } => {
+            let mut value = declaration("custom", 4);
+            value.insert("format".into(), json!(format));
+            Ok(Value::Object(value))
+        }
         _ => Err(anyhow!(
             "tool '{}' uses unsupported surface for openai.responses",
-            name
+            tool.name
         )),
     }
 }
@@ -398,12 +377,16 @@ fn to_openai_file_search_tool(config: &FileSearchHostedToolConfig) -> Value {
 
 // Only a diagnostic fallback re-encodes the same history. All other
 // requests can hand the owned payload directly to the wire representation.
-fn history_string(value: &mut String, keep_history: bool) -> String {
+fn history_field<T: Clone + Default>(value: &mut T, keep_history: bool) -> T {
     if keep_history {
         value.clone()
     } else {
-        std::mem::take(value).into_boxed_str().into_string()
+        std::mem::take(value)
     }
+}
+
+fn history_string(value: &mut String, keep_history: bool) -> String {
+    String::from(history_field(value, keep_history).into_boxed_str())
 }
 
 fn to_openai_input(
@@ -417,14 +400,29 @@ fn to_openai_input(
     // retained history. Only preceding freeform calls need an index entry.
     let mut freeform_call_ids = HashSet::new();
     for message in messages {
+        let (role, text_type, phase) = match &message.role {
+            MessageRole::System => ("system", "input_text", None),
+            MessageRole::Developer => ("developer", "input_text", None),
+            MessageRole::Assistant => ("assistant", "output_text", message.phase),
+            MessageRole::Tool => ("tool", "input_text", None),
+            _ => ("user", "input_text", None),
+        };
+        // Each text/image run keeps the message's role and phase, including
+        // runs after a tool call. Use the same phase encoding as SSE repair.
+        let run_item = |blocks| {
+            let mut item = message_item(role, blocks);
+            if let Some(phase) = phase {
+                item["phase"] = json!(phase);
+            }
+            item
+        };
         let mut blocks: Option<Vec<Value>> = None;
         for part in &mut message.parts {
             // Citations have no model-facing item and do not split a content run.
             let block = match &mut part.payload {
-                ContentPart::Text { text } => Some(text_block(
-                    content_text_type(&message.role),
-                    history_string(text, keep_history),
-                )),
+                ContentPart::Text { text } => {
+                    Some(text_block(text_type, history_string(text, keep_history)))
+                }
                 ContentPart::Image { image } => {
                     Some(openai_image_block(super::super::images::data_url(image)?))
                 }
@@ -437,7 +435,7 @@ fn to_openai_input(
                     .push(block);
                 continue;
             }
-            flush_message_blocks(&mut input, &mut blocks, &message.role, message.phase);
+            input.extend(blocks.take().map(run_item));
             let item = match &mut part.payload {
                 ContentPart::Context { chunk } => {
                     let chunk = if keep_history {
@@ -520,7 +518,7 @@ fn to_openai_input(
             };
             input.push(item);
         }
-        flush_message_blocks(&mut input, &mut blocks, &message.role, message.phase);
+        input.extend(blocks.map(run_item));
         if !keep_history {
             // Retire each canonical part buffer as its wire items become authoritative.
             message.parts = Vec::new();
@@ -598,17 +596,14 @@ fn openai_tool_output(
     } else {
         take_tool_result_text(result)
     };
-    let mut images = tool_images(&result.content).peekable();
-    if !supports_image_input || images.peek().is_none() {
+    if !supports_image_input {
         return Ok(Value::String(text));
     }
-    let mut blocks = vec![text_block("input_text", text)];
-    for (mime_type, data) in images {
+    let images = tool_images(&result.content).map(|(mime_type, data)| {
         // Joining borrowed pieces builds the complete URL in one buffer.
-        let url = ["data:", mime_type, ";base64,", data].concat();
-        blocks.push(openai_image_block(url));
-    }
-    Ok(Value::Array(blocks))
+        openai_image_block(["data:", mime_type, ";base64,", data].concat())
+    });
+    Ok(tool_result_content("input_text", text, images))
 }
 
 fn openai_image_block(url: String) -> Value {
@@ -617,27 +612,6 @@ fn openai_image_block(url: String) -> Value {
     block.insert("image_url".into(), Value::String(url));
     block.insert("detail".into(), Value::String("auto".into()));
     Value::Object(block)
-}
-
-/// The message role and phase belong to the whole run, not to its first block.
-fn flush_message_blocks(
-    input: &mut Vec<Value>,
-    blocks: &mut Option<Vec<Value>>,
-    role: &MessageRole,
-    phase: Option<MessagePhase>,
-) {
-    let Some(blocks) = blocks.take() else { return };
-    let mut value = message_item(role_to_openai(role), blocks);
-    if *role == MessageRole::Assistant
-        && let Some(phase) = phase
-    {
-        let phase = match phase {
-            MessagePhase::Commentary => "commentary",
-            MessagePhase::FinalAnswer => "final_answer",
-        };
-        value["phase"] = Value::String(phase.to_owned());
-    }
-    input.push(value);
 }
 
 fn openai_reasoning_item(
@@ -660,22 +634,4 @@ fn openai_reasoning_item(
         item["encrypted_content"] = Value::String(history_string(content, keep_history));
     }
     item
-}
-
-fn role_to_openai(role: &MessageRole) -> &'static str {
-    match role {
-        MessageRole::System => "system",
-        MessageRole::Developer => "developer",
-        MessageRole::User => "user",
-        MessageRole::Assistant => "assistant",
-        MessageRole::Tool => "tool",
-        _ => "user",
-    }
-}
-
-fn content_text_type(role: &MessageRole) -> &'static str {
-    match role {
-        MessageRole::Assistant => "output_text",
-        _ => "input_text",
-    }
 }

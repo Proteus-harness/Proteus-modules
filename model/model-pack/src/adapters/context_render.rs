@@ -36,6 +36,20 @@ pub(super) fn text_block(kind: &str, text: String) -> Value {
     Value::Object(block)
 }
 
+/// A text-only tool result is a string. With images, keep the text first even when empty.
+pub(super) fn tool_result_content(
+    kind: &str,
+    text: String,
+    mut images: impl Iterator<Item = Value>,
+) -> Value {
+    let Some(first) = images.next() else {
+        return Value::String(text);
+    };
+    let mut blocks = vec![text_block(kind, text), first];
+    blocks.extend(images);
+    Value::Array(blocks)
+}
+
 /// Shared model-facing formatting; provider-specific JSON shaping stays in adapters.
 pub(super) fn context_text_block(kind: &str, chunk: Cow<'_, ContextChunk>) -> Value {
     let text = match chunk.render_mode {

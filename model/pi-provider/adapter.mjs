@@ -1,5 +1,6 @@
 // Keep Pi's transport, authentication, GPT tool conversion and usage accounting inside model/v1.
 import { randomUUID } from "node:crypto";
+import { chatDescriptor } from "../../components/model-runtime-js/descriptor.mjs";
 import { createGoQuotaReader } from "../../components/model-runtime-js/opencode-go-quota.mjs";
 import { readFile } from "node:fs/promises";
 import { ModelRuntime } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js";
@@ -21,27 +22,14 @@ if (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY
 export { canonicalAnswer };
 
 function descriptor(model) {
-    return {
-        adapter_id: "pi_codex",
-        hosted_tools: [],
-        capabilities: {
-            supports_tools: true,
-            supports_parallel_tool_calls: true,
-            supports_freeform_tools: false,
-            supports_streaming: true,
-            supports_json_schema: false,
-            supports_system_role: true,
-            supports_developer_role: true,
-            supports_cache_hints: true,
-            supports_reasoning_config: model.reasoning,
-            supports_compaction: false,
-            supports_image_input: model.input.includes("image"),
-            supports_file_input: false,
-            provider_hosted_tools: [],
-            max_input_tokens: model.contextWindow,
-            max_output_tokens: model.maxTokens,
-        },
-    };
+    return chatDescriptor("pi_codex", {
+        tools: true,
+        parallel: true,
+        reasoning: model.reasoning,
+        image: model.input.includes("image"),
+        inputLimit: model.contextWindow,
+        outputLimit: model.maxTokens,
+    });
 }
 
 async function context(request, model) {

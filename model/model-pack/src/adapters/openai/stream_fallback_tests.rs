@@ -100,17 +100,17 @@ async fn exercise_transport_failure(fallback: bool, fallback_fails: bool) {
     let expected_first = client.request_body(&request, true).unwrap();
     let expected_fallback = client.request_body(&request, false).unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-        let prior_owners = Arc::strong_count(&client.catalog_cache);
+        let prior_owners = Arc::strong_count(&client.client_lifetime);
         let stream = client.stream_response(request).await.unwrap();
         assert_eq!(
-            Arc::strong_count(&client.catalog_cache),
+            Arc::strong_count(&client.client_lifetime),
             prior_owners + usize::from(fallback),
             "only diagnostic replay needs to retain the adapter"
         );
         let events = stream
             .inspect(|_| {
                 assert_eq!(
-                    Arc::strong_count(&client.catalog_cache),
+                    Arc::strong_count(&client.client_lifetime),
                     prior_owners,
                     "the terminal event must not retain the diagnostic client"
                 );
@@ -214,7 +214,7 @@ async fn completed_stream_moves_saved_items_only_when_terminal_output_is_empty()
             ModelRef::new("openai", "fixture"),
             vec![CanonicalMessage::text(MessageRole::User, "hello")],
         );
-        let owners = Arc::strong_count(&client.catalog_cache);
+        let owners = Arc::strong_count(&client.client_lifetime);
         let events = tokio::time::timeout(Duration::from_secs(5), async {
             client
                 .stream_response(request)
@@ -225,7 +225,7 @@ async fn completed_stream_moves_saved_items_only_when_terminal_output_is_empty()
                         event,
                         Ok(ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. })
                     ) {
-                        assert_eq!(Arc::strong_count(&client.catalog_cache), owners);
+                        assert_eq!(Arc::strong_count(&client.client_lifetime), owners);
                     }
                 })
                 .collect::<Vec<_>>()
@@ -282,14 +282,14 @@ async fn truncated_stream_releases_diagnostic_request_before_error_delivery() {
         ModelRef::new("openai", "fixture"),
         vec![CanonicalMessage::text(MessageRole::User, "hello")],
     );
-    let owners = Arc::strong_count(&client.catalog_cache);
+    let owners = Arc::strong_count(&client.client_lifetime);
     let mut stream = client.stream_response(request).await.unwrap();
-    assert_eq!(Arc::strong_count(&client.catalog_cache), owners + 1);
+    assert_eq!(Arc::strong_count(&client.client_lifetime), owners + 1);
     let ModelStreamEvent::Error { failure } = stream.next().await.unwrap().unwrap() else {
         panic!("expected a terminal error");
     };
     assert_eq!(failure.kind, ModelFailureKind::StreamDisconnected);
-    assert_eq!(Arc::strong_count(&client.catalog_cache), owners);
+    assert_eq!(Arc::strong_count(&client.client_lifetime), owners);
     assert!(stream.next().await.is_none());
     assert_eq!(requests.await.unwrap().len(), 1);
 }

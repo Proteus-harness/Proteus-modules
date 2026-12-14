@@ -1,19 +1,24 @@
 //! Codex /models metadata stays inside the provider; no remote instructions
 //! or capabilities are imported into the configured Proteus assembly.
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
-use serde::{Deserialize, Deserializer, de::Visitor};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{OpenAiResponsesClient, catalog_display_name};
-use crate::adapters::codex_auth::{CODEX_CLIENT_VERSION, CodexAuth};
+use crate::adapters::codex_auth::CODEX_CLIENT_VERSION;
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Accepts a plain `MAJOR.MINOR.PATCH` version, as upstream sends it.
-pub(super) fn validate_client_version(version: &str) -> Result<()> {
+pub(super) fn take_client_version(config: &mut Value) -> Result<Cow<'static, str>> {
+    let version = match config.get_mut("client_version") {
+        None => return Ok(Cow::Borrowed(CODEX_CLIENT_VERSION)),
+        Some(Value::String(version)) => version,
+        Some(_) => bail!("openai_codex client_version must be a string"),
+    };
     // An extra dot stays in the third field, which then fails the digit check.
     let valid_parts = version
         .splitn(3, '.')
@@ -22,7 +27,7 @@ pub(super) fn validate_client_version(version: &str) -> Result<()> {
     if valid_parts != 3 {
         bail!("openai_codex client_version must look like 0.163.0");
     }
-    Ok(())
+    Ok(Cow::Owned(std::mem::take(version)))
 }
 
 #[derive(Deserialize)]
@@ -69,11 +74,22 @@ impl ModelsResponse {
         }
         let mut models = Vec::with_capacity(self.models.len());
         let mut multi_agent_efforts = BTreeMap::new();
-        for mut model in self.models {
-            if let Some(effort) = model.multi_agent_reasoning_effort.take() {
-                multi_agent_efforts.insert(model.slug.clone(), effort);
+        for row in self.models {
+            if let Some(effort) = row.multi_agent_reasoning_effort {
+                multi_agent_efforts.insert(row.slug.clone(), effort);
             }
-            models.push(model.into_catalog_entry());
+            models.push(ModelCatalogEntry {
+                display_name: catalog_display_name(Some(row.display_name), &row.slug),
+                id: row.slug,
+                description: row.description,
+                hidden: !matches!(row.visibility, Visibility::Listed),
+                reasoning_efforts: row
+                    .supported_reasoning_levels
+                    .into_iter()
+                    .map(|level| level.effort)
+                    .collect(),
+                default_reasoning_effort: row.default_reasoning_level,
+            });
         }
         let public = ModelCatalog { models };
         public.validate().map_err(anyhow::Error::msg)?;
@@ -89,29 +105,21 @@ struct RemoteModel {
     slug: String,
     display_name: String,
     description: Option<String>,
-    #[serde(rename = "visibility", deserialize_with = "deserialize_hidden")]
-    hidden: bool,
+    visibility: Visibility,
     priority: i64,
     default_reasoning_level: Option<String>,
     supported_reasoning_levels: Vec<RemoteEffort>,
     multi_agent_reasoning_effort: Option<String>,
 }
 
-// The provider's visibility text is needed only for the canonical flag.
-fn deserialize_hidden<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    struct Hidden;
-    impl Visitor<'_> for Hidden {
-        type Value = bool;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a string")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, visibility: &str) -> Result<bool, E> {
-            Ok(visibility != "list")
-        }
-    }
-    deserializer.deserialize_str(Hidden)
+// JSON string only. Unknown visibility tags stay hidden without retaining their text.
+#[derive(Deserialize)]
+#[serde(field_identifier, expecting = "a string")]
+enum Visibility {
+    #[serde(rename = "list")]
+    Listed,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize)]
@@ -119,50 +127,28 @@ struct RemoteEffort {
     effort: String,
 }
 
-impl RemoteModel {
-    fn into_catalog_entry(self) -> ModelCatalogEntry {
-        let display_name = catalog_display_name(Some(self.display_name), &self.slug);
-        ModelCatalogEntry {
-            id: self.slug,
-            display_name,
-            description: self.description,
-            hidden: self.hidden,
-            reasoning_efforts: self
-                .supported_reasoning_levels
-                .into_iter()
-                .map(|level| level.effort)
-                .collect(),
-            default_reasoning_effort: self.default_reasoning_level,
-        }
-    }
-}
-
 impl OpenAiResponsesClient {
-    fn catalog_client_version(&self) -> &str {
-        self.secret_config
-            .get("client_version")
-            .and_then(Value::as_str)
-            .unwrap_or(CODEX_CLIENT_VERSION)
-    }
-
     pub(super) async fn codex_catalog(&self) -> Result<Option<ModelCatalog>> {
-        let Some(auth) = &self.codex_auth else {
+        let Some(codex) = &self.codex else {
             return Ok(None);
         };
-        Ok(Some(self.subscription_catalog(auth).await?.public.clone()))
+        Ok(Some(self.subscription_catalog(codex).await?.public.clone()))
     }
 
-    pub(super) async fn subscription_catalog(&self, auth: &CodexAuth) -> Result<Arc<Catalog>> {
+    pub(super) async fn subscription_catalog(
+        &self,
+        codex: &super::Subscription,
+    ) -> Result<Arc<Catalog>> {
         super::codex_metadata::get_or_refresh(
-            &self.catalog_cache,
+            &codex.catalog,
             CACHE_TTL,
             "ChatGPT model catalog timed out",
             async {
                 let response =
-                    super::transport::send_metadata_request(auth, "model catalog", || {
+                    super::transport::send_metadata_request(&codex.auth, "model catalog", || {
                         self.http
                             .get(format!("{}/models", self.base_url))
-                            .query(&[("client_version", self.catalog_client_version())])
+                            .query(&[("client_version", codex.client_version.as_ref())])
                     })
                     .await?;
                 let response: ModelsResponse = response
@@ -190,11 +176,15 @@ mod catalog_labels {
                 "visibility": "hidden",
                 "priority": 2,
                 "supported_reasoning_levels": [{ "effort": "low" }, { "effort": "high" }],
-                "default_reasoning_level": "high"
+                "default_reasoning_level": "high",
+                "multi_agent_reasoning_effort": "low"
             }))
             .unwrap();
             assert_eq!(model.priority, 2);
-            let entry = model.into_catalog_entry();
+            let models = vec![model];
+            let catalog = ModelsResponse { models }.into_catalog().unwrap();
+            assert_eq!(catalog.ultra_effort("fixture-model"), "low");
+            let entry = &catalog.public.models[0];
             assert_eq!(entry.id, "fixture-model");
             assert_eq!(entry.description.as_deref(), Some("description"));
             assert!(entry.hidden);

@@ -380,39 +380,41 @@ impl RecordFile {
         Ok(())
     }
 
+    // A failed read retires this handle, including visitor and decoder failures.
+    // An absent key is a successful read. Append has its own pre-write boundary.
+    fn checked_read<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        read(self).inspect_err(|_| self.poisoned = true)
+    }
+
     /// Recheck a read snapshot under the caller's newly acquired shared lease.
     /// Legitimate growth may update the physical index, but every previously
     /// verified row must still be present, in order, on the same pinned inode.
     /// The caller keeps its own logical upper bound when exposing a page.
     pub fn refresh_read_snapshot(&mut self) -> Result<()> {
-        let result = (|| {
+        self.checked_read(|store| {
             ensure!(
-                !self.writable && !self.poisoned && self.owner == std::process::id(),
+                !store.writable && !store.poisoned && store.owner == std::process::id(),
                 "unusable RecordStore read snapshot"
             );
-            if self.stamp == stamp(&self.path, &self.file)? {
-                return self.current();
+            if store.stamp == stamp(&store.path, &store.file)? {
+                return store.current();
             }
-            let slot = self.path.parent().context("RecordStore slot missing")?;
+            let slot = store.path.parent().context("RecordStore slot missing")?;
             // No application decode of facts outside the caller's frozen head.
             // The old encoded rows were checked before the caller materialized them.
-            let next = Self::reopen(slot, &self.identity, false, |_| Ok(()))?;
+            let next = Self::reopen(slot, &store.identity, false, |_| Ok(()))?;
             ensure!(
-                (next.stamp.dev, next.stamp.ino) == (self.stamp.dev, self.stamp.ino)
-                    && self.frames.iter().all(|(key, old)| {
+                (next.stamp.dev, next.stamp.ino) == (store.stamp.dev, store.stamp.ino)
+                    && store.frames.iter().all(|(key, old)| {
                         next.frames.get(key).is_some_and(|new| {
                             old.sequence == new.sequence && old.hash.as_ref() == new.hash.as_ref()
                         })
                     }),
                 "RecordStore pinned prefix changed"
             );
-            *self = next;
+            *store = next;
             Ok(())
-        })();
-        if result.is_err() {
-            self.poisoned = true;
-        }
-        result
+        })
     }
 
     /// Run a private projection on the complete, ordered snapshot. The owner
@@ -422,26 +424,22 @@ impl RecordFile {
         &mut self,
         mut visit: impl for<'a> FnMut(FrameView<'a>) -> Result<()>,
     ) -> Result<u64> {
-        let result = (|| {
-            self.current()?; // pins identity/extent and positions just after the seal
-            let head = self.head();
-            let frame_bytes = self.stamp.len - self.seal.len() as u64;
-            let mut input = frame_reader(&mut self.file, frame_bytes);
-            let hash = scan_frames(&mut input, head, self.identity.layout, |view, _| {
+        self.checked_read(|store| {
+            store.current()?; // pins identity/extent and positions just after the seal
+            let head = store.head();
+            let frame_bytes = store.stamp.len - store.seal.len() as u64;
+            let mut input = frame_reader(&mut store.file, frame_bytes);
+            let hash = scan_frames(&mut input, head, store.identity.layout, |view, _| {
                 visit(view)
             })?;
             ensure!(
                 input.fill_buf()?.is_empty()
-                    && hash.finish().as_ref() == self.hash.clone().finish().as_ref(),
+                    && hash.finish().as_ref() == store.hash.clone().finish().as_ref(),
                 "RecordStore snapshot differs from authenticated prefix"
             );
-            self.current()?;
+            store.current()?;
             Ok(head)
-        })();
-        if result.is_err() {
-            self.poisoned = true;
-        }
-        result
+        })
     }
 
     pub fn find_with<T>(
@@ -449,28 +447,24 @@ impl RecordFile {
         key: Uuid,
         decode: impl for<'a> FnOnce(FrameView<'a>) -> Result<T>,
     ) -> Result<Option<(u64, T)>> {
-        let result = (|| {
-            self.current()?;
-            let Some(frame) = self.frames.get(&key).copied() else {
+        self.checked_read(|store| {
+            store.current()?;
+            let Some(frame) = store.frames.get(&key).copied() else {
                 return Ok(None);
             };
-            self.file.seek(SeekFrom::Start(frame.offset))?;
+            store.file.seek(SeekFrom::Start(frame.offset))?;
             let mut line = vec![0; frame.size];
-            self.file.read_exact(&mut line)?;
+            store.file.read_exact(&mut line)?;
             ensure!(
                 digest::digest(&SHA256, &line).as_ref() == frame.hash.as_ref(),
                 "RecordStore row changed"
             );
-            let view = frame_view(&line, frame.sequence, self.identity.layout)?;
+            let view = frame_view(&line, frame.sequence, store.identity.layout)?;
             let found = view.key;
             let stored = decode(view)?;
             ensure!(found == key, "RecordStore key changed");
             Ok(Some((frame.sequence, stored)))
-        })();
-        if result.is_err() {
-            self.poisoned = true;
-        }
-        result
+        })
     }
 
     pub fn append(

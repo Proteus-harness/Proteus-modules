@@ -6,11 +6,24 @@ pub(crate) use record_store::object_io::{
     sha256_matches,
 };
 pub(crate) use record_store::{create_dir_all_durable, sync_directory};
+use std::borrow::{Borrow, Cow};
 
 /// Shape only: legacy on-disk references allow either hex case. Each caller
 /// still owns path spelling and content verification.
 pub(crate) fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// A text field in a generic read-only projection borrows plain JSON strings
+/// and owns escaped ones. The persisted writers still use their original types.
+#[derive(serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(transparent)]
+pub(crate) struct BorrowedText<'a>(#[serde(borrow)] pub(crate) Cow<'a, str>);
+
+impl Borrow<str> for BorrowedText<'_> {
+    fn borrow(&self) -> &str {
+        self.0.as_ref()
+    }
 }
 
 /// Validate all keys and values when a reader does not retain a map.
@@ -53,19 +66,19 @@ impl<'de, K: serde::Deserialize<'de>, V: serde::Deserialize<'de>> serde::de::Vis
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Refuse an oversized chunk before delegating; charge only bytes actually written.
-struct Limited<W, E> {
-    out: W,
-    remaining: usize,
-    exceeded: E,
+pub(crate) struct Limited<W> {
+    pub(crate) out: W,
+    pub(crate) remaining: u64,
+    pub(crate) exceeded: &'static str,
 }
 
-impl<W: std::io::Write, E: Fn() -> std::io::Error> std::io::Write for Limited<W, E> {
+impl<W: std::io::Write> std::io::Write for Limited<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.remaining {
-            return Err((self.exceeded)());
+        if bytes.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(self.exceeded));
         }
         let written = self.out.write(bytes)?;
-        self.remaining -= written;
+        self.remaining -= written as u64;
         Ok(written)
     }
 
@@ -78,26 +91,18 @@ pub(crate) fn limited_writer<W: std::io::Write>(
     out: W,
     remaining: usize,
     exceeded: &'static str,
-) -> impl std::io::Write {
+) -> Limited<W> {
     Limited {
         out,
-        remaining,
-        exceeded: move || std::io::Error::other(exceeded),
+        remaining: remaining as u64,
+        exceeded,
     }
 }
 
 pub(crate) fn compact_json_len(value: &impl serde::Serialize) -> Result<usize> {
-    #[cold]
-    fn overflow() -> std::io::Error {
-        std::io::Error::other("encoded record size overflow")
-    }
-    let mut count = Limited {
-        out: std::io::sink(),
-        remaining: usize::MAX,
-        exceeded: overflow,
-    };
+    let mut count = limited_writer(std::io::sink(), usize::MAX, "encoded record size overflow");
     serde_json::to_writer(&mut count, value)?;
-    Ok(usize::MAX - count.remaining)
+    Ok(usize::MAX - count.remaining as usize)
 }
 
 /// SHA-256 over an optional prefix and the bytes successfully written.

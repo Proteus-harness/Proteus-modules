@@ -2,18 +2,28 @@
 use super::StoredPayload;
 use serde::{
     Deserialize, Deserializer,
-    de::{Error, MapAccess, SeqAccess, Visitor, value::SeqAccessDeserializer},
+    de::{Error, MapAccess, SeqAccess, Visitor, value},
 };
 use std::{fmt, path::PathBuf};
 
+// A missing field is None; a present null is a value only for the inline payload.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "snake_case")]
-enum Field {
-    Storage,
-    Value,
-    Sha256,
-    Bytes,
-    RelativePath,
+#[serde(deny_unknown_fields)]
+struct Fields {
+    #[serde(default, deserialize_with = "present")]
+    storage: Option<Storage>,
+    #[serde(default, deserialize_with = "present")]
+    value: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
+    sha256: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    bytes: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    relative_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -37,35 +47,12 @@ where
 
         // Leave non-map sequence representations to the original schema reader.
         fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<Self::Value, S::Error> {
-            StoredPayload::deserialize(SeqAccessDeserializer::new(seq))
+            StoredPayload::deserialize(value::SeqAccessDeserializer::new(seq))
         }
 
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-            fn field<'de, T: Deserialize<'de>, M: MapAccess<'de>>(
-                map: &mut M,
-                slot: &mut Option<T>,
-                name: &'static str,
-            ) -> Result<(), M::Error> {
-                if slot.is_some() {
-                    return Err(Error::duplicate_field(name));
-                }
-                *slot = Some(map.next_value()?);
-                Ok(())
-            }
-            let (mut storage, mut value, mut sha256, mut bytes, mut relative_path) =
-                (None, None, None, None, None::<PathBuf>);
-            while let Some(key) = map.next_key::<Field>()? {
-                match key {
-                    Field::Storage => field(&mut map, &mut storage, "storage")?,
-                    Field::Value => field(&mut map, &mut value, "value")?,
-                    Field::Sha256 => field(&mut map, &mut sha256, "sha256")?,
-                    Field::Bytes => field(&mut map, &mut bytes, "bytes")?,
-                    Field::RelativePath => field(&mut map, &mut relative_path, "relative_path")?,
-                }
-            }
-            // Check the exact field set even when the tag is last. A present null
-            // is a real inline value, not an absent field.
-            match (storage, value, sha256, bytes, relative_path) {
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            let f = Fields::deserialize(value::MapAccessDeserializer::new(map))?;
+            match (f.storage, f.value, f.sha256, f.bytes, f.relative_path) {
                 (Some(Storage::Inline), Some(value), None, None, None) => {
                     Ok(StoredPayload::Inline { value })
                 }

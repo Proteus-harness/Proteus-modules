@@ -30,6 +30,44 @@ fn read_path(session: &SessionLocator, sha256: &str, bytes: u64) -> Result<PathB
     object_path(owner.as_deref().unwrap_or(&dir), sha256, bytes)
 }
 
+pub(super) enum ReadSize {
+    Exact(u64),
+    UpTo(u64),
+}
+
+pub(super) fn read_blob(
+    session: SessionLocator,
+    sha256: String,
+    size: ReadSize,
+) -> Result<SessionStorageResponse> {
+    let (expected, maximum, mismatch) = match size {
+        ReadSize::Exact(n) => (
+            Some(n),
+            SESSION_STORAGE_MAX_BLOB_BYTES,
+            "blob size/hash mismatch",
+        ),
+        ReadSize::UpTo(n) => {
+            ensure!(
+                n <= SESSION_STORAGE_MAX_BLOB_BYTES,
+                "blob read exceeds maximum"
+            );
+            (None, n, "blob hash mismatch")
+        }
+    };
+    let path = read_path(&session, &sha256, expected.unwrap_or(0))?;
+    let bytes =
+        crate::io::bounded_read_with_size_hint(&path, maximum as usize, BLOB_READ_HINT_MAX_BYTES)?;
+    let len = bytes.len() as u64;
+    ensure!(
+        expected.is_none_or(|n| len == n) && crate::io::sha256_matches(&bytes, &sha256),
+        mismatch
+    );
+    Ok(SessionStorageResponse::BlobData {
+        blob: StorageBlobRef { sha256, bytes: len },
+        data_base64: encode_verified_blob(bytes),
+    })
+}
+
 /// The storage path is local to the current owner. Rebind typed image parts
 /// before validating a sequence: the same part ID may occur again in a model
 /// request, a response, or a full checkpoint. Opaque payloads are untouched.
@@ -205,7 +243,7 @@ impl State {
         data: String,
         expected: StorageBlobRef,
     ) -> Result<SessionStorageResponse> {
-        self.writer(&lease)?;
+        leased_writer(&mut self.writers, &lease)?;
         let (dir, owner) = checked_storage_paths(&lease.session)?;
         let path = object_path(
             owner.as_deref().unwrap_or(&dir),
@@ -228,63 +266,10 @@ impl State {
         }
         // The receipt only needs the validated descriptor, not the blob body.
         drop(bytes);
-        crate::metadata::compare_exchange(
-            &dir,
-            operation_id,
-            format!(".blob-operation-{operation_id}"),
-            None,
-            Some(serde_json::to_value(&expected)?),
-        )?;
+        crate::metadata::record_upload(&dir, operation_id, &expected)?;
         Ok(SessionStorageResponse::Blob {
             blob: expected,
             local_path: Some(std::fs::canonicalize(path)?),
-        })
-    }
-    pub(super) fn read_blob(
-        &mut self,
-        session: SessionLocator,
-        blob: StorageBlobRef,
-    ) -> Result<SessionStorageResponse> {
-        let bytes = crate::io::bounded_read_with_size_hint(
-            &read_path(&session, &blob.sha256, blob.bytes)?,
-            SESSION_STORAGE_MAX_BLOB_BYTES as usize,
-            BLOB_READ_HINT_MAX_BYTES,
-        )?;
-        ensure!(
-            bytes.len() as u64 == blob.bytes && crate::io::sha256_matches(&bytes, &blob.sha256),
-            "blob size/hash mismatch"
-        );
-        Ok(SessionStorageResponse::BlobData {
-            blob,
-            data_base64: encode_verified_blob(bytes),
-        })
-    }
-    pub(super) fn read_blob_by_hash(
-        &mut self,
-        session: SessionLocator,
-        sha256: String,
-        max_bytes: u64,
-    ) -> Result<SessionStorageResponse> {
-        ensure!(
-            max_bytes <= SESSION_STORAGE_MAX_BLOB_BYTES,
-            "blob read exceeds maximum"
-        );
-        let path = read_path(&session, &sha256, 0)?;
-        let bytes = crate::io::bounded_read_with_size_hint(
-            &path,
-            max_bytes as usize,
-            BLOB_READ_HINT_MAX_BYTES,
-        )?;
-        ensure!(
-            crate::io::sha256_matches(&bytes, &sha256),
-            "blob hash mismatch"
-        );
-        Ok(SessionStorageResponse::BlobData {
-            blob: StorageBlobRef {
-                sha256,
-                bytes: bytes.len() as u64,
-            },
-            data_base64: encode_verified_blob(bytes),
         })
     }
     pub(super) fn delete(
@@ -307,7 +292,7 @@ impl State {
             }
             Some(false) => None,
             None => {
-                let exclusive = self.writer(&lease)?.tokens.len() == 1;
+                let exclusive = leased_writer(&mut self.writers, &lease)?.tokens.len() == 1;
                 self.checked_path(&lease.session)?;
                 ensure!(
                     exclusive,

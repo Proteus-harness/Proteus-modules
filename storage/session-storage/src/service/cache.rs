@@ -33,52 +33,42 @@ fn same_prefix(a: &StorageSnapshot, b: &StorageSnapshot) -> bool {
     a.session == b.session && a.revision == b.revision && a.content_sha256 == b.content_sha256
 }
 pub(super) fn read_cache(
-    session: SessionLocator,
-    key: String,
+    session: &SessionLocator,
+    key: &str,
     source: Option<StorageSnapshot>,
-) -> Result<SessionStorageResponse> {
-    let dir = checked_path(&session)?;
-    let bytes = match crate::io::bounded_read_with_size_hint(
-        &path(&dir, &key),
-        MAX_CACHE_FILE_BYTES,
-        CACHE_READ_HINT_MAX_BYTES,
-    ) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(SessionStorageResponse::Metadata { document: None }),
+) -> Result<Option<StorageMetadataDocument>> {
+    let dir = checked_path(session)?;
+    // Drop the envelope and both snapshots before hashing a usable candidate.
+    let candidate = || {
+        let bytes = crate::io::bounded_read_with_size_hint(
+            &path(&dir, key),
+            MAX_CACHE_FILE_BYTES,
+            CACHE_READ_HINT_MAX_BYTES,
+        )
+        .ok()?;
+        let cached: Cache = serde_json::from_slice(&bytes).ok()?;
+        if &cached.source.session != session
+            || source.is_some_and(|s| !same_prefix(&s, &cached.source))
+        {
+            return None;
+        }
+        let expected: Option<[u8; 64]> = match cached.etag {
+            Some(tag) => Some(tag.as_bytes().try_into().ok()?),
+            None => None,
+        };
+        Some((cached.value, expected))
     };
-    let Cache {
-        etag: expected,
-        source: cached_source,
-        value,
-    }: Cache = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(_) => return Ok(SessionStorageResponse::Metadata { document: None }),
+    let Some((value, expected)) = candidate() else {
+        return Ok(None);
     };
-    if cached_source.session != session
-        || source
-            .as_ref()
-            .is_some_and(|source| !same_prefix(source, &cached_source))
-    {
-        return Ok(SessionStorageResponse::Metadata { document: None });
-    }
-    // Keep only the hex SHA-256 tag across hashing, not the input envelope.
-    let expected: Option<[u8; 64]> = match expected.map(|tag| tag.as_bytes().try_into()).transpose()
-    {
-        Ok(expected) => expected,
-        Err(_) => return Ok(SessionStorageResponse::Metadata { document: None }),
-    };
-    // The source snapshots were only needed for the prefix comparison above.
-    drop((bytes, cached_source, source));
     let etag = storage_value_etag(&value)?;
     if expected.is_some_and(|expected| expected.as_slice() != etag.as_bytes()) {
-        return Ok(SessionStorageResponse::Metadata { document: None });
+        return Ok(None);
     }
     // Cache values are published by atomic rename. Recheck the locator after
     // reading so a retired incarnation cannot cross a concurrent replacement.
-    checked_path(&session)?;
-    Ok(SessionStorageResponse::Metadata {
-        document: Some(StorageMetadataDocument { etag, value }),
-    })
+    checked_path(session)?;
+    Ok(Some(StorageMetadataDocument { etag, value }))
 }
 
 impl State {

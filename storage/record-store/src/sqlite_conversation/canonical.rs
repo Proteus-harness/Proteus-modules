@@ -180,23 +180,10 @@ impl CanonicalWriter {
 
         let hash = append.digest(binding, base);
         let ordinal = append.current.session_seq - base;
-        let mut payload = Vec::with_capacity(HEADER + append.body.len());
-        payload.extend_from_slice(&append.previous.history_revision.to_be_bytes());
-        payload.extend_from_slice(&append.current.history_revision.to_be_bytes());
-        payload.extend_from_slice(hash.as_ref());
-        payload.extend_from_slice(append.body);
-        sqlite_rows::insert_next(&tx, ordinal, key, &payload)?;
+        let previous = append.previous.history_revision;
+        let current = append.current.history_revision;
         ensure!(
-            tx.execute(
-                "UPDATE conversation_head SET sequence=?1,history_revision=?2
-                 WHERE singleton=1 AND sequence=?3 AND history_revision=?4",
-                params![
-                    i64::try_from(ordinal)?,
-                    i64::try_from(append.current.history_revision)?,
-                    i64::try_from(head.session_seq - base)?,
-                    i64::try_from(head.history_revision)?,
-                ],
-            )? == 1,
+            insert_journal_row(&tx, ordinal, key, previous, current, &hash, append.body)? == 1,
             "canonical Conversation head moved during append"
         );
         tx.commit()?;
@@ -468,12 +455,7 @@ fn decode_record<'a>(
         .checked_add(base_session_seq)
         .filter(|&seq| ordinal > 0 && seq <= i64::MAX as u64)
         .context("invalid canonical Conversation record ordinal")?;
-    let raw = row.get_ref(1)?.as_str()?;
-    let record_id = Uuid::parse_str(raw)?;
-    ensure!(
-        !record_id.is_nil() && matches_uuid_text(raw, record_id),
-        "invalid canonical Conversation record ID"
-    );
+    let record_id = uuid_key(row, 1, "invalid canonical Conversation record ID")?;
     let payload = sqlite_rows::payload_bytes(row, 2)?;
     ensure!(
         payload.len() > HEADER && payload.len() - HEADER <= MAX_BODY,
