@@ -350,3 +350,80 @@ fn hibernated_conversation_publishes_pages_without_replaying_each_one() {
             .is_err()
     );
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn conversation_writer_reuses_only_an_unchanged_display_replay() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    for advance in [false, true] {
+        let mut f = Fixture::with_service(StorageService::conversation());
+        f.append(vec![text("first")]);
+        let session = f.descriptor.session.clone();
+        let reader = StorageService::conversation();
+        assert!(matches!(
+            reader
+                .execute(OpenDisplaySnapshot {
+                    session: session.clone()
+                })
+                .unwrap(),
+            DisplaySnapshot {
+                projection: Some(_)
+            }
+        ));
+        if advance {
+            f.append(vec![text("second")]);
+        }
+        let expected = f.revision;
+        drop(f.service);
+        crate::diagnostics::reset();
+        let Writer { revision, .. } = reader.execute(AcquireWriter { session }).unwrap() else {
+            panic!()
+        };
+        assert_eq!(revision, expected);
+        assert_eq!(
+            crate::diagnostics::get().decoded,
+            if advance { 2 } else { 0 }
+        );
+    }
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn long_conversation_validates_parallel_decodes_in_record_order() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    for i in 0..135 {
+        let size = if i % 5 == 0 { 70_000 } else { 5 };
+        f.append_owned(vec![text(&format!("{i} {}", "x".repeat(size)))]);
+    }
+    let session = f.descriptor.session.clone();
+    let reader = StorageService::conversation();
+    let checks = std::cell::Cell::new(0);
+    let open = || OpenDisplaySnapshot {
+        session: session.clone(),
+    };
+    assert!(
+        reader
+            .execute_with_cancellation(open(), &|| {
+                checks.set(checks.get() + 1);
+                checks.get() > 50
+            })
+            .is_err()
+    );
+    drop(f.service);
+    crate::diagnostics::reset();
+    assert!(matches!(
+        reader.execute(open()).unwrap(),
+        DisplaySnapshot {
+            projection: Some(_)
+        }
+    ));
+    assert_eq!(crate::diagnostics::get().decoded, 135);
+    let Writer { revision, .. } = reader.execute(AcquireWriter { session }).unwrap() else {
+        panic!()
+    };
+    assert_eq!(revision, f.revision);
+    assert_eq!(crate::diagnostics::get().decoded, 135);
+}

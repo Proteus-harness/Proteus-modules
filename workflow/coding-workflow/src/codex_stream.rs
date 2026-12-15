@@ -26,21 +26,24 @@ pub(crate) enum Sample {
         usage: Option<TokenUsage>,
         tool_count: usize,
     },
-    Final(CanonicalModelResponse),
+    Final {
+        response: CanonicalModelResponse,
+        history_checkpointed: bool,
+    },
 }
 
 impl Sample {
     pub(crate) fn usage(&self) -> Option<TokenUsage> {
         match self {
             Self::FollowUp { usage, .. } => usage.clone(),
-            Self::Final(response) => response.usage.clone(),
+            Self::Final { response, .. } => response.usage.clone(),
         }
     }
 
     pub(crate) fn finish_reason(&self) -> FinishReason {
         match self {
             Self::FollowUp { finish_reason, .. } => finish_reason.clone(),
-            Self::Final(response) => response.finish_reason.clone(),
+            Self::Final { response, .. } => response.finish_reason.clone(),
         }
     }
 }
@@ -99,8 +102,13 @@ pub(crate) fn sample(
                                 tool_count,
                             });
                         }
-                        accept(Items::Retained(&response.messages))?;
-                        return Ok(Sample::Final(response));
+                        // Steering anchors can settle at the terminal response.
+                        // A checkpoint for an earlier stream item is insufficient.
+                        let history_checkpointed = accept(Items::Retained(&response.messages))?;
+                        return Ok(Sample::Final {
+                            response,
+                            history_checkpointed,
+                        });
                     }
                     WorkflowModelStreamItem::Error { failure } => {
                         accept(Items::Retained(&failure.completed_messages))?;
@@ -145,7 +153,7 @@ impl SampleProgress {
             crate::codex_tools::CodexToolBatch,
             bool,
         ) -> Result<(), ProcessModuleError>,
-    ) -> Result<(), ProcessModuleError> {
+    ) -> Result<bool, ProcessModuleError> {
         let mut calls = Vec::new();
         let mut changed = false;
         let mut record = |message: Cow<'_, CanonicalMessage>| {
@@ -183,6 +191,8 @@ impl SampleProgress {
         } else if changed {
             turn.checkpoint(host, &[])?;
         }
-        Ok(())
+        // A new item requires a checkpoint. Tools may still add results when
+        // the stream drains, so their history needs a checkpoint afterwards.
+        Ok(changed && !self.had_tools)
     }
 }

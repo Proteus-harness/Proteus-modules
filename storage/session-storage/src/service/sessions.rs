@@ -219,19 +219,19 @@ impl State {
         // the admission data and delete receipts, through history recovery.
         drop((control.deletes, descriptor, input));
         #[cfg(all(unix, feature = "private-conversation"))]
-        let backend = match control.conversation {
-            Some(owner) => conversation::WriterBackend::open(owner)?,
+        let (backend, fold) = match control.conversation {
+            Some(owner) => conversation::WriterBackend::open(owner, &mut self.admission)?,
             None if self.conversation_only => bail!("missing Conversation owner"),
-            None => self.kind.backend(),
+            None => (self.kind.backend(), None),
         };
         #[cfg(not(all(unix, feature = "private-conversation")))]
-        let backend = self.kind.backend();
+        let (backend, fold) = (self.kind.backend(), None);
         let mut writer = Writer {
             generation: control.generation,
             tokens: HashSet::new(),
             _ownership: ownership,
             backend,
-            fold: None,
+            fold,
             head: None,
         };
         // Keep ownership through recovery, but never admit a failed writer.

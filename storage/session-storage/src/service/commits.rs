@@ -5,12 +5,14 @@ use proteus_contracts::domain::RecordId;
 fn canonicalize_entry(entry: JournalEntry) -> Result<JournalEntry> {
     let kind = entry.kind();
     let mut payload = entry.payload_value()?;
-    drop(entry);
-    proteus_session_semantics::redact_sensitive_values(&mut payload);
+    let changed = proteus_session_semantics::redact_sensitive_values(&mut payload);
     ensure!(
         compact_json_len(&payload)? <= MAX_PAYLOAD_BYTES,
         "journal payload exceeds maximum"
     );
+    if !changed && matches!(entry, JournalEntry::HistoryMutated(_)) {
+        return Ok(entry);
+    }
     JournalEntry::from_kind_and_payload(kind, payload).map_err(Into::into)
 }
 

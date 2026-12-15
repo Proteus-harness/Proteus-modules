@@ -116,15 +116,39 @@ impl CanonicalWriter {
     /// Admit a new writer only after verifying the full existing tail under
     /// the receiver lease. The caller independently validates the sealed base.
     pub fn open(root: &Path, binding: &ConversationBinding, base_session_seq: u64) -> Result<Self> {
+        Ok(Self::open_reusing(root, binding, base_session_seq, None)?.0)
+    }
+
+    /// Only an identical physical journal under the receiver lease can reuse
+    /// a prior full visit. Any change falls back to normal authentication.
+    pub fn open_reusing(
+        root: &Path,
+        binding: &ConversationBinding,
+        base_session_seq: u64,
+        proof: Option<&VerifiedTail>,
+    ) -> Result<(Self, bool)> {
+        let mut reused = false;
         let inner = SqliteConversationWriter::open_verified(root, binding, true, |db| {
             let head = read_state(db, binding, base_session_seq)?;
+            if let Some(proof) = proof
+                && proof.binding == *binding
+                && proof.base == base_session_seq
+                && proof.head == head
+                && physical_digest(db)?.as_ref() == proof.digest.as_ref()
+            {
+                reused = true;
+                return Ok(());
+            }
             let floor = base_revision(binding, base_session_seq);
             visit_rows(db, binding, base_session_seq, floor, head, |_| Ok(()))
         })?;
-        Ok(Self {
-            inner,
-            base_session_seq,
-        })
+        Ok((
+            Self {
+                inner,
+                base_session_seq,
+            },
+            reused,
+        ))
     }
 
     pub fn head(&self) -> Result<CanonicalRevision> {
@@ -210,6 +234,7 @@ pub struct CanonicalSnapshot {
     binding: ConversationBinding,
     base_session_seq: u64,
     head: CanonicalRevision,
+    visited: std::cell::Cell<bool>,
 }
 
 impl CanonicalSnapshot {
@@ -221,6 +246,7 @@ impl CanonicalSnapshot {
             binding: binding.clone(),
             base_session_seq,
             head,
+            visited: std::cell::Cell::new(false),
         })
     }
 
@@ -308,8 +334,62 @@ impl CanonicalSnapshot {
         } else {
             self.read(after_seq, |record| Ok(record.receipt.current))?
         };
-        visit_rows(&self.db, &self.binding, base, after, self.head, visit)
+        visit_rows(&self.db, &self.binding, base, after, self.head, visit)?;
+        if after_seq == base {
+            self.visited.set(true);
+        }
+        Ok(())
     }
+
+    pub fn verified_tail(&self) -> Result<VerifiedTail> {
+        ensure!(self.visited.get(), "incomplete Conversation visit");
+        Ok(VerifiedTail {
+            binding: self.binding.clone(),
+            base: self.base_session_seq,
+            head: self.head,
+            digest: physical_digest(&self.db)?,
+        })
+    }
+}
+
+/// Process-private evidence, never accepted from a sidecar or caller bytes.
+pub struct VerifiedTail {
+    binding: ConversationBinding,
+    base: u64,
+    head: CanonicalRevision,
+    digest: digest::Digest,
+}
+
+// Match every input to decode_record, including shared blocks. Length
+// framing and strict SQLite types prevent ambiguous row boundaries.
+fn physical_digest(db: &Connection) -> Result<digest::Digest> {
+    let mut hash = digest::Context::new(&SHA256);
+    let mut stmt =
+        db.prepare("SELECT sequence,record_id,payload FROM journal ORDER BY sequence")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        hash.update(&[1]);
+        hash.update(&row.get::<_, i64>(0)?.to_be_bytes());
+        let key = row.get_ref(1)?.as_str()?.as_bytes();
+        let data = row.get_ref(2)?.as_blob()?;
+        for field in [key, data] {
+            hash.update(&(field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+    }
+    if db.table_exists(Some("main"), "conversation_chunks")? {
+        let mut stmt = db.prepare("SELECT key,body FROM conversation_chunks ORDER BY key")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            hash.update(&[2]);
+            for col in 0..2 {
+                let field = row.get_ref(col)?.as_blob()?;
+                hash.update(&(field.len() as u64).to_be_bytes());
+                hash.update(field);
+            }
+        }
+    }
+    Ok(hash.finish())
 }
 
 fn read_state(

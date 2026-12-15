@@ -466,6 +466,50 @@ fn codex_loop_preserves_all_items_and_uses_the_last_visible_message_as_output() 
 }
 
 #[test]
+fn codex_loop_checkpoints_terminal_history_once_after_the_response() {
+    use proteus_contracts::contracts::WorkflowModelStreamItem;
+
+    let messages = vec![
+        CanonicalMessage::text(MessageRole::Assistant, "working")
+            .with_phase(MessagePhase::Commentary),
+        CanonicalMessage::text(MessageRole::Assistant, "done")
+            .with_phase(MessagePhase::FinalAnswer),
+    ];
+    for streamed_count in 0..=messages.len() {
+        let input = workflow_input("finish");
+        let mut host = FakeHost::with_responses(vec![CanonicalModelResponse::from_messages(
+            messages.clone(),
+            Vec::new(),
+            FinishReason::Stop,
+        )]);
+        host.checkpoint_prefix = Some(input.history.clone());
+        host.stream_items.lock().unwrap().extend(
+            messages[..streamed_count]
+                .iter()
+                .cloned()
+                .map(|message| WorkflowModelStreamItem::MessageCompleted { message }),
+        );
+
+        let output = CodingCodexLoopWorkflow.run(input, &mut host).unwrap();
+
+        assert_eq!(output.output.text, "done");
+        assert_eq!(output.new_messages, messages);
+        // Even when every item streamed earlier, retain a checkpoint after the
+        // terminal response to handle steering anchors settled by that response.
+        let checkpoint_count = streamed_count + 1;
+        let checkpoints = host.checkpoints.lock().unwrap();
+        assert_eq!(checkpoints.len(), checkpoint_count);
+        assert_eq!(
+            *host.checkpoints_at_finish.lock().unwrap(),
+            [checkpoint_count]
+        );
+        let final_history = &checkpoints.last().unwrap().history;
+        assert_eq!(final_history.new_messages, output.new_messages);
+        assert_eq!(final_history.compactions, output.compactions);
+    }
+}
+
+#[test]
 fn codex_loop_empty_final_response_stays_strict_by_default() {
     let input = workflow_input("change code");
     let run_input = input.clone();

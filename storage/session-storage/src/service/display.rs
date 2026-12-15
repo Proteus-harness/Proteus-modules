@@ -86,7 +86,13 @@ impl StorageService {
             .context("missing local session path")?;
         #[cfg(all(unix, feature = "private-conversation"))]
         if let Some(owner) = conversation::owner(&dir)? {
-            return self.open_conversation_display(session, &owner, budget, cancelled);
+            return self.open_conversation_display(
+                session,
+                &owner,
+                budget,
+                prepare_writer,
+                cancelled,
+            );
         }
         if matches!(self.kind, BackendKind::Sqlite)
             && let Some((source, state, display)) =
@@ -248,6 +254,7 @@ impl StorageService {
         session: SessionLocator,
         owner: &control::ConversationOwner,
         budget: u64,
+        prepare_writer: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionStorageResponse> {
         let id = session.session_id;
@@ -265,6 +272,9 @@ impl StorageService {
         let prepared = display
             .and_then(|writer| writer.finish_projection(revision))
             .and_then(move |display| {
+                let admission = prepare_writer
+                    .then(|| source.stage_writer(owner, &fold))
+                    .flatten();
                 let state = fold.into_resume(id);
                 if !state_fits(&state) {
                     return None;
@@ -273,16 +283,19 @@ impl StorageService {
                 if display.bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64 {
                     source.release_exclusive_stage_cache();
                 }
-                Some((source, state, display))
+                Some((source, state, display, admission))
             });
         let mut service = lock_for_read(&self.state, cancelled)?;
         checked_path(&session)?;
-        let Some((source, state, display)) = prepared else {
+        let Some((source, state, display, admission)) = prepared else {
             return service.publish_display(None);
         };
         let identity = views::fresh_snapshot(session, revision, source.fingerprint());
         service.cache_source = observed.and_then(|files| files.verified(&identity, owner));
         let snapshot = SnapshotState::new(identity, Box::new(source), true, None)?;
+        if admission.is_some() {
+            service.admission = admission;
+        }
         service.publish_display(Some(snapshot.project(state, display)))
     }
 }

@@ -175,7 +175,7 @@ fn replay_rows(
     id: SessionId,
     cancelled: &dyn Fn() -> bool,
     mut apply: impl FnMut(JournalRecord, StorageRevision) -> Result<StorageRevision>,
-    mut observe: impl FnMut(&[u8]),
+    mut observe: impl FnMut(&[u8]) + Send,
 ) -> Result<(PinnedStage, CanonicalSnapshot)> {
     ensure!(
         owner.launch.binding.session_id == id,
@@ -204,30 +204,64 @@ fn replay_rows(
         stage.rows() == base.session_seq && current == base,
         "Conversation base revision differs from the sealed history"
     );
-    tail.visit_after(base.session_seq, |row| {
-        ensure!(!cancelled(), "Conversation read canceled");
-        let receipt = row.receipt;
-        ensure!(
-            revision(receipt.previous) == current,
-            "Conversation row preceding revision differs from the journal"
-        );
-        current = apply(
-            decode(
+    let mut consume =
+        |receipt: record_store::sqlite_conversation::CanonicalReceipt, record| -> Result<()> {
+            ensure!(!cancelled(), "Conversation read canceled");
+            ensure!(
+                revision(receipt.previous) == current,
+                "Conversation row preceding revision differs from the journal"
+            );
+            current = apply(record, head)?;
+            ensure!(
+                revision(receipt.current) == current,
+                "Conversation row resulting revision differs from the journal"
+            );
+            Ok(())
+        };
+    // A rendezvous allows at most one decoded row ahead of the ordered
+    // validator. Keep short scans inline, including empty writer admission.
+    let tail = if head.session_seq - base.session_seq < 128 {
+        tail.visit_after(base.session_seq, |row| {
+            let record = decode(
                 &owner.root,
                 id,
-                receipt.current.session_seq,
-                receipt.record_id,
+                row.receipt.current.session_seq,
+                row.receipt.record_id,
                 row.body,
-            )?,
-            head,
-        )?;
-        ensure!(
-            revision(receipt.current) == current,
-            "Conversation row resulting revision differs from the journal"
-        );
-        observe(row.body);
-        Ok(())
-    })?;
+            )?;
+            consume(row.receipt, record)?;
+            observe(row.body);
+            Ok(())
+        })?;
+        tail
+    } else {
+        std::thread::scope(|scope| -> Result<_> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let reader =
+                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+                    tail.visit_after(base.session_seq, |row| {
+                        let record = decode(
+                            &owner.root,
+                            id,
+                            row.receipt.current.session_seq,
+                            row.receipt.record_id,
+                            row.body,
+                        )?;
+                        observe(row.body);
+                        tx.send((row.receipt, record))
+                            .map_err(|_| anyhow::anyhow!("Conversation read canceled"))
+                    })?;
+                    Ok(tail)
+                })?;
+            for (receipt, record) in rx {
+                crate::diagnostics::decoded();
+                consume(receipt, record)?;
+            }
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("Conversation reader panicked"))?
+        })?
+    };
     ensure!(
         head == current && !cancelled(),
         "Conversation head changed or read was canceled"
@@ -247,6 +281,7 @@ pub(super) struct ConversationSnapshot {
     tail: CanonicalSnapshot,
     id: SessionId,
     fingerprint: String,
+    hash: HashContext,
     cursor: PageCursor,
 }
 
@@ -257,12 +292,13 @@ impl ConversationSnapshot {
         id: SessionId,
         hash: HashContext,
     ) -> Self {
-        let fingerprint = crate::io::digest_hex(hash.finish());
+        let fingerprint = crate::io::digest_hex(hash.clone().finish());
         Self {
             prefix,
             tail,
             id,
             fingerprint,
+            hash,
             cursor: PageCursor::fresh(0),
         }
     }
@@ -391,6 +427,30 @@ fn activity_handle(root: &Path) -> std::io::Result<std::fs::File> {
     Ok(fd.into())
 }
 
+// A display replay can hand off one bounded, anonymous fold. The writer
+// rechecks the sealed base and the complete physical tail under its lease.
+pub(super) struct Admission {
+    owner: ConversationOwner,
+    fold: suspended::StagedFold,
+    hash: HashContext,
+    proof: record_store::sqlite_conversation::VerifiedTail,
+}
+
+impl ConversationSnapshot {
+    pub(super) fn stage_writer(
+        &self,
+        owner: &ConversationOwner,
+        fold: &Fold,
+    ) -> Option<Box<Admission>> {
+        Some(Box::new(Admission {
+            owner: owner.clone(),
+            fold: suspended::StagedFold::capture(&owner.root, fold)?,
+            hash: self.hash.clone(),
+            proof: self.tail.verified_tail().ok()?,
+        }))
+    }
+}
+
 pub(super) struct WriterBackend {
     owner: ConversationOwner,
     writer: CanonicalWriter,
@@ -401,18 +461,33 @@ pub(super) struct WriterBackend {
 }
 
 impl WriterBackend {
-    pub(super) fn open(owner: ConversationOwner) -> Result<Box<dyn JournalBackend>> {
+    pub(super) fn open(
+        owner: ConversationOwner,
+        slot: &mut Option<Box<Admission>>,
+    ) -> Result<(Box<dyn JournalBackend>, Option<Fold>)> {
         let binding = prepared::carrier(&owner.launch);
-        let writer =
-            CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq)?;
-        Ok(Box::new(Self {
+        let candidate = slot.take_if(|saved| saved.owner == owner);
+        let (writer, reused) = CanonicalWriter::open_reusing(
+            &owner.root,
+            &binding,
+            owner.source_revision.session_seq,
+            candidate.as_ref().map(|saved| &saved.proof),
+        )?;
+        let mut backend = Self {
             owner,
             writer,
             activity: Default::default(),
             verified: None,
             files: None,
             idle_tip: None,
-        }))
+        };
+        let fold = candidate.filter(|_| reused).and_then(|saved| {
+            let fold = saved.fold.decode()?;
+            backend.files = cache::SourceFiles::observe(&backend.owner);
+            backend.idle_tip = Some((fold.revision(), saved.hash));
+            backend.restore_suspended_fold(&fold).then_some(fold)
+        });
+        Ok((Box::new(backend), fold))
     }
 }
 

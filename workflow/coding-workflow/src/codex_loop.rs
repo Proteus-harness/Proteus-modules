@@ -180,7 +180,7 @@ fn run_loop(
             },
         )?;
 
-        let text = match response {
+        let (text, history_checkpointed) = match response {
             Sample::FollowUp {
                 usage, tool_count, ..
             } => {
@@ -191,15 +191,20 @@ fn run_loop(
                         message_count: turn.model_messages.len().saturating_sub(tool_count),
                     });
                 }
-                None
+                (None, false)
             }
-            Sample::Final(response) => {
+            Sample::Final {
+                response,
+                history_checkpointed,
+            } => {
                 // Never publish the display text if the checkpoint fails.
                 let message = into_response_output_message("codex_loop", response)?;
-                Some(into_message_text(message))
+                (Some(into_message_text(message)), history_checkpointed)
             }
         };
-        turn.checkpoint(host, &[])?;
+        if !history_checkpointed {
+            turn.checkpoint(host, &[])?;
+        }
         let Some(text) = text else { continue };
         let metadata = output_metadata_with_extra(
             module_id,

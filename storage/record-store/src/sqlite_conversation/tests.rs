@@ -807,6 +807,16 @@ fn canonical_chunk_corruption_blocks_read_and_cold_writer_admission() {
         .unwrap();
     drop(writer);
 
+    let snapshot = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    assert!(snapshot.verified_tail().is_err());
+    snapshot.visit_after(base, |_| Ok(())).unwrap();
+    let proof = snapshot.verified_tail().unwrap();
+    drop(snapshot);
+    assert!(
+        CanonicalWriter::open_reusing(root.path(), &binding, base, Some(&proof))
+            .unwrap()
+            .1
+    );
     let path = canonical_path(root.path(), &binding).unwrap();
     let db = Connection::open(&path).unwrap();
     assert_eq!(
@@ -823,6 +833,7 @@ fn canonical_chunk_corruption_blocks_read_and_cold_writer_admission() {
     let snapshot = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
     assert!(snapshot.read(base + 1, |_| Ok(())).is_err());
     assert!(snapshot.visit_after(base, |_| Ok(())).is_err());
+    assert!(CanonicalWriter::open_reusing(root.path(), &binding, base, Some(&proof)).is_err());
     assert!(CanonicalWriter::open(root.path(), &binding, base).is_err());
 }
 
@@ -845,6 +856,16 @@ fn canonical_body_corruption_blocks_read_prefix_and_cold_writer_admission() {
     }
     drop(writer);
 
+    let snapshot = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    assert!(snapshot.verified_tail().is_err());
+    snapshot.visit_after(base, |_| Ok(())).unwrap();
+    let proof = snapshot.verified_tail().unwrap();
+    drop(snapshot);
+    assert!(
+        CanonicalWriter::open_reusing(root.path(), &binding, base, Some(&proof))
+            .unwrap()
+            .1
+    );
     let path = canonical_path(root.path(), &binding).unwrap();
     let db = Connection::open(&path).unwrap();
     let mut bytes = db
@@ -861,5 +882,6 @@ fn canonical_body_corruption_blocks_read_prefix_and_cold_writer_admission() {
     assert!(cold.read(base + 2, |_| Ok(())).is_err());
     assert!(cold.find(Uuid::new_v4(), |_| Ok(())).is_err());
     assert!(cold.visit_after(base, |_| Ok(())).is_err());
+    assert!(CanonicalWriter::open_reusing(root.path(), &binding, base, Some(&proof)).is_err());
     assert!(CanonicalWriter::open(root.path(), &binding, base).is_err());
 }

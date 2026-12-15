@@ -32,7 +32,7 @@ pub use attempt::{
 };
 pub use canonical::{
     CanonicalAppend, CanonicalReceipt, CanonicalRecord, CanonicalRevision, CanonicalSnapshot,
-    CanonicalWriter, canonical_path, reserve_canonical_genesis,
+    CanonicalWriter, VerifiedTail, canonical_path, reserve_canonical_genesis,
 };
 const FILE_NAME: &str = "conversation.sqlite";
 const MAX_BODY: usize = 65 << 20;

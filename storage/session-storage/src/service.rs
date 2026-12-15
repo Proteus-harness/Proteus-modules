@@ -75,6 +75,8 @@ struct State {
     conversation_only: bool,
     writers: HashMap<SessionLocator, Writer>,
     suspended: Option<suspended::SuspendedWriter>,
+    #[cfg(all(unix, feature = "private-conversation"))]
+    admission: Option<Box<conversation::Admission>>,
     preparing_writer: Option<SessionLocator>,
     snapshots: Snapshots,
     catalog: catalog::CatalogCache<catalog::CachedSummary>,
@@ -131,6 +133,8 @@ impl StorageService {
                 conversation_only,
                 writers: HashMap::new(),
                 suspended: None,
+                #[cfg(all(unix, feature = "private-conversation"))]
+                admission: None,
                 preparing_writer: None,
                 snapshots: Snapshots::default(),
                 catalog: catalog::CatalogCache::default(),

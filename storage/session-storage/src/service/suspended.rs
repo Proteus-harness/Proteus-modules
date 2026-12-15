@@ -99,6 +99,17 @@ fn can_extend(
 pub(super) struct StagedFold(File);
 
 impl StagedFold {
+    #[cfg(all(unix, feature = "private-conversation"))]
+    pub(super) fn decode(self) -> Option<Fold> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        self.0
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
     pub(super) fn capture(dir: &Path, fold: &Fold) -> Option<Self> {
         // Raw text alone can rule out capture without serializing. For a
         // larger estimate that also counts JSON fields, confirm the refusal
