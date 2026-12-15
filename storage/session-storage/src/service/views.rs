@@ -88,10 +88,7 @@ impl State {
         let session_id = session.session_id;
         let warm = |cached: &PrefixCache| -> Result<_> {
             let source = kind.snapshot_warm(dir, session_id, &cached.hint)?;
-            ensure!(
-                catalog::source_matches(dir, kind, &cached.stamps)?,
-                "journal changed during snapshot capture"
-            );
+            catalog::check_snapshot_source(dir, kind, &cached.stamps, source.as_ref())?;
             Ok((source, cached.revision))
         };
         // Publish before warming, even if opening the pinned source later fails.

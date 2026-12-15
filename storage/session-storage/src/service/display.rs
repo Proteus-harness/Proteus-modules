@@ -1,5 +1,6 @@
 //! Capture display state in the same strict pass that validates its source.
 use super::{catalog::durable::matches_source_and_blobs, *};
+#[cfg(all(unix, feature = "private-conversation"))]
 use crate::backend::RecordSnapshot;
 use crate::display::{DisplayWriter, MAX_STAGING_BYTES, state_fits};
 use crate::fold::history_text_at_least;

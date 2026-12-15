@@ -73,6 +73,29 @@ pub(super) fn source_matches(dir: &Path, kind: BackendKind, stamps: &SourceStamp
     Ok(&source_stamp(dir, kind)? == stamps)
 }
 
+/// A live JSONL writer can append between looking up the catalog and pinning
+/// the reader. Only the original extent belongs to this snapshot. Check its
+/// digest before accepting growth of the same file under the same identity.
+pub(super) fn check_snapshot_source(
+    dir: &Path,
+    kind: BackendKind,
+    stamps: &SourceStamp,
+    source: &dyn crate::backend::RecordSnapshot,
+) -> Result<()> {
+    let current = source_stamp(dir, kind)?;
+    if &current == stamps {
+        return Ok(());
+    }
+    ensure!(
+        cfg!(unix)
+            && matches!(kind, BackendKind::Jsonl)
+            && same_journal_file_and_metadata(stamps, &current)
+            && matches!((&stamps[0], &current[0]), (Some(old), Some(new)) if new.len > old.len),
+        "journal changed during warm snapshot capture"
+    );
+    source.verify_fixed_prefix()
+}
+
 pub(super) fn source_stamp(dir: &Path, kind: BackendKind) -> Result<SourceStamp> {
     let mut path = kind.description_path(dir);
     let journal_stamp = stamp(&path)?;

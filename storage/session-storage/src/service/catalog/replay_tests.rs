@@ -123,6 +123,47 @@ fn jsonl_cold_replay_reauthenticates_the_original_extent_after_a_live_append() {
 
 #[cfg(unix)]
 #[test]
+fn warm_snapshot_accepts_an_append_but_rejects_a_rewritten_or_replaced_journal() {
+    let kind = BackendKind::Jsonl;
+    let mut f = Fixture::new(kind);
+    f.append(vec![text("original")]);
+    let dir = f.descriptor.local_path.clone().unwrap();
+    let journal = f.descriptor.record_location.clone().unwrap();
+    let id = f.descriptor.session.session_id;
+    let prefix = std::fs::read(&journal).unwrap();
+    let hint = PrefixHint {
+        extent: prefix.len() as u64,
+        fingerprint: crate::io::sha256_hex(&prefix),
+    };
+    let stamps = source_stamp(&dir, kind).unwrap();
+    let mut source = kind.snapshot_warm(&dir, id, &hint).unwrap();
+    crate::diagnostics::reset();
+    check_snapshot_source(&dir, kind, &stamps, source.as_ref()).unwrap();
+    assert_eq!(crate::diagnostics::get().fingerprint_bytes, 0);
+
+    f.append(vec![text("next snapshot")]);
+    crate::diagnostics::reset();
+    check_snapshot_source(&dir, kind, &stamps, source.as_ref()).unwrap();
+    assert_eq!(crate::diagnostics::get().fingerprint_bytes, hint.extent);
+    assert_eq!(source.next().unwrap().unwrap().session_seq, 1);
+    assert!(source.next().unwrap().is_none());
+
+    let bytes = std::fs::read(&journal).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(b"!")
+        .unwrap();
+    assert!(check_snapshot_source(&dir, kind, &stamps, source.as_ref()).is_err());
+    std::fs::write(&journal, &bytes).unwrap();
+    std::fs::rename(&journal, dir.join("old-journal")).unwrap();
+    std::fs::write(&journal, bytes).unwrap();
+    assert!(check_snapshot_source(&dir, kind, &stamps, source.as_ref()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn jsonl_cold_replay_never_publishes_a_fold_from_before_a_prefix_rewrite() {
     let mut f = Fixture::new(BackendKind::Jsonl);
     f.append(vec![text("original")]);
