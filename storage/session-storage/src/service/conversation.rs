@@ -68,14 +68,42 @@ pub(super) fn validated_snapshot(
     owner: &ConversationOwner,
     id: SessionId,
 ) -> Result<(Box<dyn RecordSnapshot>, StorageRevision, bool)> {
-    let (source, fold) = replay(owner, id, &|| false, |fold, record, _| {
-        fold.apply_validated_owned(id, record)
+    let mut full = Fold::default();
+    let mut batches = None;
+    let mut revision = StorageRevision::default();
+    let mut remaining = SESSION_STORAGE_PAGE_BYTE_BUDGET;
+    let (prefix, tail, hash) = capture(owner, id, &|| false, |record, head| {
+        // Each record can advance the history at most once. A session with
+        // one mutation per record has no turn opens or workflow checkpoints.
+        // Still check the actual kinds, envelopes, revisions and identities.
+        if head.session_seq == head.history_revision && head.session_seq > 1 {
+            let validator = batches
+                .get_or_insert_with(|| proteus_session_semantics::HistoryBatchValidator::new(id));
+            if remaining > 0
+                && let JournalEntry::HistoryMutated(change) = &record.entry
+            {
+                remaining = crate::fold::remaining_text_bytes(&change.messages, remaining);
+            }
+            revision = StorageRevision {
+                session_seq: record.session_seq,
+                history_revision: validator.apply(record)?,
+            };
+        } else {
+            full.apply_validated_owned(id, record)?;
+            revision = full.revision();
+        }
+        Ok(revision)
     })?;
-    let large = crate::fold::history_text_at_least(
-        fold.validation.history(),
-        SESSION_STORAGE_PAGE_BYTE_BUDGET,
-    );
-    Ok((Box::new(source), fold.revision(), large))
+    let large = remaining == 0
+        || crate::fold::history_text_at_least(
+            full.validation.history(),
+            SESSION_STORAGE_PAGE_BYTE_BUDGET,
+        );
+    Ok((
+        Box::new(ConversationSnapshot::new(prefix, tail, id, hash)),
+        revision,
+        large,
+    ))
 }
 
 // Catalog and commit lookup consume the validated fold, not a readable
@@ -87,11 +115,15 @@ pub(super) fn replay_fold(
     cancelled: &dyn Fn() -> bool,
     mut apply: impl FnMut(&mut Fold, JournalRecord) -> Result<()>,
 ) -> Result<Fold> {
-    let (_, _, fold) = replay_rows(
+    let mut fold = Fold::default();
+    replay_rows(
         owner,
         id,
         cancelled,
-        |fold, record, _| apply(fold, record),
+        |record, _| {
+            apply(&mut fold, record)?;
+            Ok(fold.revision())
+        },
         |_| {},
     )?;
     Ok(fold)
@@ -112,25 +144,39 @@ fn replay_pinned(
     owner: &ConversationOwner,
     id: SessionId,
     cancelled: &dyn Fn() -> bool,
-    apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
+    mut apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
 ) -> Result<(Arc<VerifiedPrefix>, CanonicalSnapshot, HashContext, Fold)> {
+    let mut fold = Fold::default();
+    let (prefix, tail, hash) = capture(owner, id, cancelled, |record, head| {
+        apply(&mut fold, record, head)?;
+        Ok(fold.revision())
+    })?;
+    Ok((prefix, tail, hash, fold))
+}
+
+fn capture(
+    owner: &ConversationOwner,
+    id: SessionId,
+    cancelled: &dyn Fn() -> bool,
+    apply: impl FnMut(JournalRecord, StorageRevision) -> Result<StorageRevision>,
+) -> Result<(Arc<VerifiedPrefix>, CanonicalSnapshot, HashContext)> {
     let mut hash = HashContext::new(&SHA256);
-    let (stage, tail, fold) = replay_rows(owner, id, cancelled, apply, |body| hash.update(body))?;
+    let (stage, tail) = replay_rows(owner, id, cancelled, apply, |body| hash.update(body))?;
     let prefix = Arc::new(VerifiedPrefix {
         stage: StageMutex::new(stage),
         root: Box::from(owner.root.as_path()),
         rows: owner.source_revision.session_seq,
     });
-    Ok((prefix, tail, hash, fold))
+    Ok((prefix, tail, hash))
 }
 
 fn replay_rows(
     owner: &ConversationOwner,
     id: SessionId,
     cancelled: &dyn Fn() -> bool,
-    mut apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
+    mut apply: impl FnMut(JournalRecord, StorageRevision) -> Result<StorageRevision>,
     mut observe: impl FnMut(&[u8]),
-) -> Result<(PinnedStage, CanonicalSnapshot, Fold)> {
+) -> Result<(PinnedStage, CanonicalSnapshot)> {
     ensure!(
         owner.launch.binding.session_id == id,
         "Conversation owner session mismatch"
@@ -144,11 +190,10 @@ fn replay_rows(
     let base = owner.source_revision;
     let tail = open_tail(owner)?;
     let head = revision(tail.head());
-    let mut fold = Fold::default();
+    let mut current = StorageRevision::default();
     let stage = artifact.open_stage(|sequence, key, body| {
         ensure!(!cancelled(), "Conversation read canceled");
-        apply(
-            &mut fold,
+        current = apply(
             decode(&owner.root, id, sequence, Uuid::parse_str(key)?, body)?,
             head,
         )?;
@@ -156,18 +201,17 @@ fn replay_rows(
         Ok(())
     })?;
     ensure!(
-        stage.rows() == base.session_seq && fold.revision() == base,
+        stage.rows() == base.session_seq && current == base,
         "Conversation base revision differs from the sealed history"
     );
     tail.visit_after(base.session_seq, |row| {
         ensure!(!cancelled(), "Conversation read canceled");
         let receipt = row.receipt;
         ensure!(
-            revision(receipt.previous) == fold.revision(),
+            revision(receipt.previous) == current,
             "Conversation row preceding revision differs from the journal"
         );
-        apply(
-            &mut fold,
+        current = apply(
             decode(
                 &owner.root,
                 id,
@@ -178,17 +222,17 @@ fn replay_rows(
             head,
         )?;
         ensure!(
-            revision(receipt.current) == fold.revision(),
+            revision(receipt.current) == current,
             "Conversation row resulting revision differs from the journal"
         );
         observe(row.body);
         Ok(())
     })?;
     ensure!(
-        head == fold.revision() && !cancelled(),
+        head == current && !cancelled(),
         "Conversation head changed or read was canceled"
     );
-    Ok((stage, tail, fold))
+    Ok((stage, tail))
 }
 
 // The sealed stage, its image root and its row boundary travel together.
@@ -507,7 +551,12 @@ fn live_writer_pins_each_revision_without_decoding_the_base_again() {
             .execute(ReleaseSnapshot { snapshot: new })
             .unwrap();
     }
+    let warm = read_snapshot(&fixture.service);
     assert_eq!(diagnostics::get().decoded, 0);
+    let independent = read_snapshot(&StorageService::new(BackendKind::Jsonl));
+    assert_eq!(warm.revision, independent.revision);
+    assert_eq!(warm.content_sha256, independent.content_sha256);
+    assert_eq!(diagnostics::get().decoded, independent.revision.session_seq);
     let after_seq = base.revision.session_seq - 1;
     let SessionStorageResponse::Records { page } = fixture
         .service

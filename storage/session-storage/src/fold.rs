@@ -13,7 +13,10 @@ use proteus_session_semantics::{JournalValidationState, ModelContextProjection, 
 // Raw UTF-8 bytes provide a lower bound, not an estimate of the full JSON:
 // escaping can only add bytes, and non-text fields are not counted here.
 pub(crate) fn history_text_at_least(messages: &[CanonicalMessage], min_bytes: usize) -> bool {
-    let mut remaining = min_bytes;
+    remaining_text_bytes(messages, min_bytes) == 0
+}
+
+pub(crate) fn remaining_text_bytes(messages: &[CanonicalMessage], mut remaining: usize) -> usize {
     for part in messages.iter().flat_map(|message| &message.parts) {
         if let ContentPart::Text { text } = &part.payload {
             remaining = remaining.saturating_sub(text.len());
@@ -22,7 +25,7 @@ pub(crate) fn history_text_at_least(messages: &[CanonicalMessage], min_bytes: us
             }
         }
     }
-    remaining == 0
+    remaining
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]

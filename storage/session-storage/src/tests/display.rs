@@ -922,6 +922,33 @@ fn migrated_display_does_not_confuse_one_sealed_row_with_the_whole_snapshot() {
         panic!("the tail must remain visible")
     };
     assert_eq!(display.state.conversation.messages, [latest]);
+    // A cold reader validates the sealed batch and the replacement without
+    // retaining the text of earlier batches. Its handle must still serve both.
+    f.service
+        .execute(ReleaseWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    let cold = f.snapshot();
+    assert_eq!(cold.revision, display.snapshot.revision);
+    assert_eq!(cold.content_sha256, display.snapshot.content_sha256);
+    assert_eq!(
+        f.conversation(cold.clone(), StorageHistoryPoint::Current)
+            .messages,
+        display.state.conversation.messages
+    );
+    let SessionStorageResponse::Records { page } = f
+        .service
+        .execute(ReadRecords {
+            snapshot: cold,
+            after_seq: 0,
+            limit: 1,
+        })
+        .unwrap()
+    else {
+        panic!("missing pinned base")
+    };
+    assert_eq!(page.records[0].session_seq, 1);
     let SessionStorageResponse::Records { page } = f
         .service
         .execute(ReadDisplayRecords {
