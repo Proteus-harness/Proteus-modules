@@ -70,8 +70,13 @@ impl StorageService {
         };
         #[cfg(all(unix, feature = "private-conversation"))]
         if let Some(owner) = conversation::owner(dir)? {
+            if let Some(candidate) = source.as_ref()
+                && candidate.session == session
+                && cache::SourceFiles::display_matches(dir, &owner, candidate).is_some()
+            {
+                return publish((vec![], true), None);
+            }
             let records = conversation_tail(&owner, session.session_id, cancelled)?;
-            // Only a full capture verifies the seal and the entire prefix.
             return publish((records, false), None);
         }
         if matches!(self.kind, BackendKind::Sqlite) {

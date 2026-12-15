@@ -47,7 +47,7 @@ pub(super) struct CheckedSource {
 }
 
 #[cfg(all(unix, feature = "private-conversation"))]
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize)]
 pub(super) struct SourceFiles {
     rows: catalog::SourceStamp,
     receipt: catalog::FileStamp,
@@ -82,6 +82,35 @@ impl SourceFiles {
         })
     }
 
+    fn display_tag(
+        &self,
+        source: &StorageSnapshot,
+        owner: &control::ConversationOwner,
+    ) -> Option<String> {
+        let bytes = serde_json::to_vec(&(snapshot_prefix_identity(source), owner, self)).ok()?;
+        serde_json::to_string(&crate::io::sha256_hex(&bytes)).ok()
+    }
+
+    pub(super) fn display_matches(
+        dir: &Path,
+        owner: &control::ConversationOwner,
+        source: &StorageSnapshot,
+    ) -> Option<()> {
+        let files = Self::observe(owner)?;
+        let tag = files.display_tag(source, owner)?;
+        let saved =
+            crate::io::bounded_read(&path(dir, "conversation-display-source-v1"), 66).ok()?;
+        if saved != tag.as_bytes() {
+            return None;
+        }
+        let head = conversation::open_tail(owner).ok()?.head();
+        (head.session_seq == source.revision.session_seq
+            && head.history_revision == source.revision.history_revision
+            && conversation::owner(dir).ok()?.as_ref() == Some(owner)
+            && Self::observe(owner)? == files)
+            .then_some(())
+    }
+
     // Observe both sides of a strict replay. If anything moved, the pin is
     // still valid for its reader but cannot establish a current cache source.
     pub(super) fn verified(
@@ -90,6 +119,20 @@ impl SourceFiles {
         owner: &control::ConversationOwner,
     ) -> Option<Box<CheckedSource>> {
         (self == Self::observe(owner)?).then(|| {
+            // Only a completed, stable replay can mint this display hint.
+            // It is not a snapshot handle or evidence for writer admission.
+            if let Some(dir) = owner.root.parent()
+                && let Some(tag) = self.display_tag(source, owner)
+            {
+                let dest = path(dir, "conversation-display-source-v1");
+                if crate::io::bounded_read(&dest, 66).ok().as_deref() != Some(tag.as_bytes()) {
+                    let temp = dir.join(format!(".storage-cache-{}.tmp", Uuid::new_v4()));
+                    let _ = publish_derived(&temp, |mut file| {
+                        file.write_all(tag.as_bytes())?;
+                        Ok(dest)
+                    });
+                }
+            }
             Box::new(CheckedSource {
                 source: source.clone(),
                 owner: owner.clone(),

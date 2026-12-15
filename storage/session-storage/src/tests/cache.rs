@@ -219,3 +219,68 @@ fn cache_file_bytes_and_failed_replacement_are_stable() {
         );
     }
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn conversation_display_survives_restart_without_replaying_and_expires_on_append() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("first")]);
+    let session = f.descriptor.session.clone();
+    let open = || {
+        StorageService::conversation()
+            .execute(OpenSnapshot {
+                session: session.clone(),
+            })
+            .unwrap()
+    };
+    let Snapshot { snapshot } = open() else {
+        panic!()
+    };
+    let read = |source: StorageSnapshot| {
+        StorageService::conversation()
+            .execute(ReadDisplayTail {
+                session: session.clone(),
+                source: Some(source),
+            })
+            .unwrap()
+    };
+    crate::diagnostics::reset();
+    assert!(
+        matches!(read(snapshot.clone()),DisplayTail{source_matches:true,records} if records.is_empty())
+    );
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    let mut stale = snapshot.clone();
+    stale.content_sha256 = "a".repeat(64);
+    assert!(matches!(
+        read(stale),
+        DisplayTail {
+            source_matches: false,
+            ..
+        }
+    ));
+    f.append(vec![text("second")]);
+    assert!(matches!(read(snapshot),DisplayTail{source_matches:false,records} if records.len()==2));
+    let Snapshot { snapshot } = open() else {
+        panic!()
+    };
+    assert!(matches!(
+        read(snapshot.clone()),
+        DisplayTail {
+            source_matches: true,
+            ..
+        }
+    ));
+    let dir = f.descriptor.local_path.as_ref().unwrap();
+    let manifest = dir.join(".conversation/legacy-source.json");
+    let bytes = std::fs::read(&manifest).unwrap();
+    std::fs::write(&manifest, [&bytes[..], b" "].concat()).unwrap();
+    assert!(matches!(
+        read(snapshot),
+        DisplayTail {
+            source_matches: false,
+            ..
+        }
+    ));
+}
