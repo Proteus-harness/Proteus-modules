@@ -1,5 +1,5 @@
 //! A bounded, disposable UI checkpoint. Writer recovery never reads it.
-use super::*;
+use super::{catalog::durable::matches_source_and_blobs, *};
 use crate::display::DisplayWriter;
 use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, StorageResumeState,
@@ -28,7 +28,7 @@ fn has_fingerprint(dir: &Path, expected: &str) -> bool {
 pub(super) fn save(
     dir: &Path,
     session: &SessionLocator,
-    prefix: &views::PrefixCache,
+    prefix: &catalog::PrefixCache,
     state: &StorageResumeState,
 ) {
     if cfg!(unix)
@@ -54,25 +54,25 @@ impl State {
         {
             return;
         }
-        let Ok(dir) = self.checked_path(session) else {
+        let Ok(dir) = checked_path(session) else {
             return;
         };
         let hint = head.prefix_hint();
         if has_fingerprint(&dir, &hint.fingerprint)
-            || !head.matches_source(&dir, self.kind)
-            || catalog::durable::matches_blob_stamps(&dir, &head.blobs) != Some(true)
+            || !matches_source_and_blobs(&dir, self.kind, &head.stamps, &head.blobs)
+                .unwrap_or(false)
         {
             return;
         }
         let Ok(descriptor) = self.describe(session) else {
             return;
         };
-        let prefix = views::PrefixCache {
-            stamps: Arc::new((*head.stamps).clone()),
-            revision: fold.revision(),
+        let prefix = catalog::PrefixCache::from_observation(
+            Arc::new((*head.stamps).clone()),
+            fold.revision(),
             hint,
-            blob_digest: None,
-        };
+            None,
+        );
         let summary = catalog::SessionListFacts::from_history(fold.validation.history())
             .with_descriptor(descriptor);
         // The exact same durable catalog is used by the startup/cache readers.
@@ -159,7 +159,7 @@ pub(super) fn project(
     stamps: &catalog::SourceStamp,
     budget: u64,
     cancelled: &dyn Fn() -> bool,
-) -> Option<(display::Prepared, views::PrefixCache)> {
+) -> Option<(views::PreparedDisplay, catalog::PrefixCache)> {
     if !cfg!(unix) || !dir.join(FILE).is_file() {
         return None;
     }

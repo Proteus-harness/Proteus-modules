@@ -1,6 +1,6 @@
 // Keep Pi's transport, authentication, GPT tool conversion and usage accounting inside model/v1.
 import { randomUUID } from "node:crypto";
-import { chatDescriptor } from "../../components/model-runtime-js/descriptor.mjs";
+import { chatDescriptor, modelManifest } from "../../components/model-runtime-js/descriptor.mjs";
 import { createGoQuotaReader } from "../../components/model-runtime-js/opencode-go-quota.mjs";
 import { readFile } from "node:fs/promises";
 import { ModelRuntime } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js";
@@ -10,7 +10,8 @@ import {
     isRetryableAssistantError,
 } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/index.js";
 import { DEFAULT_AGENT_IDENTITY } from "../../tool/pi-tools/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js";
-import { piMessage } from "../../components/pi-runtime-js/messages.mjs";
+import { piModelProjector } from "../../components/pi-runtime-js/messages.mjs";
+import { hasVisibleText, reasoningDelta, textDelta } from "../../components/model-runtime-js/visible-delta.mjs";
 import { canonicalAnswer } from "./response.mjs";
 
 // Node's module entry point does not run the native CLI's proxy bootstrap.
@@ -34,20 +35,13 @@ function descriptor(model) {
 
 async function context(request, model) {
     const history = [];
-    const names = new Map();
-    let rowNames;
+    const project = piModelProjector(model);
     for (const m of request.messages) {
-        for (const p of m.parts)
-            if (p.payload.ToolCall) names.set(p.payload.ToolCall.call.id, p.payload.ToolCall.call.name);
-        // Keep the projector's per-row named calls separate from the full prescan above.
-        rowNames ??= new Map();
         let localImages;
         // Keep the actual projected block: opaque parts can be omitted from Pi history.
-        const native = piMessage(m, model, rowNames, (block, path) => {
+        const native = project(m, (block, path) => {
             (localImages ??= []).push([block, path]);
         });
-        if (rowNames.size) rowNames.clear();
-        if (native.role === "toolResult") native.toolName = names.get(native.toolCallId) ?? native.toolName;
         if (native.role === "user" && localImages) {
             for (const [block, path] of localImages) block.data = (await readFile(path)).toString("base64");
         }
@@ -117,23 +111,24 @@ export function modelFailure(error, { signal, started = false, nativeMessage } =
 // Core's display_text and reasoning_text share join_visible_parts: discard
 // wholly blank blocks, preserve whitespace of visible blocks, separate with LF.
 class VisibleDeltas {
-    seen = new Set();
-    pending = new Map();
+    // An index holds its leading whitespace or true once visible, never both.
+    blocks = new Map();
+    separator = "";
 
     push(index, delta) {
-        if (this.seen.has(index)) return delta;
-        const prefix = this.pending.get(index) ?? "";
-        if (!/\P{White_Space}/u.test(delta)) {
-            this.pending.set(index, prefix + delta);
+        const prefix = this.blocks.get(index) ?? "";
+        if (prefix === true) return delta;
+        if (!hasVisibleText(delta)) {
+            this.blocks.set(index, prefix + delta);
             return undefined;
         }
-        this.pending.delete(index);
-        const text = (this.seen.size ? "\n" : "") + prefix + delta;
-        this.seen.add(index);
+        const text = this.separator + prefix + delta;
+        this.blocks.set(index, true);
+        this.separator = "\n";
         return text;
     }
 
-    end(index) { this.pending.delete(index); }
+    end(index) { if (typeof this.blocks.get(index) === "string") this.blocks.delete(index); }
 }
 
 export function modelExport(binding) {
@@ -145,21 +140,15 @@ export function modelExport(binding) {
     )
         throw new Error("Invalid Pi model configuration");
     const ready = ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
-    const goQuota = binding.module_config.implementation === "opencode-go" ? createGoQuotaReader() : null;
+    const goQuota = binding.module_config.implementation === "opencode-go"
+        ? createGoQuotaReader(credential => credential?.auth?.apiKey) : null;
     return {
-        manifest: {
-            slot: "model",
-            module_id: "pi_codex",
-            contract_version: "v1",
-            composition: "select_one",
-            module_features: goQuota ? ["model.quota.v1"] : [],
-            config_schema: null,
-        },
+        manifest: modelManifest("pi_codex", goQuota ? ["model.quota.v1"] : [], null),
         async invoke(method, params, { signal, hostCall }) {
             const runtime = await ready;
             if (method === "quota") {
                 if (!goQuota) throw new Error("Quota discovery is unsupported by this Pi provider");
-                return goQuota(runtime, signal);
+                return goQuota(() => runtime.getAuth("opencode-go", { signal }), signal);
             }
             const ref = method === "describe" ? params.model : params.request?.model;
             const model = ref && runtime.getModel(binding.module_config.implementation, ref.model);
@@ -199,13 +188,13 @@ export function modelExport(binding) {
                     let event;
                     if (e.type === "text_delta") {
                         const text = (visibleText ??= new VisibleDeltas()).push(e.contentIndex, e.delta);
-                        if (text !== undefined) event = { TextDelta: { message_id: id, phase: null, text } };
+                        if (text !== undefined) event = textDelta(id, text);
                     } else if (e.type === "text_end") visibleText?.end(e.contentIndex);
                     else if (e.type === "thinking_delta") {
                         const block = e.partial?.content?.[e.contentIndex];
                         if (block?.type === "thinking" && !block.redacted) {
                             const text = (visibleThinking ??= new VisibleDeltas()).push(e.contentIndex, e.delta);
-                            if (text !== undefined) event = { ReasoningDelta: { message_id: id, text } };
+                            if (text !== undefined) event = reasoningDelta(id, text);
                         }
                     } else if (e.type === "thinking_end") visibleThinking?.end(e.contentIndex);
                     if (event) {

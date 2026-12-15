@@ -19,6 +19,14 @@ use std::{
     io::{self, BufRead, BufReader, BufWriter, Seek, Write},
 };
 
+/// A full history mutation ends a backwards tail scan; an append does not.
+pub(crate) fn tail_history_is_baseline(entry: &JournalEntry) -> Option<bool> {
+    let JournalEntry::HistoryMutated(change) = entry else {
+        return None;
+    };
+    Some(change.mutation != HistoryMutationKind::Append)
+}
+
 pub(crate) const MAX_STAGING_BYTES: u64 = 512 * 1024 * 1024;
 // Keep at most one small scratch buffer per request, not per open snapshot.
 const MAX_REUSABLE_LINE_CAPACITY: usize = 8 * 1024;
@@ -108,7 +116,7 @@ impl DisplayWriter {
         // bound for the last line; earlier bytes include the line endings.
         let staged = self.budget - self.writer.remaining;
         let missing = (SESSION_STORAGE_PAGE_BYTE_BUDGET as u64).saturating_sub(staged);
-        missing == 0 || crate::snapshot::history_text_at_least(&change.messages, missing as usize)
+        missing == 0 || crate::fold::history_text_at_least(&change.messages, missing as usize)
     }
 
     pub fn push(&mut self, record: &JournalRecord, at_end: bool) -> Result<()> {
@@ -129,7 +137,7 @@ impl DisplayWriter {
         self.writer.remaining > SESSION_STORAGE_MAX_RECORD_BYTES as u64
             && record.session_seq.checked_sub(1) == Some(self.append_records)
             && change.mutation == HistoryMutationKind::Append
-            && crate::snapshot::history_text_at_least(
+            && crate::fold::history_text_at_least(
                 &change.messages,
                 SESSION_STORAGE_PAGE_BYTE_BUDGET,
             )
@@ -208,7 +216,7 @@ impl DisplayWriter {
             };
             serde_json::to_writer(
                 &mut self.writer,
-                &crate::backend::Record::with_payload(record, suffix),
+                &crate::codec::Record::with_payload(record, suffix),
             )?;
         } else {
             serde_json::to_writer(&mut self.writer, record)?;
@@ -317,7 +325,7 @@ impl DisplayWriter {
             large_lines: (!self.large_lines.is_empty()).then(|| {
                 Box::new(LargeStageLines {
                     lengths: self.large_lines,
-                    offset: Some(0),
+                    offset: 0,
                 })
             }),
             last_staged_seq: self.last_staged_seq,
@@ -588,8 +596,7 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
 
 struct LargeStageLines {
     lengths: Vec<(u64, usize)>,
-    // Reset on rewind and disabled after an ambiguous partial read error.
-    offset: Option<u64>,
+    offset: u64,
 }
 
 pub(crate) struct DisplayRecords {
@@ -604,9 +611,7 @@ pub(crate) struct DisplayRecords {
 impl DisplayRecords {
     fn advance_large_line_offset(&mut self, bytes: usize) {
         if let Some(lines) = &mut self.large_lines {
-            lines.offset = lines
-                .offset
-                .and_then(|start| start.checked_add(bytes as u64));
+            lines.offset = lines.offset.saturating_add(bytes as u64);
         }
     }
 
@@ -614,7 +619,7 @@ impl DisplayRecords {
     // from this immutable private stage, never from the canonical journal.
     fn large_line_at_cursor(&self) -> Option<(u64, usize)> {
         let lines = self.large_lines.as_ref()?;
-        let start = lines.offset?;
+        let start = lines.offset;
         let index = lines
             .lengths
             .binary_search_by_key(&start, |&(offset, _)| offset)
@@ -667,15 +672,7 @@ impl DisplayRecords {
         // Copy it once and search for the delimiter only in the remaining bytes.
         line.extend_from_slice(&self.reader.buffer()[..scanned]);
         self.reader.consume(scanned);
-        let read = match self.reader.read_until(b'\n', line) {
-            Ok(read) => scanned + read,
-            Err(error) => {
-                if let Some(lines) = &mut self.large_lines {
-                    lines.offset = None;
-                }
-                return Err(error.into());
-            }
-        };
+        let read = scanned + self.reader.read_until(b'\n', line)?;
         self.advance_large_line_offset(read);
         if read == 0 {
             return Ok(None);
@@ -705,9 +702,11 @@ impl DisplayRecords {
             self.reader.rewind()?;
             self.pending = None;
             if let Some(lines) = &mut self.large_lines {
-                lines.offset = Some(0);
+                lines.offset = 0;
             }
         }
+        // Until a complete page succeeds, any error (including a partial
+        // read) forces the next request to rewind both the stage and its hints.
         self.after = None;
         let mut records = Vec::new();
         let mut line = Vec::new();

@@ -1,19 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
+import { message, reply, toolReply } from "../../../tests/fixtures/workflow-model.mjs";
 import { preparation } from "../compaction.mjs";
 import { workflow } from "../loop.mjs";
 const request = {
     model: { provider: "openai_codex", model: "gpt-6.1-sol" },
     reasoning: { effort: "high", summary: true },
 };
-const message = (role, text) => canonical(role, { Text: { text } }, role === "User" ? "user" : "model");
-const reply = (text) => ({
-    messages: [message("Assistant", text)],
-    tool_calls: [],
-    finish_reason: "Stop",
-    usage: { input_tokens: 100, output_tokens: 8 },
-});
 test("Pi compact uses the bound model and retains the latest user turn", async () => {
     const messages = Array.from({ length: 24 }, (_, i) =>
         message(i % 2 ? "Assistant" : "User", "file /tmp/example\n".repeat(3000)),
@@ -52,6 +45,7 @@ test("Pi compact uses the bound model and retains the latest user turn", async (
 });
 test("upstream loop dispatches the model call once through the bound registry and checkpoints before it", async () => {
     const history = [message("User", "read the file")],
+        estimates = [],
         trace = [];
     const call = { id: "r1", name: "read", args: { path: "note" }, surface: "function", raw_arguments: null };
     const tool = {
@@ -74,18 +68,15 @@ test("upstream loop dispatches the model call once through the bound registry an
                 trace.push(method);
                 if (method === "host.context.build") return { chunks: [] };
                 if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
-                if (method === "host.context.prepare")
+                if (method === "host.context.prepare") {
+                    estimates.push(p.input.token_estimate);
                     return { output: { messages: p.input.messages, changed: false }, target: null };
+                }
                 if (method === "host.model.stream.start") {
                     assert.match(p.request.instructions[0].text, /coding assistant running inside pi/);
                     sampled =
                         ++steps === 1
-                            ? {
-                                  ...reply(""),
-                                  messages: [canonical("Assistant", { ToolCall: { call } }, "model")],
-                                  tool_calls: [call],
-                                  finish_reason: "ToolCalls",
-                              }
+                            ? toolReply(call)
                             : reply("done");
                     if (steps === 2)
                         assert.equal(
@@ -120,5 +111,7 @@ test("upstream loop dispatches the model call once through the bound registry an
     assert.equal(result.status, "success", JSON.stringify(result.failure));
     assert.equal(result.result.output.text, "done");
     assert.equal(steps, 2);
+    // Current user, then fresh model usage + tool result.
+    assert.deepEqual(estimates, [4, 108 + 3]);
     assert.equal(trace.filter((m) => m === "host.tools.execute").length, 1);
 });

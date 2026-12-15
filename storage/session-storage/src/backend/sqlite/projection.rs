@@ -1,10 +1,10 @@
 //! Revision-bound SQLite projections. The journal and these tables commit together.
 use super::*;
-use crate::snapshot::Fold;
+use crate::fold::Fold;
 use proteus_contracts::{
     contracts::{StorageRevision, session_storage::SESSION_STORAGE_MAX_RECORD_BYTES},
     domain::SessionUsageSnapshot,
-    storage::journal::{HistoryMutationKind, JournalEntry, JournalKind},
+    storage::journal::{JournalEntry, JournalKind},
 };
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256, digest::common::hazmat::SerializableState};
@@ -385,7 +385,7 @@ pub(super) fn stage_display(
         if sole_candidate
             && at_end
             && let JournalEntry::HistoryMutated(change) = &record.entry
-            && crate::snapshot::history_text_at_least(
+            && crate::fold::history_text_at_least(
                 &change.messages,
                 SESSION_STORAGE_PAGE_BYTE_BUDGET,
             )
@@ -453,8 +453,7 @@ pub(super) fn display_tail(
             continue;
         };
         let record = record::decode_for_session(id, u64::try_from(row.get::<_, i64>(0)?)?, bytes)?;
-        let baseline = matches!(&record.entry,
-            JournalEntry::HistoryMutated(change) if change.mutation != HistoryMutationKind::Append);
+        let baseline = crate::display::tail_history_is_baseline(&record.entry).unwrap_or(false);
         remaining -= bytes.len();
         records.push(record);
         if baseline {

@@ -44,28 +44,29 @@ impl State {
             proteus_session_semantics::journal::hooks::validate_raw_trace(&record, trace)?;
         }
         record.entry = canonicalize_entry(record.entry)?;
+        // This call owns the State borrow through append. Validate the lease
+        // once, but still recheck the on-disk locator after a possible recovery.
+        let session = &commit.lease.session;
+        let writer = leased_writer(&mut self.writers, &commit.lease)?;
         #[cfg(all(unix, feature = "private-conversation"))]
-        if let Some(root) = &leased_writer(&mut self.writers, &commit.lease)?.conversation_root {
-            objects::bind_image_paths(root, &mut record.entry)?;
+        if let Some(root) = &writer.conversation_root {
+            attachments::bind_image_paths(root, &mut record.entry)?;
         }
-        let fold = self.writer_fold(&commit.lease)?;
+        let fold = writer.recovered_fold(session, self.kind, &mut self.suspended)?;
         let actual = fold.revision();
         if actual != commit.expected || fold.validation.contains_record_id(&record.record_id) {
+            #[cfg(all(unix, feature = "private-conversation"))]
+            let legacy = writer.conversation_root.is_none();
             if let Some((before, ack)) =
-                self.inspect_commit(&commit.lease.session, commit.operation_id, &|| false)?
+                self.inspect_commit(session, commit.operation_id, &|| false)?
             {
                 ensure!(
                     before == commit.expected,
                     "operation retry changed its original expected revision"
                 );
                 #[cfg(all(unix, feature = "private-conversation"))]
-                if ack.record.entry != record.entry
-                    && leased_writer(&mut self.writers, &commit.lease)?
-                        .conversation_root
-                        .is_none()
-                {
-                    let dir = self.writer_path(&commit.lease)?;
-                    objects::legacy_retry_paths(&dir, &mut record.entry)?;
+                if legacy && ack.record.entry != record.entry {
+                    attachments::legacy_retry_paths(&checked_path(session)?, &mut record.entry)?;
                 }
                 ensure!(
                     ack.record.entry == record.entry
@@ -83,36 +84,28 @@ impl State {
                 actual
             );
         }
-        let dir = self.writer_path(&commit.lease)?;
-        let kind = self.kind;
-        let writer = leased_writer(&mut self.writers, &commit.lease)?;
-        if let Some(head) = writer.head.as_ref()
-            && !head.matches_source(&dir, kind)
+        let dir = checked_path(session)?;
+        // Keep a head only if it covered the old source and the append succeeds.
+        let head = writer
+            .head
+            .take()
+            .filter(|head| head.matches_source(&dir, self.kind));
+        let fold = writer.fold.as_mut().expect("writer initialized");
+        let append = match fold
+            .apply(record.session_id, &record)
+            .and_then(|()| writer.backend.append(&dir, &record, Some(fold)))
         {
-            writer.head = None;
-        }
-        // This state is private until ACK. On any failure discard it and replay
-        // the durable prefix before the next operation, instead of cloning the
-        // entire conversation for every non-history journal fact.
-        let result = (|| {
-            let fold = writer.fold.as_mut().expect("writer initialized");
-            fold.apply(record.session_id, &record)?;
-            writer.backend.append(&dir, &record, Some(fold))
-        })();
-        match result {
-            Ok(append) => {
-                writer.head = writer.head.take().and_then(|mut head| {
-                    head.advance(&dir, kind, append)?;
-                    Some(head)
-                });
-            }
+            Ok(append) => append,
             Err(error) => {
+                // Replay the durable prefix before the next operation.
                 writer.fold = None;
-                writer.head = None;
                 return Err(error);
             }
         };
-        let fold = writer.fold.as_ref().expect("writer initialized");
+        writer.head = head.and_then(|mut head| {
+            head.advance(&dir, self.kind, append)?;
+            Some(head)
+        });
         Ok(SessionStorageResponse::Committed {
             ack: commit_ack(fold.revision(), record),
         })
@@ -123,7 +116,7 @@ impl State {
         id: RecordId,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<(StorageRevision, StorageCommitAck)>> {
-        let dir = self.checked_path(session)?;
+        let dir = checked_path(session)?;
         let apply = |fold: &mut Fold,
                      found: &mut Option<(StorageRevision, StorageCommitAck)>,
                      record: JournalReadRecord|
@@ -136,7 +129,7 @@ impl State {
                 fold.apply_validated_replayed_ref(session.session_id, &record)?;
                 *found = Some((before, commit_ack(fold.revision(), record.into_record())));
             } else {
-                fold.apply_validated_replayed(session.session_id, record)?;
+                fold.apply_validated_owned(session.session_id, record)?;
             }
             Ok(())
         };
@@ -146,7 +139,7 @@ impl State {
             conversation::replay_fold(&owner, session.session_id, cancelled, |fold, record| {
                 apply(fold, &mut found, record.into())
             })?;
-            self.checked_path(session)?;
+            checked_path(session)?;
             return Ok(found);
         }
         let (fold, mut found, recover_history) = match self.kind {
@@ -170,24 +163,21 @@ impl State {
                 },
             )?,
             BackendKind::Jsonl => {
-                self.kind
-                    .replay_with_boundary(
-                        &dir,
-                        session.session_id,
-                        None,
-                        |(fold, found, _), record, _| apply(fold, found, record),
-                    )?
-                    .1
+                let (_, (fold, found)) = Jsonl::replay_snapshot_with(
+                    &dir,
+                    session.session_id,
+                    None,
+                    |_| (Fold::default(), None),
+                    |(fold, found), record, _, _| apply(fold, found, record),
+                )?;
+                (fold, found, false)
             }
         };
         ensure!(!cancelled(), "storage read canceled");
         // Empty Replace is legal, even before a nonempty suffix. Only
         // recover explicitly staged messages from a successful pinned fold.
-        if recover_history
-            && let Some((_, ack)) = &mut found
-            && let JournalEntry::HistoryMutated(row) = &mut ack.record.entry
-        {
-            row.messages = fold.validation.into_history();
+        if recover_history && let Some((_, ack)) = &mut found {
+            fold.restore_terminal_history(&mut ack.record, 0);
         }
         Ok(found)
     }

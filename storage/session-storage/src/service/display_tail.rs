@@ -1,11 +1,11 @@
 //! A bounded, display-only look at the end of a session journal.
 use super::*;
-use crate::backend::{JSONL_JOURNAL_FILE, SQLITE_JOURNAL_FILE};
+use crate::backend::{FormatCheck, JSONL_JOURNAL_FILE};
 use crate::{codec, io::compact_json_len};
 use memchr::{memchr, memrchr, memrchr_iter};
 use proteus_contracts::{
     contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS,
-    storage::journal::{HistoryMutationKind, JournalKind},
+    storage::journal::JournalKind,
 };
 use std::fs::File;
 
@@ -52,12 +52,13 @@ impl StorageService {
     ) -> Result<SessionStorageResponse> {
         check_cancelled(cancelled)?;
         // Neither this read nor its final identity check needs the writer lock.
-        let dir = checked_path(&session)?;
+        let input = locator::decode(&session)?;
+        let dir = &input.checked()?.path;
         let publish = |tail, observed: Option<&catalog::SourceStamp>| {
             check_cancelled(cancelled)?;
-            checked_path(&session)?;
+            input.checked()?;
             let (records, source_matches) = match observed {
-                Some(stamps) if !catalog::source_matches(&dir, self.kind, stamps)? => {
+                Some(stamps) if !catalog::source_matches(dir, self.kind, stamps)? => {
                     (Vec::new(), false)
                 }
                 _ => tail,
@@ -68,28 +69,25 @@ impl StorageService {
             })
         };
         #[cfg(all(unix, feature = "private-conversation"))]
-        if let Some(owner) = conversation::owner(&dir)? {
+        if let Some(owner) = conversation::owner(dir)? {
             let records = conversation_tail(&owner, session.session_id, cancelled)?;
             // Only a full capture verifies the seal and the entire prefix.
             return publish((records, false), None);
         }
         if matches!(self.kind, BackendKind::Sqlite) {
-            let tail = Sqlite::indexed_tail(&dir, &session, source.as_ref(), cancelled)?;
+            let tail = Sqlite::indexed_tail(dir, &session, source.as_ref(), cancelled)?;
             return publish(tail, None);
         }
-        ensure!(
-            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
-            "session contains a SQLite journal"
-        );
-        let stamps = catalog::source_stamp(&dir, self.kind)?;
+        BackendKind::Jsonl.require_selected(dir, FormatCheck::Probe)?;
+        let stamps = catalog::source_stamp(dir, self.kind)?;
         let source_matches = source.is_some_and(|source| {
             source.session == session
-                && sessions::open(self.kind, &dir)
+                && descriptor::open(self.kind, dir)
                     .ok()
                     .is_some_and(|descriptor| {
                         descriptor.session == session
                             && catalog::durable::matches_display_snapshot(
-                                self.kind, &dir, &source, &stamps, cancelled,
+                                self.kind, dir, &source, &stamps, cancelled,
                             )
                     })
         });
@@ -99,7 +97,7 @@ impl StorageService {
         } else {
             let mut window = Vec::new();
             let bytes = read_window(&dir.join(JSONL_JOURNAL_FILE), &mut window)?;
-            project_tail(&dir, session.session_id, bytes, cancelled)?
+            project_tail(dir, session.session_id, bytes, cancelled)?
         };
         publish((records, source_matches), Some(&stamps))
     }
@@ -118,11 +116,7 @@ fn conversation_tail(
         "Conversation owner session mismatch"
     );
     let base = owner.source_revision.session_seq;
-    let tail = record_store::sqlite_conversation::CanonicalSnapshot::open(
-        &owner.root,
-        &conversation_migration::carrier(&owner.launch),
-        base,
-    )?;
+    let tail = conversation::open_tail(owner)?;
     let mut records = Vec::new();
     let mut remaining = WINDOW_BYTES as usize;
     let mut wire = RECORD_BYTES;
@@ -147,8 +141,7 @@ fn conversation_tail(
             break;
         };
         wire = left;
-        let baseline = matches!(&record.entry,
-            JournalEntry::HistoryMutated(change) if change.mutation != HistoryMutationKind::Append);
+        let baseline = crate::display::tail_history_is_baseline(&record.entry).unwrap_or(false);
         records.push(record);
         if baseline {
             break;
@@ -278,10 +271,8 @@ fn project_tail(
             checkpoint = Some(candidate.seq);
             break;
         };
-        let JournalEntry::HistoryMutated(mutation) = &record.entry else {
-            unreachable!("candidate kind was history_mutated");
-        };
-        let baseline = mutation.mutation != HistoryMutationKind::Append;
+        let baseline = crate::display::tail_history_is_baseline(&record.entry)
+            .unwrap_or_else(|| unreachable!("candidate kind was history_mutated"));
         records.push(record);
         if baseline || records.len() == SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS {
             checkpoint = Some(candidate.seq);

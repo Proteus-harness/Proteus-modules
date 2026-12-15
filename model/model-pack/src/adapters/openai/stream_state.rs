@@ -38,9 +38,9 @@ impl Default for Completed {
 pub(super) struct OpenAiStreamState {
     call_ids: HashMap<String, String>,
     ids: HashMap<String, MessageId>,
-    text_positions: HashMap<String, TextPosition>,
+    text_positions: HashMap<MessageId, TextPosition>,
     completed: Completed,
-    streamed_items: BTreeMap<usize, (String, BTreeMap<u64, (String, bool)>)>,
+    streamed_items: BTreeMap<usize, (Box<str>, BTreeMap<u64, (String, bool)>)>,
 }
 
 impl OpenAiStreamState {
@@ -114,13 +114,10 @@ impl OpenAiStreamState {
                     Err(error) => return invalid(error),
                 };
                 // An update or reset must preserve visible part boundaries.
-                if let Some(position) = self.text_positions.get_mut(key.as_ref()) {
+                if let Some(position) = self.text_positions.get_mut(&message_id) {
                     position.phase = phase;
                 } else if phase.is_some() {
-                    self.text_positions
-                        .entry(key.into_owned())
-                        .or_default()
-                        .phase = phase;
+                    self.text_positions.entry(message_id).or_default().phase = phase;
                 }
                 if !done {
                     return None;
@@ -154,7 +151,7 @@ impl OpenAiStreamState {
                 let (_, parts) = self
                     .streamed_items
                     .entry(index)
-                    .or_insert_with(|| (key.clone(), BTreeMap::new()));
+                    .or_insert_with(|| (key.into_boxed_str(), BTreeMap::new()));
                 let (buffer, is_refusal) = parts.entry(part).or_default();
                 *is_refusal = refusal;
                 let emitted = if done {
@@ -172,7 +169,7 @@ impl OpenAiStreamState {
                     return None;
                 }
                 let text = emitted;
-                let position = self.text_positions.entry(key).or_default();
+                let position = self.text_positions.entry(message_id).or_default();
                 let phase = position.phase;
                 let previous = position.last_visible_part.replace(part);
                 let text = if previous.is_some_and(|previous| previous != part) {
@@ -208,13 +205,14 @@ impl OpenAiStreamState {
                 self.call_ids = HashMap::new();
                 let positions = std::mem::take(&mut self.text_positions);
                 let rows = std::mem::take(&mut self.streamed_items);
+                let ids = &self.ids;
                 let repairs = rows.into_values().map(move |(key, parts)| {
-                    let phase = positions.get(&key).and_then(|position| position.phase);
-                    reconstruct_item(key, phase, parts.into_values())
+                    let phase = ids
+                        .get(key.as_ref())
+                        .and_then(|id| positions.get(id)?.phase);
+                    reconstruct_item(key.into_string(), phase, parts.into_values())
                 });
-                Some(finalize_completed_event(
-                    parsed, completed, repairs, &self.ids,
-                ))
+                Some(finalize_completed_event(parsed, completed, repairs, ids))
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 translate_tool_call_delta(&mut parsed, &self.call_ids)

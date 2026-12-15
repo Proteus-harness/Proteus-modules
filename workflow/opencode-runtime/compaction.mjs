@@ -1,49 +1,24 @@
+import { fixedManifest } from "./manifest.mjs";
 import { randomUUID } from "node:crypto";
 import { Effect, Layer, Stream } from "effect";
-import { AIError, InvalidRequestError, LanguageModel, LLMClient, LLMEvent, LLMRequest } from "@opencode/ai";
+import { AIError, InvalidRequestError, LLMClient, LLMEvent, LLMRequest } from "@opencode/ai";
 import { Service as Compaction, layer as compactionLayer, estimatePrompt } from "@opencode/core/session/compaction";
 import { Service as Bus } from "@opencode/core/bus";
 import { Service as Database } from "@opencode/core/database/database";
+import { decodedFunctionCall } from "../../components/model-runtime-js/tool-call.mjs";
 import { Service as ModelRequest } from "@opencode/core/session/model-request";
 import { Service as Config } from "@opencode/core/config";
 import { Plugin as CompactionConfig } from "@opencode/core/config/plugin/compaction";
+import { summaryFinish } from "../../components/model-runtime-js/opencode/finish.mjs";
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message";
-import { canonical } from "../../components/module-runtime-js/canonical.mjs";
-import { nativeSystemPrompt } from "./prompt.mjs";
+import { inlineFileMatch } from "../../components/model-runtime-js/opencode/inline-attachment.mjs";
+import { canonical, conversationPart } from "../../components/module-runtime-js/canonical.mjs";
+import { nativeContext, textParts } from "./context-projection.mjs";
+import { checkpointInstructions } from "./instructions.mjs";
 import { configSchema, validateConfig } from "./compaction-config.mjs";
+import { canonicalRoles } from "../../components/model-runtime-js/opencode/roles.mjs";
 
-export { configSchema };
-
-function textParts(message) {
-    const parts = message.parts;
-    const single = Array.isArray(parts) && parts.length === 1 ? parts[0]?.payload?.Text?.text : undefined;
-    if (typeof single === "string") return single;
-    const fragments = [];
-    message.parts.forEach(({ payload }) => {
-        if (payload.Text) fragments.push(payload.Text.text);
-        else if (payload.Context) fragments.push(payload.Context.chunk.content ?? "");
-        else if (payload.FileRef) fragments.push(payload.FileRef.content ?? `[File: ${payload.FileRef.path}]`);
-        else if (payload.Reasoning || payload.ReasoningSummary) fragments.push((payload.Reasoning ?? payload.ReasoningSummary).text);
-        else if (!(payload.Opaque || payload.ToolCall || payload.ToolResult || payload.Image))
-            throw new Error(`Unsupported OpenCode compaction part ${Object.keys(payload).join(",")}`);
-    });
-    return fragments.join("\n");
-}
-
-function nativeResultContent(result) {
-    const content = [{ type: "text", text: result.output }];
-    (result.content ?? []).forEach(item => {
-        if (item.type === "text") {
-            content.push({ type: "text", text: item.text });
-        } else if (item.type === "image" && typeof item.mime_type === "string" && /^image\//i.test(item.mime_type)
-            && typeof item.data === "string") {
-            content.push({ type: "file", mime: item.mime_type, uri: `data:${item.mime_type};base64,${item.data}` });
-        } else {
-            throw new Error("Unsupported canonical OpenCode tool-result content; only text and inline images are bridged");
-        }
-    });
-    return content;
-}
+export { configSchema, nativeContext };
 
 function canonicalToolResult(part) {
     const value = part.result.value;
@@ -77,104 +52,28 @@ function canonicalToolResult(part) {
 
 function canonicalToolResultBlock(item) {
     if (item.type === "text") return { type: "text", text: item.text };
-    const match = item.type === "file" && /^data:([^;]+);base64,(.*)$/s.exec(item.uri);
+    const match = item.type === "file" && inlineFileMatch(item.uri);
     if (!match || match[1] !== item.mime || !/^image\//i.test(item.mime)) {
         throw new Error("Unsupported native OpenCode tool-result attachment; expected an inline image");
     }
     return { type: "image", mime_type: item.mime, data: match[2] };
 }
 
-/** Canonical -> native durable message shapes. No private database or HTTP. */
-export async function nativeContext(input, messages, config = {}) {
-    const request = input.request;
-    const providerID = request.model.provider;
-    const modelID = request.model.model;
-    const limits = config.models?.[`${providerID}/${modelID}`] ?? {};
-    const ref = { providerID, id: modelID, variant: request.reasoning?.effort };
-    const model = LanguageModel.make({ id: modelID, provider: providerID,
-        route: { id: modelID, providerMetadataKey: providerID } });
-    const resolved = { ref, model, capabilities: { input: ["text", "image", "pdf"] },
-        limit: { context: limits.context ?? input.window_tokens ?? 0,
-            input: limits.input ?? request.limits?.max_input_tokens ?? 0,
-            output: limits.output ?? request.limits?.max_output_tokens ?? 0 },
-        cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-        ...((limits.native_compaction ?? ((providerID === "openai" || providerID === "openai-codex") && /^gpt-/.test(modelID))) ? { compaction: { type: "native" } } : {}),
-    };
-    const results = new Map();
-    messages.forEach(message => {
-        message.parts.forEach(({ payload }) => {
-            if (payload.ToolResult) results.set(payload.ToolResult.result.call_id, payload.ToolResult.result);
-        });
-    });
-    const native = [];
-    for (const message of messages) {
-        const previous = message.metadata?.opencode_compaction;
-        if (previous) { native.push({ ...previous, id: message.id, type: "compaction", status: "completed" }); continue; }
-        const common = { id: message.id, metadata: message.metadata ?? undefined };
-        if (message.role === "User") {
-            const files = [];
-            message.parts.forEach(({ payload }) => {
-                if (!payload.Image) return;
-                const image = payload.Image.image;
-                if (typeof image.data !== "string") throw new Error("OpenCode compaction cannot read a non-inline image through a model callback");
-                files.push({ mime: image.mime_type, data: image.data, source: { type: "inline" } });
-            });
-            native.push({ ...common, type: "user", text: textParts(message), files });
-        } else if (message.role === "System" || message.role === "Developer") {
-            native.push({ ...common, type: "system", text: textParts(message) });
-        } else if (message.role === "Assistant") {
-            const content = [];
-            message.parts.forEach(({ payload }) => {
-                if (payload.Text) { content.push({ type: "text", text: payload.Text.text }); return; }
-                if (payload.Reasoning || payload.ReasoningSummary) {
-                    content.push({ type: "reasoning", text: (payload.Reasoning ?? payload.ReasoningSummary).text });
-                    return;
-                }
-                if (payload.Opaque) return;
-                if (!payload.ToolCall) throw new Error("Unsupported assistant part in OpenCode compaction");
-                const call = payload.ToolCall.call, result = results.get(call.id);
-                const toolContent = result ? nativeResultContent(result) : [];
-                content.push({ type: "tool", id: call.id, name: call.name,
-                    state: result ? result.ok ? { status: "completed", input: call.args, content: toolContent } :
-                        { status: "error", input: call.args, content: toolContent, error: { message: result.error ?? result.output } } :
-                        { status: "pending", input: call.args } });
-            });
-            native.push({ ...common, type: "assistant", model: message.metadata?.opencode_model ?? ref, content,
-                ...(message.metadata?.opencode_tokens ? { tokens: message.metadata.opencode_tokens } : {}) });
-        } else if (message.role !== "Tool") throw new Error(`Unsupported canonical role ${message.role}`);
-    }
-    const tools = { definitions: (request.tools ?? []).map(tool => ({ type: "tool", name: tool.name,
-        description: tool.description, inputSchema: tool.input_schema })) };
-    const system = await nativeSystemPrompt(request.model, tools.definitions.map(tool => tool.name));
-    const context = { session: { id: "proteus-compaction" }, agent: { id: "build", info: { system } },
-        model: resolved, initial: (request.instructions ?? []).map(part => part.text).join("\n\n"),
-        messages: native, tools };
-    // Core supplies a complete active-prompt estimate independently of native
-    // durable assistant usage. Represent that measurement as an empty native
-    // anchor: the real estimator and due/previous-checkpoint rules still run.
-    if (input.token_estimate != null && native.at(-1)?.type !== "compaction") {
-        native.push({ id: "proteus-prompt-measurement", type: "assistant", model: ref, content: [],
-            tokens: { input: input.token_estimate, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } });
-    }
-    return context;
-}
-
 function canonicalPrompt(message) {
     const parts = message.content.map(part => {
         if (part.type === "text" || part.type === "reasoning") return { Text: { text: part.text } };
-        if (part.type === "tool-call") return { ToolCall: { call: { id: part.id, name: part.name,
-            args: part.input, surface: "function", raw_arguments: null } } };
+        if (part.type === "tool-call") return { ToolCall: { call: decodedFunctionCall(part.id, part.name, part.input) } };
         if (part.type === "tool-result") return canonicalToolResult(part);
         if (part.type === "media" && part.media.data !== undefined) return { Image: { image: {
             data: part.media.data, mime_type: part.media.mediaType } } };
         throw new Error(`Unsupported upstream compaction prompt content ${part.type}`);
     });
-    const canonicalMessage = canonical(({ user: "User", assistant: "Assistant", tool: "Tool", system: "System" })[message.role], parts[0] ?? { Text: { text: "" } }, "runtime");
+    const canonicalMessage = canonical(canonicalRoles[message.role], parts[0] ?? { Text: { text: "" } }, "runtime");
     // Reuse the private vector only after every payload has been validated.
     for (let index = 0; index < parts.length; index++) {
         if (!(index in parts)) continue;
         parts[index] = index === 0 ? canonicalMessage.parts[0]
-            : { part_id: randomUUID(), provenance: "runtime", scope: "conversation", payload: parts[index] };
+            : conversationPart(randomUUID(), "runtime", parts[index]);
     }
     canonicalMessage.parts = parts;
     return canonicalMessage;
@@ -196,7 +95,7 @@ export async function runNativeCompaction(context, template, config, { hostCall,
             signal.throwIfAborted();
             if (response.tool_calls?.length) throw new Error("OpenCode compaction model attempted tool calls");
             const text = response.messages.filter(message => message.role === "Assistant").map(textParts).join("");
-            const finish = { Stop: "stop", Length: "length", ContentFilter: "content-filter" }[response.finish_reason];
+            const finish = summaryFinish[response.finish_reason];
             if (!finish) throw new Error(`OpenCode compaction unsupported model finish ${response.finish_reason}`);
             return Stream.fromIterable([LLMEvent.textDelta({ id: "summary", text }), LLMEvent.finish({ reason: { normalized: finish } })]);
         }, catch: error => {
@@ -243,9 +142,11 @@ export async function runNativeCompaction(context, template, config, { hostCall,
 }
 
 export function createCompactionExport(binding) {
-    if (binding.slot !== "hook" || binding.module_id !== "opencode_compact" || binding.contract_version !== "v1" || binding.composition !== "ordered_many") throw new Error("Expected hook/opencode_compact v1 ordered_many");
+    const manifest = fixedManifest(binding, { slot: "hook", module_id: "opencode_compact" }, "ordered_many");
     const config = validateConfig(binding.module_config);
-    return { manifest: { slot: "hook", module_id: "opencode_compact", contract_version: "v1", composition: "ordered_many", module_features: [], config_schema: configSchema },
+    manifest.config_schema = configSchema;
+    return {
+        manifest,
         async invoke(method, params, invocation) {
             if (method !== "hook.invoke") throw new Error(`Unsupported compaction hook method ${method}`);
             const event = params.event;
@@ -263,24 +164,7 @@ export function createCompactionExport(binding) {
             const native = { type: "compaction", status: "completed", summary: completed.text, recent: completed.recent };
             const serialized = toLLMMessages([{ ...native, id: "checkpoint" }], context.model.ref)[0].content[0].text;
             const checkpoint = canonical("User", { Text: { text: serialized } }, "compactor");
-            const instructions = [];
-            input.messages.forEach(message => {
-                const records = message.metadata?.["opencode/synthetic"];
-                if (records != null) {
-                    // Keep the original spread diagnostic for non-array metadata.
-                    const outer = Array.isArray(records) ? records : [...(message.metadata?.["opencode/synthetic"] ?? [])];
-                    for (const event of outer) instructions.push(event);
-                }
-                message.parts.forEach(part => {
-                    const records = part.payload.ToolResult?.result.metadata?.["opencode/synthetic"];
-                    if (Array.isArray(records)) {
-                        for (let i = 0, length = records.length; i < length; i++) {
-                            if (i in records) instructions.push(records[i]);
-                        }
-                    } else if (records != null) instructions.push(records);
-                });
-            });
-            checkpoint.metadata = { opencode_compaction: native, ...(instructions.length ? { "opencode/synthetic": instructions } : {}) };
+            checkpoint.metadata = { opencode_compaction: native, ...checkpointInstructions(input.messages) };
             const currentUser = input.messages.findLast(message => message.role === "User");
             return { result: { action: "context_preparation", output: { ...event.output, messages: [checkpoint], changed: true,
                 summary: completed.text, user_message_replacements: currentUser ? [{ source_message_id: currentUser.id, replacement_message_id: checkpoint.id }] : [],

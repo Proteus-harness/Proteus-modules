@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import { catalogEntry, reasoningFields } from '../catalog-presentation.mjs';
 
 test('bundled reasoning options can replace live options without replacing display metadata', () => {
-    const live = catalogEntry({ id: 'sample', name: 'Live name', enabled: true,
-        status: 'deprecated', variants: [{ id: 'high' }], settings: { reasoningEffort: 'high' } });
-    const bundledOptions = reasoningFields({ variants: [{ id: 'low' }, { id: 'medium' }],
-        settings: { reasoningEffort: 'medium' } });
-    assert.deepEqual({ ...live, ...bundledOptions }, {
+    const live = { id: 'sample', name: 'Live name', enabled: true, status: 'deprecated',
+        get variants() { throw new Error('shadowed live efforts must not be projected'); } };
+    const effortModel = { variants: [{ id: 'low' }, { id: 'medium' }], settings: { reasoningEffort: 'medium' } };
+    assert.deepEqual(catalogEntry(live, { effortModel }), {
         id: 'sample', display_name: 'Live name', description: null, hidden: true,
         reasoning_efforts: ['low', 'medium'], default_reasoning_effort: 'medium',
     });

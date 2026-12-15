@@ -237,10 +237,18 @@ test('signed and redacted native metadata survives JSON persistence and next req
     collector.push(LLMEvent.reasoningStart({ id: 'r', providerMetadata }));
     collector.push(LLMEvent.reasoningEnd({ id: 'r' }));
     collector.push(LLMEvent.toolCall({ id: 'call', name: 'edit', input: { text: 'unique argument' },
-        namespace: 'workspace', providerMetadata: { opaque: { item_id: 'native-call' } } }));
+        namespace: 'workspace', providerExecuted: false, providerMetadata: { opaque: { item_id: 'native-call' } } }));
     collector.push(finish('tool-calls'));
     const persisted = JSON.parse(JSON.stringify(collector.finish()));
+    const saved = persisted.messages[0].metadata.opencode_native.parts[1];
+    assert.deepEqual(Object.keys(saved), ['type', 'providerMetadata', 'namespace', 'providerExecuted']);
+    Object.assign(saved, { name: 'stale', input: { text: 'stale' }, futureField: 'ignored' });
     const native = await toNativeRequest(request({ messages: persisted.messages }), model);
+    const tool = native.messages[0].content[1];
+    assert.equal(tool.providerExecuted, false);
+    assert.equal(tool.name, 'edit');
+    assert.deepEqual(tool.input, { text: 'unique argument' });
+    assert.equal(Object.hasOwn(tool, 'futureField'), false);
     assert.equal(native.messages[0].content[0].text, '');
     assert.deepEqual(native.messages[0].content[0].providerMetadata, providerMetadata);
     assert.equal(native.messages[0].content[1].namespace, 'workspace');
@@ -313,28 +321,38 @@ test('terminal state rejects duplicate IDs, contradictory finish and invalid usa
     assert.throws(() => final.push(finish()), { code: 'OPENCODE_MALFORMED_OUTPUT' });
 });
 
-test('a projected partial block makes EOF a stream failure even without native start', async () => {
+test('OpenCode EOF depends on native starts and visible output, not the callback mode', async () => {
     const { modelExport } = await import('../adapter.mjs');
-    for (const [event, delta] of [
+    for (const [event, delta, started = true] of [
         [{ type: 'text-end', id: 'one', text: 'answer' }, 'TextDelta'],
         [{ type: 'reasoning-end', id: 'one', text: 'idea' }, 'ReasoningDelta'],
         [{ type: 'tool-input-delta', id: 'one', name: 'fixture', text: '{}' }, 'ToolCallDelta'],
+        [{ type: 'text-start', id: 'one' }],
+        [{ type: 'text-delta', id: 'one', text: ' ' }],
+        [{ type: 'text-end', id: 'one', text: ' ' }, null, false],
+        [{ type: 'tool-input-end', id: 'one', name: 'fixture' }, null, false],
     ]) {
         const adapter = modelExport({ slot: 'model', module_id: 'opencode', contract_version: 'v1',
             module_config: { provider: 'fixture' } }, {
             runtime: { resolve: async () => ({ model }) }, credential: async () => ({}),
             stream: async (_request, _signal, accept) => { await accept(event); },
         });
-        const seen = [];
-        const result = await adapter.invoke('stream', { request: request(), stream: true }, {
-            signal: new AbortController().signal,
-            hostCall: async (method, value) => { assert.equal(method, 'host.model.emit'); seen.push(value); },
-        });
-        assert.equal(seen.length, 1);
-        assert.ok(seen[0].event[delta]); assert.equal(seen[0].sequence, 0);
-        assert.equal(result.event_count, 1);
-        assert.equal(result.terminal.kind, 'stream_error');
-        assert.equal(result.terminal.failure.kind, 'stream_disconnected');
-        assert.deepEqual(result.terminal.failure.completed_messages, []);
+        for (const stream of [true, false]) {
+            const seen = [];
+            const result = await adapter.invoke('stream', { request: request(), stream }, {
+                signal: new AbortController().signal,
+                hostCall: async (method, value) => { assert.equal(method, 'host.model.emit'); seen.push(value); },
+            });
+            assert.equal(seen.length, stream && delta ? 1 : 0);
+            if (seen.length) {
+                assert.ok(seen[0].event[delta]);
+                assert.equal(seen[0].sequence, 0);
+            }
+            assert.equal(result.event_count, seen.length);
+            assert.equal(result.terminal.kind, started ? 'stream_error' : 'request_error');
+            assert.deepEqual(result.terminal.failure.kind,
+                started ? 'stream_disconnected' : { retryable: { retry_delay_ms: null } });
+            assert.deepEqual(result.terminal.failure.completed_messages, []);
+        }
     }
 });

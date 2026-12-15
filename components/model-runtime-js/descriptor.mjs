@@ -9,3 +9,7 @@ export function chatDescriptor(adapter_id, { tools, parallel, reasoning, image, 
         max_input_tokens: inputLimit, max_output_tokens: outputLimit,
     } };
 }
+
+export function modelManifest(module_id, module_features, config_schema) {
+    return { slot: "model", module_id, contract_version: "v1", composition: "select_one", module_features, config_schema };
+}

@@ -13,7 +13,7 @@ use proteus_contracts::standard_process_authority::{
 use proteus_contracts::{
     contracts::{
         ContextPreparationInput, ContextPreparationOutput, ExecutionAttribution, HookEvent,
-        HookHost, HookInput, HookResponse,
+        HookHost, HookInput, HookResponse, ProcessComponentExportRef,
     },
     domain::{
         ContextChunk, ContextRenderMode, HistoryCompactionReport, ModelRef, ToolCall, ToolResult,
@@ -42,36 +42,44 @@ fn strategy(module_id: &str) -> Value {
     }
 }
 
-struct SummaryHost;
+enum PreparationHost {
+    NoModel,
+    Summary,
+    DelayedSummary,
+}
 
-struct DelayedSummaryHost;
-struct NoModelHost;
 #[async_trait]
-impl HookHost for NoModelHost {
+impl HookHost for PreparationHost {
+    async fn execute_tool(&self, _call: ToolCall) -> anyhow::Result<ToolResult> {
+        match self {
+            Self::NoModel => anyhow::bail!("standalone preparation has no tools"),
+            _ => anyhow::bail!("summary fixture does not execute tools"),
+        }
+    }
+
     async fn complete_model(
         &self,
         _request: CanonicalModelRequest,
     ) -> anyhow::Result<CanonicalModelResponse> {
-        anyhow::bail!("standalone preparation has no model")
-    }
-    async fn execute_tool(&self, _call: ToolCall) -> anyhow::Result<ToolResult> {
-        anyhow::bail!("standalone preparation has no tools")
+        match self {
+            Self::NoModel => anyhow::bail!("standalone preparation has no model"),
+            Self::Summary => {}
+            Self::DelayedSummary => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+        Ok(CanonicalModelResponse::new(
+            CanonicalMessage::text(MessageRole::Assistant, "Continue the current task."),
+            vec![],
+            FinishReason::Stop,
+        ))
     }
 }
 
-#[async_trait]
-impl HookHost for DelayedSummaryHost {
-    async fn execute_tool(&self, _call: ToolCall) -> anyhow::Result<ToolResult> {
-        anyhow::bail!("summary fixture does not execute tools")
-    }
-
-    async fn complete_model(
-        &self,
-        request: CanonicalModelRequest,
-    ) -> anyhow::Result<CanonicalModelResponse> {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        SummaryHost.complete_model(request).await
-    }
+async fn hook_registry(config: AppConfig, cwd: &Path) -> RuntimeRegistry {
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || RuntimeRegistry::from_config(&config, cwd))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -82,14 +90,7 @@ async fn explicit_compactor_budget_limits_the_whole_model_callback() {
         value["components"]["swappable-compactor"]["exports"]["hook"]["codex_compact"]["timeout_ms"] =
             json!(budget);
         let config: AppConfig = serde_json::from_value(value).unwrap();
-        let cwd = workspace.path().to_path_buf();
-        let registry = tokio::task::spawn_blocking({
-            let cwd = cwd.clone();
-            move || RuntimeRegistry::from_config(&config, cwd)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let registry = hook_registry(config, workspace.path()).await;
         let input = ContextPreparationInput::new(
             history(),
             Some(CanonicalModelRequest::new(
@@ -102,7 +103,7 @@ async fn explicit_compactor_budget_limits_the_whole_model_callback() {
             &registry,
             input,
             workspace.path(),
-            Arc::new(DelayedSummaryHost),
+            PreparationHost::DelayedSummary,
         )
         .await;
         if succeeds {
@@ -110,24 +111,6 @@ async fn explicit_compactor_budget_limits_the_whole_model_callback() {
         } else {
             assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
         }
-    }
-}
-
-#[async_trait]
-impl HookHost for SummaryHost {
-    async fn execute_tool(&self, _call: ToolCall) -> anyhow::Result<ToolResult> {
-        anyhow::bail!("summary fixture does not execute tools")
-    }
-
-    async fn complete_model(
-        &self,
-        _request: CanonicalModelRequest,
-    ) -> anyhow::Result<CanonicalModelResponse> {
-        Ok(CanonicalModelResponse::new(
-            CanonicalMessage::text(MessageRole::Assistant, "Continue the current task."),
-            vec![],
-            FinishReason::Stop,
-        ))
     }
 }
 
@@ -148,12 +131,12 @@ async fn prepare(
     registry: &RuntimeRegistry,
     input: ContextPreparationInput,
     cwd: &Path,
-    host: Arc<dyn HookHost>,
+    host: PreparationHost,
 ) -> anyhow::Result<ContextPreparationOutput> {
     let original = input.messages.clone();
     match registry.hooks[0]
         .1
-        .invoke(hook_input(input, cwd), host)
+        .invoke(hook_input(input, cwd), Arc::new(host))
         .await?
     {
         HookResponse::ContextPreparation { output } => Ok(output),
@@ -243,14 +226,7 @@ async fn pinned_base_instructions_cross_the_real_hook_boundary() {
         model_standard::{InstructionBlock, InstructionKind},
     };
     let workspace = tempfile::tempdir().unwrap();
-    let cwd = workspace.path().to_path_buf();
-    let registry = tokio::task::spawn_blocking({
-        let cwd = cwd.clone();
-        move || RuntimeRegistry::from_config(&config("codex_base_instructions"), cwd)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let registry = hook_registry(config("codex_base_instructions"), workspace.path()).await;
     for (model, expected) in [
         (
             "gpt-6.1-sol",
@@ -280,12 +256,12 @@ async fn pinned_base_instructions_cross_the_real_hook_boundary() {
         let input = HookInput {
             event: event.clone(),
             attribution: ExecutionAttribution::detached(new_execution_id()),
-            cwd: cwd.clone(),
+            cwd: workspace.path().to_path_buf(),
             conversation: None,
         };
         let response = registry.hooks[0]
             .1
-            .invoke(input, Arc::new(NoModelHost))
+            .invoke(input, Arc::new(PreparationHost::NoModel))
             .await
             .unwrap();
         let HookResponse::ModelInstructions { instructions } = &response else {
@@ -306,15 +282,8 @@ async fn pinned_base_instructions_cross_the_real_hook_boundary() {
 
 async fn check_names(module_id: &str) {
     let workspace = tempfile::tempdir().unwrap();
-    let cwd = workspace.path().to_path_buf();
-    let registry = tokio::task::spawn_blocking({
-        let cwd = cwd.clone();
-        let config = config(module_id);
-        move || RuntimeRegistry::from_config(&config, cwd)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let cwd = workspace.path();
+    let registry = hook_registry(config(module_id), cwd).await;
     let original = history();
     let mut baseline = None;
     for (case, rename) in [
@@ -338,12 +307,12 @@ async fn check_names(module_id: &str) {
             }),
         )
         .with_token_estimate(Some(100_000));
-        let host: Arc<dyn HookHost> = if module_id == "codex_compact" {
-            Arc::new(SummaryHost)
+        let host = if module_id == "codex_compact" {
+            PreparationHost::Summary
         } else {
-            Arc::new(NoModelHost)
+            PreparationHost::NoModel
         };
-        let output = prepare(&registry, input.clone(), &cwd, host).await.unwrap();
+        let output = prepare(&registry, input.clone(), cwd, host).await.unwrap();
         assert!(output.changed, "{module_id}: {case} must still compact");
         let report = HistoryCompactionReport::from_context_preparation_output(&input, &output);
         assert_eq!(report.input_messages, messages.len());
@@ -414,59 +383,49 @@ async fn python_preparation_is_model_free_and_uses_scope_not_workflow_message_na
     check_names("python_suffix").await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn python_compactor_rejects_invalid_launch_settings_and_canonical_scope() {
-    let workspace = tempfile::tempdir().unwrap();
+async fn connect_python_compactor(
+    cwd: &Path,
+    name: &str,
+    settings: Value,
+) -> anyhow::Result<(ComponentBroker, ProcessComponentExportRef)> {
     let version = current_process_contract_authority("hook")
         .unwrap()
         .contract_version;
-    let invalid_export = ProcessExportBinding::new(
-        "hook",
-        "python_suffix",
-        version,
-        json!({"retain_user_turns": 0}),
-    )
-    .unwrap();
-    let invalid_binding = ProcessComponentBinding::new(
-        "invalid-python-compactor",
-        [invalid_export],
-        PROCESS_CONTRACT_AUTHORITIES,
-    )
-    .unwrap();
-    let invalid_spec = ProcessSpec::new("python3")
+    let export = ProcessExportBinding::new("hook", "python_suffix", version, settings).unwrap();
+    let target = export.export_ref();
+    let binding =
+        ProcessComponentBinding::new(name, [export], PROCESS_CONTRACT_AUTHORITIES).unwrap();
+    let spec = ProcessSpec::new("python3")
         .arg(python_worker().display().to_string())
-        .cwd(workspace.path())
+        .cwd(cwd)
         .env("PYTHONDONTWRITEBYTECODE", "1");
-    let error = tokio::task::spawn_blocking(move || {
-        ComponentBroker::connect(
-            invalid_spec,
-            invalid_binding,
-            ComponentBrokerOptions::default(),
-        )
+    let broker = tokio::task::spawn_blocking(move || {
+        ComponentBroker::connect(spec, binding, ComponentBrokerOptions::default())
     })
     .await
-    .unwrap()
+    .unwrap()?;
+    Ok((broker, target))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_compactor_rejects_invalid_launch_settings_and_canonical_scope() {
+    let workspace = tempfile::tempdir().unwrap();
+    let error = connect_python_compactor(
+        workspace.path(),
+        "invalid-python-compactor",
+        json!({"retain_user_turns": 0}),
+    )
+    .await
     .err()
     .expect("invalid strategy must fail initialize before any compaction invocation");
     assert!(
         format!("{error:#}").contains("retain_user_turns must be a positive integer"),
         "{error:#}"
     );
-    let export = ProcessExportBinding::new("hook", "python_suffix", version, json!({})).unwrap();
-    let target = export.export_ref();
-    let binding =
-        ProcessComponentBinding::new("python-compactor", [export], PROCESS_CONTRACT_AUTHORITIES)
+    let (broker, target) =
+        connect_python_compactor(workspace.path(), "python-compactor", json!({}))
+            .await
             .unwrap();
-    let spec = ProcessSpec::new("python3")
-        .arg(python_worker().display().to_string())
-        .cwd(workspace.path())
-        .env("PYTHONDONTWRITEBYTECODE", "1");
-    let broker = tokio::task::spawn_blocking(move || {
-        ComponentBroker::connect(spec, binding, ComponentBrokerOptions::default())
-    })
-    .await
-    .unwrap()
-    .unwrap();
     let input = ContextPreparationInput::new(history(), None);
     let valid = serde_json::to_value(hook_input(input, workspace.path())).unwrap();
     for scope in [

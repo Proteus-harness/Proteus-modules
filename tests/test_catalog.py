@@ -4,9 +4,12 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+from runpy import run_path
 import tempfile
 import unittest
 from unittest.mock import patch
+
+write_package = run_path(str(Path(__file__).with_name("module_package_fixture.py")))["write_package"]
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,14 +25,8 @@ class CatalogTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
 
     def add_package(self, identity, *, slot="tool", version="1.2.3", exports=None):
-        component = self.root / "components" / f"{identity}-module"
-        component.mkdir(parents=True)
-        (component / "Cargo.toml").write_text(
-            f'[package]\nname = "proteus-{identity}-module"\nversion = "{version}"\n'
-            f'[package.metadata.proteus]\nid = "{identity}"\nimplementation = "{slot}/{identity}"\n')
-        (component / "exports.json").write_text(json.dumps(exports or {slot: [identity]}))
-        (self.root / slot / identity).mkdir(parents=True)
-        return component
+        return write_package(self.root, identity, component_name=f"{identity}-module",
+                             version=version, slot=slot, exports=exports)
 
     def test_catalog_contains_exactly_the_independent_delivery_packages(self):
         value = catalog.catalog()

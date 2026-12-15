@@ -263,6 +263,7 @@ async fn shared_constructor_preserves_selected_redirect_policy_without_ambient_p
                 let client = OpenAiResponsesClient::from_provider_config_with_http(
                     config,
                     reqwest::Client::builder().no_proxy().redirect(policy),
+                    Endpoint::Api,
                 )
                 .unwrap();
 
@@ -423,7 +424,7 @@ async fn metadata_reads_refresh_once_and_never_use_inference_retries() {
                     assert_eq!(requests[2].headers["authorization"], "Bearer rotated");
                     assert_eq!(requests[2].headers["chatgpt-account-id"], "fixture-account");
                 }
-                let codex = client.codex.as_ref().unwrap();
+                let codex = client.subscription();
                 assert!(codex.catalog.lock().await.is_none());
                 assert!(codex.quota.lock().await.is_none());
             }

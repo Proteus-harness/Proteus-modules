@@ -1,3 +1,4 @@
+import { nativeModelRef, stepSessionId } from "./native-identity.mjs";
 import { Effect } from "effect";
 import { AIError, ProviderInternalError, TransportError } from "@opencode/ai";
 import { policy } from "@opencode/core/session/runner/retry";
@@ -5,7 +6,7 @@ import { policy } from "@opencode/core/session/runner/retry";
 // One native retry schedule belongs to one sampling request. Confirmed tool
 // results already belong to the request and survive each new model attempt.
 export async function createRetryDelay(runtime, signal) {
-    const sessionID = runtime.conversation?.session_id ?? runtime.execution_id;
+    const sessionID = stepSessionId(runtime);
     let pendingPolicy;
     return async (failure) => {
         signal.throwIfAborted();
@@ -23,7 +24,7 @@ export async function createRetryDelay(runtime, signal) {
             cause: new AIError({ reason }),
             error: { type: "provider.transport", message: failure.message },
             agent: "build",
-            model: { providerID: runtime.model_ref.provider, id: runtime.model_ref.model },
+            model: nativeModelRef(runtime.model_ref),
             hook: () => Effect.void,
             retry: true,
         };

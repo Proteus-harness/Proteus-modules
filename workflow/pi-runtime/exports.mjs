@@ -2,47 +2,16 @@ import { workflow } from "./loop.mjs";
 import { preparation, preparationFromJsonLine } from "./compaction.mjs";
 import { context } from "./context.mjs";
 
-const slots = {
-    workflow: { id: "pi_loop", version: "v1", method: "run", handle: workflow },
-    hook: { id: "pi_compact", version: "v1", method: "hook.invoke" },
-    context: { id: "pi_context", version: "v1", method: "build", handle: context },
-};
+import { bind } from "./binding.mjs";
+
+// The direct API stays synchronous, including validation and method errors.
+const direct = { workflow, context, preparation };
+const jsonLine = { workflow, context, preparation: preparationFromJsonLine };
 
 export function createExport(binding) {
-    return createBoundExport(binding, preparation);
+    return bind(binding, direct);
 }
 
 export function createJsonLineExport(binding) {
-    return createBoundExport(binding, preparationFromJsonLine);
-}
-
-function createBoundExport(binding, prepare) {
-    const contract = slots[binding.slot];
-    if (
-        !contract ||
-        binding.module_id !== contract.id ||
-        binding.contract_version !== contract.version ||
-        Object.keys(binding.module_config).some(key => key !== "catalog_provider" || binding.slot === "context") ||
-        (binding.module_config.catalog_provider !== undefined &&
-            !["openai-codex", "opencode-go"].includes(binding.module_config.catalog_provider))
-    )
-        throw new Error("Invalid Pi export binding");
-    const handle = contract.handle ?? prepare;
-    return {
-        manifest: {
-            slot: binding.slot,
-            module_id: contract.id,
-            contract_version: contract.version,
-            composition: binding.slot === "hook" ? "ordered_many" : "select_one",
-            module_features: [],
-            config_schema: null,
-        },
-        invoke(method, params, invocation) {
-            if (method !== contract.method) throw new Error("Unsupported Pi invocation " + method);
-            return handle(params, {
-                ...invocation,
-                catalogProvider: binding.module_config.catalog_provider ?? "openai-codex",
-            });
-        },
-    };
+    return bind(binding, jsonLine);
 }

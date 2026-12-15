@@ -1,5 +1,6 @@
 //! Metadata-invalidated bounded catalog cache; never used to authorize execution.
 use super::*;
+use crate::backend::PrefixHint;
 use hashlink::LinkedHashMap;
 use proteus_contracts::model_standard::CanonicalMessage;
 use std::{borrow::Cow, collections::hash_map::RandomState, fs::Metadata, time::UNIX_EPOCH};
@@ -129,6 +130,69 @@ pub(super) struct CachedSummary {
     summary: StorageSessionSummary,
 }
 
+#[derive(Clone)]
+pub(super) struct PrefixCache {
+    pub stamps: Arc<SourceStamp>,
+    pub revision: StorageRevision,
+    pub hint: PrefixHint,
+    pub blob_digest: Option<durable::BlobStampDigest>,
+}
+
+impl PrefixCache {
+    // Derive the inventory witness from the observation, not from a
+    // separately supplied digest. An unavailable inventory stays unverified.
+    pub(super) fn from_observation(
+        stamps: Arc<SourceStamp>,
+        revision: StorageRevision,
+        hint: PrefixHint,
+        blobs: Option<&durable::BlobStamps>,
+    ) -> Self {
+        Self {
+            stamps,
+            revision,
+            hint,
+            blob_digest: blobs.map(durable::blob_stamp_digest),
+        }
+    }
+
+    // Snapshot and Display project the same sealed reader into the resident catalog.
+    pub(super) fn replayed(
+        stamps: SourceStamp,
+        revision: StorageRevision,
+        source: &dyn crate::backend::RecordSnapshot,
+        blobs: &durable::BlobStamps,
+    ) -> Self {
+        Self::from_observation(
+            Arc::new(stamps),
+            revision,
+            PrefixHint {
+                extent: source.extent(),
+                fingerprint: source.fingerprint().to_owned(),
+            },
+            Some(blobs),
+        )
+    }
+
+    pub(super) fn valid_at(&self, dir: &Path, stamps: &SourceStamp) -> bool {
+        self.valid_at_with_cancellation(dir, stamps, &|| false)
+    }
+
+    pub(super) fn valid_at_with_cancellation(
+        &self,
+        dir: &Path,
+        stamps: &SourceStamp,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        self.stamps.as_ref() == stamps
+            && self.blob_digest.is_some_and(|digest| {
+                durable::blob_stamps_with_cancellation(dir, cancelled)
+                    .as_ref()
+                    .map(durable::blob_stamp_digest)
+                    == Some(digest)
+            })
+    }
+}
+
 /// Authority for a resident fold starts at a verified replay and advances
 /// only across this writer's own successful appends.
 pub(super) struct WriterHead {
@@ -139,8 +203,8 @@ pub(super) struct WriterHead {
 }
 
 impl WriterHead {
-    pub(super) fn prefix_hint(&self) -> crate::backend::PrefixHint {
-        crate::backend::PrefixHint {
+    pub(super) fn prefix_hint(&self) -> PrefixHint {
+        PrefixHint {
             extent: self.extent,
             fingerprint: crate::io::digest_hex(self.hash.clone().finish()),
         }
@@ -172,13 +236,13 @@ impl State {
     pub(super) fn catalog_before_sqlite_close(
         &self,
         session: &SessionLocator,
-    ) -> Option<(PathBuf, &super::views::PrefixCache, &StorageSessionSummary)> {
+    ) -> Option<(PathBuf, &PrefixCache, &StorageSessionSummary)> {
         if !matches!(self.kind, BackendKind::Sqlite) {
             return None;
         }
         let cached = self.catalog.get(session)?;
         let prefix = self.prefixes.get(session)?;
-        let dir = self.checked_path(session).ok()?;
+        let dir = checked_path(session).ok()?;
         let stamps = source_stamp(&dir, self.kind).ok()?;
         if *cached.stamps != stamps || !prefix.valid_at(&dir, &stamps) {
             return None;
@@ -190,28 +254,27 @@ impl State {
         &mut self,
         dir: &Path,
         summary: StorageSessionSummary,
-        prefix: &super::views::PrefixCache,
+        prefix: PrefixCache,
         blobs: &durable::BlobStamps,
     ) {
-        durable::save(self.kind, dir, &summary, prefix, blobs);
-        self.remember_catalog_head(Cow::Owned(summary), prefix.clone());
+        durable::save(self.kind, dir, &summary, &prefix, blobs);
+        self.remember_catalog_head(Cow::Owned(summary), prefix);
     }
 
     pub(super) fn remember_catalog_head(
         &mut self,
         summary: Cow<'_, StorageSessionSummary>,
-        prefix: super::views::PrefixCache,
+        prefix: PrefixCache,
     ) {
         let stamps = Arc::clone(&prefix.stamps);
-        self.prefixes
-            .remember(Cow::Borrowed(&summary.descriptor.session), prefix);
+        self.remember_prefix(Cow::Borrowed(&summary.descriptor.session), prefix);
         self.remember_summary(stamps, summary.into_owned());
     }
 
     pub(super) fn resident_catalog_paths(&self) -> HashSet<PathBuf> {
         self.catalog
             .iter()
-            .filter(|(key, _)| self.prefixes.get(key).is_some())
+            .filter(|(key, _)| self.prefixes.contains_key(*key))
             .filter_map(|(_, cached)| cached.summary.descriptor.local_path.clone())
             .collect()
     }
@@ -240,85 +303,65 @@ impl State {
         // The descriptor already owns the lookup key. Only a new entry
         // needs an independent key for the resident queue.
         let session = &value.summary.descriptor.session;
-        if let Some(current) = self.catalog.entries.to_back(session) {
+        if let Some(current) = self.catalog.to_back(session) {
             *current = value;
         } else {
-            self.catalog.insert_new(session.clone(), value);
+            insert_new(&mut self.catalog, session.clone(), value);
+        }
+    }
+
+    fn remember_prefix(&mut self, session: Cow<'_, SessionLocator>, prefix: PrefixCache) {
+        if let Some(current) = self.prefixes.to_back(session.as_ref()) {
+            *current = prefix;
+        } else {
+            insert_new(&mut self.prefixes, session.into_owned(), prefix);
         }
     }
 }
 
 /// Insertion and refresh renew residency; lookup leaves the eviction order alone.
-pub(super) struct CatalogCache<V> {
-    entries: LinkedHashMap<SessionLocator, V, RandomState>,
-}
+pub(super) type CatalogCache<V> = LinkedHashMap<SessionLocator, V, RandomState>;
 
-impl<V> Default for CatalogCache<V> {
-    fn default() -> Self {
-        Self {
-            entries: LinkedHashMap::with_hasher(RandomState::new()),
-        }
+fn insert_new<V>(entries: &mut CatalogCache<V>, session: SessionLocator, value: V) {
+    if entries.len() == MAX_CATALOG_ENTRIES {
+        entries.pop_front();
     }
-}
-
-impl<V> CatalogCache<V> {
-    pub(super) fn get(&self, session: &SessionLocator) -> Option<&V> {
-        self.entries.get(session)
-    }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&SessionLocator, &V)> {
-        self.entries.iter()
-    }
-
-    pub(super) fn remove(&mut self, session: &SessionLocator) -> Option<V> {
-        self.entries.remove(session)
-    }
-
-    pub(super) fn remember(&mut self, session: Cow<'_, SessionLocator>, value: V) {
-        if let Some(current) = self.entries.to_back(session.as_ref()) {
-            *current = value;
-            return;
-        }
-        self.insert_new(session.into_owned(), value);
-    }
-
-    fn insert_new(&mut self, session: SessionLocator, value: V) {
-        if self.entries.len() == MAX_CATALOG_ENTRIES {
-            self.entries.pop_front();
-        }
-        self.entries.insert(session, value);
-    }
+    entries.insert(session, value);
 }
 
 // The readonly replay owns no service handles and publishes no state or files.
 struct CatalogRead {
     descriptor: StorageSessionDescriptor,
     stamps: Arc<SourceStamp>,
-    blobs: Option<durable::BlobStamps>,
+}
+
+// Results admitted after a detached replay always have an initial inventory.
+struct DetachedCatalog {
+    source: CatalogRead,
+    blobs: durable::BlobStamps,
+    projection: Result<Projection>,
 }
 
 // Both replay and a verified sidecar yield the same descriptor-free head.
-pub(super) type Projection = (SessionListFacts, super::views::PrefixCache);
+pub(super) type Projection = (SessionListFacts, PrefixCache);
 
 impl CatalogRead {
     fn replay(
         &self,
         kind: BackendKind,
         dir: &Path,
+        blobs: Option<&durable::BlobStamps>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Projection> {
         check_cancelled(cancelled)?;
         let session = self.descriptor.session.session_id;
         let apply = |fold: &mut Fold, record: JournalReadRecord| {
             check_cancelled(cancelled)?;
-            fold.apply_validated_replayed(session, record)
+            fold.apply_validated_owned(session, record)
         };
         let (fold, hint) = match kind {
             BackendKind::Sqlite => {
-                Sqlite::replay_catalog(dir, session, |fold: &mut Fold, record| {
-                    check_cancelled(cancelled)?;
-                    fold.apply_validated_owned(session, record)
-                })?
+                Sqlite::replay_catalog(dir, session, |fold, record| apply(fold, record.into()))?
             }
             BackendKind::Jsonl => {
                 let (source, fold) = Jsonl::replay_snapshot_with(
@@ -328,22 +371,13 @@ impl CatalogRead {
                     |_| Fold::default(),
                     |fold, record, _, _| apply(fold, record),
                 )?;
-                let hint = crate::backend::PrefixHint {
-                    extent: source.extent(),
-                    fingerprint: source.fingerprint().to_owned(),
-                };
-                (fold, hint)
+                (fold, source.into_hint())
             }
         };
         check_cancelled(cancelled)?;
         Ok((
             SessionListFacts::from_history(fold.validation.history()),
-            super::views::PrefixCache {
-                stamps: Arc::clone(&self.stamps),
-                revision: fold.revision(),
-                hint,
-                blob_digest: self.blobs.as_ref().map(durable::blob_stamp_digest),
-            },
+            PrefixCache::from_observation(Arc::clone(&self.stamps), fold.revision(), hint, blobs),
         ))
     }
 
@@ -351,31 +385,33 @@ impl CatalogRead {
         self,
         state: &mut State,
         dir: &Path,
-        prepared: Option<Projection>,
+        blobs: Option<durable::BlobStamps>,
         audit: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<StorageSessionSummary> {
-        // An unfenced inventory or a stale result needs one replay under this lock.
-        let (facts, prefix) = match prepared {
-            Some(projection) => projection,
-            None => {
-                let projection = self.replay(state.kind, dir, cancelled)?;
-                check_cancelled(cancelled)?;
-                projection
-            }
-        };
+        let projection = self.replay(state.kind, dir, blobs.as_ref(), cancelled)?;
+        check_cancelled(cancelled)?;
+        Ok(self.publish(state, dir, blobs, projection, audit))
+    }
+
+    fn publish(
+        self,
+        state: &mut State,
+        dir: &Path,
+        blobs: Option<durable::BlobStamps>,
+        (facts, prefix): Projection,
+        audit: bool,
+    ) -> StorageSessionSummary {
         let summary = facts.with_descriptor(self.descriptor);
-        if !audit && let Some(blobs) = self.blobs {
+        if !audit && let Some(blobs) = blobs {
             durable::save(state.kind, dir, &summary, &prefix, &blobs);
         }
         if audit {
-            state
-                .prefixes
-                .remember(Cow::Borrowed(&summary.descriptor.session), prefix);
+            state.remember_prefix(Cow::Borrowed(&summary.descriptor.session), prefix);
         } else {
             state.remember_catalog_head(Cow::Borrowed(&summary), prefix);
         }
-        Ok(summary)
+        summary
     }
 }
 
@@ -386,7 +422,7 @@ impl StorageService {
         audit: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<StorageSessionSummary> {
-        let mut state = display::lock_for_read(&self.state, cancelled)?;
+        let mut state = lock_for_read(&self.state, cancelled)?;
         let descriptor = state.open(path)?;
         // prime_catalog also accepts a journal path. Work only in the resolved directory.
         let dir = descriptor
@@ -401,7 +437,7 @@ impl StorageService {
                 .context("Conversation has no journal location")?;
             let current_stamps = || -> Result<SourceStamp> {
                 Ok([
-                    stamp(&conversation_migration::stage_path(&owner.root))?,
+                    stamp(&prepared::stage_path(&owner.root))?,
                     stamp(journal)?,
                     stamp(&conversation::wal_path(journal))?.filter(|stamp| stamp.len != 0),
                 ])
@@ -424,7 +460,7 @@ impl StorageService {
                 SessionListFacts::from_history(fold.validation.history())
             };
             // The full validated history need not wait for the writer lock.
-            let mut state = display::lock_for_read(&self.state, cancelled)?;
+            let mut state = lock_for_read(&self.state, cancelled)?;
             let observed = state.open(dir)?;
             ensure!(
                 observed.session == descriptor.session,
@@ -458,58 +494,60 @@ impl StorageService {
         }
         check_cancelled(cancelled)?;
         let dir = dir.to_path_buf();
-        let read = CatalogRead {
+        let source = CatalogRead {
             descriptor,
             stamps: Arc::new(stamps),
-            blobs: durable::blob_stamps_with_cancellation(&dir, cancelled),
         };
+        let blobs = durable::blob_stamps_with_cancellation(&dir, cancelled);
         check_cancelled(cancelled)?;
-        if read.blobs.is_none() {
+        let Some(blobs) = blobs else {
             // Without a bounded inventory we cannot fence a detached replay.
-            return read.finish_locked(&mut state, &dir, None, audit, cancelled);
-        }
+            return source.finish_locked(&mut state, &dir, None, audit, cancelled);
+        };
         drop(state);
-        let projection = read.replay(self.kind, &dir, cancelled);
-        self.finish_catalog(&dir, read, projection, audit, cancelled)
+        let projection = source.replay(self.kind, &dir, Some(&blobs), cancelled);
+        let detached = DetachedCatalog {
+            source,
+            blobs,
+            projection,
+        };
+        self.finish_catalog(&dir, detached, audit, cancelled)
     }
 
     fn finish_catalog(
         &self,
         dir: &Path,
-        mut read: CatalogRead,
-        projection: Result<Projection>,
+        DetachedCatalog {
+            mut source,
+            blobs,
+            projection,
+        }: DetachedCatalog,
         audit: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<StorageSessionSummary> {
-        let mut state = display::lock_for_read(&self.state, cancelled)?;
+        let mut state = lock_for_read(&self.state, cancelled)?;
         let descriptor = state.open(dir)?;
         ensure!(
-            descriptor.session == read.descriptor.session,
+            descriptor.session == source.descriptor.session,
             "catalog session incarnation changed"
         );
         let stamps = source_stamp(dir, self.kind)?;
-        let same_source = stamps == *read.stamps;
-        let unchanged = if same_source && let Some(previous) = &mut read.blobs {
-            match durable::refresh_blob_stamps(dir, previous, cancelled) {
-                Some(unchanged) => unchanged,
-                None => {
-                    read.blobs = None;
-                    false
-                }
-            }
+        let (inventory, unchanged) = if stamps == *source.stamps {
+            let mut blobs = blobs;
+            let refresh = durable::refresh_blob_stamps(dir, &mut blobs, cancelled);
+            (refresh.map(|_| blobs), refresh == Some(true))
         } else {
-            read.blobs = durable::blob_stamps_with_cancellation(dir, cancelled);
-            same_source && read.blobs.is_none()
+            let observed = durable::blob_stamps_with_cancellation(dir, cancelled);
+            drop(blobs);
+            (observed, false)
         };
         check_cancelled(cancelled)?;
-        let prepared = if unchanged {
-            Some(projection?)
-        } else {
-            // Only retry this candidate; its inventory was refreshed above.
-            read.stamps = Arc::new(stamps);
-            None
-        };
-        read.descriptor = descriptor;
-        read.finish_locked(&mut state, dir, prepared, audit, cancelled)
+        source.descriptor = descriptor;
+        if unchanged {
+            return Ok(source.publish(&mut state, dir, inventory, projection?, audit));
+        }
+        // Only retry this candidate; its inventory was refreshed above.
+        source.stamps = Arc::new(stamps);
+        source.finish_locked(&mut state, dir, inventory, audit, cancelled)
     }
 }

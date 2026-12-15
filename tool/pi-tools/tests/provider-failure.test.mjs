@@ -1,28 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { modelExport, modelFailure } from "../../../model/pi-provider/adapter.mjs";
-import { ModelRuntime } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js";
+import { modelFailure } from "../../../model/pi-provider/adapter.mjs";
 import { streamSimple } from "../node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js";
-import { resolveModel } from "../../../workflow/pi-runtime/upstream.mjs";
+import { model, requestFor, withModelStream } from "./fixtures/pi-provider.mjs";
 
-const model = resolveModel({ model: "deepseek-v4.1-flash" }, "opencode-go");
 const socketMessage = "terminated: other side closed (UND_ERR_SOCKET)";
-const request = {
-    model: { provider: "pi_codex", model: model.id },
-    messages: [],
-    tools: [],
-    instructions: [],
-    tool_choice: "None",
-    reasoning: { effort: "high" },
-    sampling: { temperature: null, top_p: null },
-    limits: { max_output_tokens: null },
-    cache: { routing_key: "session", cache_context: true },
-};
-const binding = {
-    module_id: "pi_codex",
-    contract_version: "v1",
-    module_config: { implementation: "opencode-go" },
-};
+const request = requestFor("session");
 const usage = { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 12 };
 const failed = {
     role: "assistant",
@@ -31,20 +14,6 @@ const failed = {
     errorMessage: socketMessage,
     usage,
 };
-
-function runtimeWithStream(produce) {
-    return { getModel: () => model, streamSimple: produce };
-}
-
-async function withRuntime(runtime, invoke) {
-    const create = ModelRuntime.create;
-    ModelRuntime.create = async () => runtime;
-    try {
-        return await invoke(modelExport(binding));
-    } finally {
-        ModelRuntime.create = create;
-    }
-}
 
 test("real pinned Pi preserves a mid-stream socket cause and never retries inside the adapter", async () => {
     let fetches = 0;
@@ -137,8 +106,8 @@ test("failed native partial text and tools cannot become accepted messages or ef
         content: [{ type: "toolCall", id: "unsafe", name: "write", arguments: { path: "state" } }],
     };
     const emitted = [];
-    await withRuntime(
-        runtimeWithStream(() => {
+    await withModelStream(
+        () => {
             produced++;
             return {
                 async *[Symbol.asyncIterator]() {
@@ -149,7 +118,7 @@ test("failed native partial text and tools cannot become accepted messages or ef
                     return partial;
                 },
             };
-        }),
+        },
         async (adapter) => {
             const result = await adapter.invoke(
                 "stream",
@@ -205,8 +174,8 @@ test("a caller reconnect allocates a fresh assistant identity and preserves acce
     const seen = [],
         emitted = [];
     let attempts = 0;
-    await withRuntime(
-        runtimeWithStream((_, context) => {
+    await withModelStream(
+        (_, context) => {
             seen.push(structuredClone(context));
             const error = attempts++ === 0;
             const message = error
@@ -230,7 +199,7 @@ test("a caller reconnect allocates a fresh assistant identity and preserves acce
                     return message;
                 },
             };
-        }),
+        },
         async (adapter) => {
             const invoke = () =>
                 adapter.invoke(

@@ -1,5 +1,5 @@
 import { canonical } from "../../components/module-runtime-js/canonical.mjs";
-import { piMessage, piMessages, assistant, finishedStream } from "../../components/pi-runtime-js/messages.mjs";
+import { piHistoryProjector, piMessages, assistant, finishedStream } from "../../components/pi-runtime-js/messages.mjs";
 import {
     prepareCompaction,
     compact,
@@ -9,7 +9,7 @@ import {
     convertToLlm,
     createCompactionSummaryMessage,
     resolveModel,
-} from "./upstream.mjs";
+} from "./sdk-sampling.mjs";
 
 export function preparation(params, invocation) {
     return prepare(params, invocation, false);
@@ -36,10 +36,9 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
         ? shouldCompact(hint, model.contextWindow, DEFAULT_COMPACTION_SETTINGS)
         : undefined;
     if (decision === false) {
-        const names = new Map();
         // Keep the same chronological conversion, including its validation
         // errors and cross-row tool names, without retaining the results.
-        messages.forEach(message => { piMessage(message, model, names); });
+        messages.forEach(piHistoryProjector(model));
         return unchanged;
     }
     const pi = piMessages(messages, model);

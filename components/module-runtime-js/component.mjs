@@ -11,27 +11,13 @@ function object(value, required, optional = []) {
 
 export async function runComponent(factory) {
     globalThis.console = new Console({ stdout: process.stderr, stderr: process.stderr });
-    function encodeFrame(frame, isHostCallback) {
-        try {
-            return `${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`;
-        } catch (error) {
-            try {
-                if (isHostCallback) {
-                    const id = frame.id;
-                    const waiter = pending.get(id);
-                    if (waiter && pending.delete(id)) waiter.cleanup();
-                }
-            } finally {
-                throw error;
-            }
-        }
-    }
-    const send = (frame, isHostCallback) => process.stdout.write(encodeFrame(frame, isHostCallback));
+    const encode = frame => `${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`;
+    const send = frame => process.stdout.write(encode(frame));
     const failure = (id, error, code = -32000) => send({ id, error: { code, message: String(error.message ?? error), ...(error.data === undefined ? {} : { data: error.data }) } });
     const exports = new Map();
     const active = new Map();
-    const pending = new Map();
-    const canceledCallbacks = new Set();
+    // A canceled callback retains only a null marker until its one late reply.
+    const callbacks = new Map();
     let generation;
     let hostIdPattern;
     let sequence = 0;
@@ -42,14 +28,27 @@ export async function runComponent(factory) {
         }
     };
     const keyOf = ref => `${ref.slot}/${ref.module_id}`;
+    function takeCallback(id) {
+        const waiter = callbacks.get(id);
+        if (!callbacks.delete(id)) throw new Error("Unmatched callback response");
+        waiter?.cleanup();
+        return waiter;
+    }
     function hostCall(invocationId, signal, method, params) {
         signal.throwIfAborted();
         const id = `m:${generation}:${++sequence}`;
         return new Promise((resolve, reject) => {
-            const canceled = () => { pending.delete(id); canceledCallbacks.add(id); reject(signal.reason); };
+            const canceled = () => { callbacks.set(id, null); reject(signal.reason); };
             signal.addEventListener("abort", canceled, { once: true });
-            pending.set(id, { resolve, reject, cleanup: () => signal.removeEventListener("abort", canceled) });
-            send({ id, method, params: { invocation_id: invocationId, params } }, true);
+            callbacks.set(id, { resolve, reject, cleanup: () => signal.removeEventListener("abort", canceled) });
+            let line;
+            try {
+                line = encode({ id, method, params: { invocation_id: invocationId, params } });
+            } catch (error) {
+                try { if (callbacks.get(id)) takeCallback(id); }
+                finally { throw error; }
+            }
+            process.stdout.write(line);
         });
     }
     async function initialize(request) {
@@ -100,11 +99,8 @@ export async function runComponent(factory) {
             if (request.jsonrpc !== "2.0") throw new Error("jsonrpc must be 2.0");
             if (ready && ("result" in request || "error" in request)) {
                 object(request, ["jsonrpc", "id", "result" in request ? "result" : "error"]);
-                if (canceledCallbacks.delete(request.id)) continue;
-                const waiter = pending.get(request.id);
-                if (!waiter) throw new Error("Unmatched callback response");
-                pending.delete(request.id);
-                waiter.cleanup();
+                const waiter = takeCallback(request.id);
+                if (waiter === null) continue;
                 if (request.error) {
                     const error = new Error(request.error.message);
                     error.data = request.error.data;

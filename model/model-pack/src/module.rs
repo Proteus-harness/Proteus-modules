@@ -144,10 +144,16 @@ impl ModelModule for ProviderModule {
         &self,
         request: proteus_contracts::contracts::ModelInputEstimateRequest,
     ) -> ProcessModuleResult<Option<proteus_contracts::contracts::ModelInputEstimate>> {
-        request.validate().map_err(error)?;
-        self.runtime
-            .block_on(self.provider.model().estimate_input(request))
-            .map_err(error)
+        let estimate = match &self.provider {
+            Provider::Responses(client) => client.local_input_estimate(&request).map_err(error)?,
+            Provider::Messages(_) | Provider::Fake(_) => None,
+        };
+        // Unlike direct Model calls, the module also rejects malformed input
+        // when no estimator is available. Supported input was checked above.
+        if estimate.is_none() {
+            request.validate().map_err(error)?;
+        }
+        Ok(estimate)
     }
 
     fn describe(&self, model: ModelRef) -> ProcessModuleResult<ProcessModelDescriptor> {

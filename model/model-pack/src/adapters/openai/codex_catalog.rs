@@ -49,20 +49,20 @@ impl Catalog {
         let Some(entry) = self.public.models.iter().find(|entry| entry.id == model) else {
             return "medium";
         };
-        let levels = &entry.reasoning_efforts;
-        if let Some(preferred) = self.multi_agent_efforts.get(model)
-            && !matches!(preferred.as_str(), "ultra" | "persistent")
-            && levels.contains(preferred)
-        {
-            return preferred;
+        let local = |level: &str| matches!(level, "ultra" | "persistent");
+        let preferred = self.multi_agent_efforts.get(model).map(String::as_str);
+        let wanted = preferred.filter(|level| !local(level)).unwrap_or("max");
+        let mut max = None;
+        let mut last = "medium";
+        for level in &entry.reasoning_efforts {
+            match level.as_str() {
+                value if value == wanted => return wanted,
+                "max" => max = Some("max"),
+                value if !local(value) => last = value,
+                _ => {}
+            }
         }
-        if levels.iter().any(|level| level == "max") {
-            return "max";
-        }
-        levels
-            .iter()
-            .rfind(|level| !matches!(level.as_str(), "ultra" | "persistent"))
-            .map_or("medium", String::as_str)
+        max.unwrap_or(last)
     }
 }
 

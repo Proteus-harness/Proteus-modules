@@ -1,17 +1,9 @@
 //! Capture display state in the same strict pass that validates its source.
-use super::*;
-#[cfg(all(unix, feature = "private-conversation"))]
+use super::{catalog::durable::matches_source_and_blobs, *};
 use crate::backend::RecordSnapshot;
-use crate::display::{DisplayRecords, DisplayWriter, MAX_STAGING_BYTES, state_fits};
-use crate::snapshot::history_text_at_least;
-use proteus_contracts::contracts::session_storage::{
-    SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, StorageResumeState,
-};
-use std::{
-    sync::{MutexGuard, TryLockError},
-    thread,
-    time::Duration,
-};
+use crate::display::{DisplayWriter, MAX_STAGING_BYTES, state_fits};
+use crate::fold::history_text_at_least;
+use proteus_contracts::contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES;
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
     ensure!(!cancelled(), "display snapshot capture canceled");
@@ -39,36 +31,14 @@ impl Drop for PreparingWriter<'_> {
     }
 }
 
-pub(super) fn lock_for_read<'a, T>(
-    mutex: &'a Mutex<T>,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<MutexGuard<'a, T>> {
-    loop {
-        ensure!(!cancelled(), "storage read canceled");
-        match mutex.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(TryLockError::Poisoned(_)) => bail!("storage read lock poisoned"),
-            // The process cancellation flag cannot wake a blocked mutex waiter.
-            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-
-pub(super) type Prepared = (SnapshotState, StorageDisplaySnapshot);
-
-impl SnapshotState {
-    pub(super) fn project(mut self, state: StorageResumeState, rows: DisplayRecords) -> Prepared {
-        self.display = Some(rows);
-        let snapshot = self.identity.clone();
-        (self, StorageDisplaySnapshot { snapshot, state })
-    }
-}
-
 impl State {
-    fn publish_display(&mut self, prepared: Option<Prepared>) -> Result<SessionStorageResponse> {
-        let projection = prepared.map(|(snapshot, projection)| {
-            self.remember_snapshot(snapshot);
-            projection
+    fn publish_display(
+        &mut self,
+        prepared: Option<views::PreparedDisplay>,
+    ) -> Result<SessionStorageResponse> {
+        let projection = prepared.map(|(snapshot, state)| StorageDisplaySnapshot {
+            snapshot: self.publish_snapshot(snapshot),
+            state,
         });
         Ok(SessionStorageResponse::DisplaySnapshot { projection })
     }
@@ -130,7 +100,7 @@ impl StorageService {
                 let snapshot = SnapshotState::new(identity, source, true, None)?;
                 let prepared = snapshot.project(state, display);
                 let mut service = lock_for_read(&self.state, cancelled)?;
-                service.checked_path(&session)?;
+                checked_path(&session)?;
                 return service.publish_display(Some(prepared));
             }
         }
@@ -140,7 +110,7 @@ impl StorageService {
                 display_checkpoint::project(&dir, &session, &stamps, budget, cancelled)
         {
             let mut state = lock_for_read(&self.state, cancelled)?;
-            state.checked_path(&session)?;
+            checked_path(&session)?;
             if prefix.valid_at_with_cancellation(&dir, &stamps, cancelled)
                 && catalog::source_matches(&dir, self.kind, &stamps)?
             {
@@ -176,21 +146,7 @@ impl StorageService {
                 Ok(())
             };
         let (source, (state, previous_boundary, mut display)) = match self.kind {
-            BackendKind::Jsonl if cfg!(unix) => Jsonl::replay_snapshot_with(
-                &dir,
-                session.session_id,
-                cut,
-                |extent| initialize(DisplayWriter::for_jsonl(budget, extent)),
-                |fold, record, hash, source| apply(fold, record, hash, source.at_pinned_end()),
-            )?,
-            BackendKind::Sqlite => Sqlite::replay_snapshot_owned(
-                &dir,
-                session.session_id,
-                cut,
-                || initialize(DisplayWriter::new(budget)),
-                |fold, record, hash, at_end| apply(fold, record.into(), hash, at_end),
-            )?,
-            BackendKind::Jsonl => {
+            BackendKind::Jsonl if !cfg!(unix) => {
                 let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
                 let version = source.source_version()?;
                 let writer = DisplayWriter::for_jsonl(budget, source.extent());
@@ -210,6 +166,18 @@ impl StorageService {
                 }
                 (source, staged)
             }
+            _ => self.kind.replay_projected::<_, true>(
+                &dir,
+                session.session_id,
+                cut,
+                |extent| {
+                    initialize(match extent {
+                        Some(extent) => DisplayWriter::for_jsonl(budget, extent),
+                        None => DisplayWriter::new(budget),
+                    })
+                },
+                apply,
+            )?,
         };
         check_cancelled(cancelled)?;
         if let Some(writer) = &mut display {
@@ -221,15 +189,8 @@ impl StorageService {
         let identity =
             views::fresh_snapshot(session.clone(), state.revision(), source.fingerprint());
         let head = blobs.map(|blobs| {
-            let prefix = views::PrefixCache {
-                stamps: Arc::new(stamps),
-                revision: identity.revision,
-                hint: crate::backend::PrefixHint {
-                    extent: source.extent(),
-                    fingerprint: identity.content_sha256.clone(),
-                },
-                blob_digest: Some(catalog::durable::blob_stamp_digest(&blobs)),
-            };
+            let prefix =
+                catalog::PrefixCache::replayed(stamps, identity.revision, source.as_ref(), &blobs);
             let summary = catalog::SessionListFacts::from_history(state.validation.history())
                 .with_descriptor(descriptor);
             (prefix, summary, blobs)
@@ -263,16 +224,15 @@ impl StorageService {
 
         let mut state = lock_for_read(&self.state, cancelled)?;
         // Deletion may retire this locator while the fixed-prefix replay runs.
-        state.checked_path(&session)?;
+        checked_path(&session)?;
         if let Some((prefix, summary, blobs)) = head
-            && catalog::source_matches(&dir, self.kind, &prefix.stamps)?
-            && catalog::durable::matches_blob_stamps(&dir, &blobs) == Some(true)
+            && matches_source_and_blobs(&dir, self.kind, &prefix.stamps, &blobs)?
         {
-            state.save_catalog_head(&dir, summary, &prefix, &blobs);
+            state.save_catalog_head(&dir, summary, prefix.clone(), &blobs);
             if matches!(self.kind, BackendKind::Jsonl)
-                && let Some((_, projection)) = &prepared
+                && let Some((_, resume)) = &prepared
             {
-                display_checkpoint::save(&dir, &session, &prefix, &projection.state);
+                display_checkpoint::save(&dir, &session, &prefix, resume);
             }
             if let Some((fold, hash)) = suspended {
                 let verified = catalog::WriterHead {
@@ -299,7 +259,7 @@ impl StorageService {
         let id = session.session_id;
         let mut display = DisplayWriter::new(budget);
         let (mut source, fold) =
-            conversation::replay_with_head(owner, id, cancelled, |fold, record, head| {
+            conversation::replay(owner, id, cancelled, |fold, record, head| {
                 fold.apply_display_read(id, record.into(), |record| {
                     stage_display(&mut display, record, record.session_seq == head.session_seq)
                 })
@@ -321,7 +281,7 @@ impl StorageService {
                 Some((source, state, display))
             });
         let mut service = lock_for_read(&self.state, cancelled)?;
-        service.checked_path(&session)?;
+        checked_path(&session)?;
         let Some((source, state, display)) = prepared else {
             return service.publish_display(None);
         };

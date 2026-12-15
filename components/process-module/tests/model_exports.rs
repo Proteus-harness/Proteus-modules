@@ -1,5 +1,10 @@
+use proteus_core::app_server::{AgentAppServer, AppServerHandle};
 use proteus_core::core::{AppConfig, ModuleCatalog};
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 
 #[test]
 fn optional_model_features_are_intersected_with_the_offer_without_rejecting_future_features() {
@@ -97,36 +102,60 @@ fn reference_model_requires_explicit_implementation_in_opaque_module_config() {
     );
 }
 
+async fn metadata_request(socket: &mut TcpStream) -> String {
+    let mut bytes = Vec::new();
+    loop {
+        let mut chunk = [0; 4096];
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0);
+        let start = bytes.len().saturating_sub(3);
+        bytes.extend_from_slice(&chunk[..n]);
+        if bytes[start..].windows(4).any(|part| part == b"\r\n\r\n") {
+            return String::from_utf8(bytes).unwrap().to_lowercase();
+        }
+    }
+}
+
+async fn subscription(
+    cwd: &std::path::Path,
+    model: &str,
+    auth: Value,
+    mut module: Value,
+    proxy: Option<String>,
+) -> AppServerHandle {
+    let auth_file = cwd.join("chatgpt.json");
+    std::fs::write(&auth_file, auth.to_string()).unwrap();
+    module["implementation"] = json!("openai_codex");
+    module["auth_file"] = json!(auth_file);
+    let mut worker = json!({
+        "command": env!("CARGO_BIN_EXE_proteus-reference-module"),
+        "exports": {"model": {"arbitrary-export": {}}}
+    });
+    if let Some(url) = proxy {
+        worker["env"] = json!({"HTTPS_PROXY":url,"https_proxy":url,"NO_PROXY":"","no_proxy":""});
+    }
+    let config = serde_json::from_value(json!({
+        "active_provider": "subscription",
+        "providers": {"subscription": {"provider": "arbitrary-export", "model": model}},
+        "components": {"models": worker},
+        "module_config": {"model": {"arbitrary-export": module}}
+    }))
+    .unwrap();
+    AgentAppServer::launch(config, cwd.into(), None)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn subscription_catalog_crosses_real_worker_and_updates_app_selection() {
-    use proteus_core::app_server::AgentAppServer;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const CLIENT_VERSION: &str = "0.170.2";
     let cwd = tempfile::tempdir().unwrap();
-    let auth_file = cwd.path().join("chatgpt.json");
-    std::fs::write(
-        &auth_file,
-        json!({"access_token": "catalog-access", "refresh_token": "catalog-refresh",
-        "account_id": "catalog-account", "expires_at": u64::MAX / 2})
-        .to_string(),
-    )
-    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let remote = tokio::spawn(async move {
         for quota_request in [false, true] {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            loop {
-                let mut chunk = [0; 4096];
-                let n = socket.read(&mut chunk).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&chunk[..n]);
-                if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let request = String::from_utf8(bytes).unwrap().to_lowercase();
+            let request = metadata_request(&mut socket).await;
             let expected = if quota_request {
                 "get /wham/usage http/1.1".to_owned()
             } else {
@@ -148,14 +177,16 @@ async fn subscription_catalog_crosses_real_worker_and_updates_app_selection() {
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         }
     });
-    let config: AppConfig = serde_json::from_value(json!({
-        "active_provider": "subscription", "providers": {"subscription": {"provider": "arbitrary-export", "model": "discovered-a"}},
-        "components": {"models": {"command": env!("CARGO_BIN_EXE_proteus-reference-module"), "exports": {"model": {"arbitrary-export": {}}}}},
-        "module_config": {"model": {"arbitrary-export": {"implementation": "openai_codex", "client_version": CLIENT_VERSION, "auth_file": auth_file, "base_url": base_url, "quota_url": format!("{base_url}/wham/usage")}}}
-    })).unwrap();
-    let server = AgentAppServer::launch(config, cwd.path().to_path_buf(), None)
-        .await
-        .unwrap();
+    let server = subscription(
+        cwd.path(),
+        "discovered-a",
+        json!({"access_token":"catalog-access","refresh_token":"catalog-refresh",
+               "account_id":"catalog-account","expires_at":u64::MAX / 2}),
+        json!({"base_url":base_url,
+               "quota_url":format!("{base_url}/wham/usage"),"client_version":CLIENT_VERSION}),
+        None,
+    )
+    .await;
     let summary = server.config_summary().await;
     assert!(summary["model_catalog_error"].is_null(), "{summary}");
     assert_eq!(summary["model_options"][1]["name"], "discovered-b");
@@ -188,18 +219,7 @@ async fn subscription_catalog_crosses_real_worker_and_updates_app_selection() {
 
 #[tokio::test]
 async fn subscription_metadata_reports_proxy_failure_without_credentials_or_response_body() {
-    use proteus_core::app_server::AgentAppServer;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let cwd = tempfile::tempdir().unwrap();
-    let auth_file = cwd.path().join("chatgpt.json");
-    std::fs::write(
-        &auth_file,
-        json!({"access_token": "private-access-token", "refresh_token": "private-refresh-token",
-            "account_id": "private-account", "expires_at": u64::MAX / 2})
-        .to_string(),
-    )
-    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = format!(
         "http://private-proxy-user:private-proxy-password@{}",
@@ -212,50 +232,27 @@ async fn subscription_metadata_reports_proxy_failure_without_credentials_or_resp
                     .await
                     .unwrap()
                     .unwrap();
-            let mut bytes = Vec::new();
-            loop {
-                let mut chunk = [0; 4096];
-                let n = socket.read(&mut chunk).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&chunk[..n]);
-                if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let request = String::from_utf8(bytes).unwrap().to_lowercase();
+            let request = metadata_request(&mut socket).await;
             assert!(request.starts_with("connect metadata.fixture.invalid:443 http/1.1"));
             assert!(request.contains("proxy-authorization: basic "));
             let body = "private-proxy-response-body";
-            socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
+            let response = format!(
+                "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let config: AppConfig = serde_json::from_value(json!({
-        "active_provider": "subscription",
-        "providers": {"subscription": {"provider": "arbitrary-export", "model": "configured-model"}},
-        "components": {"models": {
-            "command": env!("CARGO_BIN_EXE_proteus-reference-module"),
-            "env": {"HTTPS_PROXY": proxy, "https_proxy": proxy, "NO_PROXY": "", "no_proxy": ""},
-            "exports": {"model": {"arbitrary-export": {}}}
-        }},
-        "module_config": {"model": {"arbitrary-export": {
-            "implementation": "openai_codex", "auth_file": auth_file,
-            "base_url": "https://metadata.fixture.invalid",
-            "quota_url": "https://metadata.fixture.invalid/wham/usage"
-        }}}
-    }))
-    .unwrap();
-    let server = AgentAppServer::launch(config, cwd.path().to_path_buf(), None)
-        .await
-        .unwrap();
+    let server = subscription(
+        cwd.path(),
+        "configured-model",
+        json!({"access_token":"private-access-token","refresh_token":"private-refresh-token",
+               "account_id":"private-account","expires_at":u64::MAX / 2}),
+        json!({"base_url":"https://metadata.fixture.invalid",
+               "quota_url":"https://metadata.fixture.invalid/wham/usage"}),
+        Some(proxy),
+    )
+    .await;
     let summary = server.config_summary().await;
     let catalog_error = summary["model_catalog_error"].as_str().unwrap();
     let quota_error = format!("{:#}", server.model_quota().await.unwrap_err());

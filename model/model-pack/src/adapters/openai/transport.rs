@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 use super::{
-    OpenAiResponsesClient, ResponseMode, errors::ensure_success, go::Go, request::encode_request,
+    Endpoint, OpenAiResponsesClient, ResponseMode, errors::ensure_success, go::Go,
+    request::encode_request,
 };
 use crate::{
     adapters::{
@@ -100,16 +101,16 @@ impl OpenAiResponsesClient {
         let mut client = Self::from_provider_config_with_http(
             config,
             reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+            Endpoint::Codex(Arc::new(super::Subscription {
+                auth,
+                quota_url,
+                client_version,
+                catalog: Default::default(),
+                quota: Default::default(),
+            })),
         )?;
         client.base_url = base_url;
         client.secret_config = Value::Null;
-        client.codex = Some(Arc::new(super::Subscription {
-            auth,
-            quota_url,
-            client_version,
-            catalog: Default::default(),
-            quota: Default::default(),
-        }));
         Ok(client)
     }
 
@@ -147,9 +148,9 @@ impl OpenAiResponsesClient {
         let mut client = Self::from_provider_config_with_http(
             transport,
             reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+            Endpoint::Go(Arc::clone(go)),
         )?;
         client.secret_config = config;
-        client.go = Some(Arc::clone(go));
         // Go resolves these inputs per request. An explicit null is not absence.
         if let Some(fields) = client.secret_config.as_object_mut() {
             fields.retain(|key, _| matches!(key.as_str(), "api_key" | "database_path"));
@@ -185,16 +186,17 @@ impl OpenAiResponsesClient {
             &self.model_profile,
             mode == ResponseMode::StreamWithFallback,
         )?;
-        if self.codex.is_some() || self.model_profile.public_api {
-            super::reasoning::apply_mode(&mut body, self.codex.is_some())?;
+        let codex = matches!(self.endpoint, Endpoint::Codex(_));
+        if codex || self.model_profile.public_api {
+            super::reasoning::apply_mode(&mut body, codex)?;
         }
-        if let Some(go) = &self.go {
+        if let Endpoint::Go(go) = &self.endpoint {
             go.filter_sampling(&request.model.model, &mut body)?;
         }
         if mode != ResponseMode::Complete {
             body["stream"] = json!(true);
         }
-        if self.codex.is_some() {
+        if codex {
             body.as_object_mut().unwrap().remove("temperature");
             body.as_object_mut().unwrap().remove("top_p");
             // Codex's subscription Responses endpoint is streaming-only and
@@ -214,9 +216,9 @@ impl OpenAiResponsesClient {
         &self,
         client_metadata: &BTreeMap<String, String>,
     ) -> Result<HeaderMap> {
-        if self.codex.is_none() {
+        if !matches!(self.endpoint, Endpoint::Codex(_)) {
             let mut headers = self.api_identity.headers(client_metadata)?;
-            if self.go.is_some() {
+            if matches!(self.endpoint, Endpoint::Go(_)) {
                 let session = headers["x-opencode-session"].clone();
                 for name in [
                     "x-opencode-session-id",
@@ -253,26 +255,27 @@ impl OpenAiResponsesClient {
         identity_headers: &HeaderMap,
     ) -> Result<reqwest::Response> {
         let url = format!("{}/responses", self.base_url);
-        let (headers, refresh) = if let Some(codex) = &self.codex {
-            let auth = &codex.auth;
-            // Only this mode needs asynchronous subscription metadata.
-            if body["reasoning"]["effort"] == "ultra" {
-                let model = body["model"].as_str().context("missing Codex model")?;
-                let catalog = self.subscription_catalog(codex).await?;
-                body["reasoning"]["effort"] = json!(catalog.ultra_effort(model));
-            }
-            let access = auth.access(None).await?;
-            (access.headers, Some((auth, access.token)))
-        } else {
-            let key = match &self.go {
-                Some(go) => go.key(&self.secret_config)?,
-                None => self.api_key()?,
-            };
+        let bearer_headers = |key: String| -> Result<HeaderMap> {
             let mut bearer = HeaderValue::from_str(&format!("Bearer {key}"))?;
             bearer.set_sensitive(true);
             let mut headers = HeaderMap::new();
             headers.insert(AUTHORIZATION, bearer);
-            (headers, None)
+            Ok(headers)
+        };
+        let (headers, refresh) = match &self.endpoint {
+            Endpoint::Api => (bearer_headers(self.api_key()?)?, None),
+            Endpoint::Go(go) => (bearer_headers(go.key(&self.secret_config)?)?, None),
+            Endpoint::Codex(codex) => {
+                let auth = &codex.auth;
+                // Only this mode needs asynchronous subscription metadata.
+                if body["reasoning"]["effort"] == "ultra" {
+                    let model = body["model"].as_str().context("missing Codex model")?;
+                    let catalog = self.subscription_catalog(codex).await?;
+                    body["reasoning"]["effort"] = json!(catalog.ultra_effort(model));
+                }
+                let access = auth.access(None).await?;
+                (access.headers, Some((auth, access.token)))
+            }
         };
         let mut request = self
             .http

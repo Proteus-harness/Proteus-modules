@@ -1,6 +1,7 @@
+import { piContextChunk } from "../../components/pi-runtime-js/prompt-chunk.mjs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DefaultResourceLoader, SettingsManager } from "./upstream.mjs";
+import { DefaultResourceLoader, SettingsManager } from "./sdk-context.mjs";
 
 export async function context(params, { signal } = {}) {
     signal?.throwIfAborted();
@@ -18,23 +19,11 @@ export async function context(params, { signal } = {}) {
     });
     await loader.reload();
     signal?.throwIfAborted();
-    const chunks = loader.getAgentsFiles().agentsFiles.map((file) => ({
-        source: "pi:project_context",
-        path: file.path,
-        content: file.content,
-        render_mode: "verbatim",
-        score: null,
-        metadata: null,
-    }));
+    const chunks = loader.getAgentsFiles().agentsFiles.map(file => piContextChunk("project", file.path, file.content));
     const system = loader.getSystemPrompt();
-    if (system !== undefined) chunks.push({
-        source: "pi:system_prompt", path: loader.getSystemPromptSource()?.path ?? null,
-        content: system, render_mode: "verbatim", score: null, metadata: { "pi/prompt": "system" },
-    });
-    for (const [index, content] of loader.getAppendSystemPrompt().entries()) chunks.push({
-        source: "pi:append_system_prompt", path: loader.getAppendSystemPromptSources()[index]?.path ?? null,
-        content, render_mode: "verbatim", score: null, metadata: { "pi/prompt": "append" },
-    });
+    if (system !== undefined) chunks.push(piContextChunk("system", loader.getSystemPromptSource()?.path ?? null, system));
+    for (const [index, content] of loader.getAppendSystemPrompt().entries())
+        chunks.push(piContextChunk("append", loader.getAppendSystemPromptSources()[index]?.path ?? null, content));
     return {
         result: {
             summary: null,

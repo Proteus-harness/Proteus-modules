@@ -1,10 +1,6 @@
+import { usage } from "./usage.mjs";
 import { contextText } from "../model-runtime-js/context.mjs";
-
-// Legacy pi_native is a JSON message, not a separate header. Never restore
-// its content over the authoritative canonical projection.
-function legacyHeader({ content: _content, ...header }) {
-    return header;
-}
+import { nativeHeader as legacyHeader, piStopReason } from "./assistant-header.mjs";
 
 export function piContent(result) {
     const content = [];
@@ -21,25 +17,35 @@ export function piContent(result) {
     return content;
 }
 
-export function usage(value) {
-    const cached = value?.cached_input_tokens ?? 0;
-    const written = value?.cache_creation_input_tokens ?? 0;
-    return {
-        input: (value?.input_tokens ?? 0) - cached - written,
-        output: value?.output_tokens ?? 0,
-        // Reasoning is part of output, not an extra contribution to totalTokens.
-        ...(value?.reasoning_output_tokens != null ? { reasoning: value.reasoning_output_tokens } : {}),
-        cacheRead: cached,
-        cacheWrite: written,
-        totalTokens: (value?.input_tokens ?? 0) + (value?.output_tokens ?? 0),
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+export { usage };
+
+// Model input binds calls across complete rows, including calls after a result.
+// Workflow history instead stops indexing each row at the first result.
+export function piModelProjector(model) {
+    const names = new Map();
+    return (message, onLocalUserImage) => {
+        for (const part of message.parts) {
+            const tool = part.payload.ToolCall;
+            if (tool) names.set(tool.call.id, tool.call.name);
+        }
+        const row = piMessage(message, model, null, onLocalUserImage);
+        if (row.role === "toolResult") row.toolName = names.get(row.toolCallId) ?? row.toolName;
+        return row;
     };
 }
 
-export function piMessages(messages, model) {
+// Each chronological projection owns only the calls seen so far.
+export function piHistoryProjector(model) {
     const names = new Map();
-    return messages.map((message) => piMessage(message, model, names));
+    return message => piMessage(message, model, names);
 }
+
+export function piMessages(messages, model) {
+    return messages.map(piHistoryProjector(model));
+}
+
+// Build default counters only if the native header did not supply usage.
+const missingUsage = Symbol();
 
 export function piMessage(message, model, names, onLocalUserImage) {
     const content = [];
@@ -54,14 +60,18 @@ export function piMessage(message, model, names, onLocalUserImage) {
             content.push({ type: "text", text: payload.FileRef.content });
         } else if (payload.ToolCall) {
             const { id, name, args } = payload.ToolCall.call;
-            names.set(id, name);
+            names?.set(id, name);
             content.push({ type: "toolCall", id, name, arguments: args });
             hasToolCall = true;
         } else if (payload.ToolResult) {
             const r = payload.ToolResult.result;
+            // In model mode the projected prefix already contains the row-local fallback.
+            let name = names?.get(r.call_id);
+            if (!names && hasToolCall)
+                name = content.findLast(block => block.type === "toolCall" && block.id === r.call_id)?.name;
             return {
                 role: "toolResult",
-                toolName: names.get(r.call_id) ?? message.name,
+                toolName: name ?? message.name,
                 toolCallId: r.call_id,
                 isError: !r.ok,
                 content: piContent(r),
@@ -102,29 +112,30 @@ export function piMessage(message, model, names, onLocalUserImage) {
     if (message.role === "System" || message.role === "Developer")
         return { role: "system", content: content.map((c) => c.text).join("\n"), timestamp: 0 };
     if (message.role === "User") return { role: "user", content, timestamp: 0 };
-    if (message.role === "Assistant")
-        return {
+    if (message.role === "Assistant") {
+        const counters = message.metadata?.pi_usage;
+        const row = {
             role: "assistant",
             provider: model.provider,
             api: model.api,
             model: model.id,
             timestamp: 0,
-            usage: usage(message.metadata?.pi_usage),
+            usage: counters == null ? missingUsage : usage(counters),
             stopReason: hasToolCall ? "toolUse" : "stop",
-            ...(native?.header ??
-                (native?.content
-                    ? legacyHeader(native)
-                    : {})),
+            ...(native?.header ?? (native?.content ? legacyHeader(native) : null)),
             content,
         };
+        if (row.usage === missingUsage) row.usage = usage();
+        return row;
+    }
     throw new Error("Unsupported Pi history role: " + message.role);
 }
 
 function answerContent(messages, model) {
-    const names = new Map();
+    const project = piHistoryProjector(model);
     let content;
     for (const message of messages) {
-        const projected = piMessage(message, model, names).content;
+        const projected = project(message).content;
         if (!content?.length) {
             // The projected array is private; adopt it instead of copying its blocks.
             content = Array.isArray(projected) ? projected : [projected];
@@ -145,8 +156,7 @@ export function assistant(response, model) {
         provider: model.provider,
         model: model.id,
         timestamp: 0,
-        stopReason:
-            { ToolCalls: "toolUse", Length: "length", Stop: "stop" }[response.finish_reason] ?? "error",
+        stopReason: piStopReason[response.finish_reason] ?? "error",
     };
 }
 

@@ -17,7 +17,7 @@ async fn serve_failure(
     cancel: CancellationToken,
 ) -> Vec<Value> {
     let (mut socket, _) = listener.accept().await.unwrap();
-    let _ = read_request(&mut socket).await;
+    let _ = read_json_request(&mut socket).await;
     let FixtureReply::Json(first) = scripted_replies(false).remove(0) else {
         unreachable!()
     };
@@ -28,7 +28,7 @@ async fn serve_failure(
             .await
             .unwrap()
             .unwrap();
-        let request = read_request(&mut socket).await;
+        let request = read_json_request(&mut socket).await;
         let minimal = request["input"].as_array().unwrap().len() == 1;
         assert_eq!(
             text_at(request["input"].as_array().unwrap().last().unwrap()),

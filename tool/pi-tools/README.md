@@ -33,8 +33,9 @@ Proteus shell-песочницы. Для изолированных evals при
 
 Wire worker связывает каждую invocation с конкретным export и передаёт
 `hostCall(method,params)` с её invocation_id. Набор exports не объединяет
-authority. Для workflow/context/hook он импортирует соседний
-`workflow/pi-runtime/exports.mjs`, который предоставляет `createExport(binding)`.
+authority. Для workflow/context/hook он загружает при инициализации только выбранные
+адаптеры через `workflow/pi-runtime/binding.mjs`. Для прямого вызова синхронные
+фабрики остаются в `workflow/pi-runtime/exports.mjs`.
 
 `context/pi_context` использует настоящий `DefaultResourceLoader` Pi: AGENTS,
 `SYSTEM.md` и `APPEND_SYSTEM.md` загружаются с native precedence и удалением BOM.

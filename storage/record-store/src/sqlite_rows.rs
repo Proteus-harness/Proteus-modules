@@ -215,6 +215,24 @@ impl PinnedKeyedPrefix {
     }
 }
 
+const INSERT_ROW: &str = "INSERT INTO journal(sequence,record_id,payload) VALUES(?1,?2,?3)";
+
+/// Only a newly created journal can use SQLite's generated rowid as the
+/// next physical ordinal. Keep that fast path tied to the creating transaction.
+#[cfg(all(unix, feature = "object-io"))]
+pub(super) fn create_stage_journal<'a>(
+    tx: &'a Transaction<'_>,
+) -> Result<impl Fn(u64, &str, &[u8]) -> Result<()> + Copy + 'a> {
+    tx.execute_batch(WRITER_JOURNAL_SCHEMA)?;
+    Ok(move |sequence: u64, key: &str, body: &[u8]| {
+        let row = params![rusqlite::types::Null, key, body];
+        let ordinal = tx.prepare_cached(INSERT_ROW)?.insert(row)?;
+        let expected = i64::try_from(sequence)?;
+        ensure!(ordinal == expected, "SQLite append sequence conflict");
+        Ok(())
+    })
+}
+
 /// Check and insert in the same write transaction, without interpreting the
 /// BLOB or committing. The caller admits the identity and owns commit/rollback.
 pub fn insert_next(
@@ -226,7 +244,7 @@ pub fn insert_next(
     let actual = max_sequence(tx)?;
     ensure!(sequence == actual + 1, "SQLite append sequence conflict");
     tx.execute(
-        "INSERT INTO journal(sequence,record_id,payload) VALUES(?1,?2,?3)",
+        INSERT_ROW,
         params![i64::try_from(sequence)?, record_id, payload],
     )?;
     Ok(())

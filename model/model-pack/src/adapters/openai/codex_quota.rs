@@ -112,10 +112,10 @@ impl QuotaResponse {
 }
 
 impl OpenAiResponsesClient {
-    pub(super) async fn codex_quota(&self) -> Result<Option<ModelQuotaSnapshot>> {
-        let Some(codex) = &self.codex else {
-            return Ok(None);
-        };
+    pub(super) async fn codex_quota(
+        &self,
+        codex: &super::Subscription,
+    ) -> Result<ModelQuotaSnapshot> {
         super::codex_metadata::get_or_refresh(
             &codex.quota,
             CACHE_TTL,
@@ -134,6 +134,5 @@ impl OpenAiResponsesClient {
             },
         )
         .await
-        .map(Some)
     }
 }

@@ -1,9 +1,7 @@
 import { importPi } from "./package-entry.mjs";
+import { codingPackage, codingToolNames } from "../../components/pi-runtime-js/coding-profile.mjs";
 export { importPi };
 const { createCodingToolDefinitions, createToolDefinition } = await importPi("./core/tools/index.js");
-// Match the four tools in Pi 1.5.2's createCodingToolDefinitions, not the
-// wider set supported by createToolDefinition.
-const codingToolNames = ["read", "bash", "edit", "write"];
 
 export function createPiDefinitions(cwd) {
     return createCodingToolDefinitions(cwd);
@@ -19,7 +17,7 @@ export function specFor(definition) {
         supports_parallel_tool_calls: definition.executionMode !== "sequential",
         timeout_ms: Number.MAX_SAFE_INTEGER,
         metadata: {
-            "pi/package": "@earendil-works/pi-coding-agent@1.5.2",
+            "pi/package": codingPackage,
             "pi/output_schema": definition.outputSchema ?? null,
             "pi/execution_mode": definition.executionMode ?? null,
             "pi/prompt_snippet": definition.promptSnippet ?? null,

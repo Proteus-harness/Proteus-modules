@@ -116,6 +116,17 @@ pub(in crate::service) fn matches_blob_stamps(dir: &Path, expected: &BlobStamps)
     matches_with_cancellation(dir, expected, &|| false)
 }
 
+// Source first: a changed or unreadable journal cannot use this inventory.
+// Callers keep their original policy for errors from reading source stamps.
+pub(in crate::service) fn matches_source_and_blobs(
+    dir: &Path,
+    kind: BackendKind,
+    source: &SourceStamp,
+    blobs: &BlobStamps,
+) -> Result<bool> {
+    Ok(source_matches(dir, kind, source)? && matches_blob_stamps(dir, blobs) == Some(true))
+}
+
 fn matches_with_cancellation(
     dir: &Path,
     expected: &BlobStamps,
@@ -163,11 +174,10 @@ impl std::borrow::Borrow<Path> for InventoryKey<'_> {
 /// A second observation borrows all unchanged keys and stores only differences.
 struct BlobRefresh<'a> {
     previous: &'a BlobStamps,
-    // Take the old stamp on first sight. An empty slot marks a repeat,
-    // so a separate per-entry flag is unnecessary.
-    known: HashMap<InventoryKey<'a>, Option<&'a FileStamp>>,
+    // Removing a borrowed key records its first visit and leaves exactly
+    // the missing paths when the walk completes.
+    unseen: HashMap<InventoryKey<'a>, &'a FileStamp>,
     changed: BlobStamps,
-    seen: usize,
     extra: usize,
 }
 
@@ -175,46 +185,35 @@ impl<'a> BlobRefresh<'a> {
     fn new(previous: &'a BlobStamps) -> Self {
         Self {
             previous,
-            known: previous
-                .iter()
-                .map(|(p, s)| (InventoryKey(p), Some(s)))
-                .collect(),
+            unseen: previous.iter().map(|(p, s)| (InventoryKey(p), s)).collect(),
             changed: BlobStamps::new(),
-            seen: 0,
             extra: 0,
         }
     }
 
     fn observe(&mut self, path: &Path, stamp: FileStamp) -> usize {
-        if let Some(slot) = self.known.get_mut(path) {
-            let first = slot.take();
-            self.seen += usize::from(first.is_some());
-            // Only a repeat needs a lookup in the immutable source map.
-            if *first.unwrap_or_else(|| &self.previous[path]) != stamp {
-                set_blob_stamp(&mut self.changed, path, stamp);
-            } else if first.is_none() {
+        let first = self.unseen.remove(path);
+        let original = first.or_else(|| self.previous.get(path));
+        if original == Some(&stamp) {
+            if first.is_none() {
                 // A repeated observation may restore the original stamp.
                 self.changed.remove(path);
             }
-        } else if set_blob_stamp(&mut self.changed, path, stamp) {
+        } else if set_blob_stamp(&mut self.changed, path, stamp) && original.is_none() {
             self.extra += 1;
         }
-        self.seen + self.extra
+        self.previous.len() - self.unseen.len() + self.extra
     }
 
     fn finish(self) -> Option<(Vec<PathBuf>, BlobStamps)> {
-        if self.seen == self.known.len() && self.changed.is_empty() {
+        if self.unseen.is_empty() && self.changed.is_empty() {
             return None;
         }
-        let missing = if self.seen == self.known.len() {
-            Vec::new()
-        } else {
-            self.known
-                .into_iter()
-                .filter(|(_, slot)| slot.is_some())
-                .map(|(InventoryKey(path), _)| path.clone())
-                .collect()
-        };
+        let missing = self
+            .unseen
+            .into_keys()
+            .map(|InventoryKey(path)| path.clone())
+            .collect();
         Some((missing, self.changed))
     }
 }
@@ -227,7 +226,7 @@ pub(super) fn refresh_blob_stamps(
 ) -> Option<bool> {
     let mut refresh = BlobRefresh::new(previous);
     walk_blob_stamps(dir, cancelled, |path, stamp| refresh.observe(path, stamp))?;
-    if refresh.seen == 0 {
+    if refresh.unseen.len() == previous.len() {
         // No old path survived. The changed map already owns the entire
         // observed inventory; do not clone missing keys or reinsert new ones.
         let unchanged = previous.is_empty() && refresh.changed.is_empty();
@@ -303,11 +302,11 @@ pub(super) fn update_blobs(
     Some(())
 }
 
-fn checksum(mut bytes: Vec<u8>, index: &Index) -> Option<String> {
+fn checksum_matches(mut bytes: Vec<u8>, index: &Index, expected: &str) -> Option<bool> {
     if bytes.capacity() < STREAM_CHECKSUM_AT_CAPACITY {
         bytes.clear();
         serde_json::to_writer(&mut bytes, index).ok()?;
-        return Some(crate::io::sha256_hex(&bytes));
+        return Some(crate::io::sha256_matches(&bytes, expected));
     }
 
     // The parsed index owns its data. Hash the same compact encoding without
@@ -317,7 +316,7 @@ fn checksum(mut bytes: Vec<u8>, index: &Index) -> Option<String> {
         BufWriter::with_capacity(CHECKSUM_BUFFER_BYTES, crate::io::Sha256Writer::new());
     serde_json::to_writer(&mut writer, index).ok()?;
     let writer = writer.into_inner().ok()?;
-    Some(writer.finish_hex())
+    Some(crate::io::digest_matches(writer.finish(), expected))
 }
 
 #[cfg(test)]
@@ -326,7 +325,7 @@ pub(super) fn load(
     dir: &Path,
     descriptor: &StorageSessionDescriptor,
     stamps: &SourceStamp,
-) -> Option<(StorageSessionSummary, super::super::views::PrefixCache)> {
+) -> Option<(StorageSessionSummary, PrefixCache)> {
     let (facts, prefix) =
         load_facts_with_cancellation(kind, dir, &descriptor.session, stamps, &|| false)?;
     Some((facts.with_descriptor(descriptor.clone()), prefix))
@@ -341,15 +340,15 @@ pub(in crate::service) fn load_facts_with_cancellation(
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Projection> {
     let index = verified_index(kind, dir, session, stamps, cancelled)?;
-    let prefix = super::super::views::PrefixCache {
-        stamps: Arc::new(index.stamps),
-        revision: index.revision,
-        hint: crate::backend::PrefixHint {
+    let prefix = PrefixCache::from_observation(
+        Arc::new(index.stamps),
+        index.revision,
+        PrefixHint {
             extent: index.extent,
             fingerprint: index.fingerprint,
         },
-        blob_digest: Some(blob_stamp_digest(&index.blobs)),
-    };
+        Some(&index.blobs),
+    );
     let facts = SessionListFacts {
         message_count: index.summary.message_count,
         preview: index.summary.preview,
@@ -388,7 +387,7 @@ fn verified_index(
     if &index.summary.descriptor.session != session
         || &index.stamps != stamps
         || cancelled()
-        || expected != checksum(bytes, &index)?
+        || !checksum_matches(bytes, &index, &expected)?
         || !matches_with_cancellation(dir, &index.blobs, cancelled)?
         || cancelled()
         || !source_matches(dir, kind, stamps).ok()?
@@ -444,7 +443,7 @@ pub(in crate::service) fn save(
     kind: BackendKind,
     dir: &Path,
     summary: &StorageSessionSummary,
-    prefix: &super::super::views::PrefixCache,
+    prefix: &PrefixCache,
     blobs: &BlobStamps,
 ) {
     // Without journal.jsonl, recency comes from the session directory.
@@ -453,9 +452,7 @@ pub(in crate::service) fn save(
         return;
     }
     // A concurrent append or payload replacement makes this generation unusable.
-    if !source_matches(dir, kind, &prefix.stamps).unwrap_or(false)
-        || matches_blob_stamps(dir, blobs) != Some(true)
-    {
+    if !matches_source_and_blobs(dir, kind, &prefix.stamps, blobs).unwrap_or(false) {
         return;
     }
     let data = Index {
@@ -531,15 +528,13 @@ mod tests {
         let canonical = serde_json::to_vec(&data).unwrap();
         assert!(canonical.len() >= STREAM_CHECKSUM_AT_CAPACITY);
         let expected = crate::io::sha256_hex(&canonical);
-        assert_eq!(
-            checksum(Vec::new(), &data).as_deref(),
-            Some(expected.as_str())
-        );
-        let retained = Vec::with_capacity(STREAM_CHECKSUM_AT_CAPACITY);
-        assert_eq!(
-            checksum(retained, &data).as_deref(),
-            Some(expected.as_str())
-        );
+        let upper = expected.to_ascii_uppercase();
+        for capacity in [0, STREAM_CHECKSUM_AT_CAPACITY] {
+            let check = |value: &str| checksum_matches(Vec::with_capacity(capacity), &data, value);
+            assert_eq!(check(&expected), Some(true));
+            assert_eq!(check(&expected[1..]), Some(false));
+            assert_eq!(check(&upper), Some(upper == expected));
+        }
     }
 
     #[test]

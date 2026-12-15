@@ -15,7 +15,7 @@ sqlite-row-io = ["dep:rusqlite"]
 anyhow = "1"
 memchr = { version = "2", optional = true }
 ring = { version = "0.17", optional = true }
-rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled", "cache"], optional = true }
+rusqlite = { version = "=0.41.0", default-features = false, features = ["blob", "bundled", "cache"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 uuid = { version = "1", optional = true }

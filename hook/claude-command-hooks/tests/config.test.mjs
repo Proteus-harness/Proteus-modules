@@ -6,26 +6,15 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { inspectConfig } from "../src/config.mjs";
-
-const fixture = fileURLToPath(new URL("fixtures/command.mjs", import.meta.url));
-const command = (mode = "allow", value) => ({
-  type: "command", command: process.execPath,
-  args: [fixture, mode, ...(value === undefined ? [] : [value])],
-});
-const source = (hook = command()) => ({ hooks: { PreToolUse: [{ matcher: "Write", hooks: [hook] }] } });
+import { command, hookDocument as source, hookSettings } from "./fixtures/command-hooks.mjs";
 
 async function inspect(document, overrides = {}) {
   const directory = await mkdtemp(join(tmpdir(), "proteus-hook-config-"));
   const path = join(directory, "hooks.json");
   await writeFile(path, typeof document === "string" ? document : JSON.stringify(document));
-  const settings = {
-    config_path: path,
-    sdk_root: process.env.PROTEUS_HOOK_SDK_ROOT ?? join(directory, "sdk"),
-    plugin_root: directory,
-    events: ["PreToolUse", "Stop"], mode: "strict_subset", allow_execution: false,
-    tool_mappings: { write_file: { name: "Write", arguments: { path: "file_path" } } },
-    ...overrides,
-  };
+  const settings = hookSettings(directory, process.env.PROTEUS_HOOK_SDK_ROOT ?? join(directory, "sdk"), {
+    allow_execution: false, ...overrides,
+  });
   return { ...await inspectConfig(settings), settings, directory };
 }
 

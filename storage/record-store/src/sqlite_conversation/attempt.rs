@@ -98,6 +98,13 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Validate the attempt schema under the same write reservation as each mutation.
+fn begin_write(db: &mut Connection) -> Result<Transaction<'_>> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    verify_schema_for(&tx, None)?;
+    Ok(tx)
+}
+
 impl SqliteConversationWriter {
     /// Read exactly one attempt status on this already leased connection.
     /// A deferred read transaction never advances the writer or retries a write.
@@ -125,17 +132,14 @@ impl SqliteConversationWriter {
                 && body.len() <= MAX_BODY,
             "invalid Conversation admission"
         );
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_schema(&tx)?;
+        let tx = begin_write(&mut self.db)?;
         let head = read_head(&tx, &self.binding)?;
         if let Some(old) = with_open(&tx, &self.binding, owner.opened_id, |old| {
             ensure!(
                 old.receipt.owner == owner && old.receipt.previous == expected && old.body == body,
                 "conflicting Conversation admission retry"
             );
-            status(&tx, &self.binding, &old.receipt, head)
+            status(&tx, &self.binding, old.receipt, head, None)
         })? {
             return Ok(OpenOutcome::Existing(old));
         }
@@ -198,10 +202,7 @@ impl SqliteConversationWriter {
                 && body.len() as u64 <= MAX_FACT_BYTES - 32,
             "invalid Conversation fact append"
         );
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_schema(&tx)?;
+        let tx = begin_write(&mut self.db)?;
         let head = read_head(&tx, &self.binding)?;
         let (open, fact_bytes) = select_owner(&tx, &self.binding, owner)?;
         let ordinal = expected_fact_count + 1;
@@ -279,10 +280,7 @@ impl SqliteConversationWriter {
             request.operation_id == owner.terminal_operation_id,
             "terminal operation must belong to durable Conversation admission"
         );
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_schema(&tx)?;
+        let tx = begin_write(&mut self.db)?;
         let (open, fact_bytes) = select_owner(&tx, &self.binding, owner)?;
         ensure!(
             open.previous == request.expected && open.fact_count == expected_fact_count,
@@ -308,8 +306,11 @@ pub fn read_conversation_attempt(
 ) -> Result<Option<RecoveredAttempt>> {
     ensure!(!opened_id.is_nil(), "missing Conversation open identity");
     let db = open_read_transaction(root, binding)?;
-    let (head, _) = check_prefix_header(&db, binding)?;
-    verify_terminal_prefix(&db, binding, head, None, |_, _| ())?;
+    let (head, _, opened) = check_prefix_header(&db, binding, Some(opened_id))?;
+    let key = opened.map(|open| open.owner.terminal_operation_id);
+    // Project only the selected receipt, never the terminal body. A corrupt
+    // suffix still fails the full scan before recovery or a verified miss.
+    let terminal = verify_terminal_prefix(&db, binding, head, key, |receipt, _| receipt)?;
     with_open(&db, binding, opened_id, |open| {
         let mut facts = Vec::new();
         verify_facts(
@@ -320,7 +321,7 @@ pub fn read_conversation_attempt(
             Some(&mut facts),
         )?;
         Ok(RecoveredAttempt {
-            status: status(&db, binding, &open.receipt, head)?,
+            status: status(&db, binding, open.receipt, head, terminal)?,
             opened_body: open.body.to_vec(),
             facts,
         })
@@ -344,13 +345,10 @@ fn owned_terminal_status(
     binding: &ConversationBinding,
     owner: AttemptOwner,
 ) -> Result<OwnedTerminalStatus> {
-    let (head, _) = check_prefix_header(db, binding)?;
-    let opened = with_open(db, binding, owner.opened_id, |found| {
-        if found.receipt.owner != owner {
-            return Err(ConversationVerificationError::ForeignOwner.into());
-        }
-        Ok(found.receipt)
-    })?;
+    let (head, _, opened) = check_prefix_header(db, binding, Some(owner.opened_id))?;
+    if opened.as_ref().is_some_and(|open| open.owner != owner) {
+        return Err(ConversationVerificationError::ForeignOwner.into());
+    }
     // No committed body of a different owner is copied. This is one
     // pinned scan even for an earlier operation with a later durable head.
     let terminal = verify_terminal_prefix(
@@ -392,28 +390,16 @@ fn owned_terminal_status(
     }
 }
 
-pub(super) fn verify_tip_owner(
+// Retain only the selected opening receipt from the full admission scan.
+// It is provisional until the terminal stream verifies in this transaction.
+pub(super) fn check_prefix_header(
     db: &Connection,
     binding: &ConversationBinding,
-    owner: AttemptOwner,
-    terminal: &TurnReceipt,
-) -> Result<()> {
-    let matches = with_open(db, binding, owner.opened_id, |found| {
-        Ok(found.receipt.owner == owner && found.receipt.previous == terminal.previous)
-    })?;
-    if matches != Some(true) {
-        return Err(ConversationVerificationError::ForeignOwner.into());
-    }
-    Ok(())
-}
-
-// Returns whether the verified admitted prefix extends one row past the
-// committed head. The caller separately checks every terminal body/digest.
-pub(super) fn verify_attempt_prefix(
-    db: &Connection,
-    binding: &ConversationBinding,
-    head: Boundary,
-) -> Result<bool> {
+    opened_id: Option<Uuid>,
+) -> Result<(Boundary, bool, Option<AttemptReceipt>)> {
+    verify_schema_for(db, None)?;
+    let head = read_head(db, binding)?;
+    let mut selected = None;
     let mut stmt = db.prepare(&format!(
         "SELECT {OPEN_COLUMNS} FROM conversation_open ORDER BY previous_seq"
     ))?;
@@ -483,6 +469,10 @@ pub(super) fn verify_attempt_prefix(
                 })
                 .context(MISSING)?;
         }
+        if opened_id == Some(open.owner.opened_id) {
+            ensure!(selected.is_none(), "duplicate Conversation opening");
+            selected = Some(item.receipt);
+        }
         seq += 1;
     }
     ensure!(
@@ -493,7 +483,7 @@ pub(super) fn verify_attempt_prefix(
                     .get::<_, i64>(0))?,
         "incomplete Conversation admission or fact prefix"
     );
-    Ok(seq > head.sequence)
+    Ok((head, seq > head.sequence, selected))
 }
 
 fn with_open<T>(
@@ -613,34 +603,42 @@ fn verify_facts(
 fn status(
     db: &Connection,
     binding: &ConversationBinding,
-    open: &AttemptReceipt,
+    open: AttemptReceipt,
     head: Boundary,
+    verified: Option<TurnReceipt>,
 ) -> Result<AttemptStatus> {
     if open.previous == head {
-        return Ok(AttemptStatus::Unconfirmed(open.clone()));
+        return Ok(AttemptStatus::Unconfirmed(open));
     }
     ensure!(
         open.previous.sequence < head.sequence,
         "foreign Conversation attempt boundary"
     );
     let seq = open.previous.sequence + 1;
-    let mut stmt = db.prepare("SELECT record_id,payload FROM journal WHERE sequence=?1")?;
-    let mut rows = stmt.query([i64::try_from(seq)?])?;
-    let row = rows.next()?.context("missing Conversation terminal row")?;
-    let id = uuid_key(row, 0, INVALID_UUID_KEY)?;
-    ensure!(
-        id == open.owner.terminal_operation_id,
-        "wrong Conversation terminal operation"
-    );
-    let (receipt, _) = decode(binding, seq, id, sqlite_rows::payload_bytes(row, 1)?)?;
+    // Admission retries have not scanned the journal. They must read and
+    // authenticate this row; recovery already did so in the same snapshot.
+    let receipt = if let Some(receipt) = verified
+        .filter(|r| r.operation_id == open.owner.terminal_operation_id && r.current.sequence == seq)
+    {
+        receipt
+    } else {
+        let mut stmt = db.prepare("SELECT record_id,payload FROM journal WHERE sequence=?1")?;
+        let mut rows = stmt.query([i64::try_from(seq)?])?;
+        let row = rows.next()?.context("missing Conversation terminal row")?;
+        let id = uuid_key(row, 0, INVALID_UUID_KEY)?;
+        ensure!(
+            id == open.owner.terminal_operation_id,
+            "wrong Conversation terminal operation"
+        );
+        decode(binding, seq, id, sqlite_rows::payload_bytes(row, 1)?)?
+            .0
+            .into_receipt()
+    };
     ensure!(
         receipt.previous == open.previous,
         "wrong Conversation terminal boundary"
     );
-    Ok(AttemptStatus::Terminal {
-        open: open.clone(),
-        receipt: receipt.into_receipt(),
-    })
+    Ok(AttemptStatus::Terminal { open, receipt })
 }
 
 pub(super) fn validate_owner(owner: AttemptOwner) -> Result<()> {

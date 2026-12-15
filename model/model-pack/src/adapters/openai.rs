@@ -123,9 +123,10 @@ fn responses_capabilities() -> ModelCapabilities {
 }
 
 // A catalog name is presentation only; keep usable provider spelling verbatim.
-fn catalog_display_name(label: Option<String>, model_id: &str) -> String {
-    label
-        .filter(|label| !label.trim().is_empty())
+fn catalog_display_name(labels: impl IntoIterator<Item = String>, model_id: &str) -> String {
+    labels
+        .into_iter()
+        .find(|label| !label.trim().is_empty())
         .unwrap_or_else(|| model_id.to_owned())
 }
 
@@ -140,13 +141,20 @@ struct Subscription {
     quota: codex_metadata::Cache<ModelQuotaSnapshot>,
 }
 
+// A Responses connection has exactly one routing and metadata owner.
+#[derive(Debug, Clone)]
+enum Endpoint {
+    Api,
+    Codex(Arc<Subscription>),
+    Go(Arc<go::Go>),
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenAiResponsesClient {
     http: reqwest::Client,
     api_identity: api_identity::ApiIdentity,
     secret_config: Value,
-    codex: Option<Arc<Subscription>>,
-    go: Option<Arc<go::Go>>,
+    endpoint: Endpoint,
     #[cfg(test)]
     client_lifetime: Arc<()>,
     base_url: String,
@@ -172,8 +180,20 @@ struct OpenAiPromptCacheConfig {
 }
 
 impl OpenAiResponsesClient {
+    #[cfg(test)]
+    fn subscription(&self) -> &Subscription {
+        let Endpoint::Codex(subscription) = &self.endpoint else {
+            panic!("expected a Codex client");
+        };
+        subscription
+    }
+
     pub fn from_provider_config(config: Value) -> Result<Self> {
-        let mut client = Self::from_provider_config_with_http(config, reqwest::Client::builder())?;
+        let mut client = Self::from_provider_config_with_http(
+            config,
+            reqwest::Client::builder(),
+            Endpoint::Api,
+        )?;
         client.secret_config = super::secrets::request_config(client.secret_config);
         Ok(client)
     }
@@ -181,6 +201,7 @@ impl OpenAiResponsesClient {
     fn from_provider_config_with_http(
         mut config: Value,
         mut http: reqwest::ClientBuilder,
+        endpoint: Endpoint,
     ) -> Result<Self> {
         if config.get("prompt_caching").is_some() {
             anyhow::bail!("unknown openai setting prompt_caching; use prompt_cache");
@@ -206,8 +227,7 @@ impl OpenAiResponsesClient {
             http: http.build()?,
             api_identity: api_identity::ApiIdentity::from_config(&config)?,
             secret_config: config,
-            codex: None,
-            go: None,
+            endpoint,
             #[cfg(test)]
             client_lifetime: Arc::default(),
             base_url,
@@ -247,46 +267,41 @@ impl Model for OpenAiResponsesClient {
         &self,
         request: crate::contracts::ModelInputEstimateRequest,
     ) -> Result<Option<crate::contracts::ModelInputEstimate>> {
-        if !self.model_profile.capabilities.supports_compaction {
-            return Ok(None);
-        }
-        request.validate().map_err(anyhow::Error::msg)?;
-        Ok(Some(input_estimate::estimate(&request.parts)?))
+        self.local_input_estimate(&request)
     }
 
     async fn quota(&self) -> Result<Option<ModelQuotaSnapshot>> {
-        if let Some(go) = &self.go {
-            return Ok(Some(go.quota(&self.http, &self.secret_config).await?));
+        match &self.endpoint {
+            Endpoint::Api => Ok(None),
+            Endpoint::Codex(codex) => self.codex_quota(codex).await.map(Some),
+            Endpoint::Go(go) => go.quota(&self.http, &self.secret_config).await.map(Some),
         }
-        self.codex_quota().await
     }
 
     async fn catalog(&self) -> Result<Option<ModelCatalog>> {
-        if let Some(go) = &self.go {
-            return Ok(Some(go.catalog(&self.http).await));
+        match &self.endpoint {
+            Endpoint::Api => self.api_catalog().await,
+            Endpoint::Codex(codex) => {
+                Ok(Some(self.subscription_catalog(codex).await?.public.clone()))
+            }
+            Endpoint::Go(go) => Ok(Some(go.catalog(&self.http).await)),
         }
-        if let Some(codex) = &self.codex {
-            return Ok(Some(self.subscription_catalog(codex).await?.public.clone()));
-        }
-        self.api_catalog().await
     }
 
     fn id(&self) -> std::borrow::Cow<'static, str> {
-        if self.go.is_some() {
-            return "opencode".into();
+        match self.endpoint {
+            Endpoint::Api => "openai.responses",
+            Endpoint::Codex(_) => "openai.codex_subscription",
+            Endpoint::Go(_) => "opencode",
         }
-        if self.codex.is_some() {
-            "openai.codex_subscription".into()
-        } else {
-            "openai.responses".into()
-        }
+        .into()
     }
 
     fn capabilities(&self, model: &ModelRef) -> anyhow::Result<ModelCapabilities> {
-        if let Some(go) = &self.go {
-            return go.capabilities(&model.model);
+        match &self.endpoint {
+            Endpoint::Go(go) => go.capabilities(&model.model),
+            Endpoint::Api | Endpoint::Codex(_) => Ok(self.model_profile.capabilities.clone()),
         }
-        Ok(self.model_profile.capabilities.clone())
     }
 
     fn provider_hosted_tools(
@@ -319,7 +334,7 @@ impl OpenAiResponsesClient {
         if stream || request.operation == ModelOperation::Compact {
             self.stream_response(request).await
         } else {
-            let response = if self.codex.is_some() {
+            let response = if matches!(self.endpoint, Endpoint::Codex(_)) {
                 self.collect_codex_response(request).await?
             } else {
                 self.complete_response(request).await?

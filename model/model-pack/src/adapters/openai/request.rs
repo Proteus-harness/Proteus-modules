@@ -248,25 +248,22 @@ fn openai_client_metadata(
     configured: &BTreeMap<String, String>,
     overrides: &BTreeMap<String, String>,
 ) -> Option<Value> {
-    if overrides.is_empty() {
-        return (!configured.is_empty()).then(|| json!(configured));
-    }
-    let surviving_defaults = configured
+    let defaults = configured
         .iter()
         .filter(|(key, _)| !overrides.contains_key(*key));
-    let default_count = surviving_defaults.clone().count();
-    if default_count == 0 {
-        return Some(json!(overrides));
+    let kept = match (configured.len(), overrides.len()) {
+        (0, 0) => return None,
+        (n, 0) => n,
+        _ => defaults.clone().count(),
+    };
+    let mut metadata = serde_json::Map::with_capacity(kept + overrides.len());
+    for (key, value) in defaults.take(kept).chain(overrides) {
+        metadata.insert(key.clone(), Value::String(value.clone()));
     }
-    let mut metadata = serde_json::Map::with_capacity(default_count + overrides.len());
-    metadata.extend(
-        surviving_defaults
-            .take(default_count)
-            .chain(overrides)
-            .map(|(key, value)| (key.clone(), Value::String(value.clone()))),
-    );
-    // Restore BTreeMap order after combining keys from both sources.
-    metadata.sort_keys();
+    // Either input is already sorted. Only mixed sources can be out of order.
+    if kept != 0 && !overrides.is_empty() {
+        metadata.sort_keys();
+    }
     Some(Value::Object(metadata))
 }
 

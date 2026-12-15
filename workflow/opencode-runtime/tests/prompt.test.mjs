@@ -39,5 +39,9 @@ test("hook applies actual prompt to the current request model and tool set", asy
     const output = await hook.invoke("hook.invoke", { event: { event: "before_model", request } }, { signal: new AbortController().signal });
     assert.equal(output.result.instructions[0].text, await nativeSystemPrompt(request.model, ["shell"]));
     assert.deepEqual(output.result.messages, request.messages);
+    const instruction = { type: "synthetic", text: "Scoped", metadata: { instruction: { paths: ["AGENTS.md"] } } };
+    request.messages = [{ id: "user2", role: "User", parts: [], metadata: { "opencode/synthetic": [instruction] } }];
+    const projected = await hook.invoke("hook.invoke", { event: { event: "before_model", request } }, { signal: new AbortController().signal });
+    assert.equal(projected.result.messages[1].id, "4e4735c1-774a-5ad4-854a-b698f461af76");
     assert.deepEqual(await hook.invoke("hook.invoke", { event: { event: "turn_started" } }, {}), { result: { action: "continue" } });
 });

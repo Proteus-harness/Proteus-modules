@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { resolve } from "node:path";
 import { context } from "../context.mjs";
 import { workflow } from "../loop.mjs";
-import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
+import { message, reply } from "../../../tests/fixtures/workflow-model.mjs";
 
 async function fixture(t) {
     const base = resolve("target/performance/pi-prompt-fixtures");
@@ -66,9 +66,8 @@ test("Pi sampling uses native custom/append prompt sections once and keeps AGENT
     await writeFile(`${agent}/SYSTEM.md`, "CUSTOM_SYSTEM_NATIVE");
     await writeFile(`${agent}/APPEND_SYSTEM.md`, "CUSTOM_APPEND_NATIVE");
     await writeFile(`${cwd}/AGENTS.md`, "PROJECT_CONTEXT_NATIVE");
-    const text = (role, value) => canonical(role, { Text: { text: value } }, role === "User" ? "user" : "model");
     let sampled;
-    const result = await workflow({ task: { cwd, text: "inspect" }, history: [text("User", "inspect")],
+    const result = await workflow({ task: { cwd, text: "inspect" }, history: [message("User", "inspect")],
         runtime: { model_ref: { provider: "pi_codex", model: "gpt-6.1-sol" }, reasoning: {}, instructions: [] } }, {
         signal: new AbortController().signal,
         async hostCall(method, params) {
@@ -77,9 +76,7 @@ test("Pi sampling uses native custom/append prompt sections once and keeps AGENT
             if (method === "host.tools.select") return { output: { tools: [], metadata: null }, candidates: [] };
             if (method === "host.context.prepare") return { output: { messages: params.input.messages, changed: false }, target: null };
             if (method === "host.model.stream.start") { sampled = params.request; return { stream_id: "prompt" }; }
-            if (method === "host.model.stream.next") return { type: "response", response: {
-                messages: [text("Assistant", "done")], tool_calls: [], finish_reason: "Stop", usage: { input_tokens: 10, output_tokens: 1 },
-            } };
+            if (method === "host.model.stream.next") return { type: "response", response: reply("done", 10, 1) };
             if (method === "host.history.checkpoint") return { revision: null };
             throw new Error(method);
         },

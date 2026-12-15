@@ -1,5 +1,3 @@
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { Effect, Layer } from "effect";
 import { LayerNode } from "@opencode/util/effect/layer-node";
 import { Global } from "@opencode/util/global";
@@ -14,13 +12,9 @@ import * as Config from "@opencode/core/config";
 import * as Session from "@opencode/core/session";
 import * as SessionEnvironment from "@opencode/core/session/environment";
 import * as PluginHooks from "@opencode/core/plugin/hooks";
+import { nativeGlobal } from "./runtime-paths.mjs";
 
-export function nativeGlobal(_cwd) {
-    const root = process.env.PROTEUS_OPENCODE_RUNTIME_DIR ?? join(
-        process.env.XDG_STATE_HOME ?? join(homedir(), ".local/state"), "proteus/opencode-runtime",
-    );
-    return Global.make(Object.fromEntries(["data", "cache", "config", "state", "tmp", "bin", "log", "repos"].map(name => [name, join(root, name)])));
-}
+export { nativeGlobal };
 
 export function shellNodes(cwd) {
     const values = new Map();

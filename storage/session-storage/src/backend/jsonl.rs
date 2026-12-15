@@ -26,17 +26,23 @@ impl Jsonl {
         }
     }
 
+    pub(super) fn snapshot_warm(
+        dir: &Path,
+        id: SessionId,
+        hint: &PrefixHint,
+    ) -> Result<Box<dyn RecordSnapshot>> {
+        BackendKind::Jsonl.require_selected(dir, FormatCheck::Probe)?;
+        Ok(Box::new(JsonlSnapshot::open(dir, id, Some(hint))?))
+    }
+
     pub(crate) fn replay_snapshot_with<T>(
         dir: &Path,
         id: SessionId,
         cut: Option<u64>,
         initialize: impl Fn(u64) -> T,
         apply: impl Fn(&mut T, JournalReadRecord, Option<String>, &dyn RecordSnapshot) -> Result<()>,
-    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
-        ensure!(
-            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
-            "session contains a SQLite journal; select its storage implementation or explicitly migrate it"
-        );
+    ) -> Result<(JsonlSnapshot, T)> {
+        BackendKind::Jsonl.require_selected(dir, FormatCheck::Replay)?;
         let (mut source, version) = JsonlSnapshot::pin(dir, id, None)?;
         let extent = source.extent();
         let observed = if cfg!(unix) {
@@ -44,7 +50,7 @@ impl Jsonl {
             let fingerprint = source.consumed_fingerprint();
             if source.source_version()? == version {
                 source.fingerprint = Some(fingerprint);
-                return Ok((Box::new(source), fold));
+                return Ok((source, fold));
             }
             Some(fingerprint)
         } else {
@@ -73,7 +79,7 @@ impl Jsonl {
                 "journal changed during snapshot capture"
             );
         }
-        Ok((Box::new(source), fold))
+        Ok((source, fold))
     }
 
     /// Read the visible records of an independently validated prefix. The
@@ -91,10 +97,7 @@ impl Jsonl {
             session_seq: u64,
             kind: JournalKind,
         }
-        ensure!(
-            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
-            "session contains a SQLite journal"
-        );
+        BackendKind::Jsonl.require_selected(dir, FormatCheck::Probe)?;
         let (mut source, version) = JsonlSnapshot::pin(dir, id, Some(hint))?;
         let mut line = Vec::new();
         let mut cache = ReplayReadCache::default();
@@ -160,29 +163,11 @@ impl Jsonl {
 
 impl JournalBackend for Jsonl {
     fn snapshot(&mut self, dir: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
-        ensure!(
-            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
-            "session contains a SQLite journal; select its storage implementation or explicitly migrate it"
-        );
+        BackendKind::Jsonl.require_selected(dir, FormatCheck::Replay)?;
         Ok(Box::new(JsonlSnapshot::open(dir, id, None)?))
     }
-    fn snapshot_warm(
-        &mut self,
-        dir: &Path,
-        id: SessionId,
-        hint: &PrefixHint,
-    ) -> Result<Box<dyn RecordSnapshot>> {
-        ensure!(
-            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
-            "session contains a SQLite journal"
-        );
-        Ok(Box::new(JsonlSnapshot::open(dir, id, Some(hint))?))
-    }
     fn recover(&mut self, dir: &Path, _id: SessionId) -> Result<()> {
-        ensure!(
-            !dir.join(SQLITE_JOURNAL_FILE).try_exists()?,
-            "session contains a SQLite journal; storage implementations cannot silently replace it"
-        );
+        BackendKind::Jsonl.require_selected(dir, FormatCheck::Recover)?;
         let path = dir.join(JSONL_JOURNAL_FILE);
         let length = match File::open(&path) {
             Ok(mut file) => complete_jsonl_offset(&mut file)?,
@@ -211,7 +196,7 @@ impl JournalBackend for Jsonl {
     }
 }
 
-struct JsonlSnapshot {
+pub(crate) struct JsonlSnapshot {
     frames: PinnedFrames,
     dir: PathBuf,
     id: SessionId,
@@ -223,6 +208,13 @@ struct JsonlSnapshot {
     page_boundary: Option<(u64, PageCursor)>,
 }
 impl JsonlSnapshot {
+    pub(crate) fn into_hint(self) -> PrefixHint {
+        PrefixHint {
+            extent: self.extent(),
+            fingerprint: self.fingerprint.expect("sealed JSONL snapshot"),
+        }
+    }
+
     fn open(dir: &Path, id: SessionId, hint: Option<&PrefixHint>) -> Result<Self> {
         let (mut source, _) = Self::pin(dir, id, hint)?;
         if hint.is_none() {

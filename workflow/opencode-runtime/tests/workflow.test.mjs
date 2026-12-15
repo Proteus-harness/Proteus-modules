@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
+import { message, reply, toolReply } from "../../../tests/fixtures/workflow-model.mjs";
 import { Schema } from "effect";
 import { Input as NativeReadInput } from "@opencode/core/tool/plugin/read";
 import { definition } from "@opencode/core/tool/runtime";
@@ -9,20 +10,13 @@ const request = {
     model: { provider: "openai_codex", model: "gpt-6.1-sol" },
     reasoning: { effort: "high", summary: true },
 };
-const message = (role, text) => canonical(role, { Text: { text } }, role === "User" ? "user" : "model");
-const reply = (text) => ({
-    messages: [message("Assistant", text)],
-    tool_calls: [],
-    finish_reason: "Stop",
-    usage: { input_tokens: 100, output_tokens: 8 },
-});
 test("workflow binds the selection snapshot contract and rejects the older response shape", () => {
     const binding = { slot: "workflow", module_id: "opencode_loop", contract_version: "v1", composition: "select_one", module_config: {} };
     assert.equal(createWorkflowExport(binding).manifest.contract_version, "v1");
     assert.throws(() => createWorkflowExport({ ...binding, contract_version: "v22" }), /Invalid/);
 });
 test("upstream loop dispatches the model call once through the bound registry and checkpoints before it", async () => {
-    const history = [message("User", "read the file")],
+    const history = [{ ...message("User", "read the file"), id: "user2" }],
         trace = [];
     const call = { id: "r1", name: "read", args: { path: "note", offset: "2", limit: null }, surface: "function", raw_arguments: null };
     const tool = {
@@ -63,17 +57,13 @@ test("upstream loop dispatches the model call once through the bound registry an
                 if (method === "host.context.prepare")
                     return { output: { messages: p.input.messages, changed: false }, target: null };
                 if (method === "host.model.stream.start") {
+                    assert.equal(p.request.messages[0].id, "3677f8fc-807d-5553-baf4-f227e5666708");
                     assert.ok(
                         p.request.messages[0].parts[0].payload.Context.chunk.content.includes("instructions"),
                     );
                     sampled =
                         ++steps === 1
-                            ? {
-                                  ...reply(""),
-                                  messages: [canonical("Assistant", { ToolCall: { call } }, "model")],
-                                  tool_calls: [call],
-                                  finish_reason: "ToolCalls",
-                              }
+                            ? toolReply(call)
                             : reply("done");
                     if (steps === 2)
                         assert.equal(
@@ -183,12 +173,7 @@ test("reconnecting after a confirmed action retains its result and never dispatc
         [
             {
                 type: "response",
-                response: {
-                    ...reply(""),
-                    messages: [canonical("Assistant", { ToolCall: { call } }, "model")],
-                    tool_calls: [call],
-                    finish_reason: "ToolCalls",
-                },
+                response: toolReply(call),
             },
         ],
         [
@@ -302,8 +287,7 @@ for (const compactor of ["absent", "auto:false"]) {
             if (method === "host.model.stream.start") {
                 steps++;
                 if (steps === 2) assert.deepEqual(params.request.messages.at(-1).parts[0].payload.ToolResult.result, toolResult);
-                sampled = steps === 1 ? { ...reply(""), messages: [canonical("Assistant", { ToolCall: { call } }, "model")],
-                    tool_calls: [call], finish_reason: "ToolCalls" } : reply("image handled");
+                sampled = steps === 1 ? toolReply(call) : reply("image handled");
                 return { stream_id: "png-stream" };
             }
             if (method === "host.model.stream.next") return { type: "response", response: sampled };

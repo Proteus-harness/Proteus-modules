@@ -114,6 +114,9 @@ test("native-provider remote compaction reports its gap, never substitutes a loc
 test("native estimation and recent whole user-message selection stay directly upstream", async () => {
     const input = fixture();
     const context = await nativeContext(input.event.input, input.event.output.messages);
+    assert.deepEqual(context.model.ref, { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" });
+    assert.equal(context.messages[1].model, context.model.ref);
+    assert.equal(Object.hasOwn(input.event.input.request.model, "variant"), false);
     assert.equal(estimateContext(context), 180000);
     assert.deepEqual(estimatePrompt(context), { measured: 180000, estimated: 0 });
     const recent = recentUserMessages(context.messages, context.model, 1000);

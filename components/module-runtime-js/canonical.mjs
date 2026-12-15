@@ -1,13 +1,71 @@
 import { randomUUID } from "node:crypto";
 
+// Reserve message identity before the effect; the workflow owns argument repair and dispatch.
+export function reserveToolResult(call_id, execution_call) {
+    return { call_id, execution_call, message_id: randomUUID(), part_id: randomUUID() };
+}
+
+export function appendToolResult(messages, progress, binding, result) {
+    const message = canonical("Tool", { ToolResult: { result } }, "tool", binding);
+    messages.push(message);
+    progress.new_messages.push(message);
+}
+
+// A context projection is request-only; do not turn it into conversation history.
+function part(part_id, provenance, scope, payload) {
+    return { part_id, provenance, scope, payload };
+}
+
+export const conversationPart = (part_id, provenance, payload) =>
+    part(part_id, provenance, "conversation", payload);
+
+export const requestContextPart = (part_id, payload) =>
+    part(part_id, "context_builder", "request", payload);
+
 export function canonical(role, payload, provenance, binding) {
     return {
         id: binding?.message_id ?? randomUUID(),
         role,
         phase: null,
-        parts: [{ part_id: binding?.part_id ?? randomUUID(), provenance, scope: "conversation", payload }],
+        parts: [conversationPart(binding?.part_id ?? randomUUID(), provenance, payload)],
         name: null,
         tool_call_id: payload.ToolResult?.result.call_id ?? null,
         metadata: null,
+    };
+}
+
+export function beforeModelTools(task, phase) {
+    return {
+        request: {
+            task,
+            cwd: task.cwd,
+            query: null,
+            max_tools: null,
+            reason: "before_model_request",
+            phase,
+        },
+    };
+}
+
+// Construct the replacement only. Each workflow owns its checkpoint and ACK policy.
+export function preparedHistory(progress, messages, output, reason) {
+    const report = {
+        changed: true,
+        user_message_replacements: output.user_message_replacements,
+        reason,
+        input_messages: messages.length,
+        output_messages: output.messages.length,
+        original_token_estimate: output.original_token_estimate,
+        output_token_estimate: output.token_estimate,
+        trigger_tokens: output.trigger_tokens,
+        summary_source: output.summary_source,
+        skipped_reason: output.skipped_reason,
+        summary: output.summary,
+        metadata: output.metadata,
+    };
+    return {
+        new_messages: [],
+        history_replacement: output.messages,
+        compactions: [...progress.compactions, report],
     };
 }

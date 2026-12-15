@@ -43,11 +43,9 @@ pub(super) fn to_anthropic_request_with_cache(
     let mut claim = |eligible| cache.take_if(|_| eligible).map(anthropic_cache_control);
     if let Some(system) = joined_instructions(request.instructions, system_parts) {
         body["system"] = if let Some(control) = claim(request.cache.cache_instructions) {
-            let mut block = serde_json::Map::with_capacity(3);
-            block.insert("type".into(), "text".into());
-            block.insert("text".into(), Value::String(system));
-            block.insert("cache_control".into(), control);
-            Value::Array(vec![Value::Object(block)])
+            let mut block = text_block("text", system);
+            block["cache_control"] = control;
+            Value::Array(vec![block])
         } else {
             Value::String(system)
         };
@@ -57,12 +55,10 @@ pub(super) fn to_anthropic_request_with_cache(
         ToolChoice::Tool(name) => Some(name.as_str()),
         _ => None,
     };
-    let count = request.tools.len();
-    let tools = request
+    let mut tools = request
         .tools
         .into_iter()
-        .enumerate()
-        .map(|(index, tool)| {
+        .map(|tool| {
             if unoffered == Some(tool.name.as_str()) {
                 unoffered = None;
             }
@@ -75,21 +71,20 @@ pub(super) fn to_anthropic_request_with_cache(
             };
             validate_tool_surface("tool", &tool.name, surface)?;
             // Move only provider-facing fields. Scheduling and policy stay local.
-            let hint = claim(request.cache.cache_instructions && index + 1 == count);
-            let mut value = serde_json::Map::with_capacity(3 + usize::from(hint.is_some()));
+            let mut value = serde_json::Map::with_capacity(3);
             value.insert("name".into(), Value::String(tool.name));
             value.insert("description".into(), Value::String(tool.description));
             value.insert("input_schema".into(), tool.input_schema);
-            if let Some(control) = hint {
-                value.insert("cache_control".into(), control);
-            }
             Ok(Value::Object(value))
         })
         .collect::<Result<Vec<_>>>()?;
     if let Some(name) = unoffered {
         return Err(anyhow!("tool_choice references unknown tool '{name}'"));
     }
-    if !tools.is_empty() {
+    if let Some(last) = tools.last_mut() {
+        if let Some(control) = claim(request.cache.cache_instructions) {
+            last["cache_control"] = control;
+        }
         body["tools"] = Value::Array(tools);
         body["tool_choice"] = match &request.tool_choice {
             ToolChoice::None => json!({ "type": "none" }),
@@ -102,8 +97,13 @@ pub(super) fn to_anthropic_request_with_cache(
         body["cache_control"] = control;
     }
 
-    let thinking_requested = request.reasoning.budget_tokens.is_some() || request.reasoning.summary;
-    if !thinking_requested {
+    let reasoning = &request.reasoning;
+    let thinking = match (reasoning.budget_tokens, reasoning.summary) {
+        (Some(_), _) => Some("enabled"),
+        (None, true) => Some("adaptive"),
+        (None, false) => None,
+    };
+    if thinking.is_none() {
         if let Some(temperature) = request.sampling.temperature {
             body["temperature"] = json!(temperature);
         } else if let Some(top_p) = request.sampling.top_p {
@@ -111,28 +111,20 @@ pub(super) fn to_anthropic_request_with_cache(
         }
     }
 
-    // Canonical `none` disables reasoning; it is not an Anthropic effort value.
-    if let Some(effort) = request
-        .reasoning
-        .effort
-        .as_deref()
-        .filter(|value| *value != "none")
-    {
+    // `none` omits the effort, not an explicit thinking budget or summary.
+    if let Some(effort) = reasoning.effort.as_deref().filter(|value| *value != "none") {
         body["output_config"] = json!({ "effort": effort });
     }
 
-    if thinking_requested {
-        let mut thinking = serde_json::Map::new();
-        if let Some(budget_tokens) = request.reasoning.budget_tokens {
-            thinking.insert("type".to_owned(), Value::String("enabled".to_owned()));
-            thinking.insert("budget_tokens".to_owned(), json!(budget_tokens));
-        } else {
-            thinking.insert("type".to_owned(), Value::String("adaptive".to_owned()));
+    if let Some(mode) = thinking {
+        let mut block = json!({ "type": mode });
+        if let Some(budget) = reasoning.budget_tokens {
+            block["budget_tokens"] = json!(budget);
         }
-        if request.reasoning.summary {
-            thinking.insert("display".to_owned(), Value::String("summarized".to_owned()));
+        if reasoning.summary {
+            block["display"] = json!("summarized");
         }
-        body["thinking"] = Value::Object(thinking);
+        body["thinking"] = block;
     }
 
     Ok(body)

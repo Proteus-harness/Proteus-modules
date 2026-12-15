@@ -112,3 +112,31 @@ fn unsupported_provider_module_advertises_handler_but_returns_no_estimate_withou
         );
     }
 }
+
+#[test]
+fn module_validates_before_checkpoint_errors_even_without_an_estimator() {
+    let mut input = request();
+    if let ContentPart::Opaque { data, .. } = &mut input.parts[0].payload {
+        data["encrypted_content"] = json!("");
+    }
+    input.parts.push(input.parts[0].clone());
+    let expected = input.validate().unwrap_err();
+    for implementation in ["openai", "fake", "anthropic", "opencode_go"] {
+        let provider = provider(implementation, json!({}));
+        let direct = provider
+            .runtime
+            .block_on(provider.provider.model().estimate_input(input.clone()));
+        if implementation == "openai" {
+            assert_eq!(direct.unwrap_err().to_string(), expected);
+        } else {
+            assert_eq!(direct.unwrap(), None);
+        }
+        assert_eq!(
+            provider
+                .estimate_input(input.clone())
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+}

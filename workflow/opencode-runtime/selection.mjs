@@ -6,6 +6,7 @@ import * as Formatter from "@opencode/core/formatter";
 import * as Location from "@opencode/core/location";
 import * as Permission from "@opencode/core/permission";
 import { Plugin as Patch } from "@opencode/core/tool/plugin/patch";
+import { contextSession } from "./plugin-hooks.mjs";
 
 // Register the unchanged native patch hook without acquiring effect services.
 // Captured file executors are never retained or invoked in this pure selector.
@@ -14,7 +15,7 @@ export async function selectNativeTools(model, specs, signal) {
     const event = { model: { id: model.model }, tools: Object.fromEntries(specs.map(spec => [spec.name, spec])) };
     const ctx = {
         tool: { transform: () => Effect.void },
-        session: { hook: (name, callback) => Effect.sync(() => { if (name === "context") hooks.push(callback); }) },
+        session: contextSession(hooks),
     };
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
         yield* Patch.effect(ctx);

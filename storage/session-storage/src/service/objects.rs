@@ -1,29 +1,7 @@
-use super::*;
+use super::{attachments::object_path, *};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 mod staging;
-
-// Image IDs are lowercase, unlike historical mixed-case journal blob names.
-pub(super) fn valid_image_id(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
-    ensure!(valid_image_id(sha256), "invalid blob hash");
-    ensure!(
-        bytes <= SESSION_STORAGE_MAX_BLOB_BYTES,
-        "blob exceeds maximum"
-    );
-    const IMAGES: &str = "images";
-    let mut path = PathBuf::with_capacity(dir.as_os_str().len() + IMAGES.len() + sha256.len() + 2);
-    path.as_mut_os_string().push(dir.as_os_str());
-    path.push(IMAGES);
-    path.push(sha256);
-    Ok(path)
-}
 
 fn read_path(session: &SessionLocator, sha256: &str, bytes: u64) -> Result<PathBuf> {
     let (dir, owner) = checked_storage_paths(session)?;
@@ -65,59 +43,6 @@ pub(super) fn read_blob(
     Ok(SessionStorageResponse::BlobData {
         blob: StorageBlobRef { sha256, bytes: len },
         data_base64: encode_verified_blob(bytes),
-    })
-}
-
-/// The storage path is local to the current owner. Rebind typed image parts
-/// before validating a sequence: the same part ID may occur again in a model
-/// request, a response, or a full checkpoint. Opaque payloads are untouched.
-#[cfg(all(unix, feature = "private-conversation"))]
-pub(super) fn bind_image_paths(root: &Path, entry: &mut JournalEntry) -> Result<()> {
-    visit_image_paths(entry, |id, path| {
-        *path = object_path(root, id, 0)?;
-        Ok(())
-    })
-}
-
-// A lost acknowledgement can be reconciled after another offline handback.
-// Only the prior managed path for this exact object is equivalent.
-#[cfg(all(unix, feature = "private-conversation"))]
-pub(super) fn legacy_retry_paths(dir: &Path, entry: &mut JournalEntry) -> Result<()> {
-    visit_image_paths(entry, |id, path| {
-        if *path == object_path(&conversation_migration::managed_root(dir), id, 0)? {
-            *path = object_path(dir, id, 0)?;
-        }
-        Ok(())
-    })
-}
-
-// Validation uses the same typed locations as rebinding, without changing the entry.
-#[cfg(all(unix, feature = "private-conversation"))]
-pub(super) fn check_images(images: &[StorageBlobRef], entry: &mut JournalEntry) -> Result<()> {
-    visit_image_paths(entry, |id, _| {
-        ensure!(
-            images
-                .binary_search_by(|blob| blob.sha256.as_str().cmp(id))
-                .is_ok(),
-            "legacy attachment is missing from its session object store"
-        );
-        Ok(())
-    })
-}
-
-#[cfg(all(unix, feature = "private-conversation"))]
-fn visit_image_paths(
-    entry: &mut JournalEntry,
-    mut visit: impl FnMut(&str, &mut PathBuf) -> Result<()>,
-) -> Result<()> {
-    use proteus_contracts::model_standard::ContentPart;
-    attachments::visit_messages_mut(entry, |_, messages| {
-        for part in messages.iter_mut().flat_map(|message| &mut message.parts) {
-            if let ContentPart::Image { image } = &mut part.payload {
-                visit(&image.id, &mut image.path)?;
-            }
-        }
-        Ok(())
     })
 }
 
@@ -203,6 +128,21 @@ fn decode_blob(data: String) -> Result<Vec<u8>, base64::DecodeError> {
     Ok(bytes.into_boxed_slice().into_vec())
 }
 
+impl control::Control {
+    // Both entry points have checked ownership and selected a fresh operation.
+    fn stage_delete(&mut self, dir: &Path, session_id: SessionId, op: Uuid) -> Result<()> {
+        self.deletes.insert(
+            op,
+            control::DeleteReceipt {
+                generation: self.generation,
+                session_id,
+                complete: false,
+            },
+        );
+        control::save(dir, self)
+    }
+}
+
 fn delete_completion(
     control: &control::Control,
     lease: &StorageWriterLease,
@@ -277,13 +217,13 @@ impl State {
         lease: StorageWriterLease,
         operation_id: Uuid,
     ) -> Result<SessionStorageResponse> {
-        let dir = super::locator::parse(&lease.session)?.path;
-        let mut control = super::control::load(&dir)?;
+        let input = locator::decode(&lease.session)?;
+        let dir = &input.address()?.path;
+        let mut control = super::control::load(dir)?;
         let recovered_ownership = match delete_completion(&control, &lease, operation_id)? {
             Some(true) => return Ok(SessionStorageResponse::Done),
             Some(false) if !self.writers.contains_key(&lease.session) => {
-                let Some((ownership, current)) =
-                    recover_pending_delete(&dir, &lease, operation_id)?
+                let Some((ownership, current)) = recover_pending_delete(dir, &lease, operation_id)?
                 else {
                     return Ok(SessionStorageResponse::Done);
                 };
@@ -293,7 +233,7 @@ impl State {
             Some(false) => None,
             None => {
                 let exclusive = leased_writer(&mut self.writers, &lease)?.tokens.len() == 1;
-                self.checked_path(&lease.session)?;
+                input.checked()?;
                 ensure!(
                     exclusive,
                     "session has other live writer handles; deletion requires exclusive ownership"
@@ -302,15 +242,7 @@ impl State {
                     control.generation == lease.generation && !control.deleted,
                     "session generation is retired"
                 );
-                control.deletes.insert(
-                    operation_id,
-                    super::control::DeleteReceipt {
-                        generation: lease.generation,
-                        session_id: lease.session.session_id,
-                        complete: false,
-                    },
-                );
-                super::control::save(&dir, &control)?;
+                control.stage_delete(dir, lease.session.session_id, operation_id)?;
                 None
             }
         };
@@ -325,7 +257,7 @@ impl State {
             .writers
             .remove(&lease.session)
             .map(|writer| (writer.backend, writer._ownership));
-        let response = self.finish_delete(&dir, &lease.session, control, operation_id);
+        let response = self.finish_delete(dir, &lease.session, control, operation_id);
         drop((writer, recovered_ownership));
         response
     }
@@ -336,8 +268,9 @@ impl State {
         session: SessionLocator,
         operation_id: Uuid,
     ) -> Result<SessionStorageResponse> {
-        let key = super::locator::parse(&session)?;
-        let dir = key.path;
+        let input = locator::decode(&session)?;
+        let key = input.address()?;
+        let dir = &key.path;
         let workspace_dir = canonicalize_unmaterialized_path(config_root)?
             .join("sessions")
             .join(workspace_dir::encode_workspace_path(&key.workspace)?);
@@ -349,8 +282,8 @@ impl State {
             !self.writers.contains_key(&session),
             "session has an active writer; deletion requires exclusive ownership"
         );
-        let _ownership = SessionWriteOwnership::acquire_slot(&dir)?;
-        let mut control = control::load(&dir)?;
+        let _ownership = SessionWriteOwnership::acquire_slot(dir)?;
+        let mut control = control::load(dir)?;
         if let Some(receipt) = control.deletes.get(&operation_id) {
             ensure!(
                 receipt.session_id == session.session_id,
@@ -370,7 +303,7 @@ impl State {
         );
         if dir.try_exists()? {
             ensure!(
-                self.open(&dir)?.session == session,
+                self.open(dir)?.session == session,
                 "delete target identity changed"
             );
         } else if !control.deletes.contains_key(&operation_id) {
@@ -386,18 +319,10 @@ impl State {
         let operation_id = if let Some(pending) = pending {
             pending
         } else {
-            control.deletes.insert(
-                operation_id,
-                super::control::DeleteReceipt {
-                    generation: control.generation,
-                    session_id: session.session_id,
-                    complete: false,
-                },
-            );
-            control::save(&dir, &control)?;
+            control.stage_delete(dir, session.session_id, operation_id)?;
             operation_id
         };
-        self.finish_delete(&dir, &session, control, operation_id)
+        self.finish_delete(dir, &session, control, operation_id)
     }
 
     fn finish_delete(

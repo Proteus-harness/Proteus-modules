@@ -9,9 +9,9 @@ export function reasoningFields({ variants, settings }) {
 // Match Rust's catalog whitespace rule without trimming usable labels.
 const hasNonWhitespace = /\P{White_Space}/u;
 
-export function catalogEntry(model) {
+export function catalogEntry(model, { effortModel = model } = {}) {
     const displayName = typeof model.name === 'string' && hasNonWhitespace.test(model.name)
         ? model.name : model.id;
     return { id: model.id, display_name: displayName, description: null,
-        hidden: !model.enabled || model.status === 'deprecated', ...reasoningFields(model) };
+        hidden: !model.enabled || model.status === 'deprecated', ...reasoningFields(effortModel) };
 }

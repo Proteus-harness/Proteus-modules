@@ -9,30 +9,26 @@ use proteus_module_sdk::contracts::{
 use serde_json::Value;
 use std::mem;
 
+#[derive(Clone, Copy)]
+pub(super) enum Route {
+    Writer,
+    Cancellable,
+}
+
 // Move settings objects and tight strings. Preserve Serde's rebuild for
 // lists: even a full array can hold a large producer allocation in the queue.
-pub(super) fn writer_into_value(response: SessionStorageResponse) -> Result<Value> {
-    fn reusable(value: &Value) -> bool {
-        match value {
-            Value::Array(_) => false,
-            Value::Object(fields) => fields.values().all(reusable),
-            Value::String(text) => text.len() == text.capacity(),
-            _ => true,
-        }
+fn reusable_writer_value(value: &Value) -> bool {
+    match value {
+        Value::Array(_) => false,
+        Value::Object(fields) => fields.values().all(reusable_writer_value),
+        Value::String(text) => text.len() == text.capacity(),
+        _ => true,
     }
-    if let SessionStorageResponse::Metadata {
-        document: Some(document),
-    } = &response
-        && !reusable(&document.value)
-    {
-        return Ok(serde_json::to_value(response)?);
-    }
-    into_value(response)
 }
 
 type MessageSlot = (Vec<CanonicalMessage>, &'static [&'static str], &'static str);
 
-pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> {
+pub(super) fn into_value(mut response: SessionStorageResponse, route: Route) -> Result<Value> {
     let slot: MessageSlot = match &mut response {
         SessionStorageResponse::Sessions { sessions } => {
             let rows = mem::take(sessions);
@@ -60,7 +56,7 @@ pub(super) fn into_value(mut response: SessionStorageResponse) -> Result<Value> 
         }
         SessionStorageResponse::Metadata {
             document: Some(document),
-        } => {
+        } if matches!(route, Route::Cancellable) || reusable_writer_value(&document.value) => {
             // The service has already hydrated and validated this Value.
             // Serialize the small envelope, not a second copy of the tree.
             let payload = mem::take(&mut document.value);

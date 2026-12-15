@@ -1,19 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
 import { nativeInitialContext } from "../context.mjs";
 import { nativeLocation } from "../location.mjs";
+import { projectFixture } from "./workspace-fixture.mjs";
 
-const base = resolve("../../target/opencode-context-fixtures");
-process.env.PROTEUS_OPENCODE_RUNTIME_DIR = `${base}/runtime`;
-process.env.OPENCODE_TEST_HOME = base;
-await mkdir(base, { recursive:true });
+const fixture = await projectFixture("context");
 
 test("actual native instruction plugin loads project AGENTS only and native date/env", async t => {
-    const cwd = await mkdtemp(`${base}/context-`);
-    t.after(() => rm(cwd, { recursive:true, force:true }));
-    await mkdir(`${cwd}/.git`);
+    const cwd = await fixture(t);
     await writeFile(`${cwd}/AGENTS.md`, "Use project rules.\n");
     await writeFile(`${cwd}/CLAUDE.md`, "must not be loaded by vanilla discovery\n");
     const output = await nativeInitialContext(cwd);
@@ -26,10 +21,8 @@ test("actual native instruction plugin loads project AGENTS only and native date
 });
 
 test("native project root discovery and instruction order use root to current directory", async t => {
-    const root = await mkdtemp(`${base}/nested-`);
-    t.after(() => rm(root, { recursive:true, force:true }));
+    const root = await fixture(t, "nested");
     const cwd = `${root}/subdir`;
-    await mkdir(`${root}/.git`);
     await mkdir(cwd);
     await writeFile(`${root}/AGENTS.md`, "root-rule");
     await writeFile(`${cwd}/AGENTS.md`, "nested-rule");

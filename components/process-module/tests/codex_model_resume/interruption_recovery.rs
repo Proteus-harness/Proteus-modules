@@ -14,11 +14,15 @@ use proteus_core::core::{
     AgentRuntime, AppConfig, JournalEntry, ToolCallRecordPhase, TurnSettlementStatus,
 };
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, sync::Notify};
+use tokio::{io::AsyncWriteExt, net::TcpListener, sync::Notify};
 
 use super::direct_tool_surface::{ApprovingTransport, fixture_config};
 
-const CHILD_ROOT: &str = "PROTEUS_INTERRUPTION_RESUME_ROOT";
+const CHILD: super::ColdChild = super::ColdChild {
+    test: "interruption_recovery::interruption_runtime_child",
+    root_env: "PROTEUS_INTERRUPTION_RESUME_ROOT",
+    timeout: Duration::from_secs(20),
+};
 const COMPLETED_CALL: &str = "call_completed_effect";
 const PENDING_CALL: &str = "call_pending_write";
 const APPROVAL_FAILURE: &str = "fixture approval transport disconnected";
@@ -139,7 +143,7 @@ fn results(history: &[CanonicalMessage], call_id: &str) -> Vec<ToolResult> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interruption_runtime_child() {
-    let Some(root) = std::env::var_os(CHILD_ROOT).map(std::path::PathBuf::from) else {
+    let Some(root) = CHILD.root() else {
         return;
     };
     let config_path = root.join("config.json");
@@ -164,32 +168,6 @@ async fn interruption_runtime_child() {
         .await
         .unwrap();
     assert_eq!(runtime.run(CONTINUE.to_owned()).await.unwrap().text, FINAL);
-}
-
-async fn run_child(root: &Path) {
-    let output = tokio::time::timeout(
-        Duration::from_secs(20),
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "interruption_recovery::interruption_runtime_child",
-                "--nocapture",
-            ])
-            .env(CHILD_ROOT, root)
-            .env("NO_PROXY", "127.0.0.1")
-            .env("no_proxy", "127.0.0.1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "cold child failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 async fn run_initial(root: &Path, config: AppConfig, config_path: &Path, mode: Interruption) {
@@ -274,7 +252,7 @@ async fn check_interruption(mode: Interruption) {
         },
     )
     .unwrap();
-    run_child(root.path()).await;
+    CHILD.run(root.path()).await;
     let session_dir = std::path::PathBuf::from(
         std::fs::read_to_string(root.path().join("session-path")).unwrap(),
     );
@@ -311,7 +289,7 @@ async fn check_interruption(mode: Interruption) {
         assert!(before.records.iter().any(|record| matches!(&record.entry,
             JournalEntry::ToolCallRecorded(tool) if tool.call.id == PENDING_CALL && matches!(tool.phase, ToolCallRecordPhase::ApprovalRequested { .. }))));
     }
-    run_child(root.path()).await;
+    CHILD.run(root.path()).await;
     let request = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()

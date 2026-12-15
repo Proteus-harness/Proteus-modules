@@ -3,20 +3,13 @@ import { cp, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import setup from "../src/entry.mjs";
+import { command, commandFixture as fixture, hookDocument as document, hookSettings } from "./fixtures/command-hooks.mjs";
 
 const sdkRoot = process.env.PROTEUS_HOOK_SDK_ROOT;
 const sdkTest = (name, callback) => test(name, { skip: !sdkRoot && "Set PROTEUS_HOOK_SDK_ROOT to the pinned Core SDK" }, callback);
-const fixture = fileURLToPath(new URL("fixtures/command.mjs", import.meta.url));
-const command = (mode = "allow", value) => ({
-  type: "command", command: process.execPath,
-  args: [fixture, mode, ...(value === undefined ? [] : [value])],
-});
-const document = (handler = command(), event = "PreToolUse", matcher = "Write") => ({
-  hooks: { [event]: [{ matcher, hooks: [handler] }] },
-});
 const attribution = {
   execution_id: "00000000-0000-0000-0000-000000000001",
   agent: { session_id: "00000000-0000-0000-0000-000000000002", thread_id: "00000000-0000-0000-0000-000000000003", turn_id: "00000000-0000-0000-0000-000000000004" },
@@ -33,12 +26,7 @@ async function prepare(source, overrides = {}) {
   const directory = await mkdtemp(join(tmpdir(), "proteus-command-runtime-"));
   const configPath = join(directory, "hooks.json");
   await writeFile(configPath, JSON.stringify(source));
-  const settings = {
-    config_path: configPath, sdk_root: sdkRoot, plugin_root: directory,
-    mode: "strict_subset", allow_execution: true, events: ["PreToolUse", "Stop"],
-    tool_mappings: { write_file: { name: "Write", arguments: { path: "file_path" } } },
-    ...overrides,
-  };
+  const settings = hookSettings(directory, sdkRoot, { allow_execution: true, ...overrides });
   const { createHooks } = await import(pathToFileURL(join(sdkRoot, "hooks.mjs")));
   const hooks = createHooks(settings);
   await setup(hooks.api);

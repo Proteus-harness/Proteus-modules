@@ -1,6 +1,6 @@
 """Run both installers with cached dependencies, then use the installed adapters."""
 import contextlib
-import importlib.util
+from runpy import run_path
 import io
 import os
 from pathlib import Path
@@ -14,11 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE = ROOT / "workflow/opencode-runtime/node_modules/node-linux-x64/bin/node"
 
 
-def installer(relative, name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+load_source = run_path(str(Path(__file__).with_name("load_source_fixture.py")))["load_source"]
 
 
 class InstalledContextAdapters(unittest.TestCase):
@@ -38,7 +34,7 @@ class InstalledContextAdapters(unittest.TestCase):
 
             for relative, name in [("tool/pi-tools/install.py", "context_pi_installer"),
                                    ("workflow/opencode-runtime/install.py", "context_opencode_installer")]:
-                module = installer(relative, name)
+                module = load_source(ROOT / relative, name)
                 with patch.object(sys, "argv", [str(ROOT / relative), "--prefix", str(prefix)]), \
                      patch.object(module.subprocess, "run") as npm, \
                      patch.object(module.shutil, "copytree", side_effect=cached_dependencies), \

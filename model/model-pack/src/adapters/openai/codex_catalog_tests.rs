@@ -28,7 +28,7 @@ async fn catalog_deadline_includes_waiting_for_another_reader() {
         "base_url": "http://127.0.0.1:1"
     }))
     .unwrap();
-    let guard = client.codex.as_ref().unwrap().catalog.lock().await;
+    let guard = client.subscription().catalog.lock().await;
     let started = tokio::time::Instant::now();
     let error = tokio::time::timeout(Duration::from_secs(31), client.catalog())
         .await
@@ -50,7 +50,7 @@ async fn catalog_waiter_uses_the_leaders_cache_within_its_budget() {
         "base_url": "http://127.0.0.1:1"
     }))
     .unwrap();
-    let mut guard = client.codex.as_ref().unwrap().catalog.lock().await;
+    let mut guard = client.subscription().catalog.lock().await;
     let mut lookup = Box::pin(client.catalog());
     assert!(futures_util::poll!(&mut lookup).is_pending());
     tokio::time::advance(Duration::from_secs(29)).await;
@@ -71,7 +71,7 @@ async fn dropping_a_catalog_waiter_leaves_the_cache_usable() {
         "base_url": "http://127.0.0.1:1"
     }))
     .unwrap();
-    let mut guard = client.codex.as_ref().unwrap().catalog.lock().await;
+    let mut guard = client.subscription().catalog.lock().await;
     let mut lookup = Box::pin(client.catalog());
     assert!(futures_util::poll!(&mut lookup).is_pending());
     drop(lookup);
@@ -150,7 +150,7 @@ async fn catalog_refreshes_rejected_auth_and_reports_failures_without_stale_fall
     )
     .unwrap();
     assert_eq!(client.catalog().await.unwrap().unwrap().models.len(), 1);
-    let codex = client.codex.as_ref().unwrap();
+    let codex = client.subscription();
     codex.catalog.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(301);
     let error = format!("{:#}", client.catalog().await.unwrap_err());
     assert!(error.contains("429"));

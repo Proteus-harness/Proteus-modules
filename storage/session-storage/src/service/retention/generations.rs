@@ -20,23 +20,23 @@ impl Generation {
         id: SessionId,
         current: StorageRevision,
         active: bool,
-        donor: &Copies,
-        copies: &Copies,
+        inventory: &Inventory,
+        index: u8,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
         #[cfg(not(all(unix, feature = "private-conversation")))]
         {
-            let _ = (id, current, active, donor, copies, cancelled);
+            let _ = (id, current, active, inventory, index, cancelled);
             bail!("unsupported Conversation generation")
         }
         #[cfg(all(unix, feature = "private-conversation"))]
         {
             let dir = self.root.parent().context("missing session directory")?;
-            let artifact = conversation_migration::load_prepared(&self.root)?;
+            let artifact = prepared::load_prepared(&self.root)?;
             let launch = &artifact.prepared.launch;
             let journal = record_store::sqlite_conversation::canonical_path(
                 &self.root,
-                &conversation_migration::carrier(launch),
+                &prepared::carrier(launch),
             )?;
             let slot = journal.parent().context("invalid Conversation slot")?;
             self.guard.check_named(&ownership_path(slot)?)?;
@@ -44,10 +44,17 @@ impl Generation {
                 artifact.root == self.root && launch.binding.session_id == id,
                 "Conversation generation changed"
             );
+            // The scan checked the length of every copy against this
+            // one entry. Require both physical locations for this generation.
+            let images = &inventory.images;
+            let paired = |hash: &str| {
+                let e = images.get(hash)?;
+                e.bytes
+                    .filter(|_| e.donor && e.last_generation == Some(index))
+            };
             for image in artifact.source_images(dir)? {
                 ensure!(
-                    donor.get(&image.sha256) == Some(&image.bytes)
-                        && copies.get(&image.sha256) == Some(&image.bytes),
+                    paired(&image.sha256) == Some(image.bytes),
                     "missing original Conversation attachment"
                 );
             }
@@ -55,9 +62,9 @@ impl Generation {
                 // Handback also needs every donor file, even a hash with no
                 // typed reference. The active journal was already replayed.
                 ensure!(
-                    donor
-                        .iter()
-                        .all(|(hash, bytes)| copies.get(hash) == Some(bytes)),
+                    images
+                        .values()
+                        .all(|e| !e.donor || e.last_generation == Some(index)),
                     "legacy attachment inventory diverged"
                 );
                 return Ok(());
@@ -74,7 +81,7 @@ impl Generation {
                 attachments::visit_messages(&record.entry, |_, messages| {
                     for image in messages.iter().flat_map(CanonicalMessage::image_refs) {
                         ensure!(
-                            copies.contains_key(&image.id) && donor.contains_key(&image.id),
+                            paired(&image.id).is_some(),
                             "missing retired Conversation attachment"
                         );
                     }
@@ -126,7 +133,7 @@ fn open(root: PathBuf, id: SessionId) -> Result<Generation> {
         std::fs::symlink_metadata(&root)?.is_dir() && root.canonicalize()? == root,
         "invalid Conversation directory"
     );
-    let artifact = conversation_migration::load_prepared(&root)?;
+    let artifact = prepared::load_prepared(&root)?;
     let launch = &artifact.prepared.launch;
     ensure!(
         launch.binding.session_id == id,
@@ -141,10 +148,8 @@ fn open(root: PathBuf, id: SessionId) -> Result<Generation> {
             || name == format!(".conversation-retired-{}", launch.binding.incarnation),
         "unrecognized Conversation generation"
     );
-    let journal = record_store::sqlite_conversation::canonical_path(
-        &root,
-        &conversation_migration::carrier(launch),
-    )?;
+    let journal =
+        record_store::sqlite_conversation::canonical_path(&root, &prepared::carrier(launch))?;
     let slot = journal.parent().context("invalid Conversation slot")?;
     let guard = ExistingSlotLock::take(slot, false)?;
     Ok(Generation {

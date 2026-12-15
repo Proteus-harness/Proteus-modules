@@ -56,11 +56,7 @@ fn discard_owned_stage(temp: &Path, file: &File) {
     }
 }
 
-fn open_regular(path: &Path) -> Result<File> {
-    open_regular_with_metadata(path).map(|(file, _)| file)
-}
-
-fn open_regular_with_metadata(path: &Path) -> Result<(File, std::fs::Metadata)> {
+fn open_regular(path: &Path) -> Result<(File, std::fs::Metadata)> {
     let file = File::open(path)?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "storage object must be a regular file");
@@ -80,45 +76,55 @@ fn read_chunk(reader: &mut impl Read, output: &mut [u8]) -> std::io::Result<Opti
     }
 }
 
+// The same Take both limits and counts every byte, including the overflow
+// probe. The consumer must keep reading until EOF even after a mismatch.
+fn scan_object(
+    path: &Path,
+    maximum: usize,
+    consume: impl FnOnce(&mut std::io::Take<File>) -> std::io::Result<()>,
+) -> Result<usize> {
+    let (source, _) = open_regular(path)?;
+    let limit = maximum as u64 + 1;
+    let mut reader = source.take(limit);
+    consume(&mut reader)?;
+    let total = limit - reader.limit();
+    ensure!(
+        total <= maximum as u64,
+        "storage object exceeds {maximum} bytes"
+    );
+    Ok(total as usize)
+}
+
 /// Compare an existing object without retaining a second copy. Read through to
 /// EOF (or maximum + 1) even after a mismatch so size and I/O errors still win.
 pub fn bounded_file_eq(path: &Path, expected: &[u8], maximum: usize) -> Result<bool> {
-    let mut file = open_regular(path)?.take(maximum as u64 + 1);
-    let mut buffer = [0; 16 * 1024];
     let mut remaining = Some(expected);
-    let mut total = 0;
-    while let Some(count) = read_chunk(&mut file, &mut buffer)? {
-        total += count;
-        remaining = remaining.and_then(|rest| rest.strip_prefix(&buffer[..count]));
-    }
-    ensure!(total <= maximum, "storage object exceeds {maximum} bytes");
+    scan_object(path, maximum, |reader| {
+        let mut buffer = [0; 16 * 1024];
+        while let Some(count) = read_chunk(reader, &mut buffer)? {
+            remaining = remaining.and_then(|rest| rest.strip_prefix(&buffer[..count]));
+        }
+        Ok(())
+    })?;
     Ok(remaining == Some(&[]))
 }
 
 /// Fill the caller's buffer, then count any trailing bytes through EOF or
 /// maximum + 1. Preserve late I/O and limit errors before the caller checks size.
-pub fn bounded_read_into(path: &Path, maximum: usize, output: &mut [u8]) -> Result<usize> {
-    read_bounded_into(open_regular(path)?, maximum, output)
-}
-
-fn read_bounded_into(reader: impl Read, maximum: usize, output: &mut [u8]) -> Result<usize> {
-    let mut reader = reader.take(maximum as u64 + 1);
-    let mut total = 0;
-    while total < output.len()
-        && let Some(count) = read_chunk(&mut reader, &mut output[total..])?
-    {
-        total += count;
-    }
-    // On an exact fill, check for EOF without allocating a discard buffer.
-    if total == output.len() && read_chunk(&mut reader, &mut [0])?.is_some() {
-        total += 1;
-        let mut trailing = [0; 8 * 1024];
-        while let Some(count) = read_chunk(&mut reader, &mut trailing)? {
-            total += count;
+pub fn bounded_read_into(path: &Path, maximum: usize, mut output: &mut [u8]) -> Result<usize> {
+    scan_object(path, maximum, move |reader| {
+        while !output.is_empty()
+            && let Some(count) = read_chunk(reader, output)?
+        {
+            output = &mut output[count..];
         }
-    }
-    ensure!(total <= maximum, "storage object exceeds {maximum} bytes");
-    Ok(total)
+        // On an exact fill, check for EOF without allocating a discard buffer.
+        if output.is_empty() && read_chunk(reader, &mut [0])?.is_some() {
+            let mut trailing = [0; 8 * 1024];
+            while read_chunk(reader, &mut trailing)?.is_some() {}
+        }
+        Ok(())
+    })
 }
 
 pub fn bounded_read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
@@ -132,7 +138,7 @@ pub fn bounded_read_with_size_hint(
     maximum: usize,
     max_hint: usize,
 ) -> Result<Vec<u8>> {
-    let (file, metadata) = open_regular_with_metadata(path)?;
+    let (file, metadata) = open_regular(path)?;
     // The existing length is an allocation hint from the same file, not an
     // admission check. Large or uncertain reads keep the original growth path.
     let capacity = if metadata.len() <= max_hint.min(maximum) as u64 {

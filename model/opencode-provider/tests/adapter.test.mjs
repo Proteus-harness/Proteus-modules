@@ -1,14 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { Effect } from '../../../workflow/opencode-runtime/node_modules/effect/dist/index.js';
-import { LayerNode } from '../../../workflow/opencode-runtime/node_modules/@opencode/util/dist/effect/layer-node.js';
-import * as ModelsDev from '../../../workflow/opencode-runtime/node_modules/@opencode/core/dist/models-dev.js';
 import { createNativeRuntime } from '../runtime.mjs';
 import { modelExport, modelFailure } from '../adapter.mjs';
-const snapshots = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    return yield* (yield* ModelsDev.Service).get();
-}).pipe(Effect.provide(LayerNode.compile(ModelsDev.configured({ fetch: false }))))));
+import { bundledSnapshots, startLoopback } from './provider-fixture.mjs';
+const snapshots = await bundledSnapshots();
 const binding = { slot: 'model', module_id: 'opencode', contract_version: 'v1', module_config: { provider: 'opencode-go' } };
 const request = () => ({ model: { provider: 'opencode', model: 'deepseek-v4.1-flash' }, reasoning: { effort: 'high' },
     instructions: [{ text: 'Exact Core instructions' }], tools: [], tool_choice: 'None', response_format: 'Text',
@@ -19,15 +14,13 @@ const request = () => ({ model: { provider: 'opencode', model: 'deepseek-v4.1-fl
 });
 async function fixture(t, respond) {
     const received = [], receivedHeaders = [];
-    const server = createServer(async (req, res) => {
+    const origin = await startLoopback(t, async (req, res) => {
         let body = ''; for await (const chunk of req) body += chunk;
         received.push(JSON.parse(body)); receivedHeaders.push(req.headers); respond(res);
     });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
     const source = snapshots.find(s => s.info.id === 'opencode-go');
     const selected = { ...source, info: { ...source.info, settings: { ...source.info.settings,
-        baseURL: `http://127.0.0.1:${server.address().port}/v1` } } };
+        baseURL: `${origin}/v1` } } };
     const runtime = createNativeRuntime(binding.module_config, { loadSnapshots: async () => [selected] });
     const adapter = modelExport(binding, { runtime, credential: async () => ({ type: 'key', key: 'synthetic-key' }) });
     return { adapter, received, receivedHeaders };
@@ -118,8 +111,12 @@ test('Go requests without canonical session metadata fail before HTTP instead of
     assert.equal(received.length, 0);
 });
 
-test('reasoning and tool streaming obey zero-based Core callback acknowledgments', async () => {
+function scriptedAdapter(stream, key = 'synthetic-key') {
     const runtime = createNativeRuntime(binding.module_config, { loadSnapshots: async () => snapshots });
+    return modelExport(binding, { runtime, credential: async () => ({ type: 'key', key }), stream });
+}
+
+test('reasoning and tool streaming obey zero-based Core callback acknowledgments', async () => {
     const native = [
         { type: 'reasoning-start', id: 'reason' },
         { type: 'reasoning-delta', id: 'reason', text: 'inspect workspace' },
@@ -131,8 +128,7 @@ test('reasoning and tool streaming obey zero-based Core callback acknowledgments
         { type: 'finish', reason: { normalized: 'tool-calls' },
           usage: { inputTokens: 100, outputTokens: 30, reasoningTokens: 20 } },
     ];
-    const adapter = modelExport(binding, { runtime, credential: async () => ({ type: 'key', key: 'synthetic' }),
-        stream: async (_request, _signal, accept) => { for (const event of native) await accept(event); } });
+    const adapter = scriptedAdapter(async (_request, _signal, accept) => { for (const event of native) await accept(event); }, 'synthetic');
     const emitted = [];
     const output = await adapter.invoke('stream', { request: request(), stream: true }, {
         signal: new AbortController().signal,
@@ -153,12 +149,10 @@ test('reasoning and tool streaming obey zero-based Core callback acknowledgments
 });
 
 test('a rejected callback does not count as an acknowledged delivery', async () => {
-    const runtime = createNativeRuntime(binding.module_config, { loadSnapshots: async () => snapshots });
-    const adapter = modelExport(binding, { runtime, credential: async () => ({ type: 'key', key: 'synthetic' }),
-        stream: async (_request, _signal, accept) => {
-            await accept({ type: 'text-delta', id: 'text', text: 'first' });
-            await accept({ type: 'text-delta', id: 'text', text: 'second' });
-        } });
+    const adapter = scriptedAdapter(async (_request, _signal, accept) => {
+        await accept({ type: 'text-delta', id: 'text', text: 'first' });
+        await accept({ type: 'text-delta', id: 'text', text: 'second' });
+    }, 'synthetic');
     let deliveries = 0;
     const output = await adapter.invoke('stream', { request: request(), stream: true }, {
         signal: new AbortController().signal,
@@ -258,6 +252,10 @@ test('the compact form leaves adapter validation intact', () => {
     for (const extra of [{ provider: ' ' }, { auth_file: 'bad' }, { route: 'bad' }, { custom_route: 'yes' }]) {
         assert.throws(() => modelExport({ ...binding, module_config: { provider: 'opencode-go', ...extra } }), /Invalid/);
     }
+    for (const name of ['constructor', '__proto__', 'toString']) {
+        const module_config = { provider: 'custom', [name]: 'unexpected' };
+        assert.throws(() => modelExport({ ...binding, module_config }), /Invalid/);
+    }
     assert.throws(() => modelExport({ ...binding, module_config: {} }), /Invalid/);
 });
 
@@ -267,11 +265,11 @@ test('concrete connection IDs and explicit keys stay export-local without native
         let received;
         const adapter = modelExport({ ...binding, module_id, module_config: config }, {
             runtime: { environment() { throw new Error('Explicit key must not read native environment'); } },
-            quota: async ({ getAuth }) => { received = await getAuth(); return { plan: 'synthetic' }; },
+            quota: async readApiKey => { received = await readApiKey(); return { plan: 'synthetic' }; },
         });
         assert.equal(adapter.manifest.module_id, module_id);
         const result = await adapter.invoke('quota', null, { signal: new AbortController().signal });
-        assert.deepEqual(received, { auth: { apiKey: config.api_key } });
+        assert.equal(received, config.api_key);
         assert.deepEqual(result, { plan: 'synthetic' });
         assert.ok(!JSON.stringify(adapter.manifest).includes(config.api_key));
     }
@@ -280,15 +278,13 @@ test('concrete connection IDs and explicit keys stay export-local without native
 });
 
 test('only a native completed message survives a subsequent stream failure', async () => {
-    const runtime = createNativeRuntime(binding.module_config, { loadSnapshots: async () => snapshots });
-    const adapter = modelExport(binding, { runtime, credential: async () => ({ type: 'key', key: 'synthetic-key' }),
-        stream: async (_request, _signal, accept) => {
-            await accept({ type: 'text-start', id: 'one' });
-            await accept({ type: 'text-delta', id: 'one', text: 'complete' });
-            await accept({ type: 'text-end', id: 'one' });
-            await accept({ type: 'finish', reason: { normalized: 'stop' } });
-            throw { reason: { _tag: 'Transport' } };
-        } });
+    const adapter = scriptedAdapter(async (_request, _signal, accept) => {
+        await accept({ type: 'text-start', id: 'one' });
+        await accept({ type: 'text-delta', id: 'one', text: 'complete' });
+        await accept({ type: 'text-end', id: 'one' });
+        await accept({ type: 'finish', reason: { normalized: 'stop' } });
+        throw { reason: { _tag: 'Transport' } };
+    });
     const result = await adapter.invoke('stream', { request: request(), stream: false }, {
         signal: new AbortController().signal, hostCall: async () => {} });
     assert.equal(result.terminal.kind, 'stream_error');
@@ -298,14 +294,12 @@ test('only a native completed message survives a subsequent stream failure', asy
 });
 
 test('cancellation reports interrupted without retrying or keeping unfinished content', async () => {
-    const runtime = createNativeRuntime(binding.module_config, { loadSnapshots: async () => snapshots });
     const controller = new AbortController(); let calls = 0;
-    const adapter = modelExport(binding, { runtime, credential: async () => ({ type: 'key', key: 'synthetic-key' }),
-        stream: async (_request, signal, accept) => {
-            calls++;
-            await accept({ type: 'text-delta', id: 'one', text: 'unfinished' });
-            controller.abort(); signal.throwIfAborted();
-        } });
+    const adapter = scriptedAdapter(async (_request, signal, accept) => {
+        calls++;
+        await accept({ type: 'text-delta', id: 'one', text: 'unfinished' });
+        controller.abort(); signal.throwIfAborted();
+    });
     const result = await adapter.invoke('stream', { request: request(), stream: true }, {
         signal: controller.signal, hostCall: async () => {} });
     assert.equal(result.terminal.kind, 'stream_error'); assert.equal(result.terminal.failure.kind, 'interrupted');

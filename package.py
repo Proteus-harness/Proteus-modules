@@ -310,20 +310,14 @@ def archive(package, binary, output, root=ROOT, *, expected_sha256=None):
                 return Path(stream.name)
 
         staged = _stage_module(package, binary, stage, root, allocate, expected_sha256)
-        output.mkdir(parents=True, exist_ok=True)
         destination = output / f"{package.identity}.zip"
-        descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=output)
-        os.close(descriptor)
-        try:
-            with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped:
-                # ZIP stores local calendar time, not UTC. Normalize only disposable copies.
-                stamp = time.mktime((2000, 1, 2, 12, 0, 0, 0, 0, -1))
-                for target, path in sorted(staged.items()):
-                    os.utime(path, (stamp, stamp))
-                    zipped.write(path, target.relative_to(stage))
-            os.replace(temporary, destination)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        with (_package_manifest.atomic_output(output, destination, "w+b") as stream,
+              zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped):
+            # ZIP stores local calendar time, not UTC. Normalize only disposable copies.
+            stamp = time.mktime((2000, 1, 2, 12, 0, 0, 0, 0, -1))
+            for target, path in sorted(staged.items()):
+                os.utime(path, (stamp, stamp))
+                zipped.write(path, target.relative_to(stage))
         return destination
 
 

@@ -148,7 +148,6 @@ impl CanonicalWriter {
             !append.record_id.is_nil()
                 && append.previous.session_seq >= base
                 && append.current.session_seq <= i64::MAX as u64
-                && append.current.history_revision <= i64::MAX as u64
                 && valid_transition(append.previous, append.current)
                 && !append.body.is_empty()
                 && append.body.len() <= MAX_BODY,
@@ -233,20 +232,14 @@ impl CanonicalSnapshot {
         max_body: usize,
         visit: impl FnOnce(CanonicalRecord<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
-        let ordinal = self.ordinal(session_seq)?;
-        let bytes: i64 = self
-            .db
-            .prepare_cached("SELECT length(payload) FROM journal WHERE sequence=?1")?
-            .query_row([ordinal], |row| row.get(0))?;
-        let bytes = usize::try_from(bytes)?;
-        ensure!(
-            bytes > HEADER && bytes - HEADER <= MAX_BODY,
-            "invalid canonical Conversation record size"
-        );
-        if bytes - HEADER > max_body {
-            return Ok(None);
-        }
-        self.read(session_seq, visit).map(Some)
+        read_one(
+            &self.db,
+            &self.binding,
+            self.base_session_seq,
+            self.head,
+            Lookup::Bounded(self.ordinal(session_seq)?, max_body),
+            visit,
+        )
     }
 
     /// Seek within the already pinned logical extent and authenticate the
@@ -365,6 +358,7 @@ fn base_revision(binding: &ConversationBinding, base_session_seq: u64) -> Canoni
 
 enum Lookup<'a> {
     Sequence(i64),
+    Bounded(i64, usize),
     RecordId(&'a str),
 }
 
@@ -379,14 +373,40 @@ fn read_one<T>(
     let mut stmt = db.prepare_cached(match lookup {
         Lookup::Sequence(_) => "SELECT sequence,record_id,payload FROM journal WHERE sequence=?1",
         Lookup::RecordId(_) => "SELECT sequence,record_id,payload FROM journal WHERE record_id=?1",
+        // SQLite can inspect BLOB length without materializing the body. Do
+        // not fetch the key or body for a skipped or structurally invalid row.
+        Lookup::Bounded(..) => {
+            "SELECT sequence,
+            CASE WHEN length(payload) BETWEEN ?2 AND ?3 THEN record_id END AS record_id,
+            CASE WHEN length(payload) BETWEEN ?2 AND ?3 THEN payload END AS payload,
+            length(payload) FROM journal WHERE sequence=?1"
+        }
     })?;
     let mut rows = match lookup {
         Lookup::Sequence(seq) => stmt.query([seq])?,
         Lookup::RecordId(id) => stmt.query([id])?,
+        Lookup::Bounded(seq, budget) => stmt.query([
+            seq,
+            (HEADER + 1) as i64,
+            (HEADER + budget.min(MAX_BODY)) as i64,
+        ])?,
     };
     let Some(row) = rows.next()? else {
+        if matches!(lookup, Lookup::Bounded(..)) {
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
         return Ok(None);
     };
+    if let Lookup::Bounded(_, budget) = lookup {
+        let bytes = usize::try_from(row.get::<_, i64>(3)?)?;
+        ensure!(
+            bytes > HEADER && bytes - HEADER <= MAX_BODY,
+            "invalid canonical Conversation record size"
+        );
+        if bytes - HEADER > budget {
+            return Ok(None);
+        }
+    }
     let record = decode_record(binding, base_session_seq, row)?;
     let current = record.receipt.current;
     ensure!(
@@ -399,19 +419,46 @@ fn read_one<T>(
     let previous_revision = if ordinal == 1 {
         binding.base_history_revision
     } else {
-        let mut stmt =
-            db.prepare_cached("SELECT substr(payload,9,8) FROM journal WHERE sequence=?1")?;
-        let mut rows = stmt.query([i64::try_from(ordinal - 1)?])?;
-        let row = rows
-            .next()?
-            .context("missing canonical Conversation predecessor")?;
-        u64::from_be_bytes(sqlite_rows::payload_bytes(row, 0)?.try_into()?)
+        predecessor_revision(db, i64::try_from(ordinal - 1)?)?
     };
     ensure!(
         previous_revision == record.receipt.previous.history_revision,
         "canonical Conversation predecessor revision mismatch"
     );
     visit(record).map(Some)
+}
+
+fn predecessor_revision(db: &Connection, sequence: i64) -> Result<u64> {
+    // substr materializes the entire payload. For a large BLOB, return its rowid
+    // instead (the checked schema makes sequence INTEGER PRIMARY KEY). Keep the
+    // original short / non-BLOB errors: blob_open also accepts TEXT.
+    const CHUNK: usize = 64 * 1024;
+    let mut stmt = db.prepare_cached(
+        "SELECT CASE WHEN typeof(payload)='blob' AND length(payload)>?2
+                THEN sequence ELSE substr(payload,9,8) END FROM journal WHERE sequence=?1",
+    )?;
+    let mut rows = stmt.query([sequence, CHUNK as i64])?;
+    let row = rows
+        .next()?
+        .context("missing canonical Conversation predecessor")?;
+    let rusqlite::types::ValueRef::Integer(rowid) = row.get_ref(0)? else {
+        return Ok(u64::from_be_bytes(
+            sqlite_rows::payload_bytes(row, 0)?.try_into()?,
+        ));
+    };
+
+    // Consume every page in the pinned transaction, not just the revision:
+    // an unreadable overflow page must still fail before invoking the visitor.
+    let blob = db.blob_open(rusqlite::MAIN_DB, c"journal", c"payload", rowid, true)?;
+    let mut buf = vec![0; CHUNK];
+    blob.read_at_exact(&mut buf, 0)?;
+    let revision = u64::from_be_bytes(buf[8..16].try_into()?);
+    for offset in (CHUNK..blob.len()).step_by(CHUNK) {
+        let n = CHUNK.min(blob.len() - offset);
+        blob.read_at_exact(&mut buf[..n], offset)?;
+    }
+    blob.close()?;
+    Ok(revision)
 }
 
 fn visit_rows(
@@ -471,7 +518,6 @@ fn decode_record<'a>(
     };
     ensure!(
         previous.history_revision >= binding.base_history_revision
-            && current.history_revision <= i64::MAX as u64
             && valid_transition(previous, current),
         "invalid canonical Conversation record revision"
     );
@@ -495,10 +541,7 @@ fn decode_record<'a>(
 
 fn valid_transition(previous: CanonicalRevision, current: CanonicalRevision) -> bool {
     previous.session_seq.checked_add(1) == Some(current.session_seq)
-        && current
-            .history_revision
-            .checked_sub(previous.history_revision)
-            .is_some_and(|advance| advance <= 1)
+        && valid_history_step(previous.history_revision, current.history_revision)
 }
 
 impl CanonicalAppend<'_> {

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use display_reply::Route::{Cancellable, Writer};
 use proteus_module_sdk::{
     Export,
     contracts::contracts::{
@@ -61,41 +62,39 @@ impl Export for StorageExport {
         if method != PROCESS_SESSION_STORAGE_EXECUTE_METHOD {
             return self.standard.invoke(method, params, host);
         }
-        match params.get("operation").and_then(Value::as_str) {
+        let route = match params.get("operation").and_then(Value::as_str) {
             Some(
                 "resume"
                 | "read_committed_turn"
                 | "commit"
                 | "compare_exchange_metadata"
                 | "compare_exchange_session_metadata",
-            ) => {
-                // Keep writer-backed operations on the standard (non-cancellable)
-                // path. Move owned history and metadata into the same wire slots as reads.
-                let request: SessionStorageRequest = serde_json::from_value(params)?;
-                request.validate()?;
-                return display_reply::writer_into_value(self.backend.0.execute(request)?);
-            }
+            ) => Writer,
             // Canonical reads, metadata and disposable caches do not
             // require projection negotiation.
             Some(
                 "read_records" | "read_conversation" | "read_usage" | "read_metadata"
                 | "read_cache" | "write_cache" | "commit_status" | "list" | "list_candidates",
-            ) => {}
+            ) => Cancellable,
             Some("open_display_snapshot" | "read_display_records")
-                if self.projection_negotiated => {}
-            Some("read_display_tail") if self.tail_negotiated => {}
-            Some("inspect_attachment_retention") if self.retention_negotiated => {}
+                if self.projection_negotiated =>
+            {
+                Cancellable
+            }
+            Some("read_display_tail") if self.tail_negotiated => Cancellable,
+            Some("inspect_attachment_retention") if self.retention_negotiated => Cancellable,
             // Leave the SDK in charge of all other operations and errors,
             // including unnegotiated display requests.
             _ => return self.standard.invoke(method, params, host),
-        }
-        let request: SessionStorageRequest = serde_json::from_value(params)?;
-        // The concrete storage service validates every request before admission.
-        display_reply::into_value(
-            self.backend
-                .0
-                .execute_with_cancellation(request, &|| host.is_cancelled())?,
-        )
+        };
+        // StorageService validates before admission on both paths.
+        let request = serde_json::from_value(params)?;
+        let service = &self.backend.0;
+        let response = match route {
+            Writer => service.execute(request)?,
+            Cancellable => service.execute_with_cancellation(request, &|| host.is_cancelled())?,
+        };
+        display_reply::into_value(response, route)
     }
 }
 

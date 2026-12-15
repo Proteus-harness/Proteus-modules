@@ -12,8 +12,8 @@ await runComponent(async binding => {
         const { createPiToolsExport } = await import("./adapter.mjs");
         return createPiToolsExport(binding);
     }
-    const { createJsonLineExport } = await import("../../workflow/pi-runtime/exports.mjs");
-    const handler = createJsonLineExport(binding);
+    const { loadJsonLineExport } = await import("../../workflow/pi-runtime/binding.mjs");
+    const handler = await loadJsonLineExport(binding);
     if (binding.slot !== "hook") return handler;
     const { sharedContextHook } = await import("../../components/module-runtime-js/shared-context.mjs");
     return sharedContextHook(binding, handler);

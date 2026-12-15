@@ -1,6 +1,15 @@
 //! Canonical lowercase encoding shared by independent persisted formats.
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
+/// Text shape only. Each reader still authenticates the bytes it owns.
+#[cfg(any(feature = "sealed-jsonl", all(unix, feature = "sqlite-row-io")))]
+pub(super) fn is_lower_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn digest_matches(digest: ring::digest::Digest, expected: &str) -> bool {
     lower_hex_matches(digest.as_ref(), expected)
 }

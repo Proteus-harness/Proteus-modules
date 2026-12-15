@@ -1,8 +1,8 @@
 //! The stock session service owns canonical facts after a prepared cutover.
 //! A single projection consumes the sealed base followed by the pinned tail.
 
-use super::{control::ConversationOwner, conversation_migration, *};
-use crate::backend::{Append, PageCursor, PrefixHint, RecordSnapshot};
+use super::{control::ConversationOwner, prepared, *};
+use crate::backend::{Append, PageCursor, RecordSnapshot};
 use record_store::{
     sqlite_conversation::{CanonicalAppend, CanonicalRevision, CanonicalSnapshot, CanonicalWriter},
     sqlite_stage::PinnedStage,
@@ -18,6 +18,15 @@ pub(super) fn wal_path(journal: &Path) -> PathBuf {
 pub(super) fn owner(path: &Path) -> Result<Option<ConversationOwner>> {
     let state = control::load_locator_state(path)?;
     Ok(state.conversation.filter(|_| !state.deleted))
+}
+
+// The owner fixes the live carrier and its sealed donor boundary.
+pub(super) fn open_tail(owner: &ConversationOwner) -> Result<CanonicalSnapshot> {
+    CanonicalSnapshot::open(
+        &owner.root,
+        &prepared::carrier(&owner.launch),
+        owner.source_revision.session_seq,
+    )
 }
 
 fn revision(value: CanonicalRevision) -> StorageRevision {
@@ -50,17 +59,19 @@ pub(super) fn decode(
             && record.record_id == key,
         "Conversation journal row identity mismatch"
     );
-    objects::bind_image_paths(root, &mut record.entry)?;
+    attachments::bind_image_paths(root, &mut record.entry)?;
     Ok(record)
 }
 
-pub(super) fn replay(
+// Both cold readers need a pinned source, not the whole validation fold.
+pub(super) fn validated_snapshot(
     owner: &ConversationOwner,
     id: SessionId,
-    cancelled: &dyn Fn() -> bool,
-    mut apply: impl FnMut(&mut Fold, JournalRecord) -> Result<()>,
-) -> Result<(ConversationSnapshot, Fold)> {
-    replay_with_head(owner, id, cancelled, |fold, record, _| apply(fold, record))
+) -> Result<(Box<dyn RecordSnapshot>, StorageRevision)> {
+    let (source, fold) = replay(owner, id, &|| false, |fold, record, _| {
+        fold.apply_validated_owned(id, record)
+    })?;
+    Ok((Box::new(source), fold.revision()))
 }
 
 // Catalog and commit lookup consume the validated fold, not a readable
@@ -82,7 +93,7 @@ pub(super) fn replay_fold(
     Ok(fold)
 }
 
-pub(super) fn replay_with_head(
+pub(super) fn replay(
     owner: &ConversationOwner,
     id: SessionId,
     cancelled: &dyn Fn() -> bool,
@@ -98,14 +109,14 @@ fn replay_pinned(
     id: SessionId,
     cancelled: &dyn Fn() -> bool,
     apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
-) -> Result<(VerifiedPrefix, CanonicalSnapshot, HashContext, Fold)> {
+) -> Result<(Arc<VerifiedPrefix>, CanonicalSnapshot, HashContext, Fold)> {
     let mut hash = HashContext::new(&SHA256);
     let (stage, tail, fold) = replay_rows(owner, id, cancelled, apply, |body| hash.update(body))?;
-    let prefix = VerifiedPrefix {
-        stage: Arc::new(StageMutex::new(stage)),
-        root: Arc::from(owner.root.as_path()),
+    let prefix = Arc::new(VerifiedPrefix {
+        stage: StageMutex::new(stage),
+        root: Box::from(owner.root.as_path()),
         rows: owner.source_revision.session_seq,
-    };
+    });
     Ok((prefix, tail, hash, fold))
 }
 
@@ -120,33 +131,25 @@ fn replay_rows(
         owner.launch.binding.session_id == id,
         "Conversation owner session mismatch"
     );
-    let artifact = conversation_migration::load_prepared(&owner.root)?;
+    let artifact = prepared::load_prepared(&owner.root)?;
     ensure!(
         artifact.prepared.launch == owner.launch
             && artifact.prepared.source_revision == owner.source_revision,
         "Conversation prepared identity differs from the published owner"
     );
-    let binding = conversation_migration::carrier(&owner.launch);
     let base = owner.source_revision;
-    let tail = CanonicalSnapshot::open(&owner.root, &binding, base.session_seq)?;
+    let tail = open_tail(owner)?;
     let head = revision(tail.head());
     let mut fold = Fold::default();
-    let stage = artifact.with_stage_identity(|identity| {
-        PinnedStage::open(
-            &artifact.stage_path(),
-            &identity,
-            owner.launch.base_seal_sha256.as_str(),
-            |sequence, key, body| {
-                ensure!(!cancelled(), "Conversation read canceled");
-                apply(
-                    &mut fold,
-                    decode(&owner.root, id, sequence, Uuid::parse_str(key)?, body)?,
-                    head,
-                )?;
-                observe(body);
-                Ok(())
-            },
-        )
+    let stage = artifact.open_stage(|sequence, key, body| {
+        ensure!(!cancelled(), "Conversation read canceled");
+        apply(
+            &mut fold,
+            decode(&owner.root, id, sequence, Uuid::parse_str(key)?, body)?,
+            head,
+        )?;
+        observe(body);
+        Ok(())
     })?;
     ensure!(
         stage.rows() == base.session_seq && fold.revision() == base,
@@ -184,15 +187,15 @@ fn replay_rows(
     Ok((stage, tail, fold))
 }
 
-#[derive(Clone)]
+// The sealed stage, its image root and its row boundary travel together.
 struct VerifiedPrefix {
-    stage: Arc<StageMutex<PinnedStage>>,
-    root: Arc<Path>,
+    stage: StageMutex<PinnedStage>,
+    root: Box<Path>,
     rows: u64,
 }
 
 pub(super) struct ConversationSnapshot {
-    prefix: VerifiedPrefix,
+    prefix: Arc<VerifiedPrefix>,
     tail: CanonicalSnapshot,
     id: SessionId,
     fingerprint: String,
@@ -201,7 +204,7 @@ pub(super) struct ConversationSnapshot {
 
 impl ConversationSnapshot {
     fn new(
-        prefix: VerifiedPrefix,
+        prefix: Arc<VerifiedPrefix>,
         tail: CanonicalSnapshot,
         id: SessionId,
         hash: HashContext,
@@ -219,8 +222,8 @@ impl ConversationSnapshot {
     pub(super) fn release_exclusive_stage_cache(&mut self) {
         // A writer can lend its verified prefix to canonical snapshots. Never
         // evict the cache of a shared prefix on behalf of one display handle.
-        if let Some(stage) = Arc::get_mut(&mut self.prefix.stage)
-            && let Ok(stage) = stage.get_mut()
+        if let Some(prefix) = Arc::get_mut(&mut self.prefix)
+            && let Ok(stage) = prefix.stage.get_mut()
         {
             stage.release_read_cache();
         }
@@ -344,12 +347,12 @@ pub(super) struct WriterBackend {
     owner: ConversationOwner,
     writer: CanonicalWriter,
     activity: std::sync::OnceLock<Option<std::fs::File>>,
-    verified: Option<(VerifiedPrefix, StorageRevision, HashContext)>,
+    verified: Option<(Arc<VerifiedPrefix>, StorageRevision, HashContext)>,
 }
 
 impl WriterBackend {
     pub(super) fn open(owner: ConversationOwner) -> Result<Box<dyn JournalBackend>> {
-        let binding = conversation_migration::carrier(&owner.launch);
+        let binding = prepared::carrier(&owner.launch);
         let writer =
             CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq)?;
         Ok(Box::new(Self {
@@ -364,11 +367,7 @@ impl WriterBackend {
 impl JournalBackend for WriterBackend {
     fn snapshot(&mut self, _: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
         if let Some((prefix, previous, hash)) = &self.verified {
-            let tail = CanonicalSnapshot::open(
-                &self.owner.root,
-                &conversation_migration::carrier(&self.owner.launch),
-                self.owner.source_revision.session_seq,
-            )?;
+            let tail = open_tail(&self.owner)?;
             ensure!(
                 revision(tail.head()) == *previous,
                 "Conversation head differs from the current writer"
@@ -380,24 +379,7 @@ impl JournalBackend for WriterBackend {
                 hash.clone(),
             )));
         }
-        replay(&self.owner, id, &|| false, |fold, record| {
-            fold.apply_validated_owned(id, record)
-        })
-        .map(|(source, _)| Box::new(source) as Box<dyn RecordSnapshot>)
-    }
-
-    fn snapshot_warm(
-        &mut self,
-        dir: &Path,
-        id: SessionId,
-        hint: &PrefixHint,
-    ) -> Result<Box<dyn RecordSnapshot>> {
-        let source = self.snapshot(dir, id)?;
-        ensure!(
-            source.extent() == hint.extent && source.fingerprint() == hint.fingerprint,
-            "Conversation prefix differs from the pinned hint"
-        );
-        Ok(source)
+        Ok(validated_snapshot(&self.owner, id)?.0)
     }
 
     fn recover(&mut self, _: &Path, _: SessionId) -> Result<()> {
@@ -556,7 +538,7 @@ fn suspending_a_writer_releases_only_its_own_verified_stage() {
         .unwrap();
     activate_conversation(path, id).unwrap();
     let owner = owner(path).unwrap().unwrap();
-    let binding = conversation_migration::carrier(&owner.launch);
+    let binding = prepared::carrier(&owner.launch);
     let writer =
         CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq).unwrap();
     let mut backend = WriterBackend {
@@ -566,7 +548,7 @@ fn suspending_a_writer_releases_only_its_own_verified_stage() {
         verified: None,
     };
     let revision = backend.restore_fold(id).unwrap().unwrap().revision();
-    let old_stage = Arc::downgrade(&backend.verified.as_ref().unwrap().0.stage);
+    let old_stage = Arc::downgrade(&backend.verified.as_ref().unwrap().0);
     let pinned = backend.snapshot(path, id).unwrap();
 
     backend.discard_fold_projection();

@@ -1,10 +1,10 @@
 //! Independent durable representations. Semantic validation is shared, not a file format.
 use crate::codec::ReplayReadCache;
-use crate::snapshot::Fold;
+use crate::fold::Fold;
 use anyhow::Result;
-use proteus_contracts::domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId};
+use proteus_contracts::domain::SessionId;
 use proteus_contracts::storage::journal::{
-    JOURNAL_SCHEMA_VERSION, JournalKind, JournalReadRecord, JournalRecord,
+    JOURNAL_SCHEMA_VERSION, JournalReadRecord, JournalRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,7 +29,38 @@ pub enum BackendKind {
     Sqlite,
 }
 
+// One alternate-journal observation; callers keep their existing context
+// and still perform the check at their original admission point.
+pub(crate) enum FormatCheck {
+    Descriptor,
+    Probe,
+    Replay,
+    Recover,
+}
+
 impl BackendKind {
+    pub(crate) fn require_selected(self, dir: &Path, check: FormatCheck) -> Result<()> {
+        let (alternate, name) = match self {
+            Self::Jsonl => (SQLITE_JOURNAL_FILE, "a SQLite journal"),
+            Self::Sqlite => (JSONL_JOURNAL_FILE, "a JSONL journal"),
+        };
+        if !dir.join(alternate).try_exists()? {
+            return Ok(());
+        }
+        let noun = match check {
+            FormatCheck::Descriptor => "another canonical journal format",
+            _ => name,
+        };
+        let detail = match check {
+            FormatCheck::Descriptor | FormatCheck::Replay => {
+                "; select its storage implementation or explicitly migrate it"
+            }
+            FormatCheck::Probe => "",
+            FormatCheck::Recover => "; storage implementations cannot silently replace it",
+        };
+        anyhow::bail!("session contains {noun}{detail}");
+    }
+
     pub(crate) fn from_journal_file_name(name: &OsStr) -> Option<Self> {
         if name == JSONL_JOURNAL_FILE {
             Some(Self::Jsonl)
@@ -61,6 +92,20 @@ impl BackendKind {
         }
     }
 
+    // Only the two physical readers use catalog hints. A live Conversation
+    // writer pins its own verified prefix, never a legacy catalog entry.
+    pub(crate) fn snapshot_warm(
+        self,
+        dir: &Path,
+        id: SessionId,
+        hint: &PrefixHint,
+    ) -> Result<Box<dyn RecordSnapshot>> {
+        match self {
+            Self::Jsonl => Jsonl::snapshot_warm(dir, id, hint),
+            Self::Sqlite => Sqlite::snapshot_warm(dir, id, hint),
+        }
+    }
+
     /// Validate a snapshot and optionally remember the physical prefix digest
     /// at a requested sequence. The backend may restart with a fresh fold.
     pub(crate) fn replay_with_boundary<T: Default>(
@@ -70,61 +115,43 @@ impl BackendKind {
         cut: Option<u64>,
         apply: impl Fn(&mut T, JournalReadRecord, Option<String>) -> Result<()>,
     ) -> Result<(Box<dyn RecordSnapshot>, T)> {
+        self.replay_projected::<T, false>(
+            dir,
+            id,
+            cut,
+            |_| T::default(),
+            |fold, row, hash, _| apply(fold, row, hash),
+        )
+    }
+
+    // The physical readers own the restart and validation order. A consumer
+    // can initialize from the JSONL byte extent and request the terminal hint.
+    pub(crate) fn replay_projected<T, const REPORT_END: bool>(
+        self,
+        dir: &Path,
+        id: SessionId,
+        cut: Option<u64>,
+        initialize: impl Fn(Option<u64>) -> T,
+        apply: impl Fn(&mut T, JournalReadRecord, Option<String>, bool) -> Result<()>,
+    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
         match self {
             Self::Jsonl => Jsonl::replay_snapshot_with(
                 dir,
                 id,
                 cut,
-                |_| T::default(),
-                |fold, record, hash, _| apply(fold, record, hash),
+                |extent| initialize(Some(extent)),
+                |fold, record, hash, source| {
+                    apply(fold, record, hash, REPORT_END && source.at_pinned_end())
+                },
+            )
+            .map(|(source, fold)| (Box::new(source) as Box<dyn RecordSnapshot>, fold)),
+            Self::Sqlite => Sqlite::replay_snapshot_owned(
+                dir,
+                id,
+                cut,
+                || initialize(None),
+                |fold, record, hash, at_end| apply(fold, record.into(), hash, REPORT_END && at_end),
             ),
-            Self::Sqlite => {
-                Sqlite::replay_snapshot_owned(dir, id, cut, T::default, |fold, record, hash, _| {
-                    apply(fold, record.into(), hash)
-                })
-            }
-        }
-    }
-}
-
-// The display stage and compact SQLite hooks retain the journal envelope.
-// Each writer supplies only the payload it projects, never a second header.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Record<P> {
-    schema_version: u32,
-    record_id: RecordId,
-    session_seq: u64,
-    timestamp_ms: i64,
-    session_id: SessionId,
-    execution_id: Option<ExecutionId>,
-    thread_id: Option<ThreadId>,
-    turn_id: Option<TurnId>,
-    entry: Entry<P>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entry<P> {
-    kind: JournalKind,
-    payload: P,
-}
-
-impl<P> Record<P> {
-    pub(crate) fn with_payload(record: &JournalRecord, payload: P) -> Self {
-        Self {
-            schema_version: record.schema_version,
-            record_id: record.record_id,
-            session_seq: record.session_seq,
-            timestamp_ms: record.timestamp_ms,
-            session_id: record.session_id,
-            execution_id: record.execution_id,
-            thread_id: record.thread_id,
-            turn_id: record.turn_id,
-            entry: Entry {
-                kind: record.entry.kind(),
-                payload,
-            },
         }
     }
 }
@@ -251,12 +278,6 @@ pub(crate) trait RecordSnapshot: Send {
 
 pub(crate) trait JournalBackend: Send {
     fn snapshot(&mut self, dir: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>>;
-    fn snapshot_warm(
-        &mut self,
-        dir: &Path,
-        id: SessionId,
-        hint: &PrefixHint,
-    ) -> Result<Box<dyn RecordSnapshot>>;
     /// Caller holds the persistent writer lease. Only recovery may repair a torn tail.
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()>;
     /// Drop only read projections tied to the suspended fold, never its writer lease.

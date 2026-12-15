@@ -1,5 +1,6 @@
 // OpenCode API mapping follows packages/core/src/usage-limits.ts at
 // anomalyco/opencode 1fa50dd28cc860768fd89180cf40b2fb912b2813.
+import { metadataReads } from "./metadata-read.mjs";
 import { createHash } from "node:crypto";
 import { isArrayBuffer, isUint8Array } from "node:util/types";
 
@@ -164,48 +165,34 @@ async function load(apiKey, signal) {
 }
 
 /** One reader belongs to one export. A changed credential invalidates its cache. */
-export function createGoQuotaReader() {
+// Project the credential synchronously: an extra await changes cancellation races.
+export function createGoQuotaReader(apiKeyOf = key => key) {
     let cache;
-    let pending;
-    return async (runtime, signal) => {
+    const join = metadataReads("Quota request canceled", "Quota readers canceled");
+    return async (readCredential, signal) => {
         signal.throwIfAborted();
         let credential;
-        try { credential = await runtime.getAuth("opencode-go", { signal }); }
+        try { credential = await readCredential(); }
         catch { signal.throwIfAborted(); throw new Error("OpenCode Go credentials unavailable"); }
         signal.throwIfAborted();
-        const apiKey = credential?.auth?.apiKey;
+        const apiKey = apiKeyOf(credential);
         if (typeof apiKey !== "string" || !apiKey) throw new Error("OpenCode Go API key unavailable");
         const key = createHash("sha256").update(apiKey).digest("hex");
         if (cache?.key === key && Date.now() - cache.at < CACHE_MS) return structuredClone(cache.snapshot);
-        if (!pending || pending.key !== key || pending.controller.signal.aborted) {
-            const controller = new AbortController();
-            const flight = { key, controller, readers: 0, done: false };
-            pending = flight;
-            flight.promise = load(apiKey, AbortSignal.any([controller.signal, AbortSignal.timeout(TIMEOUT_MS)]))
+        const reader = join(key, signal, (controller, current) =>
+            load(apiKey, AbortSignal.any([controller.signal, AbortSignal.timeout(TIMEOUT_MS)]))
                 .then(snapshot => {
-                    if (pending === flight && !controller.signal.aborted) cache = { key, at: Date.now(), snapshot };
+                    if (current()) cache = { key, at: Date.now(), snapshot };
                     return snapshot;
                 }).catch(error => {
                     controller.abort();
                     throw error;
-                }).finally(() => {
-                    flight.done = true;
-                    if (pending === flight) pending = undefined;
-                });
-        }
-        const flight = pending;
-        flight.readers++;
-        let abort;
+                }));
         try {
             signal.throwIfAborted();
-            const canceled = new Promise((_, reject) => {
-                abort = () => reject(signal.reason ?? new Error("Quota request canceled"));
-                signal.addEventListener("abort", abort, { once: true });
-            });
-            return structuredClone(await Promise.race([flight.promise, canceled]));
+            return structuredClone(await reader.wait());
         } finally {
-            if (abort) signal.removeEventListener("abort", abort);
-            if (--flight.readers === 0 && !flight.done) flight.controller.abort(new Error("Quota readers canceled"));
+            reader.release();
         }
     };
 }

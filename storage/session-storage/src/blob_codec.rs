@@ -396,46 +396,40 @@ pub(crate) fn verify_expected(
         ensure!(chunk.sha256 == manifest.sha256, "shared blob hash mismatch");
         return Ok(BlobFormat::Chunked);
     }
-    let mut last = HashMap::new();
+    // The manifest owns the keys. Keep the last position and any retained
+    // bytes together so each chunk consults a single entry.
+    let mut chunks = HashMap::new();
     for (i, chunk) in manifest.chunks.iter().enumerate() {
-        last.insert(chunk.sha256.as_ref(), i);
+        chunks.insert(&chunk.sha256, (i, None::<Box<[u8]>>));
     }
-    let mut repeating: HashMap<&str, Vec<u8>> = HashMap::new();
     let mut scratch = Vec::new();
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut used = 0;
     let mut path = chunk_directory(session);
     for (i, chunk) in manifest.chunks.iter().enumerate() {
         used = chunk_end(chunk, used, manifest.bytes)?;
-        let key = chunk.sha256.as_ref();
-        let later = last[key] != i;
-        match repeating.entry(key) {
-            Entry::Occupied(entry) => {
-                let content = entry.get();
-                ensure!(
-                    content.len() == chunk.bytes,
-                    "shared blob chunk size mismatch"
-                );
-                digest.update(content);
-                if !later {
-                    entry.remove();
-                }
+        let (last, saved) = chunks.get_mut(&chunk.sha256).expect("indexed chunk");
+        if let Some(content) = saved {
+            ensure!(
+                content.len() == chunk.bytes,
+                "shared blob chunk size mismatch"
+            );
+            digest.update(content);
+            if i == *last {
+                *saved = None;
             }
-            Entry::Vacant(entry) if later => {
-                // Retain exactly the bytes filled by the verification read.
-                let mut content = vec![0; chunk.bytes];
-                read_verified_chunk(&mut path, chunk, &mut content)?;
-                digest.update(&content);
-                entry.insert(content);
+        } else if i != *last {
+            let mut content = vec![0; chunk.bytes].into_boxed_slice();
+            read_verified_chunk(&mut path, chunk, &mut content)?;
+            digest.update(&content);
+            *saved = Some(content);
+        } else {
+            if scratch.is_empty() {
+                scratch.resize(MAX_CHUNK.min(manifest.bytes), 0);
             }
-            Entry::Vacant(_) => {
-                if scratch.is_empty() {
-                    scratch.resize(MAX_CHUNK.min(manifest.bytes), 0);
-                }
-                let content = &mut scratch[..chunk.bytes];
-                read_verified_chunk(&mut path, chunk, content)?;
-                digest.update(content);
-            }
+            let content = &mut scratch[..chunk.bytes];
+            read_verified_chunk(&mut path, chunk, content)?;
+            digest.update(content);
         }
     }
     ensure!(used == manifest.bytes, "shared blob size mismatch");

@@ -20,10 +20,7 @@ pub(crate) struct Sqlite {
 }
 
 fn open_read(dir: &Path) -> Result<Option<Connection>> {
-    ensure!(
-        !dir.join(JSONL_JOURNAL_FILE).try_exists()?,
-        "session contains a JSONL journal; select its storage implementation or explicitly migrate it"
-    );
+    BackendKind::Sqlite.require_selected(dir, FormatCheck::Replay)?;
     let path = dir.join(SQLITE_JOURNAL_FILE);
     if !path.try_exists()? {
         return Ok(None);
@@ -95,6 +92,35 @@ fn snapshot_source(conn: Option<Connection>, id: SessionId, end: u64) -> Result<
 }
 
 impl Sqlite {
+    pub(super) fn snapshot_warm(
+        dir: &Path,
+        id: SessionId,
+        hint: &PrefixHint,
+    ) -> Result<Box<dyn RecordSnapshot>> {
+        let (conn, end) = open_source(dir, id)?;
+        let head = if let Some(conn) = &conn
+            && end == hint.extent
+        {
+            projection::read_head(conn, end)?
+                .filter(|index| index.fingerprint == hint.fingerprint)
+                .map(|index| index.head)
+        } else {
+            None
+        };
+        ensure!(
+            conn.is_none() || end >= hint.extent,
+            "SQLite journal shortened below cached prefix"
+        );
+        let extent = if conn.is_some() { hint.extent } else { end };
+        Ok(Box::new(SqliteSnapshot::at_start(
+            conn,
+            id,
+            extent,
+            hint.fingerprint.clone(),
+            head,
+        )))
+    }
+
     fn projected_head(
         dir: &Path,
         id: SessionId,
@@ -217,7 +243,9 @@ impl Sqlite {
                 folded,
             ));
         }
-        Self::replay_compat(conn, id, end, cut, initialize, visit)
+        let mut source = snapshot_source(conn, id, end)?;
+        let folded = source.replay_compat(cut, initialize(), visit)?;
+        Ok((Box::new(source), folded))
     }
 
     // Commit lookup consumes the validated fold only. Never issue a snapshot
@@ -240,32 +268,9 @@ impl Sqlite {
         {
             return Ok(folded);
         }
-        let (_, folded) =
-            Self::replay_compat(conn, id, end, None, T::default, |fold, record, _| {
-                apply(fold, record, false)
-            })?;
-        Ok(folded)
-    }
-
-    fn replay_compat<T>(
-        conn: Option<Connection>,
-        id: SessionId,
-        end: u64,
-        cut: Option<u64>,
-        initialize: impl Fn() -> T,
-        visit: impl Fn(&mut T, JournalRecord, Option<String>) -> Result<()>,
-    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
-        let mut source = snapshot_source(conn, id, end)?;
-        let mut folded = initialize();
-        if !source.try_visit_rows(cut, &mut |record, boundary| {
-            visit(&mut folded, record, boundary)
-        })? {
-            while let Some(record) = source.next()? {
-                let boundary = boundary_digest(&source.cursor.hash, cut, record.session_seq);
-                visit(&mut folded, record, boundary)?;
-            }
-        }
-        Ok((Box::new(source), folded))
+        snapshot_source(conn, id, end)?.replay_compat(None, T::default(), |fold, record, _| {
+            apply(fold, record, false)
+        })
     }
 
     /// Cold catalog only. Hand back proof after every ordered row has passed
@@ -353,40 +358,8 @@ impl JournalBackend for Sqlite {
         let (conn, end) = open_source(dir, id)?;
         Ok(Box::new(snapshot_source(conn, id, end)?))
     }
-    fn snapshot_warm(
-        &mut self,
-        dir: &Path,
-        id: SessionId,
-        hint: &PrefixHint,
-    ) -> Result<Box<dyn RecordSnapshot>> {
-        let (conn, end) = open_source(dir, id)?;
-        let head = if let Some(conn) = &conn
-            && end == hint.extent
-        {
-            projection::read_head(conn, end)?
-                .filter(|index| index.fingerprint == hint.fingerprint)
-                .map(|index| index.head)
-        } else {
-            None
-        };
-        ensure!(
-            conn.is_none() || end >= hint.extent,
-            "SQLite journal shortened below cached prefix"
-        );
-        let extent = if conn.is_some() { hint.extent } else { end };
-        Ok(Box::new(SqliteSnapshot::at_start(
-            conn,
-            id,
-            extent,
-            hint.fingerprint.clone(),
-            head,
-        )))
-    }
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()> {
-        ensure!(
-            !dir.join(JSONL_JOURNAL_FILE).try_exists()?,
-            "session contains a JSONL journal; storage implementations cannot silently replace it"
-        );
+        BackendKind::Sqlite.require_selected(dir, FormatCheck::Recover)?;
         if self.writer.is_none() {
             let conn = Connection::open(dir.join(SQLITE_JOURNAL_FILE))?;
             encoded_rows::configure_writer(&conn)?;
@@ -505,6 +478,25 @@ impl SqliteSnapshot {
             fingerprint,
             projection,
         }
+    }
+
+    // Replay on the caller's pinned source. Only a snapshot reader needs
+    // to retain that source; a commit lookup consumes the fold alone.
+    fn replay_compat<T>(
+        &mut self,
+        cut: Option<u64>,
+        mut folded: T,
+        visit: impl Fn(&mut T, JournalRecord, Option<String>) -> Result<()>,
+    ) -> Result<T> {
+        if !self.try_visit_rows(cut, &mut |record, boundary| {
+            visit(&mut folded, record, boundary)
+        })? {
+            while let Some(record) = self.next()? {
+                let boundary = boundary_digest(&self.cursor.hash, cut, record.session_seq);
+                visit(&mut folded, record, boundary)?;
+            }
+        }
+        Ok(folded)
     }
 
     // The public fingerprint stays lowercase hexadecimal. Compare the final

@@ -1,4 +1,5 @@
-"""Shared source-package metadata, validation and atomic JSON publication."""
+"""Shared source-package metadata, validation and single-file publication."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -74,16 +75,23 @@ def installed_manifest(identity, version, binary, exports, digest):
             "exports": exports, "sha256": digest}
 
 
-def atomic_json(value, destination):
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+@contextmanager
+def atomic_output(directory, destination, mode):
+    """Publish one file only after both writing and closing it succeed."""
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = tempfile.NamedTemporaryFile(mode, prefix=f".{destination.name}.", dir=directory, delete=False)
     try:
-        with os.fdopen(descriptor, "w") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-        os.replace(temporary, destination)
+        with temporary:
+            yield temporary
+        os.replace(temporary.name, destination)
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        Path(temporary.name).unlink(missing_ok=True)
+
+
+def atomic_json(value, destination):
+    with atomic_output(destination.parent, destination, "w") as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
 
 
 def package_index(root):

@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { definition } from "@opencode/core/tool/runtime";
 import { Input as NativeReadInput } from "@opencode/core/tool/plugin/read";
 import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
+import { message as text, reply, toolReply } from "../../../tests/fixtures/workflow-model.mjs";
 import { createCompactionExport } from "../compaction.mjs";
 import { workflow } from "../workflow.mjs";
 
-const text = (role, value) => canonical(role, { Text: { text: value } }, role === "User" ? "user" : "model");
 const ref = { provider: "opencode-go", model: "deepseek-v4.1-flash" };
 const overflow = { kind: "context_window_exceeded", message: "provider context overflow", completed_messages: [] };
 const summary = "## Objective\nFinish current work.\n\n## Work State\n### Completed\nEarlier inspection.\n\n## Next Move\nContinue the current task.";
@@ -47,17 +47,13 @@ async function run(mode = "success") {
             return { stream_id: String(sample) };
         }
         if (method === "host.model.stream.next") {
-            if (sample === 1) return { type: "response", response: {
-                messages: [canonical("Assistant", { ToolCall: { call } }, "model")], tool_calls: [call],
-                finish_reason: "ToolCalls", usage: { input_tokens: 100, output_tokens: 10 },
-            } };
+            if (sample === 1) return { type: "response", response: toolReply(call, 100, 10) };
             if (sample === 2 || mode === "twice") {
                 if (frame++ === 0) return { type: "message_completed", message: canonical("Assistant",
                     { ToolCall: { call: { ...call, id: "abandoned-partial" } } }, "model") };
                 return { type: "error", failure: overflow };
             }
-            return { type: "response", response: { messages: [text("Assistant", "finished")],
-                tool_calls: [], finish_reason: "Stop", usage: { input_tokens: 50, output_tokens: 1 } } };
+            return { type: "response", response: reply("finished", 50, 1) };
         }
         if (method === "host.history.checkpoint") {
             checkpoints.push(structuredClone(params));

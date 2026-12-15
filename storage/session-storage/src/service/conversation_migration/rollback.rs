@@ -3,37 +3,14 @@
 //! exact prefix left by a stopped handback. Never truncate a committed row.
 
 use super::*;
+use crate::service::prepared::{
+    MAX_MANIFEST_BYTES, ROLLBACK_RECEIPT, Receipt, check_regular, read_regular,
+};
 use crate::{
     backend::RecordSnapshot,
-    service::{conversation, objects},
+    service::{attachments, conversation},
 };
 use record_store::sqlite_conversation::CanonicalWriter;
-
-const ROLLBACK_RECEIPT: &str = "rolled-back.json";
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Receipt {
-    binding: Binding,
-    generation: Uuid,
-    revision: StorageRevision,
-}
-
-impl PreparedArtifact {
-    // An older archive's generation no longer equals the current control.
-    // Its own binding and exact handback revision are still mandatory.
-    pub(in crate::service) fn retired_revision(&self) -> Result<StorageRevision> {
-        let receipt: Receipt = serde_json::from_slice(&read_regular(
-            &self.root.join(ROLLBACK_RECEIPT),
-            MAX_MANIFEST_BYTES,
-        )?)?;
-        ensure!(
-            receipt.binding == self.prepared.launch.binding && !receipt.generation.is_nil(),
-            "retired Conversation binding differs"
-        );
-        Ok(receipt.revision)
-    }
-}
 
 fn completed(root: &Path, id: SessionId, control: &Control) -> Result<Option<Receipt>> {
     check_legacy_control(Some(control))?;
@@ -113,9 +90,9 @@ fn verify_prefix(
     let mut copied = 0;
     let mut scratch = Vec::new();
     let mut at_end = false;
-    let (snapshot, fold) = conversation::replay(owner, id, &|| false, |fold, mut record| {
+    let (snapshot, fold) = conversation::replay(owner, id, &|| false, |fold, mut record, _| {
         check_images(images, &mut record.entry)?;
-        objects::bind_image_paths(dir, &mut record.entry)?;
+        attachments::bind_image_paths(dir, &mut record.entry)?;
         if !at_end {
             if let Some(existing) = legacy.next_with_scratch(&mut scratch)? {
                 ensure!(
@@ -155,7 +132,7 @@ pub fn rollback_conversation(source: &Path, expected_id: SessionId) -> Result<St
     ensure!(identity.session_id == expected_id, "session UUID differs");
     let mut control = control::load_persisted(&dir)?.context("no published Conversation owner")?;
     ensure!(
-        !control.deleted && control.deletes.values().all(|delete| delete.complete),
+        !control.is_retired_or_deleting(),
         "session is being deleted or retired"
     );
     let root = managed_root(&dir);
@@ -220,7 +197,7 @@ pub fn rollback_conversation(source: &Path, expected_id: SessionId) -> Result<St
     writer.recover(&dir, expected_id)?;
     snapshot.reset_for_page(copied)?;
     while let Some(mut row) = snapshot.next()? {
-        objects::bind_image_paths(&dir, &mut row.entry)?;
+        attachments::bind_image_paths(&dir, &mut row.entry)?;
         writer.append(&dir, &row, None)?;
     }
     drop(writer);

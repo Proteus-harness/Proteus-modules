@@ -4,22 +4,21 @@ import { FSUtil } from '../../workflow/opencode-runtime/node_modules/@opencode/u
 import * as ModelsDev from '../../workflow/opencode-runtime/node_modules/@opencode/core/dist/models-dev.js';
 import * as KV from '../../workflow/opencode-runtime/node_modules/@opencode/core/dist/kv.js';
 import * as Bus from '../../workflow/opencode-runtime/node_modules/@opencode/core/dist/bus.js';
+import { deferredImport } from './deferred-import.mjs';
 import { mergeOverlay } from '../../workflow/opencode-runtime/node_modules/@opencode/core/dist/provider.js';
 import { hasPackageCatalogSeed, readPackageCatalogSeed } from './catalog-seed.mjs';
+import { metadataReads } from '../../components/model-runtime-js/metadata-read.mjs';
 import { chatDescriptor } from '../../components/model-runtime-js/descriptor.mjs';
-import { catalogEntry, reasoningFields } from './catalog-presentation.mjs';
+import { catalogEntry } from './catalog-presentation.mjs';
 
 export { catalogEntry };
 
-let nativeResolveModel, loadingNativeResolveModel;
-function loadNativeResolveModel() {
-    return loadingNativeResolveModel ??= import('../../workflow/opencode-runtime/node_modules/@opencode/core/dist/model-resolver.js')
-        .then(({ resolveModel }) => {
-            if (typeof resolveModel !== 'function') throw new Error('Invalid OpenCode model resolver');
-            return nativeResolveModel = resolveModel;
-        })
-        .finally(() => { loadingNativeResolveModel = undefined; });
-}
+const nativeResolveModel = deferredImport(
+    () => import('../../workflow/opencode-runtime/node_modules/@opencode/core/dist/model-resolver.js'),
+    ({ resolveModel }) => {
+        if (typeof resolveModel !== 'function') throw new Error('Invalid OpenCode model resolver');
+        return resolveModel;
+    });
 
 const CACHE_MS = 300_000;
 // Exact @opencode/core 2.0.22 key for the default public source.
@@ -93,34 +92,17 @@ export function descriptor(model) {
         outputLimit: model.limit.output,
     });
 }
-// Private path token: only the in-memory scoped FSUtil below can open it.
-const seedFile = 'proteus:opencode:packaged-model-catalog';
-async function loadPackageSnapshots(provider, signal) {
-    const catalog = await readPackageCatalogSeed(provider, signal);
-    const seedFS = FSUtil.node.replace(Layer.succeed(FSUtil.Service, FSUtil.Service.of({
-        readJson(path) {
-            return path === seedFile ? Effect.succeed(catalog) : Effect.die(new Error('Unexpected catalog seed path'));
-        },
-    })));
-    return Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-        return yield* (yield* ModelsDev.Service).get();
-    }).pipe(Effect.provide(LayerNode.compile(
-        ModelsDev.configured({ file: seedFile, fetch: false, snapshot: false }),
-        { replacements: [...catalogStateReplacements(), seedFS] },
-    )))), { signal });
-}
 
 function snapshotReader(providerID, load, now, cacheMs, requiredCache = false, retainedSeed) {
     let cache, pending;
     async function snapshot(signal) {
         signal?.throwIfAborted();
         if (cache && now() - cache.at < cacheMs) return cache.value;
-        if (!pending || pending.controller.signal.aborted) {
-            const controller = new AbortController(), flight = { controller, readers: 0, done: false };
-            pending = flight;
+        const join = pending ??= metadataReads('Catalog lookup canceled', 'Catalog readers canceled');
+        const reader = join(providerID, signal, (controller, current) => {
             // A later or in-flight seed normalization cannot change this live flight.
             const resident = retainedSeed?.();
-            flight.promise = Promise.resolve().then(() =>
+            return Promise.resolve().then(() =>
                 resident ? load(controller.signal, resident) : load(controller.signal),
             ).then(snapshots => {
                 // Some loaders settle after their last reader has canceled.
@@ -132,62 +114,69 @@ function snapshotReader(providerID, load, now, cacheMs, requiredCache = false, r
                     if (!model.id?.trim() || ids.has(model.id)) throw new Error('Invalid OpenCode model catalog identity');
                     ids.add(model.id);
                 }
-                if (!controller.signal.aborted && pending === flight) {
+                if (current()) {
                     const fits = cacheable(value);
                     if (requiredCache && !fits) throw new Error('OpenCode packaged model catalog exceeds the retention budget');
                     cache = fits ? { at: now(), value } : undefined;
                 }
                 return value;
-            }).finally(() => { flight.done = true; if (pending === flight) pending = undefined; });
-        }
-        const flight = pending; flight.readers++;
-        let abort;
-        try {
-            const canceled = new Promise((_, reject) => {
-                abort = () => reject(signal.reason ?? new Error('Catalog lookup canceled'));
-                if (signal) { signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort(); }
             });
-            return await Promise.race([flight.promise, canceled]);
+        });
+        try {
+            return await reader.wait();
         } finally {
-            if (signal && abort) signal.removeEventListener('abort', abort);
-            if (--flight.readers === 0 && !flight.done) flight.controller.abort(new Error('Catalog readers canceled'));
+            reader.release();
         }
     }
     snapshot.retained = () => cache?.value;
     return snapshot;
 }
 
+// Private path token: only the in-memory scoped FSUtil below can open it.
+const seedFile = 'proteus:opencode:packaged-model-catalog';
+
 export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cacheMs = CACHE_MS } = {}) {
     const providerID = config.provider;
     // A covered exact model always resolves from this package, regardless of
     // previous RPC order, which Worker is alive, or a later remote catalog miss.
     const seed = !loadSnapshots && hasPackageCatalogSeed(config) ?
-        snapshotReader(providerID, signal => loadPackageSnapshots(providerID, signal), now, Infinity, true) : null;
+        snapshotReader(providerID, loadSeed, now, Infinity, true) : null;
     const retainedSeed = config.models_file === undefined && config.models_url === undefined ? seed?.retained : undefined;
-    const load = loadSnapshots ?? ((signal, resident) => {
-        let nativeCatalogWritten = false;
-        const onNativeCatalogWrite = resident ? () => { nativeCatalogWritten = true; } : undefined;
-        return Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-            const service = yield* ModelsDev.Service;
-            // Own the refresh lifetime: no background fiber remains after this lookup.
-            if (!config.models_file) yield* service.refresh(false);
-            const snapshots = yield* service.get();
-            if (!resident || nativeCatalogWritten || snapshots.length) return snapshots;
-            signal.throwIfAborted();
-            // No live write: reuse the same already-normalized bundled provider
-            // instead of populating the SDK's global all-provider bundled cache.
-            return [resident];
-        }).pipe(Effect.provide(LayerNode.compile(ModelsDev.configured({
+    const snapshot = snapshotReader(providerID, loadSnapshots ?? loadNative, now, cacheMs, false, retainedSeed);
+
+    async function loadSeed(signal) {
+        const catalog = await readPackageCatalogSeed(providerID, signal);
+        const seedFS = FSUtil.node.replace(Layer.succeed(FSUtil.Service, FSUtil.Service.of({
+            readJson(path) {
+                return path === seedFile ? Effect.succeed(catalog) : Effect.die(new Error('Unexpected catalog seed path'));
+            },
+        })));
+        return loadNative(signal, undefined, { seedFS });
+    }
+    function loadNative(signal, resident, packaged) {
+        const source = ModelsDev.configured(packaged ? { file: seedFile, fetch: false, snapshot: false } : {
             fetch: false, ...(config.models_file ? { file: config.models_file } : {}),
             ...(config.models_url ? { url: config.models_url, snapshot: false } : {}),
             ...(resident ? { snapshot: false } : {}),
-        }), { replacements: catalogStateReplacements(onNativeCatalogWrite) })))), { signal });
-    });
-    const snapshot = snapshotReader(providerID, load, now, cacheMs, false, retainedSeed);
-    const eligible = (model, id) => model.id === id && model.providerID === providerID && supportsChat(model);
+        });
+        let nativeCatalogWritten = false;
+        const replacements = catalogStateReplacements(resident ? () => { nativeCatalogWritten = true; } : undefined);
+        if (packaged) replacements.push(packaged.seedFS);
+        return Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+            const service = yield* ModelsDev.Service;
+            // Only live, non-file discovery owns a refresh, within this scope.
+            if (!packaged && !config.models_file) yield* service.refresh(false);
+            const snapshots = yield* service.get();
+            if (!resident || nativeCatalogWritten || snapshots.length) return snapshots;
+            signal.throwIfAborted();
+            // No live write: reuse the normalized package instead of the SDK's all-provider cache.
+            return [resident];
+        }).pipe(Effect.provide(LayerNode.compile(source, { replacements })))), { signal });
+    }
+    const eligible = model => model.providerID === providerID && supportsChat(model);
     async function lookup(id, signal, project) {
         let snap = seed && id !== undefined ? await seed(signal) : undefined;
-        let model = snap?.models.find(model => eligible(model, id));
+        let model = snap?.models.find(model => model.id === id && eligible(model));
         // Environment lookup only needs the provider generation, even on a live model miss.
         if (!project) return model ? snap : snapshot(signal);
         if (!model) {
@@ -206,26 +195,19 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
     return {
         async catalog(signal) {
             const live = await snapshot(signal);
-            const models = live.models
-                .filter(model => model.providerID === providerID && supportsChat(model));
-            // Filter all rows before formatting, then reuse the private result vector.
-            for (let index = 0, count = models.length; index < count; index++)
-                models[index] = catalogEntry(models[index]);
-            if (seed && models.length) {
-                const bundled = await seed(signal);
-                // When refresh fell back to this resident snapshot, its efforts are already projected.
-                if (bundled === live) return { models };
-                const local = new Map(bundled.models.map(model => [model.id, model]));
-                for (const entry of models) {
-                    const effective = local.get(entry.id);
-                    // Keep live discovery, ordering, labels and visibility. Core
-                    // validates effort here, so these two fields match describe/resolve.
-                    if (effective && eligible(effective, entry.id)) {
-                        const { reasoning_efforts, default_reasoning_effort } = reasoningFields(effective);
-                        entry.reasoning_efforts = reasoning_efforts;
-                        entry.default_reasoning_effort = default_reasoning_effort;
-                    }
-                }
+            const models = live.models.filter(eligible);
+            const bundled = seed && models.length ? await seed(signal) : live;
+            let local;
+            if (bundled !== live) {
+                local = new Map();
+                for (const model of bundled.models) local.set(model.id, model);
+            }
+            // Live owns discovery and display; choose the effort source before projection.
+            for (let index = 0; index < models.length; index++) {
+                const model = models[index];
+                const effortModel = local?.get(model.id);
+                models[index] = effortModel && eligible(effortModel)
+                    ? catalogEntry(model, { effortModel }) : catalogEntry(model);
             }
             return { models };
         },
@@ -237,7 +219,7 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
             if (effort != null && !modelInfo.variants.some(variant => variant.id === effort))
                 throw new Error('Unsupported OpenCode reasoning effort: ' + effort);
             signal?.throwIfAborted();
-            const resolveModel = nativeResolveModel ?? await loadNativeResolveModel();
+            const resolveModel = nativeResolveModel.value ?? await nativeResolveModel.load();
             signal?.throwIfAborted();
             const model = await Effect.runPromise(resolveModel(modelInfo, effort ?? undefined, credential), { signal });
             return { model, modelInfo };

@@ -45,8 +45,10 @@ python3 scripts/test.py -p rg-search --lib
 
 Runner получает путь к harness из Cargo metadata: интеграционные тесты читают
 его fixtures и профили из той же ревизии, против которой собраны зависимости.
-Полный gate и scope `-p proteus-reference-module` включают Node-тесты
-Claude command hooks. Runner задаёт `PROTEUS_HOOK_SDK_ROOT`
+Полный gate и запуск всего пакета `-p proteus-reference-module` включают
+Node-тесты Claude command hooks. Отдельные цели, например `--test topology_journal`,
+могут использовать только свои fixtures: профиль из Core и тестовый процесс Cargo.
+Для проверки всей интеграции запускайте `full`. Runner задаёт `PROTEUS_HOOK_SDK_ROOT`
 из той же закреплённой зависимости Core, поэтому SDK integration tests
 не пропускаются из-за отсутствия переменной окружения. Никакие модели
 с платным API не вызываются.

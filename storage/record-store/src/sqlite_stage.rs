@@ -89,14 +89,19 @@ pub fn write_stage_from(
         "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
     )?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(sqlite_rows::WRITER_JOURNAL_SCHEMA)?;
+    let insert = sqlite_rows::create_stage_journal(&tx)?;
     tx.execute_batch(MANIFEST_SCHEMA)?;
     let mut rejected = false;
     stream(&mut |row| {
         let seq = scan.rows + 1;
-        let result = scan
-            .push(seq, row.key, row.body)
-            .and_then(|()| sqlite_rows::insert_next(&tx, seq, row.key, row.body));
+        let result = scan.push(seq, row.key, row.body).and_then(|()| {
+            if rejected {
+                // A source that swallowed an error may have advanced the seal
+                // without inserting. Preserve the physical conflict on retry.
+                return sqlite_rows::insert_next(&tx, seq, row.key, row.body);
+            }
+            insert(seq, row.key, row.body)
+        });
         rejected |= result.is_err();
         result
     })?;
@@ -200,10 +205,7 @@ fn open_stage(
     );
     refuse_sidecars(path)?;
     ensure!(
-        expected_seal_sha256.len() == 64
-            && expected_seal_sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        crate::digest_hex::is_lower_sha256(expected_seal_sha256),
         "invalid expected stage seal"
     );
     let db = sqlite_rows::open_pinned(path)?;

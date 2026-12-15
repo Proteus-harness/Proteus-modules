@@ -92,43 +92,27 @@ struct TestExportSession {
     target: proteus_contracts::contracts::ProcessComponentExportRef,
 }
 
-struct TestInvocationResult {
-    terminal: ProcessModuleTerminal,
-}
-
 impl TestExportSession {
-    fn invoke(
+    fn terminal(
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
-    ) -> anyhow::Result<TestInvocationResult> {
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let terminal =
-            runtime.block_on(self.inner.invoke(&self.target, method, params, timeout))?;
-        Ok(TestInvocationResult { terminal })
-    }
-
-    fn invoke_with_dispatcher_and_cancel_check(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-        dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
-        is_cancelled: impl Fn() -> bool,
-    ) -> anyhow::Result<TestInvocationResult> {
-        if is_cancelled() {
-            anyhow::bail!("test invocation was canceled before start");
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let terminal = runtime.block_on(self.inner.invoke_with_dispatcher(
-            &self.target,
-            method,
-            params,
-            timeout,
-            dispatcher,
-        ))?;
-        Ok(TestInvocationResult { terminal })
+        dispatcher: Option<Arc<dyn AsyncHostRequestDispatcher>>,
+    ) -> ProcessModuleTerminal {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let result = match dispatcher {
+            None => runtime.block_on(self.inner.invoke(&self.target, method, params, TIMEOUT)),
+            Some(host) => runtime.block_on(self.inner.invoke_with_dispatcher(
+                &self.target,
+                method,
+                params,
+                TIMEOUT,
+                host,
+            )),
+        };
+        result.unwrap_or_else(|error| panic!("{method} transport failed: {error:#}"))
     }
 }
 
@@ -155,10 +139,11 @@ fn connect(workspace: &Path, slot: &str, module_id: &str, config: Value) -> Test
 }
 
 fn invoke<T: DeserializeOwned>(session: &TestExportSession, method: &str, params: Value) -> T {
-    let invocation = session
-        .invoke(method, params, TIMEOUT)
-        .unwrap_or_else(|error| panic!("{method} transport failed: {error:#}"));
-    let value = match invocation.terminal {
+    decode_success(method, session.terminal(method, params, None))
+}
+
+fn decode_success<T: DeserializeOwned>(method: &str, terminal: ProcessModuleTerminal) -> T {
+    let value = match terminal {
         ProcessModuleTerminal::Success(value) => value,
         terminal => panic!("{method} returned {terminal:?}"),
     };
@@ -339,30 +324,16 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
         .find(|target| target.slot == "hook" && target.module_id == "tool_selection.dynamic")
         .unwrap();
 
-    let policy_input = ProcessPolicyEvaluateInput {
-        call: ToolCall::new(new_call_id(), "read_file", json!({"path": "x"})),
-        cwd: workspace.path().to_path_buf(),
-        tool_spec: Some(ToolSpec::new(
-            "read_file",
-            "read",
-            json!({"type": "object"}),
-            ToolSafety::ReadOnly,
-        )),
-        granted_permissions: Vec::new(),
-    };
     let policy_result = session
         .invoke_blocking(
             policy_target,
             PROCESS_POLICY_EVALUATE_METHOD,
-            serde_json::to_value(policy_input).expect("policy input"),
+            policy_input(workspace.path()),
             TIMEOUT,
         )
         .expect("policy invocation");
-    let ProcessModuleTerminal::Success(policy_result) = policy_result else {
-        panic!("policy export did not succeed")
-    };
     let policy_result: ProcessPolicyResponse =
-        serde_json::from_value(policy_result).expect("policy response");
+        decode_success(PROCESS_POLICY_EVALUATE_METHOD, policy_result);
     assert!(matches!(policy_result.result, PolicyDecision::Allow));
 
     let selection_result = session
@@ -388,11 +359,8 @@ fn all_reference_exports_share_a_component_and_route_over_one_broker() {
             TIMEOUT,
         )
         .expect("tool selection invocation");
-    let ProcessModuleTerminal::Success(selection_result) = selection_result else {
-        panic!("tool selection export did not succeed")
-    };
     let selection_result: ProcessHookResponse =
-        serde_json::from_value(selection_result).expect("tool selection response");
+        decode_success(PROCESS_HOOK_INVOKE_METHOD, selection_result);
     let proteus_contracts::contracts::HookResponse::ToolSelection { output } =
         selection_result.result
     else {
@@ -569,23 +537,19 @@ fn search_patch_and_memory_round_trip_canonical_dtos() {
             json!({"kind": "fact"}),
             json!({"content": "must not persist"}),
         ] {
-            let rejected = memory
-                .invoke(
-                    PROCESS_TOOL_INVOKE_METHOD,
-                    serde_json::to_value(ProcessToolInvokeInput {
-                        call: ToolCall::new(new_call_id(), "remember_fact", args),
-                        cwd: workspace.path().into(),
-                        attribution,
-                        skills: Default::default(),
-                    })
-                    .unwrap(),
-                    TIMEOUT,
-                )
-                .expect("invalid memory call transport");
-            assert!(
-                matches!(rejected.terminal, ProcessModuleTerminal::ModuleError(error)
-                if error.message.contains("remember_fact"))
+            let rejected = memory.terminal(
+                PROCESS_TOOL_INVOKE_METHOD,
+                serde_json::to_value(ProcessToolInvokeInput {
+                    call: ToolCall::new(new_call_id(), "remember_fact", args),
+                    cwd: workspace.path().into(),
+                    attribution,
+                    skills: Default::default(),
+                })
+                .unwrap(),
+                None,
             );
+            assert!(matches!(rejected, ProcessModuleTerminal::ModuleError(error)
+                if error.message.contains("remember_fact")));
         }
         let remembered: ProcessToolInvokeResponse = invoke(
             &memory,
@@ -781,20 +745,12 @@ fn context_worker_uses_only_its_slot_callback_authority() {
         task: AgentTask::new("canonical context", workspace.path().to_path_buf()),
         attribution: ExecutionAttribution::detached(new_execution_id()),
     };
-    let invocation = session
-        .invoke_with_dispatcher_and_cancel_check(
-            PROCESS_CONTEXT_BUILD_METHOD,
-            serde_json::to_value(input).expect("context input"),
-            TIMEOUT,
-            Arc::new(ContextDispatcher),
-            || false,
-        )
-        .expect("context invocation");
-    let value = match invocation.terminal {
-        ProcessModuleTerminal::Success(value) => value,
-        terminal => panic!("context returned {terminal:?}"),
-    };
-    let response: ProcessContextResponse = serde_json::from_value(value).expect("context response");
+    let terminal = session.terminal(
+        PROCESS_CONTEXT_BUILD_METHOD,
+        serde_json::to_value(input).expect("context input"),
+        Some(Arc::new(ContextDispatcher)),
+    );
+    let response: ProcessContextResponse = decode_success(PROCESS_CONTEXT_BUILD_METHOD, terminal);
     assert_eq!(response.result.chunks.len(), 1);
     assert_eq!(response.result.chunks[0].source, "task");
 
@@ -807,20 +763,16 @@ fn context_worker_uses_only_its_slot_callback_authority() {
                 module,
                 json!({"providers": ["project_instructions"], "max_context_bytes": budget}),
             );
-            let invocation = context
-                .invoke_with_dispatcher_and_cancel_check(
-                    PROCESS_CONTEXT_BUILD_METHOD,
-                    serde_json::to_value(ProcessContextInput {
-                        task: AgentTask::new("inspect rules", workspace.path().into()),
-                        attribution: ExecutionAttribution::detached(new_execution_id()),
-                    })
-                    .unwrap(),
-                    TIMEOUT,
-                    Arc::new(ContextDispatcher),
-                    || false,
-                )
-                .unwrap();
-            match invocation.terminal {
+            let terminal = context.terminal(
+                PROCESS_CONTEXT_BUILD_METHOD,
+                serde_json::to_value(ProcessContextInput {
+                    task: AgentTask::new("inspect rules", workspace.path().into()),
+                    attribution: ExecutionAttribution::detached(new_execution_id()),
+                })
+                .unwrap(),
+                Some(Arc::new(ContextDispatcher)),
+            );
+            match terminal {
                 ProcessModuleTerminal::Success(value) if budget > 0 => {
                     let output: ProcessContextResponse = serde_json::from_value(value).unwrap();
                     assert!(
@@ -932,46 +884,12 @@ fn workflow_worker_runs_a_complete_callback_driven_turn() {
         "coding.single_loop",
         json!({}),
     );
-    let task = AgentTask::new("answer me", workspace.path().to_path_buf());
-    let input = ProcessWorkflowInput {
-        task: task.clone(),
-        history: vec![CanonicalMessage::text(MessageRole::User, task.text.clone())],
-        runtime: ProcessWorkflowRuntimeInfo {
-            intent: None,
-            continuation: None,
-            permission_mode: proteus_contracts::domain::PermissionMode::Normal,
-            execution_id: proteus_contracts::domain::new_execution_id(),
-            conversation: Some(proteus_contracts::contracts::WorkflowConversationIdentity {
-                session_id: new_session_id(),
-                thread_id: new_thread_id(),
-                turn_id: new_turn_id(),
-            }),
-            model_ref: Some(ModelRef::new("fake", "fake-model")),
-            model_context: Vec::new(),
-            interrupted_turns: Vec::new(),
-            instructions: Vec::new(),
-            reasoning: ReasoningConfig::default(),
-            max_input_tokens: Some(8_192),
-            model_timeout_ms: 1_000,
-            context_timeout_ms: 1_000,
-            workflow_timeout_ms: 5_000,
-        },
-    };
-    let invocation = session
-        .invoke_with_dispatcher_and_cancel_check(
-            PROCESS_WORKFLOW_METHOD,
-            serde_json::to_value(input).expect("workflow input"),
-            TIMEOUT,
-            Arc::new(WorkflowDispatcher),
-            || false,
-        )
-        .expect("workflow invocation");
-    let value = match invocation.terminal {
-        ProcessModuleTerminal::Success(value) => value,
-        terminal => panic!("workflow returned {terminal:?}"),
-    };
-    let response: ProcessWorkflowResponse =
-        serde_json::from_value(value).expect("workflow response");
+    let terminal = session.terminal(
+        PROCESS_WORKFLOW_METHOD,
+        workflow_input(workspace.path(), "answer me", 1_000, 5_000),
+        Some(Arc::new(WorkflowDispatcher)),
+    );
+    let response: ProcessWorkflowResponse = decode_success(PROCESS_WORKFLOW_METHOD, terminal);
     let result = match response {
         ProcessWorkflowResponse::Success { result } => result,
         ProcessWorkflowResponse::Error { failure } => {
@@ -1167,8 +1085,13 @@ fn policy_input(workspace: &Path) -> Value {
     .expect("policy input")
 }
 
-fn workflow_input(workspace: &Path) -> Value {
-    let task = AgentTask::new("wait for cancellation", workspace.to_path_buf());
+fn workflow_input(
+    workspace: &Path,
+    prompt: &str,
+    model_timeout_ms: u64,
+    workflow_timeout_ms: u64,
+) -> Value {
+    let task = AgentTask::new(prompt, workspace.to_path_buf());
     serde_json::to_value(ProcessWorkflowInput {
         task: task.clone(),
         history: vec![CanonicalMessage::text(MessageRole::User, task.text.clone())],
@@ -1188,9 +1111,9 @@ fn workflow_input(workspace: &Path) -> Value {
             instructions: Vec::new(),
             reasoning: ReasoningConfig::default(),
             max_input_tokens: Some(8_192),
-            model_timeout_ms: 5_000,
+            model_timeout_ms,
             context_timeout_ms: 1_000,
-            workflow_timeout_ms: 8_000,
+            workflow_timeout_ms,
         },
     })
     .expect("workflow input")
@@ -1229,7 +1152,7 @@ async fn targeted_cancel_keeps_concurrent_sibling_and_generation_alive() {
         .start_invocation_with_dispatcher(
             &workflow_target,
             PROCESS_WORKFLOW_METHOD,
-            workflow_input(workspace.path()),
+            workflow_input(workspace.path(), "wait for cancellation", 5_000, 8_000),
             TIMEOUT,
             dispatcher,
         )

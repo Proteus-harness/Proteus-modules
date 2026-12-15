@@ -1,7 +1,7 @@
 """Provider creation metadata can be installed without npm or model requests."""
 import hashlib
-import importlib.util
 import json
+from runpy import run_path
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,18 +10,15 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("opencode_runtime_installer", ROOT / "workflow/opencode-runtime/install.py")
-installer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(installer)
+LOADER = Path(__file__).resolve().with_name("load_source_fixture.py")
+load_source = run_path(str(LOADER))["load_source"]
+installer = load_source(ROOT / "workflow/opencode-runtime/install.py", "opencode_runtime_installer")
 
 LOAD_BY_PATH = """\
-import importlib.util
 from pathlib import Path
+from runpy import run_path
 import sys
-spec = importlib.util.spec_from_file_location("fixture_module", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = module
-spec.loader.exec_module(module)
+module = run_path(sys.argv.pop())["load_source"](sys.argv[1], "fixture_module", register=True)
 """
 
 
@@ -74,7 +71,7 @@ class OpenCodeCreationMetadata(unittest.TestCase):
 
             command = [sys.executable, "-I", "-B", "-c",
                        LOAD_BY_PATH + "module.write_module_manifest(Path(sys.argv[2]), Path(sys.argv[3]))",
-                       str(script), str(prefix), str(source)]
+                       str(script), str(prefix), str(source), str(LOADER)]
             subprocess.run(command, cwd=root, check=True, capture_output=True, text=True)
             manifest = prefix / "share/modules/opencode-runtime/module.json"
             expected = {"id": "opencode-runtime", "version": version,
@@ -94,5 +91,5 @@ class OpenCodeCreationMetadata(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="outside packager checkout ") as temporary:
             command = [sys.executable, "-I", "-B", "-c",
                        LOAD_BY_PATH + "assert 'model-pack' in module.packages()",
-                       str(ROOT / "package.py")]
+                       str(ROOT / "package.py"), str(LOADER)]
             subprocess.run(command, cwd=temporary, check=True, capture_output=True, text=True)

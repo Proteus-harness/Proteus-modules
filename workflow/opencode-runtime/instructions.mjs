@@ -1,5 +1,7 @@
-import { createHash } from "node:crypto";
+import { instructionId } from "./projection-id.mjs";
+import { nativeModelRef } from "./native-identity.mjs";
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message";
+import { requestContextPart } from "../../components/module-runtime-js/canonical.mjs";
 
 const KEY = "opencode/synthetic";
 const PROJECTED = "opencode/instruction_projection";
@@ -10,6 +12,10 @@ function collectInstructionEvents(message, events) {
         return;
     }
     for (const event of message.metadata?.[KEY] ?? []) events.push(event);
+    collectToolInstructions(message, events);
+}
+
+function collectToolInstructions(message, events) {
     message.parts.forEach(part => {
         const records = part.payload.ToolResult?.result.metadata?.[KEY];
         // Match the one-level flatMap of ToolResult records, including sparse arrays.
@@ -20,17 +26,27 @@ function collectInstructionEvents(message, events) {
     });
 }
 
+// Checkpoints retain original records, never the temporary request projection.
+export function checkpointInstructions(messages) {
+    const events = [];
+    messages.forEach(message => {
+        const records = message.metadata?.[KEY];
+        if (records != null) {
+            // Keep the original spread diagnostic for non-array metadata.
+            const outer = Array.isArray(records) ? records : [...(message.metadata?.[KEY] ?? [])];
+            for (const event of outer) events.push(event);
+        }
+        collectToolInstructions(message, events);
+    });
+    return events.length ? { [KEY]: events } : null;
+}
+
 // Canonical metadata is the only persisted instruction state. Native
 // SessionInstructions uses these same synthetic records for path deduplication.
 export function instructionEvents(messages = []) {
     const events = [];
     messages.forEach(message => collectInstructionEvents(message, events));
     return events;
-}
-
-function identity(value) {
-    const hex = createHash("sha256").update(value).digest("hex");
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 export function projectInstructions(messages, model) {
@@ -47,13 +63,13 @@ export function projectInstructions(messages, model) {
             const paths = event.metadata?.instruction?.paths ?? [];
             if (paths.every(path => seen.has(path))) continue;
             for (const path of paths) seen.add(path);
-            const id = identity(`${message.id}:${index}:opencode-instructions`);
-            const [native] = toLLMMessages([{ ...event, id }], { providerID: model.provider, id: model.model });
+            const id = instructionId(`${message.id}:${index}:opencode-instructions`);
+            const [native] = toLLMMessages([{ ...event, id }], nativeModelRef(model));
             (insertions ??= []).push([i + 1, {
                 id, role: "User", phase: null, name: null, tool_call_id: null,
                 parts: native.content.map((part, partIndex) => {
                     if (part.type !== "text") throw new Error("Unexpected native synthetic instruction content");
-                    return { part_id: identity(`${id}:${partIndex}`), provenance: "context_builder", scope: "request", payload: { Text: { text: part.text } } };
+                    return requestContextPart(instructionId(`${id}:${partIndex}`), { Text: { text: part.text } });
                 }),
                 metadata: { [PROJECTED]: event },
             }]);

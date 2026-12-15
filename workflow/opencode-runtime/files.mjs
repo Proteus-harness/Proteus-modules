@@ -1,4 +1,6 @@
+import { fixedManifest } from "./manifest.mjs";
 import { Effect, Layer, Schema } from "effect";
+import { inlineFileMatch } from "../../components/model-runtime-js/opencode/inline-attachment.mjs";
 import { LayerNode } from "@opencode/util/effect/layer-node";
 import { FSUtil } from "@opencode/util/fs-util";
 import * as Environment from "@opencode/core/environment/index";
@@ -25,6 +27,7 @@ import * as Ripgrep from "@opencode/core/ripgrep";
 import { Plugin as Shell } from "@opencode/core/tool/plugin/shell";
 import { nativeLocation } from "./location.mjs";
 import { shellNodes } from "./shell.mjs";
+import { contextSession, beforeExecute } from "./plugin-hooks.mjs";
 
 const plugins = [Read, Write, Edit];
 
@@ -57,9 +60,9 @@ export async function withNativeFiles(cwd, use, signal, history = [], includeShe
             tool: {
                 transform: edit => Effect.sync(() => edit({ add: tool => tools.set(tool.name, { ...tool, id: tool.name }) })),
                 list: () => Effect.succeed([...tools.values()]),
-                hook: (name, callback) => Effect.sync(() => { if (name === "execute.before") before.push(callback); }),
+                hook: beforeExecute(before),
             },
-            session: { hook: (name, callback) => Effect.sync(() => { if (name === "context") hooks.push(callback); }) },
+            session: contextSession(hooks),
         };
         for (const plugin of [...plugins, ...(includeShell ? [Shell, Glob, Grep, Patch] : [])]) yield* plugin.effect(ctx);
         yield* InputRepair.effect(ctx);
@@ -101,15 +104,19 @@ export async function executeNativeFile(input, signal, snapshot) {
                 messageID: snapshot?.message_id ?? input.call.id, progress: () => Effect.void,
             });
         }), signal, snapshot?.conversation.messages, ["shell", "grep", "glob", "patch"].includes(input.call.name));
-        const blocks = typeof native.content === "string" ? [{ type: "text", text: native.content }] : native.content ?? [];
+        const blocks = native.content ?? "";
         const content = [];
-        for (const block of blocks) {
-            if (block.type === "text") continue;
-            const match = /^data:([^;]+);base64,(.*)$/s.exec(block.uri);
-            if (!match) throw new Error("OpenCode returned an unsupported external file attachment");
-            content.push({ type: match[1].startsWith("image/") ? "image" : "binary", mime_type: match[1], data: match[2] });
+        let output = blocks;
+        if (typeof blocks !== "string") {
+            for (const block of blocks) {
+                if (block.type === "text") continue;
+                const match = inlineFileMatch(block.uri);
+                if (!match) throw new Error("OpenCode returned an unsupported external file attachment");
+                content.push({ type: match[1].startsWith("image/") ? "image" : "binary", mime_type: match[1], data: match[2] });
+            }
+            output = blocks.filter(block => block.type === "text").map(block => block.text).join("\n");
         }
-        return { call_id: input.call.id, ok: true, output: blocks.filter(block => block.type === "text").map(block => block.text).join("\n"),
+        return { call_id: input.call.id, ok: true, output,
             content, error: null, metadata: { "opencode/output": native.output ?? null, "opencode/metadata": native.metadata ?? null, "opencode/synthetic": synthetic } };
     } catch (error) {
         return { call_id: input.call.id, ok: false, output: "", content: [], error: String(error.message ?? error), metadata: null };
@@ -117,10 +124,10 @@ export async function executeNativeFile(input, signal, snapshot) {
 }
 
 export function createFilesExport(binding) {
-    if (binding.slot !== "tool" || binding.module_id !== "opencode_tools" || binding.contract_version !== "v1" || binding.composition !== "ordered_many") throw new Error("Expected tool/opencode_tools v1 ordered_many");
+    const manifest = fixedManifest(binding, { slot: "tool", module_id: "opencode_tools" }, "ordered_many");
     if (Object.keys(binding.module_config).length) throw new Error("OpenCode files take no module config");
     return {
-        manifest: { slot: "tool", module_id: "opencode_tools", contract_version: "v1", composition: "ordered_many", module_features: [], config_schema: null },
+        manifest,
         async invoke(method, params, { signal, hostCall }) {
             if (method === "list") {
                 if (params !== null) throw new Error("Expected null tool-list params");

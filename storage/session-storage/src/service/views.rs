@@ -1,85 +1,80 @@
-use super::catalog::durable::load_facts_with_cancellation;
+use super::catalog::{
+    PrefixCache,
+    durable::{load_facts_with_cancellation, matches_source_and_blobs},
+};
 use super::*;
-use crate::backend::PrefixHint;
+use crate::display::DisplayRecords;
+use proteus_contracts::contracts::session_storage::StorageResumeState;
 
-#[derive(Clone)]
-pub(super) struct PrefixCache {
-    pub stamps: Arc<catalog::SourceStamp>,
-    pub revision: StorageRevision,
-    pub hint: PrefixHint,
-    pub blob_digest: Option<catalog::durable::BlobStampDigest>,
-}
+pub(super) type PreparedDisplay = (SnapshotState, StorageResumeState);
 
-impl PrefixCache {
-    pub fn valid_at(&self, dir: &Path, stamps: &catalog::SourceStamp) -> bool {
-        self.valid_at_with_cancellation(dir, stamps, &|| false)
-    }
-
-    pub(super) fn valid_at_with_cancellation(
-        &self,
-        dir: &Path,
-        stamps: &catalog::SourceStamp,
-        cancelled: &dyn Fn() -> bool,
-    ) -> bool {
-        self.stamps.as_ref() == stamps
-            && self.blob_digest.is_some_and(|digest| {
-                catalog::durable::blob_stamps_with_cancellation(dir, cancelled)
-                    .as_ref()
-                    .map(catalog::durable::blob_stamp_digest)
-                    == Some(digest)
-            })
+impl SnapshotState {
+    pub(super) fn project(
+        mut self,
+        state: StorageResumeState,
+        rows: DisplayRecords,
+    ) -> PreparedDisplay {
+        self.display = Some(rows);
+        (self, state)
     }
 }
+
 /// Issue a new read handle for the caller's already chosen journal prefix.
 pub(super) fn fresh_snapshot(
     session: SessionLocator,
     revision: StorageRevision,
     fingerprint: &str,
 ) -> StorageSnapshot {
-    StorageSnapshot {
+    reserve_snapshot(revision, fingerprint)(session)
+}
+
+// Allocate the handle at capture time. The final Conversation check still
+// runs after issuance but before exposing the handle or moving its locator.
+fn reserve_snapshot(
+    revision: StorageRevision,
+    fingerprint: &str,
+) -> impl FnOnce(SessionLocator) -> StorageSnapshot + use<> {
+    let snapshot_id = Uuid::new_v4().to_string();
+    let content_sha256 = fingerprint.to_owned();
+    move |session| StorageSnapshot {
         session,
-        snapshot_id: Uuid::new_v4().to_string(),
+        snapshot_id,
         revision,
-        content_sha256: fingerprint.to_owned(),
+        content_sha256,
     }
 }
 
 impl State {
-    pub(super) fn prepare_snapshot(&mut self, session: SessionLocator) -> Result<SnapshotState> {
-        let dir = self.checked_path(&session)?;
+    pub(super) fn prepare_snapshot(&mut self, input: locator::Input) -> Result<SnapshotState> {
+        let dir = &input.checked()?.path;
+        let session = input.session();
         #[cfg(all(unix, feature = "private-conversation"))]
-        if let Some(owner) = conversation::owner(&dir)? {
+        if let Some(owner) = conversation::owner(dir)? {
             let id = session.session_id;
-            let (source, revision): (Box<dyn crate::backend::RecordSnapshot>, _) =
-                if let Some(writer) = self.writers.get_mut(&session)
-                    && let Some(fold) = &writer.fold
-                {
-                    (writer.backend.snapshot(&dir, id)?, fold.revision())
-                } else {
-                    let (source, fold) =
-                        conversation::replay(&owner, id, &|| false, |fold, record| {
-                            fold.apply_validated_owned(id, record)
-                        })?;
-                    (Box::new(source), fold.revision())
-                };
-            let identity = fresh_snapshot(session, revision, source.fingerprint());
-            self.checked_path(&identity.session)?;
+            let (source, revision) = if let Some(writer) = self.writers.get_mut(session)
+                && let Some(fold) = &writer.fold
+            {
+                (writer.backend.snapshot(dir, id)?, fold.revision())
+            } else {
+                conversation::validated_snapshot(&owner, id)?
+            };
+            let issue = reserve_snapshot(revision, source.fingerprint());
+            input.checked()?;
+            let identity = issue(input.into_session());
             return SnapshotState::new(identity, source, true, None);
         }
-        let stamps = catalog::source_stamp(&dir, self.kind)?;
+        let stamps = catalog::source_stamp(dir, self.kind)?;
         let cached = self
             .prefixes
-            .get(&session)
-            .filter(|cache| cache.valid_at(&dir, &stamps));
-        let descriptor = self.describe(&session)?;
+            .get(session)
+            .filter(|cache| cache.valid_at(dir, &stamps));
+        let descriptor = self.describe_input(&input)?;
         let kind = self.kind;
         let session_id = session.session_id;
         let warm = |cached: &PrefixCache| -> Result<_> {
-            let source = kind
-                .backend()
-                .snapshot_warm(&dir, session_id, &cached.hint)?;
+            let source = kind.snapshot_warm(dir, session_id, &cached.hint)?;
             ensure!(
-                catalog::source_matches(&dir, kind, &cached.stamps)?,
+                catalog::source_matches(dir, kind, &cached.stamps)?,
                 "journal changed during snapshot capture"
             );
             Ok((source, cached.revision))
@@ -93,47 +88,47 @@ impl State {
         let mut previous_boundary = None;
         let (mut source, revision) = if let Some(cached) = cached {
             warm(cached)?
-        } else if let Some(writer) = self.writers.get(&session)
+        } else if let Some(writer) = self.writers.get(session)
             && let (Some(fold), Some(head)) = (&writer.fold, &writer.head)
             && *head.stamps == stamps
-            && catalog::durable::matches_blob_stamps(&dir, &head.blobs) == Some(true)
+            && catalog::durable::matches_blob_stamps(dir, &head.blobs) == Some(true)
         {
-            let prefix = PrefixCache {
-                stamps: Arc::new(stamps),
-                revision: fold.revision(),
-                hint: head.prefix_hint(),
-                blob_digest: Some(catalog::durable::blob_stamp_digest(&head.blobs)),
-            };
+            let prefix = PrefixCache::from_observation(
+                Arc::new(stamps),
+                fold.revision(),
+                head.prefix_hint(),
+                Some(&head.blobs),
+            );
             let summary = catalog::SessionListFacts::from_history(fold.validation.history())
                 .with_descriptor(descriptor);
-            catalog::durable::save(kind, &dir, &summary, &prefix, &head.blobs);
+            catalog::durable::save(kind, dir, &summary, &prefix, &head.blobs);
             verified = true;
             remember_and_warm(self, summary, prefix)?
         } else if let Some((facts, prefix)) =
-            load_facts_with_cancellation(kind, &dir, &descriptor.session, &stamps, &|| false)
+            load_facts_with_cancellation(kind, dir, &descriptor.session, &stamps, &|| false)
         {
             remember_and_warm(self, facts.with_descriptor(descriptor), prefix)?
         } else if matches!(kind, BackendKind::Sqlite)
-            && let Some(indexed) = Sqlite::indexed_snapshot(&dir, session_id)?
+            && let Some(indexed) = Sqlite::indexed_snapshot(dir, session_id)?
         {
             verified = true;
             indexed
         } else {
-            let blobs = catalog::durable::blob_stamps(&dir);
+            let blobs = catalog::durable::blob_stamps(dir);
             let cut = self
                 .prefixes
-                .get(&session)
+                .get(session)
                 .map(|cache| cache.revision.session_seq);
             let apply =
                 |(state, boundary): &mut (Fold, Option<_>), record: JournalReadRecord, hash| {
-                    state.apply_validated_replayed(session_id, record)?;
+                    state.apply_validated_owned(session_id, record)?;
                     if let Some(hash) = hash {
                         *boundary = Some((state.revision(), hash));
                     }
                     Ok(())
                 };
             let (source, (state, boundary)) =
-                kind.replay_with_boundary(&dir, session_id, cut, apply)?;
+                kind.replay_with_boundary(dir, session_id, cut, apply)?;
             previous_boundary = boundary.or_else(|| {
                 (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
             });
@@ -147,33 +142,28 @@ impl State {
             });
             drop(state);
             if let Some((blobs, summary)) = catalog
-                && catalog::durable::matches_blob_stamps(&dir, &blobs) == Some(true)
-                && catalog::source_matches(&dir, self.kind, &stamps)?
+                && catalog::durable::matches_blob_stamps(dir, &blobs) == Some(true)
+                && catalog::source_matches(dir, self.kind, &stamps)?
             {
-                let prefix = PrefixCache {
-                    stamps: Arc::new(stamps),
-                    revision,
-                    hint: PrefixHint {
-                        extent: source.extent(),
-                        fingerprint: source.fingerprint().to_owned(),
-                    },
-                    blob_digest: Some(catalog::durable::blob_stamp_digest(&blobs)),
-                };
-                self.save_catalog_head(&dir, summary, &prefix, &blobs);
+                let prefix = PrefixCache::replayed(stamps, revision, source.as_ref(), &blobs);
+                self.save_catalog_head(dir, summary, prefix, &blobs);
             }
             verified = true;
             (source, revision)
         };
-        let identity = fresh_snapshot(session, revision, source.fingerprint());
+        let identity = fresh_snapshot(input.into_session(), revision, source.fingerprint());
         source.reset()?;
         SnapshotState::new(identity, source, verified, previous_boundary)
     }
-    pub(super) fn remember_snapshot(&mut self, prepared: SnapshotState) {
-        let id: Box<str> = prepared.identity.snapshot_id.as_str().into();
+    // Both readers issue the handle only when admitting the snapshot.
+    pub(super) fn publish_snapshot(&mut self, prepared: SnapshotState) -> StorageSnapshot {
+        let snapshot = prepared.identity.clone();
+        let id = snapshot.snapshot_id.as_str().into();
         self.snapshots.insert(id, prepared);
         if self.snapshots.len() > MAX_SNAPSHOTS {
             self.snapshots.pop_front();
         }
+        snapshot
     }
     pub(super) fn read_model_context_before_turn(
         &mut self,
@@ -216,8 +206,7 @@ impl State {
             // snapshot's own descriptor is only a hint, and an external blob
             // can change without touching the journal.
             let dir = checked_path(&snapshot.session)?;
-            if head.matches_source(&dir, self.kind)
-                && catalog::durable::matches_blob_stamps(&dir, &head.blobs) == Some(true)
+            if matches_source_and_blobs(&dir, self.kind, &head.stamps, &head.blobs).unwrap_or(false)
             {
                 ensure!(!cancelled(), "storage read canceled");
                 return Ok(fold.usage.snapshot(id));

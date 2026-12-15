@@ -1,18 +1,22 @@
-import { createHash, randomUUID } from "node:crypto";
+import { contextId } from "./projection-id.mjs";
+import { initialProgress, checkpointInput, failedRun } from "../../components/module-runtime-js/workflow-history.mjs";
 import { Effect, Stream } from "effect";
+import { nativeModelRef, stepSessionId } from "./native-identity.mjs";
 import { LLMClient } from "@opencode/ai";
 import { make as makeStep } from "@opencode/core/session/runner/step";
 import { Service as Bus } from "@opencode/core/bus";
 import { Service as Snapshot } from "@opencode/core/snapshot";
+import { stepFinish } from "../../components/model-runtime-js/opencode/finish.mjs";
 import { Service as ToolOutput } from "@opencode/core/tool-output";
 import { Error as ToolError } from "@opencode/core/tool";
 import { estimateContext } from "@opencode/core/session/compaction";
+import { fixedManifest } from "./manifest.mjs";
 import { toolBarrier } from "./dispatch.mjs";
 import { selectNativeTools } from "./selection.mjs";
 import { repairNativeCall } from "./repair.mjs";
-import { nativeContext } from "./compaction.mjs";
-import { canonical } from "../../components/module-runtime-js/canonical.mjs";
-import { receiveModelResponse } from "../../components/module-runtime-js/model-stream.mjs";
+import { nativeContext } from "./context-projection.mjs";
+import { appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, requestContextPart } from "../../components/module-runtime-js/canonical.mjs";
+import { receiveModelResponse, samplingInput } from "../../components/module-runtime-js/model-stream.mjs";
 import { createRetryDelay } from "./retry.mjs";
 
 function withContext(messages, chunks) {
@@ -21,40 +25,20 @@ function withContext(messages, chunks) {
     if (anchor === -1) throw new Error("OpenCode conversation has no user message");
     // Context is projected only for sampling. Stable identifiers also allow
     // journal replay to compare the complete model request.
-    const uuid = (key) => {
-        const bytes = createHash("sha256").update(key).digest();
-        bytes[6] = (bytes[6] & 15) | 80;
-        bytes[8] = (bytes[8] & 63) | 128;
-        return bytes
-            .subarray(0, 16)
-            .toString("hex")
-            .replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5");
-    };
     const key = messages[anchor].id + "/opencode-context";
     const msg = {
         ...messages[anchor],
-        id: uuid(key),
+        id: contextId(key),
         metadata: null,
-        parts: chunks.map((chunk, i) => ({
-            part_id: uuid(key + i),
-            provenance: "context_builder",
-            scope: "request",
-            payload: { Context: { chunk } },
-        })),
+        parts: chunks.map((chunk, i) => requestContextPart(contextId(key + i), { Context: { chunk } })),
     };
     return messages.toSpliced(anchor, 0, msg);
 }
 
 function nativeEvents(reply) {
     const events = [{ type: "step-start" }];
-    const finish = {
-        Stop: "stop",
-        ToolCalls: "tool-calls",
-        Length: "length",
-        ContentFilter: "content-filter",
-        Unknown: "unknown",
-    };
-    if (!finish[reply.finish_reason]) throw new Error("Model stopped with " + reply.finish_reason);
+    const finish = stepFinish[reply.finish_reason];
+    if (!finish) throw new Error("Model stopped with " + reply.finish_reason);
     for (const message of reply.messages)
         for (const part of message.parts) {
             const p = part.payload;
@@ -82,7 +66,7 @@ function nativeEvents(reply) {
     events.push(
         {
             type: "step-finish",
-            reason: { normalized: finish[reply.finish_reason], raw: reply.finish_reason },
+            reason: { normalized: finish, raw: reply.finish_reason },
             usage,
         },
         { type: "finish" },
@@ -103,18 +87,10 @@ const BROKER_HISTORY = Symbol();
 export async function workflow({ task, history, runtime }, { hostCall, signal }, ownership = undefined) {
     let borrowed = ownership === BROKER_HISTORY && Array.isArray(history);
     let messages = borrowed ? history : [...history];
-    let progress = runtime.continuation?.history ?? {
-        new_messages: [],
-        history_replacement: null,
-        compactions: [],
-    };
+    let progress = initialProgress(runtime);
     const emit = (event) => hostCall("host.events.emit", { event });
-    async function checkpoint(tool_results = [], preparation_target = null, history = progress) {
-        const ack = await hostCall("host.history.checkpoint", {
-            history,
-            tool_results,
-            preparation_target,
-        });
+    async function checkpoint(bindings, target, history = progress) {
+        const ack = await hostCall("host.history.checkpoint", checkpointInput(history, bindings, target));
         if (ack.revision != null) {
             progress = ack.history;
             messages = ack.messages;
@@ -128,25 +104,7 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
         signal.throwIfAborted();
         const p = prepared.output;
         if (!p.changed) return false;
-        const report = {
-            changed: true,
-            user_message_replacements: p.user_message_replacements,
-            reason: input.reason,
-            input_messages: messages.length,
-            output_messages: p.messages.length,
-            original_token_estimate: p.original_token_estimate,
-            output_token_estimate: p.token_estimate,
-            trigger_tokens: p.trigger_tokens,
-            summary_source: p.summary_source,
-            skipped_reason: p.skipped_reason,
-            summary: p.summary,
-            metadata: p.metadata,
-        };
-        const candidate = {
-            new_messages: [],
-            history_replacement: p.messages,
-            compactions: [...progress.compactions, report],
-        };
+        const candidate = preparedHistory(progress, messages, p, input.reason);
         const ack = await checkpoint([], prepared.target, candidate);
         if (ack.revision == null) {
             if (durable) throw new Error("OpenCode overflow compaction requires a durable checkpoint acknowledgement");
@@ -173,43 +131,16 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
         let recoverOverflow = true;
         for (;;) {
             signal.throwIfAborted();
-            const { output: selection } = await hostCall("host.tools.select", {
-                request: {
-                    task,
-                    cwd: task.cwd,
-                    query: null,
-                    max_tools: null,
-                    reason: "before_model_request",
-                    phase: "opencode",
-                },
-            });
+            const { output: selection } = await hostCall("host.tools.select", beforeModelTools(task, "opencode"));
             selection.tools = await selectNativeTools(ref, selection.tools, signal);
-            const request = {
-                operation: "Complete",
+            const input = samplingInput(runtime, messages, selection.tools, {
                 model: ref,
                 instructions: runtime.instructions,
-                messages,
-                tools: selection.tools,
-                tool_choice: selection.tools.length ? "Auto" : "None",
-                response_format: "Text",
-                sampling: { temperature: null, top_p: null },
-                reasoning: runtime.reasoning,
+                toolCount: selection.tools.length,
                 limits: { max_input_tokens: runtime.max_input_tokens, max_output_tokens: null },
-                cache: {
-                    cache_instructions: true,
-                    cache_context: true,
-                    routing_key: runtime.conversation?.session_id ?? null,
-                },
-                client_metadata: {},
-                metadata: null,
-            };
-            const input = {
-                messages,
-                request,
-                window_tokens: runtime.max_input_tokens,
-                token_estimate: null,
                 reason: "opencode_before_sampling",
-            };
+            });
+            const { request } = input;
             // Reuse the native estimator for unmeasured content; a provider
             // usage observation is an anchor for the next preparation.
             const estimate = estimateContext(await nativeContext(input, messages));
@@ -243,12 +174,7 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
             const bindings = new Map(
                 await Promise.all(reply.tool_calls.map(async (call) => [
                     call.id,
-                    {
-                        call_id: call.id,
-                        execution_call: await repairNativeCall(call, selection.tools, signal),
-                        message_id: randomUUID(),
-                        part_id: randomUUID(),
-                    },
+                    reserveToolResult(call.id, await repairNativeCall(call, selection.tools, signal)),
                 ])),
             );
             // The broker input can stay read-only until the first append.
@@ -291,11 +217,11 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
             );
             const outcome = await Effect.runPromise(
                 step.attempt({
-                    sessionID: runtime.conversation?.session_id ?? runtime.execution_id,
+                    sessionID: stepSessionId(runtime),
                     assistantMessageID: reply.messages[0]?.id,
                     agent: "build",
                     model: {
-                        ref: { providerID: ref.provider, id: ref.model },
+                        ref: nativeModelRef(ref),
                         model: { provider: ref.provider, route: {} },
                         cost: [],
                     },
@@ -315,14 +241,7 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
             // model call order and the pre-authorized Core result identities.
             for (const [id, binding] of bindings) {
                 if (!results.has(id)) throw new Error("OpenCode step ended without a tool result for " + id);
-                const message = canonical(
-                    "Tool",
-                    { ToolResult: { result: results.get(id) } },
-                    "tool",
-                    binding,
-                );
-                messages.push(message);
-                progress.new_messages.push(message);
+                appendToolResult(messages, progress, binding, results.get(id));
             }
             if (bindings.size) await checkpoint();
             if (outcome._tag !== "Completed")
@@ -332,15 +251,8 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
         const output = { text, metadata: { workflow: "opencode_loop" } };
         await emit({ TurnFinished: { output } });
         return { status: "success", result: { output, ...progress } };
-    } catch (e) {
-        return {
-            status: "error",
-            failure: {
-                message: String(e.message ?? e),
-                history: progress.new_messages.length || progress.history_replacement ? progress : null,
-                model_failure: e.modelFailure ?? null,
-            },
-        };
+    } catch (error) {
+        return failedRun(error, progress);
     }
 }
 
@@ -354,23 +266,11 @@ export function createBrokerWorkflowExport(binding) {
 }
 
 function createExport(binding, ownership) {
-    if (
-        binding.module_id !== "opencode_loop" ||
-        binding.slot !== "workflow" ||
-        binding.contract_version !== "v1" ||
-        binding.composition !== "select_one" ||
-        Object.keys(binding.module_config).length
-    )
-        throw new Error("Invalid OpenCode workflow binding");
+    const invalid = "Invalid OpenCode workflow binding";
+    const manifest = fixedManifest(binding, { module_id: "opencode_loop", slot: "workflow" }, "select_one", invalid);
+    if (Object.keys(binding.module_config).length) throw new Error(invalid);
     return {
-        manifest: {
-            module_id: binding.module_id,
-            slot: binding.slot,
-            contract_version: "v1",
-            composition: "select_one",
-            module_features: [],
-            config_schema: null,
-        },
+        manifest,
         invoke(method, params, invocation) {
             if (method !== "run") throw new Error("Unsupported workflow method " + method);
             return workflow(params, invocation, ownership);

@@ -66,7 +66,7 @@ impl<Deletes> Control<Deletes> {
             Some(binding.incarnation)
         };
         ensure!(
-            owner.root == super::conversation_migration::managed_root(dir)
+            owner.root == super::prepared::managed_root(dir)
                 && self.generation == binding.incarnation
                 && self.incarnation == expected
                 && matches!(
@@ -88,6 +88,14 @@ pub(super) struct DeleteReceipt {
     pub session_id: SessionId,
     pub complete: bool,
 }
+
+impl Control {
+    // A new writer may recreate a retired slot; existing-session operations cannot.
+    pub(super) fn is_retired_or_deleting(&self) -> bool {
+        self.deleted || self.deletes.values().any(|receipt| !receipt.complete)
+    }
+}
+
 impl<Deletes: Default> Default for Control<Deletes> {
     fn default() -> Self {
         Self {
@@ -129,7 +137,7 @@ fn read<Deletes: serde::de::DeserializeOwned>(dir: &Path) -> Result<Option<Contr
             // A copied session directory may have lost its sibling ledger.
             // Never turn that into permission to fork a new legacy journal.
             #[cfg(all(unix, feature = "private-conversation"))]
-            super::conversation_migration::check_missing_control(dir)?;
+            super::prepared::check_missing_control(dir)?;
             #[cfg(not(all(unix, feature = "private-conversation")))]
             ensure!(
                 !dir.join(".conversation").try_exists()?,
@@ -154,6 +162,8 @@ pub(super) struct LocatorState {
     pub incarnation: Option<Uuid>,
     #[cfg(all(unix, feature = "private-conversation"))]
     pub conversation: Option<ConversationOwner>,
+    #[cfg(all(unix, feature = "private-conversation"))]
+    pub has_conversation_birth: bool,
 }
 
 /// A read-only descriptor needs the retirement fence, not the receipts.
@@ -168,6 +178,8 @@ pub(super) fn load_locator_state(dir: &Path) -> Result<LocatorState> {
         incarnation: locator_incarnation(&control),
         #[cfg(all(unix, feature = "private-conversation"))]
         conversation: control.conversation,
+        #[cfg(all(unix, feature = "private-conversation"))]
+        has_conversation_birth: control.conversation_birth.is_some(),
     })
 }
 

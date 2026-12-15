@@ -1,13 +1,13 @@
 //! Metadata CAS and its operation receipt commit in one atomic document.
 use crate::io::{
     BorrowedText, atomic_write, bounded_file_eq, bounded_read, bounded_read_with_size_hint,
-    digest_hex, sha256_hex,
+    digest_hex, digest_matches, sha256_hex,
 };
 use anyhow::{Result, ensure};
 use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_MAX_METADATA_BYTES, StorageBlobRef, StorageMetadataDocument,
 };
-use ring::digest::{Context, SHA256};
+use ring::digest::{Context, Digest, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -31,7 +31,7 @@ struct Envelope<Receipts = BTreeMap<Uuid, Receipt>, Text = String> {
     documents: BTreeMap<Text, Option<StoredDocument<Text>>>,
     receipts: Receipts,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredDocument<Text = String> {
     etag: Text,
@@ -95,6 +95,17 @@ fn metadata_object_path(dir: &Path, hash: &str) -> PathBuf {
     path.as_mut_os_string().push(EXTENSION);
     path
 }
+impl StoredDocument {
+    fn read_verified_bytes(&self, path: &Path, mismatch: &str) -> Result<Vec<u8>> {
+        let bytes = bounded_read(path, SESSION_STORAGE_MAX_METADATA_BYTES)?;
+        ensure!(
+            crate::io::sha256_matches(&bytes, &self.object_sha256),
+            "{mismatch}"
+        );
+        Ok(bytes)
+    }
+}
+
 fn hydrate(dir: &Path, stored: Option<StoredDocument>) -> Result<Option<StorageMetadataDocument>> {
     stored
         .map(|stored| {
@@ -102,14 +113,10 @@ fn hydrate(dir: &Path, stored: Option<StoredDocument>) -> Result<Option<StorageM
                 crate::io::is_sha256_hex(&stored.object_sha256),
                 "invalid metadata object hash"
             );
-            let bytes = bounded_read(
+            let bytes = stored.read_verified_bytes(
                 &metadata_object_path(dir, &stored.object_sha256),
-                SESSION_STORAGE_MAX_METADATA_BYTES,
+                "metadata object hash mismatch",
             )?;
-            ensure!(
-                crate::io::sha256_matches(&bytes, &stored.object_sha256),
-                "metadata object hash mismatch"
-            );
             let value = serde_json::from_slice(&bytes)?;
             Ok(StorageMetadataDocument {
                 etag: stored.etag,
@@ -164,10 +171,7 @@ pub(crate) fn visit_blob_receipts(
             .and_then(|receipt| receipt.document.as_ref())
             .ok_or_else(|| anyhow::anyhow!("missing upload receipt"))?;
         ensure!(
-            current
-                .as_ref()
-                .is_none_or(|document| document.etag == stored.etag
-                    && document.object_sha256 == stored.object_sha256),
+            current.as_ref().is_none_or(|document| document == stored),
             "upload descriptor differs from receipt"
         );
     }
@@ -191,18 +195,17 @@ pub(crate) fn visit_blob_receipts(
         remaining = remaining
             .checked_sub(usize::try_from(metadata.len())?)
             .ok_or_else(|| anyhow::anyhow!("metadata receipt budget exceeded"))?;
-        let bytes = bounded_read(&path, SESSION_STORAGE_MAX_METADATA_BYTES)?;
-        let mut tag = Context::new(&SHA256);
-        tag.update(id.as_bytes());
-        tag.update(&bytes);
+        let bytes = stored.read_verified_bytes(&path, "metadata receipt content changed")?;
         ensure!(
-            crate::io::sha256_matches(&bytes, &stored.object_sha256)
-                && digest_hex(tag.finish()) == stored.etag,
+            digest_matches(document_etag(*id, &bytes), &stored.etag),
             "metadata receipt content changed"
         );
         let key = upload_key(*id);
         let value: Value = serde_json::from_slice(&bytes)?;
-        let is_upload = hash_request(&key, None, Some(&value))? == receipt.request_sha256;
+        let is_upload = digest_matches(
+            hash_request(&key, None, Some(&value))?,
+            &receipt.request_sha256,
+        );
         ensure!(
             ledger.documents.contains_key(&key) == is_upload,
             "inconsistent upload receipt"
@@ -247,11 +250,7 @@ fn prepare_metadata(
             "metadata object collision"
         );
     }
-    // Persisted etags hash the raw UUID followed by these same JSON bytes.
-    let mut etag = Context::new(&SHA256);
-    etag.update(operation_id.as_bytes());
-    etag.update(&bytes);
-    let etag = digest_hex(etag.finish());
+    let etag = digest_hex(document_etag(operation_id, &bytes));
     Ok((
         PreparedMetadata {
             document: StorageMetadataDocument {
@@ -287,11 +286,19 @@ fn current_document(
         Err(error) => Err(error),
     }
 }
+// The persisted etag commits to the raw operation UUID followed by the exact JSON object bytes.
+fn document_etag(id: Uuid, bytes: &[u8]) -> Digest {
+    let mut hash = Context::new(&SHA256);
+    hash.update(id.as_bytes());
+    hash.update(bytes);
+    hash.finish()
+}
+
 // Keep hashing the original compact JSON tuple, without retaining its bytes.
-fn hash_request(key: &str, expected: Option<&str>, value: Option<&Value>) -> Result<String> {
+fn hash_request(key: &str, expected: Option<&str>, value: Option<&Value>) -> Result<Digest> {
     let mut writer = crate::io::Sha256Writer::new();
     serde_json::to_writer(&mut writer, &(key, expected, value))?;
-    Ok(writer.finish_hex())
+    Ok(writer.finish())
 }
 
 pub(crate) fn compare_exchange(
@@ -305,7 +312,7 @@ pub(crate) fn compare_exchange(
     let mut envelope: Envelope = load(dir)?;
     if let Some(receipt) = envelope.receipts.remove(&operation_id) {
         ensure!(
-            receipt.request_sha256 == request_hash,
+            digest_matches(request_hash, &receipt.request_sha256),
             "metadata operation id conflicts with earlier content"
         );
         // This request was already committed. Keep only the recorded result
@@ -327,7 +334,7 @@ pub(crate) fn compare_exchange(
     envelope.receipts.insert(
         operation_id,
         Receipt {
-            request_sha256: request_hash,
+            request_sha256: digest_hex(request_hash),
             document: stored,
         },
     );
@@ -372,7 +379,7 @@ mod tests {
         // absent key (expected etag and response both stay None). Seed them
         // directly to avoid writing a growing ledger for every test operation.
         let absent = "fixture-tombstone";
-        let delete_hash = hash_request(absent, None, None).unwrap();
+        let delete_hash = digest_hex(hash_request(absent, None, None).unwrap());
         let deleted = || Receipt {
             request_sha256: delete_hash.clone(),
             document: None,

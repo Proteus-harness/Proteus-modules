@@ -1,4 +1,4 @@
-import { validateToolArguments } from "./upstream.mjs";
+import { validateToolArguments } from "./sdk-loop.mjs";
 
 // The Core checkpoint binds the executable call before upstream runs it.
 // Use the same native preparation/coercion while keeping the sampled call intact.

@@ -9,11 +9,15 @@ use proteus_core::core::{
     TurnSettlementStatus,
 };
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+use tokio::{io::AsyncWriteExt, net::TcpListener};
 
 use super::direct_tool_surface::{ApprovingTransport, fixture_config};
 
-const CHILD_ROOT: &str = "PROTEUS_CODEX_MODEL_FAILURE_TEST_ROOT";
+const CHILD: super::ColdChild = super::ColdChild {
+    test: "model_failure_recovery::model_failure_cold_runtime_child",
+    root_env: "PROTEUS_CODEX_MODEL_FAILURE_TEST_ROOT",
+    timeout: Duration::from_secs(25),
+};
 const TARGET_FILE: &str = "written-before-model-failure.txt";
 const WRITTEN_CONTENT: &str = "write_file executed exactly once before model failure\n";
 const INITIAL_PROMPT: &str = "Запиши контрольный файл через write_file.";
@@ -401,7 +405,7 @@ async fn completed_tool_survives_model_failure_and_warm_continuation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_failure_cold_runtime_child() {
-    let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+    let Some(root) = CHILD.root() else {
         return;
     };
     let config_path = root.join("config.json");
@@ -461,32 +465,6 @@ async fn model_failure_cold_runtime_child() {
     }
 }
 
-async fn run_child(root: &Path) {
-    let output = tokio::time::timeout(
-        Duration::from_secs(25),
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "model_failure_recovery::model_failure_cold_runtime_child",
-                "--nocapture",
-            ])
-            .env(CHILD_ROOT, root)
-            .env("NO_PROXY", "127.0.0.1")
-            .env("no_proxy", "127.0.0.1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("bounded child runtime")
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "child failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_tool_survives_model_failure_and_cold_process_restart() {
     for (workflow, deferred) in [
@@ -506,12 +484,12 @@ async fn completed_tool_survives_model_failure_and_cold_process_restart() {
         .await;
         let server = tokio::spawn(serve(listener, workflow, deferred));
 
-        run_child(root.path()).await;
+        CHILD.run(root.path()).await;
         assert_eq!(
             std::fs::read_to_string(root.path().join("workspace").join(TARGET_FILE)).unwrap(),
             WRITTEN_CONTENT
         );
-        run_child(root.path()).await;
+        CHILD.run(root.path()).await;
         let requests = tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()

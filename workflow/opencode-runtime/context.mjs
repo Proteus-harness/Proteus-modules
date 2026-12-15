@@ -1,3 +1,4 @@
+import { fixedManifest } from "./manifest.mjs";
 import { Effect, Layer, Stream } from "effect";
 import { LayerNode } from "@opencode/util/effect/layer-node";
 import { Global } from "@opencode/util/global";
@@ -10,7 +11,7 @@ import * as Instructions from "@opencode/core/instructions/index";
 import * as Watcher from "@opencode/core/filesystem/watcher";
 import { Plugin as InstructionPlugin } from "@opencode/core/config/plugin/instruction";
 import { nativeLocation } from "./location.mjs";
-import { nativeGlobal } from "./shell.mjs";
+import { nativeGlobal } from "./runtime-paths.mjs";
 
 // Avoid the discarded admission hash only for small, ordinary encoded sources.
 function canSkipInitialDiff(observed) {
@@ -57,9 +58,11 @@ export async function nativeInitialContext(cwd, signal) {
 }
 
 export function createContextExport(binding) {
-    if (binding.slot !== "context" || binding.module_id !== "opencode_context" || binding.contract_version !== "v1" || binding.composition !== "select_one" || Object.keys(binding.module_config).length) throw new Error("Expected context/opencode_context v1 select_one without config");
+    const invalid = "Expected context/opencode_context v1 select_one without config";
+    const manifest = fixedManifest(binding, { slot: "context", module_id: "opencode_context" }, "select_one", invalid);
+    if (Object.keys(binding.module_config).length) throw new Error(invalid);
     return {
-        manifest: { slot: "context", module_id: "opencode_context", contract_version: "v1", composition: "select_one", module_features: [], config_schema: null },
+        manifest,
         async invoke(method, params, { signal }) {
             if (method !== "build") throw new Error(`Unsupported OpenCode context method ${method}`);
             const context = await nativeInitialContext(params.task.cwd, signal);

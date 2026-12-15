@@ -103,37 +103,31 @@ impl PinnedLfFrames {
         warm_extent: Option<u64>,
         version_from_metadata: impl FnOnce(&Metadata) -> Result<V>,
     ) -> Result<(Self, Option<V>)> {
-        let mut file = match File::open(path) {
-            Ok(file) => Some(file),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let (file, length, version) = match File::open(path) {
+            Ok(mut file) => {
+                let metadata = file.metadata()?;
+                ensure!(metadata.is_file(), "journal is not a regular file");
+                let version = version_from_metadata(&metadata)?;
+                let length = if let Some(extent) = warm_extent {
+                    ensure!(
+                        metadata.len() >= extent,
+                        "journal shortened below cached prefix"
+                    );
+                    extent
+                } else {
+                    // Pin EOF at the same observation as the source version.
+                    // A concurrent append belongs to the next snapshot.
+                    complete_jsonl_offset_within(&mut file, metadata.len())?
+                };
+                file.seek(SeekFrom::Start(0))?;
+                // Even after a rewind this reader cannot leave its pinned extent.
+                let reader =
+                    BufReader::with_capacity(length.min(64 * 1024) as usize, file.take(length));
+                (Some(reader), length, Some(version))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, 0, None),
             Err(e) => return Err(e.into()),
         };
-        let mut version = None;
-        let length = if let Some(file) = &mut file {
-            let metadata = file.metadata()?;
-            ensure!(metadata.is_file(), "journal is not a regular file");
-            version = Some(version_from_metadata(&metadata)?);
-            if let Some(extent) = warm_extent {
-                ensure!(
-                    metadata.len() >= extent,
-                    "journal shortened below cached prefix"
-                );
-                extent
-            } else {
-                // Pin EOF at the same observation as the source version.
-                // A concurrent append belongs to the next snapshot.
-                complete_jsonl_offset_within(file, metadata.len())?
-            }
-        } else {
-            0
-        };
-        if let Some(file) = &mut file {
-            file.seek(SeekFrom::Start(0))?;
-        }
-        let file = file.map(|file| {
-            // Even after a rewind this reader cannot leave its pinned extent.
-            BufReader::with_capacity(length.min(64 * 1024) as usize, file.take(length))
-        });
         let source = Self {
             file,
             length,

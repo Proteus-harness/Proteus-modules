@@ -1,10 +1,11 @@
 //! Typed storage service. No provider-, workflow- or tool-specific dispatch.
 use crate::{
     backend::{BackendKind, JournalBackend, Jsonl, Sqlite},
+    fold::Fold,
     identity,
     lease::SessionWriteOwnership,
     path_identity::canonicalize_unmaterialized_path,
-    snapshot::{Fold, SnapshotState},
+    snapshot::SnapshotState,
     workspace_dir,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -24,7 +25,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    thread,
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -37,11 +40,16 @@ mod control;
 mod conversation;
 #[cfg(all(unix, feature = "private-conversation"))]
 pub mod conversation_migration;
+mod descriptor;
 mod display;
 mod display_checkpoint;
 mod display_tail;
 mod locator;
 mod objects;
+#[cfg(all(unix, feature = "private-conversation"))]
+mod prepared;
+#[cfg(all(unix, feature = "private-conversation"))]
+mod receiver;
 mod retention;
 mod sessions;
 mod suspended;
@@ -70,7 +78,7 @@ struct State {
     preparing_writer: Option<SessionLocator>,
     snapshots: Snapshots,
     catalog: catalog::CatalogCache<catalog::CachedSummary>,
-    prefixes: catalog::CatalogCache<views::PrefixCache>,
+    prefixes: catalog::CatalogCache<catalog::PrefixCache>,
 }
 struct Writer {
     // State::writers owns the full locator. No single handle owns this writer.
@@ -83,6 +91,22 @@ struct Writer {
     head: Option<catalog::WriterHead>,
     _ownership: SessionWriteOwnership,
 }
+
+fn lock_for_read<'a, T>(
+    mutex: &'a Mutex<T>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<MutexGuard<'a, T>> {
+    loop {
+        ensure!(!cancelled(), "storage read canceled");
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => bail!("storage read lock poisoned"),
+            // The process cancellation flag cannot wake a blocked mutex waiter.
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 impl StorageService {
     pub fn new(kind: BackendKind) -> Self {
         Self::configured(kind, false)
@@ -132,6 +156,7 @@ impl StorageService {
     ) -> Result<SessionStorageResponse> {
         use SessionStorageRequest::*;
         request.validate()?;
+        let display_page = matches!(&request, ReadDisplayRecords { .. });
         match request {
             InspectAttachmentRetention { session } => {
                 Ok(SessionStorageResponse::AttachmentRetention {
@@ -139,7 +164,7 @@ impl StorageService {
                 })
             }
             Open { path } => Ok(SessionStorageResponse::Session {
-                descriptor: sessions::open_selected(self.kind, &path, self.conversation_only)?,
+                descriptor: descriptor::open_selected(self.kind, &path, self.conversation_only)?,
             }),
             ListCandidates {
                 config_root,
@@ -163,14 +188,13 @@ impl StorageService {
                 self.read_display_tail(session, source, cancelled)
             }
             ReadUsage { snapshot } => Ok(SessionStorageResponse::Usage {
-                usage: display::lock_for_read(&self.state, cancelled)?
-                    .read_usage(snapshot, cancelled)?,
+                usage: lock_for_read(&self.state, cancelled)?.read_usage(snapshot, cancelled)?,
             }),
             CommitStatus {
                 session,
                 operation_id,
             } => Ok(SessionStorageResponse::CommitStatus {
-                ack: display::lock_for_read(&self.state, cancelled)?
+                ack: lock_for_read(&self.state, cancelled)?
                     .inspect_commit(&session, operation_id, cancelled)?
                     .map(|(_, ack)| ack),
             }),
@@ -192,7 +216,7 @@ impl StorageService {
                         .is_none_or(|writer| writer.fold.is_none())
                 {
                     drop(state);
-                    let _scan = display::lock_for_read(&self.display_scan, cancelled)?;
+                    let _scan = lock_for_read(&self.display_scan, cancelled)?;
                     return self.lock_state()?.acquire(session);
                 }
                 state.acquire(session)
@@ -219,11 +243,231 @@ impl StorageService {
                 }
                 Ok(SessionStorageResponse::Done)
             }
-            request => self.lock_state()?.execute(request),
+            // These operations remain serialized through their entire read or write.
+            Create {
+                config_root,
+                workspace_path,
+                session_id,
+                parent_session_id,
+            } => self.lock_state()?.create(
+                config_root,
+                workspace_path,
+                session_id,
+                parent_session_id,
+            ),
+            Describe { session } => Ok(SessionStorageResponse::Session {
+                descriptor: self.lock_state()?.describe(&session)?,
+            }),
+            ReleaseWriter { lease } => {
+                let mut state = self.lock_state()?;
+                let writer = leased_writer(&mut state.writers, &lease)?;
+                writer.tokens.remove(&lease.token);
+                if writer.tokens.is_empty() {
+                    let mut writer = state.writers.remove(&lease.session).expect("writer exists");
+                    if let (Some(fold), Some(head)) = (writer.fold.take(), writer.head.as_ref()) {
+                        state.checkpoint_writer_display(&lease.session, fold, head);
+                    }
+                    state.close_writer(&lease.session, writer);
+                }
+                Ok(SessionStorageResponse::Done)
+            }
+            Commit { commit } => self.lock_state()?.commit(commit),
+            OpenSnapshot { session } => {
+                let mut state = self.lock_state()?;
+                let prepared = state.prepare_snapshot(locator::decode(session)?)?;
+                Ok(SessionStorageResponse::Snapshot {
+                    snapshot: state.publish_snapshot(prepared),
+                })
+            }
+            CompareSnapshots { snapshot, prefix } => {
+                let mut state = self.lock_state()?;
+                let matches = views::checked_snapshot(&mut state.snapshots, &snapshot)?
+                    .matches_prefix(&prefix)?;
+                Ok(SessionStorageResponse::SnapshotPrefix { matches })
+            }
+            ReadRecords {
+                snapshot,
+                after_seq,
+                limit,
+            }
+            | ReadDisplayRecords {
+                snapshot,
+                after_seq,
+                limit,
+            } => {
+                let mut state = self.lock_state()?;
+                let sole_snapshot = !display_page && state.snapshots.len() == 1;
+                let reader = views::checked_snapshot(&mut state.snapshots, &snapshot)?;
+                let (records, next_after_seq) = if display_page {
+                    reader.display_page(after_seq, limit)?
+                } else {
+                    reader.page(after_seq, limit, sole_snapshot)?
+                };
+                // Reuse the checked handle without retaining spare capacity
+                // carried by an in-process caller.
+                let compact = [
+                    &snapshot.snapshot_id,
+                    &snapshot.session.key,
+                    &snapshot.content_sha256,
+                ]
+                .into_iter()
+                .all(|text| text.capacity() == text.len());
+                let snapshot = if compact {
+                    snapshot
+                } else {
+                    reader.identity.clone()
+                };
+                Ok(SessionStorageResponse::Records {
+                    page: StorageRecordPage {
+                        snapshot,
+                        records,
+                        next_after_seq,
+                    },
+                })
+            }
+            ReadConversation { snapshot, point } => {
+                let mut state = self.lock_state()?;
+                let source = views::checked_snapshot(&mut state.snapshots, &snapshot)?;
+                let conversation = source.conversation_at(point)?;
+                Ok(SessionStorageResponse::Conversation { conversation })
+            }
+            Resume { lease } => {
+                let state = self
+                    .lock_state()?
+                    .writer_fold(&lease)?
+                    .resume(lease.session.session_id);
+                Ok(SessionStorageResponse::Resumed { state })
+            }
+            ReadExecutionState { lease } => {
+                let mut state = self.lock_state()?;
+                let fold = state.writer_fold(&lease)?;
+                Ok(SessionStorageResponse::ExecutionState {
+                    revision: fold.revision(),
+                    interrupted_turns: fold.validation.interrupted_turns(),
+                })
+            }
+            ReadCommittedTurn {
+                lease,
+                thread_id,
+                turn_id,
+            } => {
+                let mut state = self.lock_state()?;
+                let fold = state.writer_fold(&lease)?;
+                let (messages, changed_compactions) =
+                    fold.validation.committed_history(thread_id, turn_id);
+                Ok(SessionStorageResponse::CommittedTurn {
+                    state: StorageCommittedTurn {
+                        messages,
+                        changed_compactions,
+                        revision: fold.revision(),
+                    },
+                })
+            }
+            ReadModelContextBeforeTurn { snapshot, turn_id } => {
+                Ok(SessionStorageResponse::ModelContext {
+                    observations: self
+                        .lock_state()?
+                        .read_model_context_before_turn(snapshot, turn_id)?,
+                })
+            }
+            ReadWriterModelContextBeforeTurn { lease, turn_id } => {
+                let observations = self
+                    .lock_state()?
+                    .writer_fold(&lease)?
+                    .model_context
+                    .before_turn(turn_id)
+                    .context("model context requested outside the latest admitted turn")?;
+                Ok(SessionStorageResponse::ModelContext { observations })
+            }
+            WriteCache {
+                session,
+                key,
+                source,
+                value,
+            } => self.lock_state()?.write_cache(session, key, source, value),
+            ReadMetadata { session, key } => {
+                let _state = self.lock_state()?;
+                let dir = checked_path(&session)?;
+                Ok(SessionStorageResponse::Metadata {
+                    document: crate::metadata::read(&dir, &key)?,
+                })
+            }
+            CompareExchangeMetadata {
+                lease,
+                operation_id,
+                key,
+                expected_etag,
+                value,
+            } => {
+                let mut state = self.lock_state()?;
+                let dir = state.writer_path(&lease)?;
+                exchange_metadata(&dir, operation_id, key, expected_etag, value)
+            }
+            CompareExchangeSessionMetadata {
+                session,
+                operation_id,
+                key,
+                expected_etag,
+                value,
+            } => {
+                let state = self.lock_state()?;
+                let input = locator::decode(&session)?;
+                let path = &input.address()?.path;
+                ensure!(path.is_dir(), "session has not been materialized");
+                // State is locked through the write, so a resident writer's
+                // ownership cannot disappear while this call is in flight.
+                let _temporary = if state.writers.contains_key(&session) {
+                    None
+                } else {
+                    Some(SessionWriteOwnership::acquire_slot(path)?)
+                };
+                // Revalidate the locator after acquiring ownership. One ledger
+                // under that lock supplies both incarnation and delete receipts.
+                {
+                    let control = control::load(&input.address()?.path)?;
+                    input.check_identity(control::locator_incarnation(&control))?;
+                    ensure!(
+                        !control.is_retired_or_deleting(),
+                        "session has been retired or has an unfinished deletion"
+                    );
+                }
+                exchange_metadata(path, operation_id, key, expected_etag, value)
+            }
+            PutBlob {
+                lease,
+                operation_id,
+                data_base64,
+                expected,
+            } => self
+                .lock_state()?
+                .put_blob(lease, operation_id, data_base64, expected),
+            ReadBlob { session, blob } => {
+                let _state = self.lock_state()?;
+                objects::read_blob(session, blob.sha256, objects::ReadSize::Exact(blob.bytes))
+            }
+            ReadBlobByHash {
+                session,
+                sha256,
+                max_bytes,
+            } => {
+                let _state = self.lock_state()?;
+                objects::read_blob(session, sha256, objects::ReadSize::UpTo(max_bytes))
+            }
+            Delete {
+                lease,
+                operation_id,
+            } => self.lock_state()?.delete(lease, operation_id),
+            DeleteClosed {
+                config_root,
+                session,
+                operation_id,
+            } => self
+                .lock_state()?
+                .delete_closed(&config_root, session, operation_id),
         }
     }
 
-    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, State>> {
+    fn lock_state(&self) -> Result<MutexGuard<'_, State>> {
         self.state
             .lock()
             .map_err(|_| anyhow::anyhow!("storage service lock poisoned"))
@@ -231,7 +475,7 @@ impl StorageService {
 
     /// Validate one session and persist its disposable catalog index.
     pub fn prime_catalog(&self, path: &Path) -> Result<()> {
-        let _scan = display::lock_for_read(&self.catalog_scan, &|| false)?;
+        let _scan = lock_for_read(&self.catalog_scan, &|| false)?;
         self.catalog_summary(path, false, &|| false)?;
         Ok(())
     }
@@ -272,227 +516,6 @@ fn release_allocator_pages() {
 }
 
 impl State {
-    fn execute(&mut self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
-        use SessionStorageRequest::*;
-        let display_page = matches!(&request, ReadDisplayRecords { .. });
-        match request {
-            Create {
-                config_root,
-                workspace_path,
-                session_id,
-                parent_session_id,
-            } => self.create(config_root, workspace_path, session_id, parent_session_id),
-            Describe { session } => Ok(SessionStorageResponse::Session {
-                descriptor: self.describe(&session)?,
-            }),
-            ReleaseWriter { lease } => {
-                let writer = leased_writer(&mut self.writers, &lease)?;
-                writer.tokens.remove(&lease.token);
-                if writer.tokens.is_empty() {
-                    let mut writer = self.writers.remove(&lease.session).expect("writer exists");
-                    if let (Some(fold), Some(head)) = (writer.fold.take(), writer.head.as_ref()) {
-                        self.checkpoint_writer_display(&lease.session, fold, head);
-                    }
-                    self.close_writer(&lease.session, writer);
-                }
-                Ok(SessionStorageResponse::Done)
-            }
-            Commit { commit } => self.commit(commit),
-            OpenSnapshot { session } => {
-                let prepared = self.prepare_snapshot(session)?;
-                let snapshot = prepared.identity.clone();
-                self.remember_snapshot(prepared);
-                Ok(SessionStorageResponse::Snapshot { snapshot })
-            }
-            CompareSnapshots { snapshot, prefix } => {
-                let matches = views::checked_snapshot(&mut self.snapshots, &snapshot)?
-                    .matches_prefix(&prefix)?;
-                Ok(SessionStorageResponse::SnapshotPrefix { matches })
-            }
-            ReadRecords {
-                snapshot,
-                after_seq,
-                limit,
-            }
-            | ReadDisplayRecords {
-                snapshot,
-                after_seq,
-                limit,
-            } => {
-                let sole_snapshot = !display_page && self.snapshots.len() == 1;
-                let state = views::checked_snapshot(&mut self.snapshots, &snapshot)?;
-                let (records, next_after_seq) = if display_page {
-                    state.display_page(after_seq, limit)?
-                } else {
-                    state.page(after_seq, limit, sole_snapshot)?
-                };
-                // Reuse the checked handle without retaining spare capacity
-                // carried by an in-process caller.
-                let compact = [
-                    &snapshot.snapshot_id,
-                    &snapshot.session.key,
-                    &snapshot.content_sha256,
-                ]
-                .into_iter()
-                .all(|text| text.capacity() == text.len());
-                let snapshot = if compact {
-                    snapshot
-                } else {
-                    state.identity.clone()
-                };
-                Ok(SessionStorageResponse::Records {
-                    page: StorageRecordPage {
-                        snapshot,
-                        records,
-                        next_after_seq,
-                    },
-                })
-            }
-            ReadConversation { snapshot, point } => Ok(SessionStorageResponse::Conversation {
-                conversation: views::checked_snapshot(&mut self.snapshots, &snapshot)?
-                    .conversation_at(point)?,
-            }),
-            Resume { lease } => {
-                let id = lease.session.session_id;
-                Ok(SessionStorageResponse::Resumed {
-                    state: self.writer_fold(&lease)?.resume(id),
-                })
-            }
-            ReadExecutionState { lease } => {
-                let fold = self.writer_fold(&lease)?;
-                Ok(SessionStorageResponse::ExecutionState {
-                    revision: fold.revision(),
-                    interrupted_turns: fold.validation.interrupted_turns(),
-                })
-            }
-            ReadCommittedTurn {
-                lease,
-                thread_id,
-                turn_id,
-            } => {
-                let fold = self.writer_fold(&lease)?;
-                let (messages, changed_compactions) =
-                    fold.validation.committed_history(thread_id, turn_id);
-                Ok(SessionStorageResponse::CommittedTurn {
-                    state: StorageCommittedTurn {
-                        messages,
-                        changed_compactions,
-                        revision: fold.revision(),
-                    },
-                })
-            }
-            ReadModelContextBeforeTurn { snapshot, turn_id } => {
-                Ok(SessionStorageResponse::ModelContext {
-                    observations: self.read_model_context_before_turn(snapshot, turn_id)?,
-                })
-            }
-            ReadWriterModelContextBeforeTurn { lease, turn_id } => {
-                let observations = self
-                    .writer_fold(&lease)?
-                    .model_context
-                    .before_turn(turn_id)
-                    .context("model context requested outside the latest admitted turn")?;
-                Ok(SessionStorageResponse::ModelContext { observations })
-            }
-            Open { .. }
-            | InspectAttachmentRetention { .. }
-            | OpenDisplaySnapshot { .. }
-            | ReadDisplayTail { .. }
-            | CommitStatus { .. }
-            | ReadUsage { .. }
-            | ReadCache { .. }
-            | HibernateWriter { .. }
-            | AcquireWriter { .. }
-            | ListCandidates { .. }
-            | List { .. }
-            | ReleaseSnapshot { .. } => {
-                unreachable!("handled by StorageService")
-            }
-            WriteCache {
-                session,
-                key,
-                source,
-                value,
-            } => self.write_cache(session, key, source, value),
-            ReadMetadata { session, key } => {
-                let dir = self.checked_path(&session)?;
-                Ok(SessionStorageResponse::Metadata {
-                    document: crate::metadata::read(&dir, &key)?,
-                })
-            }
-            CompareExchangeMetadata {
-                lease,
-                operation_id,
-                key,
-                expected_etag,
-                value,
-            } => {
-                let dir = self.writer_path(&lease)?;
-                exchange_metadata(&dir, operation_id, key, expected_etag, value)
-            }
-            CompareExchangeSessionMetadata {
-                session,
-                operation_id,
-                key,
-                expected_etag,
-                value,
-            } => {
-                let path = locator::parse(&session)?.path;
-                ensure!(path.is_dir(), "session has not been materialized");
-                // State is locked through the write, so a resident writer's
-                // ownership cannot disappear while this call is in flight.
-                let _temporary = if self.writers.contains_key(&session) {
-                    None
-                } else {
-                    Some(SessionWriteOwnership::acquire_slot(&path)?)
-                };
-                // Revalidate the locator after acquiring ownership. One ledger
-                // under that lock supplies both incarnation and delete receipts.
-                let dir = {
-                    let parsed = locator::parse(&session)?;
-                    let control = control::load(&parsed.path)?;
-                    let dir = checked_locator_path(
-                        &session,
-                        parsed,
-                        control::locator_incarnation(&control),
-                    )?;
-                    ensure!(
-                        !control.deleted && control.deletes.values().all(|delete| delete.complete),
-                        "session has been retired or has an unfinished deletion"
-                    );
-                    dir
-                };
-                exchange_metadata(&dir, operation_id, key, expected_etag, value)
-            }
-            PutBlob {
-                lease,
-                operation_id,
-                data_base64,
-                expected,
-            } => self.put_blob(lease, operation_id, data_base64, expected),
-            ReadBlob { session, blob } => {
-                objects::read_blob(session, blob.sha256, objects::ReadSize::Exact(blob.bytes))
-            }
-            ReadBlobByHash {
-                session,
-                sha256,
-                max_bytes,
-            } => objects::read_blob(session, sha256, objects::ReadSize::UpTo(max_bytes)),
-            Delete {
-                lease,
-                operation_id,
-            } => self.delete(lease, operation_id),
-            DeleteClosed {
-                config_root,
-                session,
-                operation_id,
-            } => self.delete_closed(&config_root, session, operation_id),
-        }
-    }
-    fn checked_path(&self, session: &SessionLocator) -> Result<PathBuf> {
-        checked_path(session)
-    }
-
     fn close_writer(&mut self, session: &SessionLocator, writer: Writer) {
         let Writer {
             backend,
@@ -511,19 +534,19 @@ impl State {
             && let Some(blobs) = catalog::durable::blob_stamps(&dir)
             && Some(catalog::durable::blob_stamp_digest(&blobs)) == prefix.blob_digest
         {
-            let prefix = views::PrefixCache {
+            let prefix = catalog::PrefixCache {
                 stamps: Arc::new(stamps),
                 revision: prefix.revision,
                 hint: prefix.hint.clone(),
                 blob_digest: prefix.blob_digest,
             };
-            self.save_catalog_head(&dir, summary.clone(), &prefix, &blobs);
+            self.save_catalog_head(&dir, summary.clone(), prefix, &blobs);
         }
     }
 
     fn writer_path(&mut self, lease: &StorageWriterLease) -> Result<PathBuf> {
         leased_writer(&mut self.writers, lease)?;
-        self.checked_path(&lease.session)
+        checked_path(&lease.session)
     }
     fn writer_fold(&mut self, lease: &StorageWriterLease) -> Result<&mut Fold> {
         leased_writer(&mut self.writers, lease)?.recovered_fold(
@@ -581,8 +604,8 @@ impl Writer {
                 })?;
             self.head = blobs
                 .filter(|blobs| {
-                    catalog::source_stamp(dir, kind).ok().as_ref() == Some(&stamps)
-                        && catalog::durable::matches_blob_stamps(dir, blobs) == Some(true)
+                    catalog::durable::matches_source_and_blobs(dir, kind, &stamps, blobs)
+                        .unwrap_or(false)
                 })
                 .map(|blobs| catalog::WriterHead {
                     stamps: Box::new(stamps),
@@ -615,50 +638,40 @@ fn exchange_metadata(
     Ok(SessionStorageResponse::Metadata { document })
 }
 
+impl<S: std::borrow::Borrow<SessionLocator>> locator::Input<S> {
+    fn checked(&self) -> Result<&locator::Key> {
+        self.checked_paths().map(|(key, _)| key)
+    }
+
+    // Resolve both paths from the same generation-fenced ledger read.
+    fn checked_paths(&self) -> Result<(&locator::Key, Option<PathBuf>)> {
+        let key = self.address()?;
+        let control = control::load_locator_state(&key.path)?;
+        self.check_identity(control.incarnation)?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        let root = if let Some(owner) = control.conversation.filter(|_| !control.deleted) {
+            ensure!(
+                owner.launch.binding.session_id == self.session().session_id,
+                "Conversation owner session mismatch"
+            );
+            Some(owner.root)
+        } else {
+            None
+        };
+        #[cfg(not(all(unix, feature = "private-conversation")))]
+        let root = None;
+        Ok((key, root))
+    }
+}
+
 fn checked_path(session: &SessionLocator) -> Result<PathBuf> {
     checked_storage_paths(session).map(|(dir, _)| dir)
 }
 
-// Resolve the locator and the attachment owner from one generation-fenced
-// ledger read. A second read could silently select a different incarnation.
 fn checked_storage_paths(session: &SessionLocator) -> Result<(PathBuf, Option<PathBuf>)> {
-    let key = locator::parse(session)?;
-    let control = control::load_locator_state(&key.path)?;
-    let dir = checked_locator_path(session, key, control.incarnation)?;
-    #[cfg(all(unix, feature = "private-conversation"))]
-    let root = if let Some(owner) = control.conversation.filter(|_| !control.deleted) {
-        ensure!(
-            owner.launch.binding.session_id == session.session_id,
-            "Conversation owner session mismatch"
-        );
-        Some(owner.root)
-    } else {
-        None
-    };
-    #[cfg(not(all(unix, feature = "private-conversation")))]
-    let root = None;
-    Ok((dir, root))
-}
-
-fn checked_locator_path(
-    session: &SessionLocator,
-    key: locator::Key,
-    incarnation: Option<Uuid>,
-) -> Result<PathBuf> {
-    ensure!(
-        key.incarnation == incarnation,
-        "session locator incarnation is retired"
-    );
-    if !key.path.try_exists()? {
-        return Ok(key.path);
-    }
-    let identity = identity::resolve_session_identity(&key.path)?;
-    ensure!(
-        identity.session_id == session.session_id
-            && identity.parent_session_id == key.parent_session_id,
-        "session locator identity changed"
-    );
-    Ok(key.path)
+    let input = locator::decode(session)?;
+    let (_, root) = input.checked_paths()?;
+    Ok((input.into_path(), root))
 }
 
 pub(crate) fn check_legacy_archive(path: &Path) -> Result<()> {
@@ -676,7 +689,7 @@ pub(crate) fn check_legacy_archive(path: &Path) -> Result<()> {
 #[cfg(all(unix, feature = "private-conversation"))]
 pub fn activate_conversation(source: &Path, id: SessionId) -> Result<StorageRevision> {
     let source = source.canonicalize()?;
-    let destination = conversation_migration::managed_root(&source);
+    let destination = prepared::managed_root(&source);
     conversation_migration::publish_owner(&source, id, &destination)
         .map(|owner| owner.source_revision)
 }

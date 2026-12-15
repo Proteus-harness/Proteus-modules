@@ -37,11 +37,12 @@ pub(super) fn read_cache(
     key: &str,
     source: Option<StorageSnapshot>,
 ) -> Result<Option<StorageMetadataDocument>> {
-    let dir = checked_path(session)?;
+    let input = locator::decode(session)?;
+    let dir = &input.checked()?.path;
     // Drop the envelope and both snapshots before hashing a usable candidate.
     let candidate = || {
         let bytes = crate::io::bounded_read_with_size_hint(
-            &path(&dir, key),
+            &path(dir, key),
             MAX_CACHE_FILE_BYTES,
             CACHE_READ_HINT_MAX_BYTES,
         )
@@ -67,7 +68,7 @@ pub(super) fn read_cache(
     }
     // Cache values are published by atomic rename. Recheck the locator after
     // reading so a retired incarnation cannot cross a concurrent replacement.
-    checked_path(session)?;
+    input.checked()?;
     Ok(Some(StorageMetadataDocument { etag, value }))
 }
 
@@ -83,12 +84,20 @@ impl State {
             source.session == session,
             "cache source belongs to another session"
         );
-        let dir = match self.checked_path(&session) {
-            Ok(dir) if dir.is_dir() => dir,
-            _ => return Ok(SessionStorageResponse::CacheWritten { etag: None }),
+        // Failures of the initial probe skip a disposable write. A failure
+        // during the subsequent snapshot capture must still be reported.
+        let Some((input, dir)) = locator::decode(session).ok().and_then(|input| {
+            let path = &input.checked().ok()?.path;
+            if !path.is_dir() {
+                return None;
+            }
+            let dir = path.clone();
+            Some((input, dir))
+        }) else {
+            return Ok(SessionStorageResponse::CacheWritten { etag: None });
         };
-        let session_id = session.session_id;
-        let current = self.prepare_snapshot(session)?.identity;
+        let session_id = input.session().session_id;
+        let current = self.prepare_snapshot(input)?.identity;
         if !same_prefix(&current, &source) {
             return Ok(SessionStorageResponse::CacheWritten { etag: None });
         }

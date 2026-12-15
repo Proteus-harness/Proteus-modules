@@ -1,6 +1,6 @@
 //! A worker-owned file keeps the last verified writer fold across idle turns.
 //! It has no durable name and cannot be loaded by a different worker.
-use super::*;
+use super::{catalog::durable::matches_source_and_blobs, *};
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Seek, Write},
@@ -57,9 +57,7 @@ impl SuspendedWriter {
         let id = self.session.session_id;
         let (frames, fold) =
             Jsonl::replay_after_prefix(dir, id, self.head.extent, self.head.hash, fold).ok()?;
-        if !catalog::source_matches(dir, kind, &stamps).ok()?
-            || catalog::durable::matches_blob_stamps(dir, &blobs) != Some(true)
-        {
+        if !matches_source_and_blobs(dir, kind, &stamps, &blobs).ok()? {
             return None;
         }
         let (extent, hash) = frames.writer_head();
@@ -95,7 +93,7 @@ impl StagedFold {
         // larger estimate that also counts JSON fields, confirm the refusal
         // with the actual bounded writer before skipping the temporary file.
         if fold.history_json_exceeds_limit(MAX_BYTES)
-            && (crate::snapshot::history_text_at_least(fold.validation.history(), MAX_BYTES)
+            && (crate::fold::history_text_at_least(fold.validation.history(), MAX_BYTES)
                 || Self::write_snapshot(std::io::sink(), fold).is_none())
         {
             return None;

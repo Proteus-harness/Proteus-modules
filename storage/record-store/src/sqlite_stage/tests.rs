@@ -162,6 +162,8 @@ fn streaming_source_cannot_commit_after_ignoring_a_rejected_row() {
         };
         insert(row())?;
         assert!(insert(row()).is_err());
+        let next = insert(row()).unwrap_err();
+        assert_eq!(next.to_string(), "SQLite append sequence conflict");
         Ok(())
     })
     .unwrap_err();

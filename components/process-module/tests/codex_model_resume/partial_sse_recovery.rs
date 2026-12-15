@@ -11,7 +11,7 @@ use proteus_core::core::{
     AgentRuntime, AppConfig, JournalEntry, ToolCallRecordPhase, TurnSettlementStatus,
 };
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+use tokio::{io::AsyncWriteExt, net::TcpListener};
 
 use super::{
     CapturedEvents,
@@ -19,7 +19,11 @@ use super::{
     read_json_request, sse_body,
 };
 
-const CHILD_ROOT: &str = "PROTEUS_CODEX_PARTIAL_SSE_TEST_ROOT";
+const CHILD: super::ColdChild = super::ColdChild {
+    test: "partial_sse_recovery::partial_sse_cold_runtime_child",
+    root_env: "PROTEUS_CODEX_PARTIAL_SSE_TEST_ROOT",
+    timeout: Duration::from_secs(25),
+};
 const INITIAL_PROMPT: &str = "Покажи ход работы и затем продолжи.";
 const CONTINUE_PROMPT: &str = "Продолжай после обрыва.";
 const COMMENTARY: &str = "Первый завершённый фрагмент.";
@@ -391,7 +395,7 @@ async fn completed_messages_survive_partial_sse_and_warm_continuation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_sse_cold_runtime_child() {
-    let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+    let Some(root) = CHILD.root() else {
         return;
     };
     let config_path = root.join("config.json");
@@ -448,32 +452,6 @@ async fn partial_sse_cold_runtime_child() {
     }
 }
 
-async fn run_child(root: &Path) {
-    let output = tokio::time::timeout(
-        Duration::from_secs(25),
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "partial_sse_recovery::partial_sse_cold_runtime_child",
-                "--nocapture",
-            ])
-            .env(CHILD_ROOT, root)
-            .env("NO_PROXY", "127.0.0.1")
-            .env("no_proxy", "127.0.0.1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("bounded child runtime")
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "child failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_messages_survive_partial_sse_and_cold_process_restart() {
     let root = tempfile::tempdir().unwrap();
@@ -484,7 +462,7 @@ async fn completed_messages_survive_partial_sse_and_cold_process_restart() {
     )
     .await;
     let server = tokio::spawn(serve(listener));
-    run_child(root.path()).await;
+    CHILD.run(root.path()).await;
     let note: Value =
         serde_json::from_slice(&std::fs::read(root.path().join("resume.json")).unwrap()).unwrap();
     let session_dir = PathBuf::from(note["session_dir"].as_str().unwrap());
@@ -497,7 +475,7 @@ async fn completed_messages_survive_partial_sse_and_cold_process_restart() {
         .iter()
         .map(|message| message.id)
         .collect();
-    run_child(root.path()).await;
+    CHILD.run(root.path()).await;
     let requests = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()

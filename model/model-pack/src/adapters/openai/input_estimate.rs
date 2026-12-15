@@ -3,7 +3,7 @@
 use anyhow::Result;
 
 use crate::{
-    contracts::{ModelInputEstimate, ModelPartTokenEstimate},
+    contracts::{ModelInputEstimate, ModelInputEstimateRequest, ModelPartTokenEstimate},
     model_standard::{CanonicalPart, ContentPart},
 };
 
@@ -15,7 +15,21 @@ fn encrypted_tokens(encoded_bytes: usize) -> usize {
     visible_bytes.div_ceil(4)
 }
 
-pub(super) fn estimate(parts: &[CanonicalPart]) -> Result<ModelInputEstimate> {
+impl super::OpenAiResponsesClient {
+    // Direct Model callers get None before validation on unsupported endpoints.
+    pub(crate) fn local_input_estimate(
+        &self,
+        request: &ModelInputEstimateRequest,
+    ) -> Result<Option<ModelInputEstimate>> {
+        if !self.model_profile.capabilities.supports_compaction {
+            return Ok(None);
+        }
+        request.validate().map_err(anyhow::Error::msg)?;
+        estimate(&request.parts).map(Some)
+    }
+}
+
+fn estimate(parts: &[CanonicalPart]) -> Result<ModelInputEstimate> {
     let mut estimates = Vec::new();
     for part in parts {
         let ContentPart::Opaque { format, data } = &part.payload else {

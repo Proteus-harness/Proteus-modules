@@ -1,4 +1,6 @@
 //! Exercise the foreign command adapter through the real Rust host and worker.
+#[path = "fixtures/harness.rs"]
+mod harness;
 #[path = "fixtures/session_storage.rs"]
 mod session_storage;
 
@@ -21,11 +23,6 @@ use proteus_core::core::{
     AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, TurnSettlementStatus,
 };
 use serde_json::json;
-
-fn harness(path: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("PROTEUS_TEST_HARNESS_ROOT").expect("use scripts/test.py"))
-        .join(path)
-}
 
 fn modules(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -72,16 +69,12 @@ fn attach(config: &mut AppConfig, workspace: &Path, event: &str, mode: &str, val
     config.modules.hooks = vec!["claude-command-hooks".into()];
     config.components.insert(
         "command-hooks".into(),
-        serde_json::from_value(json!({
-            "command":"node", "args":[harness("examples/modules/hook-process/worker.mjs")],
-            "exports":{"hook":{"claude-command-hooks":{"timeout_ms":10000}}}
-        }))
-        .unwrap(),
+        harness::hook_process("claude-command-hooks", json!({"timeout_ms":10000})),
     );
     config.module_config.entry("hook".into()).or_default().insert("claude-command-hooks".into(), json!({
         "entry":modules("hook/claude-command-hooks/src/entry.mjs"),
         "settings":{"mode":"strict_subset","allow_execution":true,"config_path":foreign,
-            "sdk_root":harness("examples/modules/hook-process"),"events":[event],
+            "sdk_root":harness::file("examples/modules/hook-process"),"events":[event],
             "tool_mappings":{"write_file":{"name":"Write","arguments":{"path":"file_path"}}}}
     }));
 }
@@ -192,25 +185,7 @@ async fn argument_mapping_is_revalidated_and_allow_still_requires_host_approval(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_continues_the_same_turn_then_persists_its_success() {
     let workspace = tempfile::tempdir().unwrap();
-    let mut config = AppConfig::load(Some(&harness(
-        "examples/configs/proteus.project-check.example.toml",
-    )))
-    .await
-    .unwrap();
-    config.components.clear();
-    config.components.insert(
-        "controller".into(),
-        serde_json::from_value(json!({
-            "command":env!("CARGO_BIN_EXE_proteus-reference-module"),
-            "exports":{"workflow":{"coding.project_check":{}},"policy":{"ask_write":{}}}
-        }))
-        .unwrap(),
-    );
-    config.components.insert("project-check-tools".into(), serde_json::from_value(json!({
-        "command":"python3", "args":[Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project_check_tools.py")],
-        "env":{"PYTHONDONTWRITEBYTECODE":"1","PYTHONPATH":harness("examples/modules")},
-        "exports":{"tool":{"project-check-fixture-tools":{}}}
-    })).unwrap());
+    let mut config = harness::project_check("controller", None).await;
     let callbacks = workspace.path().join("stop-callbacks.jsonl");
     attach(
         &mut config,

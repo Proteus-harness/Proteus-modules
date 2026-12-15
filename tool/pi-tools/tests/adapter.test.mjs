@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { codingToolNames } from "../../../components/pi-runtime-js/coding-profile.mjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
@@ -21,10 +22,12 @@ async function direct(cwd, name, args, signal = new AbortController().signal) {
 
 test("all four descriptions and schemas come directly from pinned Pi", async () => {
     const definitions = createPiDefinitions(base);
-    assert.deepEqual(definitions.map(tool => tool.name), ["read", "bash", "edit", "write"]);
+    assert.deepEqual(codingToolNames, ["read", "bash", "edit", "write"]);
+    assert.deepEqual(definitions.map(tool => tool.name), codingToolNames);
     for (const tool of definitions) {
         const spec = specFor(tool);
         assert.equal(spec.description, tool.description);
+        assert.equal(spec.metadata["pi/package"], "@earendil-works/pi-coding-agent@1.5.2");
         assert.deepEqual(spec.input_schema, tool.parameters);
     }
 });

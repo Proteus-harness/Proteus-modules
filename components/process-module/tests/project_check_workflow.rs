@@ -1,20 +1,16 @@
+#[path = "fixtures/harness.rs"]
+mod harness;
 #[path = "fixtures/session_storage.rs"]
 mod session_storage;
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use proteus_contracts::contracts::{ApprovalRequest, ApprovalResponse, ApprovalTransport};
 use proteus_contracts::model_standard::MessageRole;
-use proteus_core::{
-    core::{
-        AgentRuntime, AppConfig, JOURNAL_FILE, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
-        TurnSettlementStatus,
-    },
-    process_adapters::ProcessComponentConfig,
+use proteus_core::core::{
+    AgentRuntime, JOURNAL_FILE, JournalEntry, ModuleCatalog, ToolCallRecordPhase,
+    TurnSettlementStatus,
 };
 use serde_json::json;
 
@@ -32,53 +28,6 @@ impl ApprovalTransport for ApprovingTransport {
     ) -> anyhow::Result<ApprovalResponse> {
         Ok(ApprovalResponse::approve())
     }
-}
-
-fn workspace_file(path: &str) -> PathBuf {
-    PathBuf::from(
-        std::env::var_os("PROTEUS_TEST_HARNESS_ROOT").expect("run python3 scripts/test.py"),
-    )
-    .join(path)
-}
-
-fn component(value: serde_json::Value) -> ProcessComponentConfig {
-    serde_json::from_value(value).expect("valid process component config")
-}
-
-async fn project_check_config(git_failure: bool, test_failure: bool) -> AppConfig {
-    let profile = workspace_file("examples/configs/proteus.project-check.example.toml");
-    let mut config = AppConfig::load(Some(&profile))
-        .await
-        .expect("project-check example profile");
-    config.components.clear();
-    config.components.insert(
-        "project-check-controller".to_owned(),
-        component(json!({
-            "command": env!("CARGO_BIN_EXE_proteus-reference-module"),
-            "exports": {
-                "workflow": { "coding.project_check": {} },
-                "policy": { "ask_write": {} },
-            },
-        })),
-    );
-    config.components.insert(
-        "project-check-tools".to_owned(),
-        component(json!({
-            "command": "python3",
-            "args": [Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project_check_tools.py")],
-            "env": {
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "PYTHONPATH": workspace_file("examples/modules"),
-                "PROJECT_CHECK_GIT_FAILURE": git_failure.to_string(),
-                "PROJECT_CHECK_TEST_FAILURE": test_failure.to_string(),
-            },
-            "exports": {
-                "tool": { "project-check-fixture-tools": {} },
-            },
-        })),
-    );
-    crate::session_storage::configure(&mut config);
-    config
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -106,13 +55,18 @@ async fn check_model_free_project(git_failure: bool, test_failure: bool, continu
     let config_root = tempfile::tempdir().expect("config root");
     let workspace = tempfile::tempdir().expect("workspace");
     let config_path = config_root.path().join("config.toml");
-    let mut config = project_check_config(git_failure, test_failure).await;
+    let mut config = harness::project_check(
+        "project-check-controller",
+        Some((git_failure, test_failure)),
+    )
+    .await;
+    crate::session_storage::configure(&mut config);
     if continuations > 0 {
         config.modules.hooks = vec!["review".into()];
-        config.components.insert("review-hook".into(), component(json!({
-            "command":"node", "args":[workspace_file("examples/modules/hook-process/worker.mjs")],
-            "exports":{"hook":{"review":{}}}
-        })));
+        config.components.insert(
+            "review-hook".into(),
+            harness::hook_process("review", json!({})),
+        );
         config
             .module_config
             .entry("hook".into())
@@ -120,7 +74,7 @@ async fn check_model_free_project(git_failure: bool, test_failure: bool, continu
             .insert(
                 "review".into(),
                 json!({
-                    "entry":workspace_file("crates/proteus-core/tests/fixtures/review_hooks.mjs"),
+                    "entry":harness::file("crates/proteus-core/tests/fixtures/review_hooks.mjs"),
                     "settings":{"continuations":continuations}
                 }),
             );

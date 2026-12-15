@@ -16,11 +16,15 @@ use proteus_core::core::{
     TurnSettlementStatus,
 };
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+use tokio::{io::AsyncWriteExt, net::TcpListener};
 
 use super::direct_tool_surface::{ApprovingTransport, fixture_config};
 
-const CHILD_ROOT: &str = "PROTEUS_CODEX_CONTEXT_OVERFLOW_ROOT";
+const CHILD: super::ColdChild = super::ColdChild {
+    test: "context_overflow::context_overflow_cold_runtime_child",
+    root_env: "PROTEUS_CODEX_CONTEXT_OVERFLOW_ROOT",
+    timeout: Duration::from_secs(25),
+};
 const TARGET_FILE: &str = "written-before-overflow.txt";
 const WRITTEN_CONTENT: &str = "one write before context overflow\n";
 const FIRST_TASK: &str = "Запиши контрольный файл.";
@@ -389,7 +393,7 @@ async fn context_overflow_compacts_on_warm_next_turn() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_overflow_cold_runtime_child() {
-    let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+    let Some(root) = CHILD.root() else {
         return;
     };
     let config_path = root.join("config.json");
@@ -441,32 +445,6 @@ async fn context_overflow_cold_runtime_child() {
     }
 }
 
-async fn run_child(root: &Path) {
-    let output = tokio::time::timeout(
-        Duration::from_secs(25),
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "context_overflow::context_overflow_cold_runtime_child",
-                "--nocapture",
-            ])
-            .env(CHILD_ROOT, root)
-            .env("NO_PROXY", "127.0.0.1")
-            .env("no_proxy", "127.0.0.1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("bounded child")
-    .expect("child output");
-    assert!(
-        output.status.success(),
-        "child failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_overflow_compacts_after_cold_process_restart() {
     let root = tempfile::tempdir().expect("test root");
@@ -477,8 +455,8 @@ async fn context_overflow_compacts_after_cold_process_restart() {
     )
     .await;
     let server = tokio::spawn(serve(listener));
-    run_child(root.path()).await;
-    run_child(root.path()).await;
+    CHILD.run(root.path()).await;
+    CHILD.run(root.path()).await;
     let requests = server.await.expect("fixture server");
     let note: Value =
         serde_json::from_slice(&std::fs::read(root.path().join("resume.json")).unwrap()).unwrap();

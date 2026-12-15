@@ -13,6 +13,19 @@ const route = {
     default: null, required: true, advanced: false, unit: null,
 };
 
+// Private settings stay out of the picker. Snapshot field keys before the first form escapes.
+const optional = Object.entries({
+    [key.key]: 'string', database_path: 'string', models_file: 'string', models_url: 'string', custom_route: 'boolean',
+});
+const supported = new Set([route.key, ...optional.map(([name]) => name)]);
+
+export function validConfig(config) {
+    return !!config && typeof config.provider === 'string' && !!config.provider.trim() &&
+        Object.keys(config).every(name => supported.has(name)) &&
+        optional.every(([name, type]) => config[name] === undefined || typeof config[name] === type) &&
+        (config.api_key === undefined || !!config.api_key.trim());
+}
+
 export function configSchema({ module_id, module_config: config }) {
     const id = config.provider;
     const title = id === 'opencode-go' ? 'OpenCode Go' : id === 'opencode' ? 'OpenCode Zen' : null;

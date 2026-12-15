@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
+import { workerWire } from "../../../tests/fixtures/worker-wire.mjs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { resolve, join } from "node:path";
@@ -16,20 +16,13 @@ test("real tool/v1 and context/v1 process preserves native prompts, four tools a
     await writeFile(join(agent, "APPEND_SYSTEM.md"), "Wire native append prompt");
     const child = spawn(process.execPath, [fileURLToPath(new URL("../worker.mjs",import.meta.url))], {
         env: { ...process.env, PI_CODING_AGENT_DIR: agent }, stdio: ["pipe", "pipe", "pipe"] });
-    const lines = createInterface({ input: child.stdout });
+    const { register, write: send } = workerWire(child);
     let stderr = "";
     child.stderr.on("data", data => { stderr += data; });
-    const waiters = new Map();
-    lines.on("line", line => {
-        const response = JSON.parse(line);
-        const waiter = waiters.get(response.id);
-        if (waiter) { waiters.delete(response.id); waiter(response); }
-    });
     let nextId = 0;
-    const send = value => child.stdin.write(`${JSON.stringify(value)}\n`);
     function rpc(method, params) {
         const id = `h:7:${nextId++}`;
-        const response = new Promise(resolve => waiters.set(id, resolve));
+        const response = new Promise(resolve => register(id, resolve));
         send({ jsonrpc: "2.0", id, method, params });
         return { id, response };
     }

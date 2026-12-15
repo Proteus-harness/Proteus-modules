@@ -1,10 +1,12 @@
 // Pure model/v1 -> @opencode/ai bridge. Agent prompts, model selection,
 // authentication and provider variants belong to their own slots.
+import { historyFields } from './part-fields.mjs';
 import { readFile } from 'node:fs/promises';
+import { inlineFilePart } from '../../components/model-runtime-js/opencode/inline-attachment.mjs';
 import { contextText } from '../../components/model-runtime-js/context.mjs';
 import { LLM, Media } from '../../workflow/opencode-runtime/node_modules/@opencode/ai/dist/index.js';
-
-const NATIVE_ROLES = { System: 'system', Developer: 'system', User: 'user', Assistant: 'assistant', Tool: 'tool' };
+import { nativeToolDefinition } from '../../components/model-runtime-js/opencode/tool-definition.mjs';
+import { nativeRoles } from '../../components/model-runtime-js/opencode/roles.mjs';
 
 function unsupported(message) {
     const error = new Error(message);
@@ -12,18 +14,11 @@ function unsupported(message) {
     throw error;
 }
 
-const NATIVE_EXTRA_FIELDS = ['providerMetadata', 'metadata', 'cache', 'encrypted', 'namespace', 'providerExecuted'];
-
 function nativeExtras(message, index, type) {
     const extra = message.metadata?.opencode_native?.parts?.[index];
     if (!extra) return undefined;
     if (extra.type !== type) unsupported('Native history part type does not match canonical content');
-    // Only restore schema fields, never spread an arbitrary provider blob into
-    // a canonical block. Text and tool arguments have one authoritative copy.
-    let result;
-    for (const key of NATIVE_EXTRA_FIELDS)
-        if (extra[key] !== undefined) (result ??= {})[key] = extra[key];
-    return result;
+    return historyFields(extra);
 }
 
 async function imagePart(image, signal) {
@@ -44,9 +39,7 @@ function toolResult(result) {
     for (const block of result.content ?? []) {
         if (block.type === 'text') content.push({ type: 'text', text: block.text });
         else if (block.type === 'json') content.push({ type: 'text', text: JSON.stringify(block.value) });
-        else if (block.type === 'image') content.push({
-            type: 'file', mime: block.mime_type, uri: `data:${block.mime_type};base64,${block.data}`,
-        });
+        else if (block.type === 'image') content.push(inlineFilePart(block));
         else unsupported('Unsupported model tool-result content: ' + block.type);
     }
     if (!result.ok) return { type: 'error', value: {
@@ -59,10 +52,7 @@ function toolDefinition(tool) {
     const kind = tool.surface?.kind ?? 'function';
     if (kind !== 'function' && kind !== 'workflow_function')
         unsupported('Unsupported native tool surface: ' + kind);
-    return {
-        name: tool.name, description: tool.description, inputSchema: tool.input_schema,
-        ...(tool.surface?.output_schema != null ? { outputSchema: tool.surface.output_schema } : {}),
-    };
+    return nativeToolDefinition(tool);
 }
 
 function toolCallNames(messages) {
@@ -99,7 +89,7 @@ export async function toNativeRequest(request, model, { signal, modelInfo } = {}
     for (const message of request.messages) {
         signal?.throwIfAborted();
         if (!Array.isArray(message.parts)) unsupported('Invalid canonical message parts');
-        const role = NATIVE_ROLES[message.role];
+        const role = nativeRoles[message.role];
         if (!role) unsupported('Unsupported canonical message role');
         const content = [];
         for (let index = 0; index < message.parts.length; index++) {

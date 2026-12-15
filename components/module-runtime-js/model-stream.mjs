@@ -1,5 +1,30 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
+// Only the ordinary sampling envelope is shared. Workflows select the model,
+// prompt, tool surface and limits, then compute their own token estimate.
+export function samplingInput(runtime, messages, tools, { model, instructions, toolCount, limits, reason }) {
+    const request = {
+        operation: "Complete",
+        model,
+        instructions,
+        messages,
+        tools,
+        tool_choice: toolCount ? "Auto" : "None",
+        response_format: "Text",
+        sampling: { temperature: null, top_p: null },
+        reasoning: runtime.reasoning,
+        limits,
+        cache: {
+            cache_instructions: true,
+            cache_context: true,
+            routing_key: runtime.conversation?.session_id ?? null,
+        },
+        client_metadata: {},
+        metadata: null,
+    };
+    return { messages, request, window_tokens: limits.max_input_tokens, token_estimate: null, reason };
+}
+
 /**
  * Pi and OpenCode dispatch tools only after a terminal response. A failed
  * sampling attempt has made no tool effects; the request already includes

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { canonicalAnswer } from "../../../model/pi-provider/response.mjs";
-import { piMessage, piMessages } from "../../../components/pi-runtime-js/messages.mjs";
+import { piMessage, piMessages, piModelProjector } from "../../../components/pi-runtime-js/messages.mjs";
 
 test("canonical content owns the text and arguments while Pi provider signatures round-trip", () => {
     const original = {
@@ -59,4 +59,16 @@ test("local Pi user images bind to emitted blocks, not source offsets", () => {
     assert.equal(files[1][0], row.content[3]);
     assert.deepEqual(row.content[1], { type: "text", text: "caption" });
     assert.equal(row.content[2].data, "AQ==");
+});
+
+test("only the model indexes calls after the first result in a row", () => {
+    const call = name => ({ payload: { ToolCall: { call: { id: "x", name, args: {} } } } });
+    const result = { payload: { ToolResult: { result: { call_id: "x", ok: true, content: [] } } } };
+    const row = (...parts) => ({ role: "Tool", name: "fallback", parts });
+    const messages = [row(call("before"), result, call("after")), row(result),
+        row(call("prefix"), result, call(null)), row(result)];
+    const project = piModelProjector({});
+    assert.deepEqual(messages.map(m => project(m).toolName), ["after", "after", "prefix", "fallback"]);
+    assert.deepEqual(piMessages(messages, {}).map(m => m.toolName), ["before", "before", "prefix", "prefix"]);
+    assert.equal(piModelProjector({})(row(result)).toolName, "fallback");
 });

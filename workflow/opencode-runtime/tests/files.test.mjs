@@ -1,21 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Effect } from "effect";
 import { executeNativeFile, nativeFileDefinitions, withNativeFiles } from "../files.mjs";
 import { instructionEvents, projectInstructions } from "../instructions.mjs";
+import { projectFixture } from "./workspace-fixture.mjs";
 
-const target = resolve("../../target/opencode-runtime-fixtures");
-process.env.PROTEUS_OPENCODE_RUNTIME_DIR = `${target}/runtime`;
-process.env.OPENCODE_TEST_HOME = target;
-await mkdir(target, { recursive: true });
-async function fixture(t) {
-    const cwd = await mkdtemp(`${target}/files-`);
-    await mkdir(`${cwd}/.git`);
-    t.after(() => rm(cwd, { recursive: true, force: true }));
-    return cwd;
-}
+const fixture = await projectFixture("runtime", "files");
 function input(cwd, name, args, id = "call-1") {
     return { cwd, call: { id, name, args, raw_arguments: null }, attribution: { execution_id: "test-execution", agent: null } };
 }

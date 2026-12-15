@@ -1,5 +1,7 @@
 //! Real process workflow + loopback Responses server + cold runtime restart.
 //! No live model, credentials or user workspace are involved.
+#[path = "fixtures/responses_http.rs"]
+mod responses_http;
 #[path = "fixtures/session_storage.rs"]
 mod session_storage;
 
@@ -13,12 +15,9 @@ use proteus_contracts::{
     model_standard::ContentPart,
 };
 use proteus_core::core::{AgentRuntime, AppConfig, JournalEntry, TurnSettlementStatus};
+use responses_http::read_json_request;
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    process::Command,
-};
+use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
 
 #[path = "codex_model_resume/context_overflow.rs"]
 mod context_overflow;
@@ -97,7 +96,48 @@ fn sse_body(response: &Value) -> String {
     body
 }
 
-const CHILD_ROOT: &str = "PROTEUS_CODEX_RESUME_TEST_ROOT";
+// Each scenario restarts the same test executable, but has its own entry
+// point and root variable so unrelated libtest cases cannot act as its child.
+struct ColdChild {
+    test: &'static str,
+    root_env: &'static str,
+    timeout: Duration,
+}
+
+impl ColdChild {
+    fn root(&self) -> Option<PathBuf> {
+        std::env::var_os(self.root_env).map(PathBuf::from)
+    }
+
+    async fn run(&self, root: &Path) {
+        let output = tokio::time::timeout(
+            self.timeout,
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", self.test, "--nocapture"])
+                .env(self.root_env, root)
+                .env("NO_PROXY", "127.0.0.1")
+                .env("no_proxy", "127.0.0.1")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{} timed out after {:?}", self.test, self.timeout))
+        .unwrap_or_else(|error| panic!("cannot run {}: {error}", self.test));
+        assert!(
+            output.status.success(),
+            "{} failed:\n{}\n{}",
+            self.test,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+const CHILD: ColdChild = ColdChild {
+    test: "cold_runtime_child",
+    root_env: "PROTEUS_CODEX_RESUME_TEST_ROOT",
+    timeout: Duration::from_secs(25),
+};
 
 fn message(phase: &str, texts: &[&str]) -> Value {
     json!({"type": "message", "role": "assistant", "phase": phase,
@@ -120,38 +160,6 @@ fn responses() -> Vec<Value> {
         ]}),
         json!({"status": "completed", "output": [message("final_answer", &["Продолжил."])]}),
     ]
-}
-
-async fn read_json_request(socket: &mut tokio::net::TcpStream) -> Value {
-    let mut bytes = Vec::new();
-    let header_end = loop {
-        let mut chunk = [0; 4096];
-        let n = socket.read(&mut chunk).await.unwrap();
-        assert!(n > 0, "request ended before headers");
-        bytes.extend_from_slice(&chunk[..n]);
-        assert!(bytes.len() < 1_000_000);
-        if let Some(offset) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            break offset + 4;
-        }
-    };
-    let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
-    assert!(headers.starts_with("POST /responses HTTP/1.1"));
-    let length: usize = headers
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse().unwrap())
-        })
-        .expect("content length");
-    assert!(length < 1_000_000);
-    while bytes.len() < header_end + length {
-        let mut chunk = [0; 4096];
-        let n = socket.read(&mut chunk).await.unwrap();
-        assert!(n > 0, "truncated request");
-        bytes.extend_from_slice(&chunk[..n]);
-    }
-    serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap()
 }
 
 async fn serve(listener: TcpListener, streaming: bool) -> Vec<Value> {
@@ -215,7 +223,7 @@ fn config(endpoint: &str, streaming: bool) -> AppConfig {
 // process globals, session writers and component generations, unlike drop/rebuild.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_runtime_child() {
-    let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+    let Some(root) = CHILD.root() else {
         return;
     };
     let config_path = root.join("config.json");
@@ -259,28 +267,6 @@ async fn cold_runtime_child() {
         .to_string(),
     )
     .unwrap();
-}
-
-async fn run_child(root: &Path) {
-    let output = tokio::time::timeout(
-        Duration::from_secs(25),
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "cold_runtime_child", "--nocapture"])
-            .env(CHILD_ROOT, root)
-            .env("NO_PROXY", "127.0.0.1")
-            .env("no_proxy", "127.0.0.1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("bounded child runtime")
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "child failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn use_subscription(config: &mut AppConfig, root: &Path) {
@@ -329,7 +315,7 @@ async fn check_resume(streaming: bool, subscription: bool) {
     )
     .unwrap();
     let server = tokio::spawn(serve(listener, streaming || subscription));
-    run_child(root.path()).await;
+    CHILD.run(root.path()).await;
     let note: Value =
         serde_json::from_slice(&std::fs::read(root.path().join("resume.json")).unwrap()).unwrap();
     let session_dir = PathBuf::from(note["session_dir"].as_str().unwrap());
@@ -384,7 +370,7 @@ async fn check_resume(streaming: bool, subscription: bool) {
             assert!(streamed.is_empty());
         }
     }
-    run_child(root.path()).await;
+    CHILD.run(root.path()).await;
     let requests = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()

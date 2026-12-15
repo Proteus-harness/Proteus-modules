@@ -16,13 +16,16 @@ use std::{
 mod generations;
 
 const SCAN_BYTES: u64 = 256 * 1024 * 1024;
-type Copies = BTreeMap<String, u64>;
 
 #[derive(Default)]
 struct Evidence {
     roots: BTreeSet<Root>,
     bytes: Option<u64>,
     current_copy: bool,
+    donor: bool,
+    // Per-scan ordinal, not a persisted generation. Verify each directory
+    // before visiting the next, so another copy cannot fill a missing one.
+    last_generation: Option<u8>,
 }
 
 #[derive(Default)]
@@ -34,7 +37,7 @@ struct Inventory {
 impl Inventory {
     fn image(&mut self, id: &str) -> Result<&mut Evidence> {
         ensure!(
-            id.len() == 64 && id.bytes().all(|c| matches!(c, b'0'..=b'9'|b'a'..=b'f')),
+            attachments::valid_image_id(id),
             "invalid attachment identity"
         );
         ensure!(
@@ -71,14 +74,14 @@ impl Inventory {
     fn directory(
         &mut self,
         root: &Path,
+        generation: Option<u8>,
         active: bool,
         remaining: &mut u64,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<Copies> {
-        let mut copies = Copies::new();
+    ) -> Result<()> {
         let path = root.join("images");
         match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(copies),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             result => ensure!(
                 result?.is_dir() && path.canonicalize()? == path,
                 "invalid attachment directory"
@@ -105,7 +108,7 @@ impl Inventory {
             let read = std::io::copy(&mut (&input).take(metadata.len() + 1), &mut hash)?;
             record_store::check_same_lock(&file, &input)?;
             ensure!(
-                read == metadata.len() && hash.finish_hex() == id,
+                read == metadata.len() && crate::io::digest_matches(hash.finish(), id),
                 "attachment content changed"
             );
             ensure!(
@@ -113,14 +116,15 @@ impl Inventory {
                 "attachment length changed"
             );
             evidence.bytes = Some(metadata.len());
-            copies.insert(id.to_owned(), metadata.len());
+            evidence.donor |= generation.is_none();
+            evidence.last_generation = generation;
             if active {
                 evidence.current_copy = true;
             } else {
                 evidence.roots.insert(Root::ArchivedCopy);
             }
         }
-        Ok(copies)
+        Ok(())
     }
 
     fn retained(self) -> Result<Vec<RetainedAttachment>> {
@@ -194,7 +198,7 @@ fn inspect(
     let guard = ExistingSlotLock::take(&dir, false)?;
     let (checked, owner_root) = checked_storage_paths(&session)?;
     ensure!(checked == dir && dir.is_dir(), "attachment owner changed");
-    let descriptor = sessions::open(kind, &dir)?;
+    let descriptor = descriptor::open(kind, &dir)?;
     ensure!(descriptor.session == session, "session identity changed");
     let journal = descriptor
         .record_location
@@ -204,10 +208,7 @@ fn inspect(
         "invalid session journal"
     );
     let control = control::load_persisted(&dir)?.context("missing session owner")?;
-    ensure!(
-        !control.deleted && control.deletes.values().all(|receipt| receipt.complete),
-        "retired session"
-    );
+    ensure!(!control.is_retired_or_deleting(), "retired session");
     let id = session.session_id;
     let generations = generations::acquire(&dir, id, owner_root.as_deref(), cancelled)?;
     let (fold, mut inventory) = if owner_root.is_some() {
@@ -235,7 +236,7 @@ fn inspect(
             |(fold, images), record, _| {
                 catalog::check_cancelled(cancelled)?;
                 images.record(&record.entry)?;
-                fold.apply_validated_replayed(id, record)
+                fold.apply_validated_owned(id, record)
             },
         )?;
         evidence
@@ -260,11 +261,13 @@ fn inspect(
         Ok(())
     })?;
     let mut budget = SCAN_BYTES;
-    let donor = inventory.directory(&dir, owner_root.is_none(), &mut budget, cancelled)?;
-    for generation in &generations {
-        let active = owner_root.as_ref() == Some(&generation.root);
-        let copies = inventory.directory(&generation.root, active, &mut budget, cancelled)?;
-        generation.verify(id, revision, active, &donor, &copies, cancelled)?;
+    inventory.directory(&dir, None, owner_root.is_none(), &mut budget, cancelled)?;
+    for (index, generation) in generations.iter().enumerate() {
+        let index = u8::try_from(index)?;
+        let root = &generation.root;
+        let active = owner_root.as_ref() == Some(root);
+        inventory.directory(root, Some(index), active, &mut budget, cancelled)?;
+        generation.verify(id, revision, active, &inventory, index, cancelled)?;
     }
     for generation in &generations {
         generation.recheck()?;
@@ -367,7 +370,7 @@ mod tests {
         let mut remaining = 1;
         assert!(
             Inventory::default()
-                .directory(dir.path(), true, &mut remaining, &|| false)
+                .directory(dir.path(), None, true, &mut remaining, &|| false)
                 .is_err()
         );
         assert_eq!(std::fs::read(path).unwrap(), bytes);

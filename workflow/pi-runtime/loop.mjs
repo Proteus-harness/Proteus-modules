@@ -1,31 +1,13 @@
-import { randomUUID } from "node:crypto";
-import { runAgentLoop, convertToLlm, buildSystemPrompt, estimateContextTokens, resolveModel, createToolDefinition, SETTINGS_DEFAULTS, retryDelayMs } from "./upstream.mjs";
+import { initialProgress, checkpointInput, failedRun } from "../../components/module-runtime-js/workflow-history.mjs";
+import { runAgentLoop, buildSystemPrompt, createToolDefinition, SETTINGS_DEFAULTS, retryDelayMs } from "./sdk-loop.mjs";
+import { convertToLlm, estimateContextTokens, resolveModel } from "./sdk-sampling.mjs";
+import { piPromptMarker } from "../../components/pi-runtime-js/prompt-chunk.mjs";
 import { executionCall } from "./tool-arguments.mjs";
-import { canonical } from "../../components/module-runtime-js/canonical.mjs";
+import { appendToolResult, beforeModelTools, preparedHistory, reserveToolResult } from "../../components/module-runtime-js/canonical.mjs";
 import { assistant, finishedStream, piContent, piMessage, piMessages } from "../../components/pi-runtime-js/messages.mjs";
+import { codingPackage, codingToolNames } from "../../components/pi-runtime-js/coding-profile.mjs";
 
-import { receiveModelResponse } from "../../components/module-runtime-js/model-stream.mjs";
-
-function convertWorkflowMessages(messages) {
-    if (!Array.isArray(messages) || Object.getPrototypeOf(messages) !== Array.prototype)
-        return convertToLlm(messages);
-    const converted = [];
-    // Pi 1.5.2 passes these roles through unchanged; preserve its full fallback.
-    for (let i = 0, length = messages.length; i < length; i++) {
-        const message = messages[i];
-        switch (message?.role) {
-            case "system":
-            case "user":
-            case "assistant":
-            case "toolResult":
-                converted.push(message);
-                break;
-            default:
-                return convertToLlm(messages);
-        }
-    }
-    return converted;
-}
+import { receiveModelResponse, samplingInput } from "../../components/module-runtime-js/model-stream.mjs";
 
 function piRetryDelay(failure, attempt) {
     const policy = SETTINGS_DEFAULTS.retry;
@@ -35,41 +17,36 @@ function piRetryDelay(failure, attempt) {
 }
 
 function initialLoopHistory(history, model, prompt) {
-    const names = new Map();
-    const prefixLength = Math.max(0, history.length - 1);
-    const initial = new Array(prefixLength + 1);
-    initial[0] = { role: "system", content: prompt, timestamp: 0 };
-    // Project straight into the two arrays handed to Pi. Tool results in the
-    // tail can still refer to names learned from earlier messages.
-    for (let index = 0; index < prefixLength; index++)
-        initial[index + 1] = piMessage(history[index], model, names);
-    const tail = history.length ? [piMessage(history[prefixLength], model, names)] : [];
-    return { initial, tail };
-}
+    let first = piMessages(history, model);
+    const initial = first.slice(0, -1);
+    initial.unshift({ role: "system", content: prompt, timestamp: 0 });
+    const tail = first.slice(-1);
 
-function estimateHistoryTokens(messages, model, usageAnchor) {
-    const projected = piMessages(messages, model);
-    const anchor = usageAnchor ? messages.findIndex((m) => m.id === usageAnchor.id) : -1;
-    if (anchor >= 0) projected[anchor].usage.totalTokens = usageAnchor.tokens;
-    return estimateContextTokens(projected).tokens;
+    function estimateHistoryTokens(messages, currentModel, usageAnchor) {
+        // A trailing tool result can fire message_end and append a row before the first request.
+        if (first && first.length !== messages.length) first = undefined;
+        const projected = first ?? piMessages(messages, currentModel);
+        const anchor = usageAnchor ? messages.findIndex((m) => m.id === usageAnchor.id) : -1;
+        if (anchor >= 0) {
+            // Project the usage override separately, not into the SDK's row.
+            if (first) projected[anchor] = piMessage(messages[anchor], currentModel, new Map());
+            projected[anchor].usage.totalTokens = usageAnchor.tokens;
+        }
+        first = undefined;
+        return estimateContextTokens(projected).tokens;
+    }
+
+    return { initial, tail, estimateHistoryTokens };
 }
 
 export async function workflow({ task, runtime, history }, { hostCall, signal, catalogProvider }) {
-    let progress = runtime.continuation?.history ?? {
-        new_messages: [],
-        history_replacement: null,
-        compactions: [],
-    };
+    let progress = initialProgress(runtime);
     let messages = [...history];
     const pending = new Map();
     const results = new Map();
     const emit = (event) => hostCall("host.events.emit", { event });
-    async function checkpoint(bindings = [], target = null) {
-        const ack = await hostCall("host.history.checkpoint", {
-            history: progress,
-            tool_results: bindings,
-            preparation_target: target,
-        });
+    async function checkpoint(bindings, target) {
+        const ack = await hostCall("host.history.checkpoint", checkpointInput(progress, bindings, target));
         if (ack.revision !== null) {
             progress = ack.history;
             messages = ack.messages;
@@ -83,23 +60,13 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
         await emit({
             ContextBuilt: { chunks: context.chunks.length, token_estimate: context.token_estimate },
         });
-        const { output: selection } = await hostCall("host.tools.select", {
-            request: {
-                task,
-                cwd: task.cwd,
-                query: null,
-                max_tools: null,
-                reason: "before_model_request",
-                phase: "pi",
-            },
-        });
-        const order = ["read", "bash", "edit", "write"];
-        const specs = selection.tools.toSorted((a, b) => order.indexOf(a.name) - order.indexOf(b.name));
+        const { output: selection } = await hostCall("host.tools.select", beforeModelTools(task, "pi"));
+        const specs = selection.tools.toSorted((a, b) => codingToolNames.indexOf(a.name) - codingToolNames.indexOf(b.name));
         let systemChunk;
         const appendParts = [];
         const contextFiles = [];
         context.chunks.forEach(c => {
-            const marker = c.metadata?.["pi/prompt"];
+            const marker = piPromptMarker(c);
             if (marker === "system") systemChunk ??= c;
             else if (marker === "append") appendParts.push(c.content);
             else if (!marker) contextFiles.push({ path: c.path, content: c.content });
@@ -126,7 +93,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             parameters: spec.input_schema,
             executionMode: spec.metadata?.["pi/execution_mode"] ?? undefined,
             prepareArguments:
-                spec.metadata?.["pi/package"] === "@earendil-works/pi-coding-agent@1.5.2" && spec.name === "edit"
+                spec.metadata?.["pi/package"] === codingPackage && spec.name === "edit"
                     ? (prepareEdit ??= createToolDefinition("edit", definitionCwd).prepareArguments)
                     : undefined,
             execute: async (id, args) => {
@@ -151,58 +118,22 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
                       tokens: previousUsage.last_tokens,
                   }
                 : null;
+        const { initial: piHistory, tail, estimateHistoryTokens } = initialLoopHistory(messages, model, prompt);
         const streamFn = async () => {
             signal.throwIfAborted();
-            const request = {
-                operation: "Complete",
+            const input = samplingInput(runtime, messages, specs, {
                 model: runtime.model_ref,
                 instructions: [...runtime.instructions, { kind: "System", text: prompt, priority: 100 }],
-                messages,
-                tools: specs,
-                tool_choice: tools.length ? "Auto" : "None",
-                response_format: "Text",
-                sampling: { temperature: null, top_p: null },
-                reasoning: runtime.reasoning,
+                toolCount: tools.length,
                 limits: { max_input_tokens: model.contextWindow, max_output_tokens: model.maxTokens },
-                cache: {
-                    cache_instructions: true,
-                    cache_context: true,
-                    routing_key: runtime.conversation?.session_id ?? null,
-                },
-                client_metadata: {},
-                metadata: null,
-            };
-            const tokenEstimate = estimateHistoryTokens(messages, model, usageAnchor);
-            const prepared = await hostCall("host.context.prepare", {
-                input: {
-                    messages,
-                    request,
-                    window_tokens: model.contextWindow,
-                    token_estimate: tokenEstimate,
-                    reason: "pi_before_sampling",
-                },
+                reason: "pi_before_sampling",
             });
+            const { request } = input;
+            input.token_estimate = estimateHistoryTokens(messages, model, usageAnchor);
+            const prepared = await hostCall("host.context.prepare", { input });
             const p = prepared.output;
             if (p.changed) {
-                const rep = {
-                    changed: true,
-                    user_message_replacements: p.user_message_replacements,
-                    reason: "pi_before_sampling",
-                    input_messages: messages.length,
-                    output_messages: p.messages.length,
-                    original_token_estimate: p.original_token_estimate,
-                    output_token_estimate: p.token_estimate,
-                    trigger_tokens: p.trigger_tokens,
-                    summary_source: p.summary_source,
-                    skipped_reason: p.skipped_reason,
-                    summary: p.summary,
-                    metadata: p.metadata,
-                };
-                progress = {
-                    new_messages: [],
-                    history_replacement: p.messages,
-                    compactions: [...progress.compactions, rep],
-                };
+                progress = preparedHistory(progress, messages, p, "pi_before_sampling");
                 messages = p.messages;
                 await checkpoint([], prepared.target);
             }
@@ -222,12 +153,10 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             messages.push(...reply.messages);
             progress.new_messages.push(...reply.messages);
             for (const call of reply.tool_calls)
-                pending.set(call.id, {
-                    call_id: call.id,
-                    execution_call: executionCall(call, tools.find(t => t.name === call.name)),
-                    message_id: randomUUID(),
-                    part_id: randomUUID(),
-                });
+                pending.set(call.id, reserveToolResult(
+                    call.id,
+                    executionCall(call, tools.find(t => t.name === call.name)),
+                ));
             await checkpoint([...pending.values()]);
             return finishedStream(answer);
         };
@@ -243,13 +172,10 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
                 content: [],
                 metadata: null,
             };
-            const m = canonical("Tool", { ToolResult: { result } }, "tool", binding);
-            messages.push(m);
-            progress.new_messages.push(m);
+            appendToolResult(messages, progress, binding, result);
             pending.delete(msg.toolCallId);
             results.delete(msg.toolCallId);
         };
-        const { initial: piHistory, tail } = initialLoopHistory(history, model, prompt);
         await runAgentLoop(
             tail,
             {
@@ -259,7 +185,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             {
                 model,
                 reasoning: runtime.reasoning.effort,
-                convertToLlm: convertWorkflowMessages,
+                convertToLlm,
                 finishTurn: async () => {
                     await checkpoint();
                 },
@@ -272,9 +198,6 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
         await emit({ TurnFinished: { output } });
         return { status: "success", result: { output, ...progress } };
     } catch (error) {
-        return {
-            status: "error",
-            failure: { message: String(error.message ?? error), history: progress.new_messages.length || progress.history_replacement ? progress : null, model_failure: error.modelFailure ?? null },
-        };
+        return failedRun(error, progress);
     }
 }

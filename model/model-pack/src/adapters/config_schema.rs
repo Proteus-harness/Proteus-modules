@@ -107,6 +107,10 @@ fn configured_source(config: &Value, keys: [&'static str; 3]) -> &'static str {
 /// credential sources and cache overrides. The adapter still reads all keys
 /// already present in a profile, including ones absent from this form.
 fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
+    const POSITIVE_U32: Kind = Kind::Integer {
+        minimum: Some(1),
+        maximum: Some(u32::MAX as i64),
+    };
     let mut fields = Vec::new();
 
     let connection = section(
@@ -218,10 +222,7 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
             "max_input_tokens",
             "Бюджет входного контекста",
             "Локальный предел входных токенов, объявляемый адаптером. Используется для бюджета контекста в Proteus; не увеличивает окно модели на сервере. Без значения адаптер не объявляет свой предел.",
-            Kind::Integer {
-                minimum: Some(1),
-                maximum: Some(u32::MAX as i64),
-            },
+            POSITIVE_U32,
         )
         .unit("токенов"),
         ));
@@ -343,10 +344,7 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
                     "max_tool_calls",
                     "Число вызовов",
                     "Общий максимум вызовов инструментов провайдера за запрос.",
-                    Kind::Integer {
-                        minimum: Some(1),
-                        maximum: Some(u32::MAX as i64),
-                    },
+                    POSITIVE_U32,
                 ),
                 Field::new(
                     "web_search",
@@ -411,10 +409,7 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
                                 "max_num_results",
                                 "Число результатов",
                                 "Максимум найденных фрагментов.",
-                                Kind::Integer {
-                                    minimum: Some(1),
-                                    maximum: Some(u32::MAX as i64),
-                                },
+                                POSITIVE_U32,
                             ),
                             Field::new(
                                 "include_results",

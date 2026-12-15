@@ -1,13 +1,18 @@
+import { savedPart } from './part-fields.mjs';
 import { randomUUID } from 'node:crypto';
+import { hasVisibleText, reasoningDelta, textDelta } from '../../components/model-runtime-js/visible-delta.mjs';
+import { assistantMessage, modelPart } from '../../components/model-runtime-js/response.mjs';
 
-const textEventTypes = ['text-start', 'text-delta', 'text-end'];
-const reasoningEventTypes = ['reasoning-start', 'reasoning-delta', 'reasoning-end'];
-const toolEventTypes = ['tool-input-start', 'tool-input-delta', 'tool-input-end', 'tool-call'];
-
-const finishReasons = new Map([
-    ['stop', 'Stop'], ['length', 'Length'], ['tool-calls', 'ToolCalls'],
-    ['content-filter', 'ContentFilter'], ['error', 'Error'], ['unknown', 'Unknown'],
+// Native starts count before validation; other events must produce output first.
+const streamStarts = new Map([
+    ['text-start', 'text'], ['text-delta', 'text'],
+    ['reasoning-start', 'reasoning'], ['reasoning-delta', 'reasoning'],
+    ['tool-input-start', 'tool'], ['tool-call', 'tool'],
 ]);
+
+import { canonicalFinish } from '../../components/model-runtime-js/opencode/finish.mjs';
+
+import { decodedFunctionCall } from '../../components/model-runtime-js/tool-call.mjs';
 
 function malformed(message, code = 'OPENCODE_MALFORMED_OUTPUT') {
     const error = new Error(message);
@@ -59,6 +64,7 @@ export class NativeResponseCollector {
 
     constructor(messageId) {
         this.messageId = messageId;
+        this.started = false;
         this.blocks = new Map();
         this.usage = undefined;
         this.providerMetadata = undefined;
@@ -99,7 +105,7 @@ export class NativeResponseCollector {
         // Visibility advances even when the caller suppresses this delta.
         let delta;
         if (!block.visible) {
-            if (!suffix || !/\P{White_Space}/u.test(suffix)) return [];
+            if (!suffix || !hasVisibleText(suffix)) return [];
             const seen = type === 'text' ? this.#seenText : this.#seenReasoning;
             if (type === 'text') this.#seenText = true;
             else this.#seenReasoning = true;
@@ -112,8 +118,8 @@ export class NativeResponseCollector {
         }
         if (!delta) return [];
         return type === 'text'
-            ? [{ TextDelta: { message_id: this.messageId, phase: null, text: delta } }]
-            : [{ ReasoningDelta: { message_id: this.messageId, text: delta } }];
+            ? [textDelta(this.messageId, delta)]
+            : [reasoningDelta(this.messageId, delta)];
     }
 
     tool(event) {
@@ -136,30 +142,40 @@ export class NativeResponseCollector {
         }
         if (event.type === 'tool-input-end') { block.inputEnded = true; return []; }
         if (!isJson(event.input)) throw malformed('Native tool input is not JSON');
-        block.call = { id: event.id, name: event.name, args: event.input, surface: 'function', raw_arguments: null };
+        block.call = decodedFunctionCall(event.id, event.name, event.input);
         delete block.text;
         return [{ ToolCallFinished: { call: block.call } }];
+    }
+
+    accept(event, stream) {
+        const type = event.type;
+        if (!this.started && streamStarts.has(type)) this.started = true;
+        const events = this.push(event, stream || !this.started);
+        if (events.length) this.started = true;
+        return events;
     }
 
     push(event, projectTextDeltas = true) {
         if (this.failure) throw this.failure;
         if (this.response) throw malformed('Native events continued after finish');
         try {
-            if (textEventTypes.includes(event.type)) return this.text(event, 'text', projectTextDeltas);
-            if (reasoningEventTypes.includes(event.type)) return this.text(event, 'reasoning', projectTextDeltas);
-            if (event.type === 'provider-error' || event.type === 'error') {
+            const type = event.type;
+            const start = streamStarts.get(type);
+            if (start === 'text' || type === 'text-end') return this.text(event, 'text', projectTextDeltas);
+            if (start === 'reasoning' || type === 'reasoning-end') return this.text(event, 'reasoning', projectTextDeltas);
+            if (type === 'provider-error' || type === 'error') {
                 const error = malformed('Native model provider reported an error', 'OPENCODE_PROVIDER_ERROR');
                 error.classification = event.classification;
                 throw error;
             }
-            if (event.type === 'tool-input-error') throw malformed('Native model tool input could not be decoded');
-            if (toolEventTypes.includes(event.type)) return this.tool(event);
-            if (event.type === 'step-start') return [];
-            if (event.type !== 'step-finish' && event.type !== 'finish')
-                throw malformed('Unsupported native model output: ' + event.type);
+            if (type === 'tool-input-error') throw malformed('Native model tool input could not be decoded');
+            if (start === 'tool' || type === 'tool-input-delta' || type === 'tool-input-end') return this.tool(event);
+            if (type === 'step-start') return [];
+            if (type !== 'step-finish' && type !== 'finish')
+                throw malformed('Unsupported native model output: ' + type);
             if (event.usage !== undefined) this.usage = event.usage;
             if (event.providerMetadata !== undefined) this.providerMetadata = event.providerMetadata;
-            if (event.type === 'step-finish') return [];
+            if (type === 'step-finish') return [];
             this.response = this.buildResponse(event.reason);
             // The response owns the final parts; no more events can use the builder.
             this.blocks.clear();
@@ -173,7 +189,7 @@ export class NativeResponseCollector {
     }
 
     buildResponse(reason) {
-        const finish_reason = finishReasons.get(reason?.normalized);
+        const finish_reason = canonicalFinish(reason?.normalized);
         if (!finish_reason) throw malformed('Native model has no valid finish reason');
         const calls = [], parts = [], nativeParts = [];
         // Map preserves first appearance even when later deltas revisit a block.
@@ -186,18 +202,15 @@ export class NativeResponseCollector {
                 calls.push(block.call);
                 payload = { ToolCall: { call: block.call } };
             }
-            const extra = { type: block.type };
-            for (const key of ['providerMetadata', 'namespace', 'providerExecuted'])
-                if (block[key] !== undefined) extra[key] = block[key];
+            const extra = savedPart(block);
             nativeParts.push(extra);
-            parts.push({ part_id: block.partId, provenance: 'model', scope: 'conversation', payload });
+            parts.push(modelPart(block.partId, payload));
         }
         const end_turn = finish_reason === 'Stop' ? true : finish_reason === 'ToolCalls' ? false : null;
         if (end_turn !== null && end_turn !== (calls.length === 0))
             throw malformed('Native finish reason does not match tool calls');
-        const message = { id: this.messageId, role: 'Assistant', phase: null, parts, name: null, tool_call_id: null,
-            metadata: { opencode_native: { parts: nativeParts } } };
-        return { messages: [message], tool_calls: calls, finish_reason, usage: canonicalUsage(this.usage), end_turn,
+        return { messages: [assistantMessage(this.messageId, parts, { opencode_native: { parts: nativeParts } })],
+            tool_calls: calls, finish_reason, usage: canonicalUsage(this.usage), end_turn,
             provider_metadata: { finish_reason: reason,
                 ...(this.providerMetadata !== undefined ? { providerMetadata: this.providerMetadata } : {}),
                 ...(this.usage?.providerMetadata !== undefined ? { usage: this.usage.providerMetadata } : {}),

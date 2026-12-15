@@ -1,22 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Effect } from '../../../workflow/opencode-runtime/node_modules/effect/dist/index.js';
 import { LayerNode } from '../../../workflow/opencode-runtime/node_modules/@opencode/util/dist/effect/layer-node.js';
-import * as ModelsDev from '../../../workflow/opencode-runtime/node_modules/@opencode/core/dist/models-dev.js';
 import * as KV from '../../../workflow/opencode-runtime/node_modules/@opencode/core/dist/kv.js';
 import { catalogStateReplacements, createNativeRuntime } from '../runtime.mjs';
 import { nativeCatalog, flash, second } from '../../../workflow/opencode-runtime/tests/model-fixture.mjs';
+import { bundledSnapshots, startLoopback } from './provider-fixture.mjs';
 
-async function bundled() {
-    return Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-        return yield* (yield* ModelsDev.Service).get();
-    }).pipe(Effect.provide(LayerNode.compile(ModelsDev.configured({ fetch: false }),
-        { replacements: catalogStateReplacements() })))));
-}
-const snapshots = await bundled();
+const snapshots = await bundledSnapshots({ replacements: catalogStateReplacements() });
 const signal = () => new AbortController().signal;
 
 test('catalog KV replacement preserves scans and owns its map per acquired scope', async () => {
@@ -147,16 +140,14 @@ test('chat catalog filters native non-chat and zero-token metadata without model
 
 test('actual configured ModelsDev refreshes HTTP metadata after the owned TTL and coalesces readers', async t => {
     let calls = 0, version = 1, clock = 0;
-    const server = createServer((req, res) => {
+    const models_url = await startLoopback(t, (req, res) => {
         calls++; assert.equal(req.url, '/api.json');
         const catalog = nativeCatalog();
         if (version === 1) delete catalog['opencode-go'].models[second];
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(catalog));
     });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
-    const runtime = createNativeRuntime({ provider: 'opencode-go', models_url: `http://127.0.0.1:${server.address().port}` },
+    const runtime = createNativeRuntime({ provider: 'opencode-go', models_url },
         { now: () => clock, cacheMs: 10 });
     const first = await Promise.all([runtime.catalog(signal()), runtime.catalog(signal())]);
     assert.deepEqual(first[0].models.map(model => model.id), [flash]);
@@ -171,11 +162,9 @@ test('actual configured ModelsDev refreshes HTTP metadata after the owned TTL an
 
 test('fresh native HTTP catalog process acquires no session database or migration bootstrap', async t => {
     let calls = 0;
-    const server = createServer((_req, res) => { calls++; res.end(JSON.stringify(nativeCatalog())); });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+    const models_url = await startLoopback(t, (_req, res) => { calls++; res.end(JSON.stringify(nativeCatalog())); });
     const moduleURL = new URL('../runtime.mjs', import.meta.url).href;
-    const config = { provider: 'opencode-go', models_url: `http://127.0.0.1:${server.address().port}` };
+    const config = { provider: 'opencode-go', models_url };
     const source = `import {createNativeRuntime} from ${JSON.stringify(moduleURL)};
         const runtime = createNativeRuntime(${JSON.stringify(config)});
         console.log(JSON.stringify(await runtime.catalog(new AbortController().signal)));`;

@@ -1,5 +1,7 @@
 //! End-to-end Codex compaction through process workflow, process compactor and
 //! loopback Responses HTTP. The fixture never contacts a live provider.
+#[path = "fixtures/responses_http.rs"]
+mod responses_http;
 #[path = "fixtures/session_storage.rs"]
 mod session_storage;
 
@@ -14,6 +16,7 @@ use proteus_contracts::{
 use proteus_core::core::{
     AgentRuntime, AppConfig, JournalEntry, ModelResponseOutcome, TurnSettlementStatus,
 };
+use responses_http::read_json_request;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -113,38 +116,6 @@ fn scripted_replies(context_window_once: bool) -> Vec<FixtureReply> {
     replies
 }
 
-async fn read_request(socket: &mut TcpStream) -> Value {
-    let mut bytes = Vec::new();
-    let header_end = loop {
-        let mut chunk = [0; 4096];
-        let read = socket.read(&mut chunk).await.expect("request bytes");
-        assert!(read > 0, "request ended before headers");
-        bytes.extend_from_slice(&chunk[..read]);
-        assert!(bytes.len() < 1_000_000, "unbounded request headers");
-        if let Some(offset) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-            break offset + 4;
-        }
-    };
-    let headers = std::str::from_utf8(&bytes[..header_end]).expect("UTF-8 HTTP headers");
-    assert!(headers.starts_with("POST /responses HTTP/1.1"), "{headers}");
-    let length = headers
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().expect("content length"))
-        })
-        .expect("content length header");
-    assert!(length < 1_000_000, "unbounded request body");
-    while bytes.len() < header_end + length {
-        let mut chunk = [0; 4096];
-        let read = socket.read(&mut chunk).await.expect("request body");
-        assert!(read > 0, "truncated request body");
-        bytes.extend_from_slice(&chunk[..read]);
-    }
-    serde_json::from_slice(&bytes[header_end..header_end + length]).expect("Responses JSON")
-}
-
 async fn serve(listener: TcpListener, replies: Vec<FixtureReply>) -> Vec<Value> {
     let mut requests = Vec::new();
     for reply in replies {
@@ -152,7 +123,7 @@ async fn serve(listener: TcpListener, replies: Vec<FixtureReply>) -> Vec<Value> 
             .await
             .expect("bounded fixture accept")
             .expect("fixture accept");
-        let request = read_request(&mut socket).await;
+        let request = read_json_request(&mut socket).await;
         requests.push(request);
         let (status, body) = match reply {
             FixtureReply::Json(body) => (200, body),

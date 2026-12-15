@@ -1,6 +1,10 @@
 //! Exact SDK Value bytes and ownership for the installed reply adapter.
 #[path = "../src/display_reply.rs"]
 mod display_reply;
+use display_reply::{
+    Route::{Cancellable, Writer},
+    into_value,
+};
 
 use proteus_contracts::{
     contracts::{
@@ -27,7 +31,7 @@ fn compact(bytes: usize) -> String {
 #[track_caller]
 fn check_wire(reply: SessionStorageResponse) -> Value {
     let expected = serde_json::to_value(&reply).unwrap();
-    let actual = display_reply::into_value(reply).unwrap();
+    let actual = into_value(reply, Cancellable).unwrap();
     assert_eq!(
         serde_json::to_vec(&actual).unwrap(),
         serde_json::to_vec(&expected).unwrap()
@@ -196,7 +200,7 @@ fn file_reference_content_moves_only_when_already_compact() {
             .collect(),
         )]);
         let expected = serde_json::to_vec(&serde_json::to_value(&response).unwrap()).unwrap();
-        let actual = display_reply::into_value(response).unwrap();
+        let actual = into_value(response, Cancellable).unwrap();
         assert_eq!(serde_json::to_vec(&actual).unwrap(), expected);
         let parts = &reply.messages(&actual)[0]["parts"];
         let stored = parts[3]["payload"]["FileRef"]["content"].as_str().unwrap();
@@ -350,7 +354,7 @@ fn model_exchange_acks_move_messages_without_changing_wire() {
         model_standard::{CanonicalModelRequest, CanonicalModelResponse, FinishReason},
         storage::journal::{ModelRequestRecorded, ModelResponseOutcome, ModelResponseRecorded},
     };
-    for reply in [Reply::Ack, Reply::Status] {
+    for (reply, route) in [(Reply::Ack, Writer), (Reply::Status, Cancellable)] {
         for request in [true, false] {
             let text = compact(8192);
             let original = text.as_ptr();
@@ -384,12 +388,7 @@ fn model_exchange_acks_move_messages_without_changing_wire() {
                 })
             };
             let expected = serde_json::to_vec(&serde_json::to_value(&result).unwrap()).unwrap();
-            let actual = if matches!(reply, Reply::Ack) {
-                display_reply::writer_into_value(result)
-            } else {
-                display_reply::into_value(result)
-            }
-            .unwrap();
+            let actual = into_value(result, route).unwrap();
             assert_eq!(serde_json::to_vec(&actual).unwrap(), expected);
             let payload = &actual["ack"]["record"]["entry"]["payload"];
             let model = if request {
@@ -411,7 +410,7 @@ fn ack_and_status_move_the_same_record_payloads_as_pages() {
             ModelMessageRecorded, ToolCallRecordPhase, ToolCallRecorded, ToolResultRecorded,
         },
     };
-    for reply in [Reply::Ack, Reply::Status] {
+    for (reply, route) in [(Reply::Ack, Writer), (Reply::Status, Cancellable)] {
         for case in 0..4 {
             let mut response = reply.wrap(vec![]);
             let ack = match &mut response {
@@ -444,12 +443,7 @@ fn ack_and_status_move_the_same_record_payloads_as_pages() {
                 }
             };
             let expected = serde_json::to_value(&response).unwrap();
-            let wire = if matches!(reply, Reply::Ack) {
-                display_reply::writer_into_value(response)
-            } else {
-                display_reply::into_value(response)
-            }
-            .unwrap();
+            let wire = into_value(response, route).unwrap();
             assert_eq!(
                 serde_json::to_vec(&wire).unwrap(),
                 serde_json::to_vec(&expected).unwrap()
@@ -558,7 +552,7 @@ fn recorded_model_response_moves_messages_without_changing_wire() {
         });
         let expected = serde_json::to_value(&invalid).unwrap_err().to_string();
         assert_eq!(
-            display_reply::into_value(invalid).unwrap_err().to_string(),
+            into_value(invalid, Cancellable).unwrap_err().to_string(),
             expected
         );
     }
@@ -615,7 +609,7 @@ fn recorded_model_request_moves_messages_and_keeps_exact_wire() {
             request,
         });
         let expected = serde_json::to_value(&response).unwrap();
-        let actual = display_reply::into_value(response).unwrap();
+        let actual = into_value(response, Cancellable).unwrap();
         assert_eq!(
             serde_json::to_vec(&expected).unwrap(),
             serde_json::to_vec(&actual).unwrap()
@@ -678,7 +672,7 @@ fn context_reply_moves_only_compact_content_and_preserves_exact_wire() {
             .collect();
         let response = reply.wrap(vec![CanonicalMessage::new(MessageRole::User, parts)]);
         let expected = serde_json::to_vec(&serde_json::to_value(&response).unwrap()).unwrap();
-        let actual = display_reply::into_value(response).unwrap();
+        let actual = into_value(response, Cancellable).unwrap();
         assert_eq!(serde_json::to_vec(&actual).unwrap(), expected);
         let parts = &reply.messages(&actual)[0]["parts"];
         for (i, original) in addresses.into_iter().take(4).enumerate() {
@@ -714,7 +708,7 @@ fn non_utf8_context_path_keeps_serde_error() {
         )]);
         let expected = serde_json::to_value(&response).unwrap_err().to_string();
         assert_eq!(
-            display_reply::into_value(response).unwrap_err().to_string(),
+            into_value(response, Cancellable).unwrap_err().to_string(),
             expected
         );
     }
@@ -752,7 +746,7 @@ fn completed_stream_message_uses_the_same_owned_part_encoding_as_history() {
                 message: row,
             });
             let expected = serde_json::to_vec(&serde_json::to_value(&response).unwrap()).unwrap();
-            let wire = display_reply::into_value(response).unwrap();
+            let wire = into_value(response, Cancellable).unwrap();
             assert_eq!(serde_json::to_vec(&wire).unwrap(), expected);
             let rec = if let Reply::Records = reply {
                 &wire["page"]["records"][0]
@@ -788,7 +782,7 @@ fn completed_stream_message_uses_the_same_owned_part_encoding_as_history() {
         });
         assert_eq!(
             serde_json::to_value(&response).unwrap_err().to_string(),
-            display_reply::into_value(response).unwrap_err().to_string()
+            into_value(response, Cancellable).unwrap_err().to_string()
         );
     }
 }
@@ -813,7 +807,7 @@ fn metadata_ack_moves_text_without_retaining_array_slack() {
             }),
         };
         let expected = serde_json::to_value(&response).unwrap();
-        let actual = display_reply::writer_into_value(response).unwrap();
+        let actual = into_value(response, Writer).unwrap();
         assert_eq!(
             serde_json::to_vec(&actual).unwrap(),
             serde_json::to_vec(&expected).unwrap()

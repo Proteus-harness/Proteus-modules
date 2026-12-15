@@ -1,32 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { modelExport } from "../../../model/pi-provider/adapter.mjs";
-import { ModelRuntime } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js";
 import { streamSimple } from "../node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js";
 import { resolveModel } from "../../../workflow/pi-runtime/upstream.mjs";
 import { piMessages } from "../../../components/pi-runtime-js/messages.mjs";
+import { model, requestFor, withModelStream } from "./fixtures/pi-provider.mjs";
 
-const model = resolveModel({ model: "deepseek-v4.1-flash" }, "opencode-go");
-const binding = {
-    module_id: "pi_codex",
-    contract_version: "v1",
-    module_config: { implementation: "opencode-go" },
-};
-const request = {
-    model: { provider: "pi_codex", model: model.id },
-    messages: [], tools: [], instructions: [], tool_choice: "None",
-    reasoning: { effort: "high" },
-    sampling: { temperature: null, top_p: null },
-    limits: { max_output_tokens: null },
-    cache: { routing_key: "fixture", cache_context: true },
-};
+const request = requestFor("fixture");
 
-async function invoke(produce, stream = true, selectedModel = model, selectedRequest = request, accept) {
-    const create = ModelRuntime.create;
-    ModelRuntime.create = async () => ({ getModel: () => selectedModel, streamSimple: produce });
-    try {
+function invoke(produce, stream = true, selectedModel = model, selectedRequest = request, accept) {
+    return withModelStream(produce, async adapter => {
         const frames = [];
-        const result = await modelExport(binding).invoke("stream", { request: selectedRequest, stream }, {
+        const result = await adapter.invoke("stream", { request: selectedRequest, stream }, {
             signal: new AbortController().signal,
             hostCall: async (method, frame) => {
                 assert.equal(method, "host.model.emit");
@@ -35,9 +19,7 @@ async function invoke(produce, stream = true, selectedModel = model, selectedReq
             },
         });
         return { frames, result };
-    } finally {
-        ModelRuntime.create = create;
-    }
+    }, selectedModel);
 }
 
 test("Pi rejects native compaction before sampling the model", async () => {
@@ -210,6 +192,27 @@ test("ordered Pi text blocks stream the same display text as a reopened answer",
     assert.deepEqual(result.terminal.response.messages[0].parts.filter(p => p.payload.Text)
         .map(p => p.payload.Text.text), [" A ", "\t\u0085", "\nB!"]);
     assert.deepEqual(frames.map(f => f.sequence), frames.map((_, i) => i));
+});
+
+test("Pi separates visible blocks, not indices waiting for text", async () => {
+    const { frames, result } = await invoke(() => ({
+        async *[Symbol.asyncIterator]() {
+            yield { type: "text_delta", contentIndex: 1, delta: " " };
+            yield { type: "text_delta", contentIndex: 0, delta: "A" };
+            yield { type: "text_delta", contentIndex: 2, delta: "\t" };
+            yield { type: "text_end", contentIndex: 2 };
+            yield { type: "text_delta", contentIndex: 0, delta: "!" };
+            yield { type: "text_delta", contentIndex: 1, delta: "B" };
+        },
+        async result() {
+            return { role: "assistant", provider: model.provider, api: model.api, model: model.id,
+                timestamp: 0, stopReason: "stop",
+                usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3 },
+                content: [{ type: "text", text: "A!" }, { type: "text", text: " B" }, { type: "text", text: "\t" }] };
+        },
+    }));
+    assert.equal(result.event_count, 3);
+    assert.deepEqual(frames.map(frame => frame.event.TextDelta.text), ["A", "!", "\n B"]);
 });
 
 test("Pi counts only acknowledged model events on host rejection", async () => {

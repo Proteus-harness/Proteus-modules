@@ -157,9 +157,7 @@ impl SqliteConversationWriter {
             options.mode(0o600);
         }
         let file = options.open(&path)?;
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        sqlite_rows::configure_writer(&db)?;
-        db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+        let mut db = open_writer(&path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(sqlite_rows::WRITER_JOURNAL_SCHEMA)?;
         tx.execute_batch(HEAD_SCHEMA)?;
@@ -224,14 +222,8 @@ impl SqliteConversationWriter {
         }
         let lease = lock_slot(&slot)?;
         let path = existing_database(&slot)?;
-        {
-            let read = sqlite_rows::open_pinned(&path)?;
-            read.execute_batch("PRAGMA trusted_schema=OFF;")?;
-            verify(&read)?;
-        }
-        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        sqlite_rows::configure_writer(&db)?;
-        db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+        verify(&open_reader(&path)?)?;
+        let db = open_writer(&path)?;
         Ok(Self {
             db,
             _lease: lease,
@@ -308,22 +300,12 @@ fn commit_terminal(
     let previous = head.history_revision;
     let current = request.history_revision;
     let body = request.body;
-    let hash = row_digest(binding, sequence, operation_id, previous, current, body);
+    let turn = CheckedTurn::from_row(binding, sequence, operation_id, previous, current, body);
     ensure!(
-        insert_journal_row(tx, sequence, &key, previous, current, &hash, body)? == 1,
+        insert_journal_row(tx, sequence, &key, previous, current, &turn.hash, body)? == 1,
         "Conversation head changed during commit"
     );
-    Ok(CheckedTurn {
-        operation_id,
-        generation: binding.generation,
-        previous: head,
-        current: Boundary {
-            sequence,
-            history_revision: current,
-        },
-        hash,
-    }
-    .into_receipt())
+    Ok(turn.into_receipt())
 }
 
 /// A read-only cold status. Missing/foreign/invalid/truncated stores fail;
@@ -381,7 +363,7 @@ fn validate_tip(binding: &ConversationBinding, expected: ExpectedTip<'_>) -> Res
         None => tip.sequence == 0 && tip.history_revision == binding.base_history_revision,
         Some(pin) => {
             tip.sequence > 0
-                && valid_sha256(pin.record_sha256)
+                && crate::digest_hex::is_lower_sha256(pin.record_sha256)
                 && attempt::validate_owner(pin.owner).is_ok()
         }
     };
@@ -401,7 +383,8 @@ fn verify_tip(
     expected: ExpectedTip<'_>,
 ) -> Result<()> {
     let tip = expected.boundary;
-    let (head, pending) = check_prefix_header(read, binding)?;
+    let opened_id = expected.terminal.map(|pin| pin.owner.opened_id);
+    let (head, pending, opened) = attempt::check_prefix_header(read, binding, opened_id)?;
     let terminal = verify_terminal_prefix(
         read,
         binding,
@@ -424,7 +407,10 @@ fn verify_tip(
         if receipt.current != head || receipt.record_sha256 != pin.record_sha256 {
             return Err(ConversationVerificationError::TerminalPinMismatch.into());
         }
-        attempt::verify_tip_owner(read, binding, pin.owner, &receipt)?;
+        if !opened.is_some_and(|open| open.owner == pin.owner && open.previous == receipt.previous)
+        {
+            return Err(ConversationVerificationError::ForeignOwner.into());
+        }
     }
     Ok(())
 }
@@ -432,7 +418,18 @@ fn verify_tip(
 fn open_read_transaction(root: &Path, binding: &ConversationBinding) -> Result<Connection> {
     let (scope, slot) = paths(root, binding)?;
     canonical_directory(&scope)?;
-    let db = sqlite_rows::open_pinned(&existing_database(&slot)?)?;
+    open_reader(&existing_database(&slot)?)
+}
+
+fn open_writer(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    sqlite_rows::configure_writer(&db)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    Ok(db)
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    let db = sqlite_rows::open_pinned(path)?;
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
     Ok(db)
 }
@@ -443,16 +440,8 @@ fn verify_prefix<T>(
     find: Option<Uuid>,
     project: impl FnOnce(TurnReceipt, &[u8]) -> T,
 ) -> Result<Option<T>> {
-    let (head, _) = check_prefix_header(db, binding)?;
+    let (head, _, _) = attempt::check_prefix_header(db, binding, None)?;
     verify_terminal_prefix(db, binding, head, find, project)
-}
-
-// Still provisional: callers must also verify the dense terminal stream
-// before exposing a receipt or reporting a verified absence.
-fn check_prefix_header(db: &Connection, binding: &ConversationBinding) -> Result<(Boundary, bool)> {
-    verify_schema(db)?;
-    let head = read_head(db, binding)?;
-    Ok((head, attempt::verify_attempt_prefix(db, binding, head)?))
 }
 
 fn verify_terminal_prefix<T>(
@@ -490,10 +479,6 @@ fn verify_terminal_prefix<T>(
         "incomplete or inconsistent Conversation prefix"
     );
     Ok(found)
-}
-
-fn verify_schema(db: &Connection) -> Result<()> {
-    verify_schema_for(db, None)
 }
 
 fn verify_schema_for(db: &Connection, canonical_schema: Option<&str>) -> Result<()> {
@@ -585,15 +570,17 @@ fn read_head(db: &Connection, binding: &ConversationBinding) -> Result<Boundary>
     Ok(head)
 }
 
+// Both journals allow an unchanged history or a single revision advance.
+// Row ordinals and canonical session sequences are checked separately.
+fn valid_history_step(previous: u64, current: u64) -> bool {
+    current <= i64::MAX as u64 && matches!(current.checked_sub(previous), Some(0 | 1))
+}
+
 fn validate_append(request: &TurnAppend<'_>) -> Result<()> {
     ensure!(
         !request.operation_id.is_nil()
             && request.expected.sequence < i64::MAX as u64
-            && request
-                .history_revision
-                .checked_sub(request.expected.history_revision)
-                .is_some_and(|advance| advance <= 1)
-            && request.history_revision <= i64::MAX as u64
+            && valid_history_step(request.expected.history_revision, request.history_revision)
             && !request.body.is_empty()
             && request.body.len() <= MAX_BODY,
         "invalid Conversation terminal append"
@@ -611,6 +598,31 @@ struct CheckedTurn {
 }
 
 impl CheckedTurn {
+    // Both paths validate the physical ordinal and revisions before this point.
+    fn from_row(
+        binding: &ConversationBinding,
+        sequence: u64,
+        operation_id: Uuid,
+        previous: u64,
+        current: u64,
+        body: &[u8],
+    ) -> Self {
+        let hash = row_digest(binding, sequence, operation_id, previous, current, body);
+        Self {
+            operation_id,
+            generation: binding.generation,
+            previous: Boundary {
+                sequence: sequence - 1,
+                history_revision: previous,
+            },
+            current: Boundary {
+                sequence,
+                history_revision: current,
+            },
+            hash,
+        }
+    }
+
     fn into_receipt(self) -> TurnReceipt {
         TurnReceipt {
             operation_id: self.operation_id,
@@ -637,35 +649,16 @@ fn decode<'a>(
     let previous = u64::from_be_bytes(bytes[..8].try_into()?);
     let current = u64::from_be_bytes(bytes[8..16].try_into()?);
     ensure!(
-        previous >= binding.base_history_revision
-            && current
-                .checked_sub(previous)
-                .is_some_and(|advance| advance <= 1)
-            && current <= i64::MAX as u64,
+        previous >= binding.base_history_revision && valid_history_step(previous, current),
         "invalid Conversation row revision"
     );
     let body = &bytes[HEADER..];
-    let hash = row_digest(binding, sequence, key, previous, current, body);
+    let turn = CheckedTurn::from_row(binding, sequence, key, previous, current, body);
     ensure!(
-        hash.as_ref() == &bytes[16..HEADER],
+        turn.hash.as_ref() == &bytes[16..HEADER],
         "Conversation row digest mismatch"
     );
-    Ok((
-        CheckedTurn {
-            operation_id: key,
-            generation: binding.generation,
-            previous: Boundary {
-                sequence: sequence - 1,
-                history_revision: previous,
-            },
-            current: Boundary {
-                sequence,
-                history_revision: current,
-            },
-            hash,
-        },
-        body,
-    ))
+    Ok((turn, body))
 }
 
 fn row_digest(
@@ -701,13 +694,6 @@ fn binding_digest(format: &str, identity: &ConversationBinding, key: Uuid) -> di
     hash
 }
 
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn paths(root: &Path, binding: &ConversationBinding) -> Result<(PathBuf, PathBuf)> {
     ensure!(
         [
@@ -719,7 +705,7 @@ fn paths(root: &Path, binding: &ConversationBinding) -> Result<(PathBuf, PathBuf
         .into_iter()
         .all(|id| !id.is_nil())
             && binding.base_history_revision <= i64::MAX as u64
-            && valid_sha256(&binding.base_seal_sha256),
+            && crate::digest_hex::is_lower_sha256(&binding.base_seal_sha256),
         "invalid Conversation binding"
     );
     canonical_directory(root)?;

@@ -6,6 +6,7 @@ pub mod blob_codec;
 mod codec;
 mod diagnostics;
 mod display;
+mod fold;
 mod identity;
 mod io;
 mod lease {

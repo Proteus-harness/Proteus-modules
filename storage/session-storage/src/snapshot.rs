@@ -1,231 +1,17 @@
-use crate::{backend::RecordSnapshot, codec::ExternalWitness};
+use crate::{backend::RecordSnapshot, codec::ExternalWitness, fold::Fold};
 use anyhow::{Result, ensure};
 use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_MAX_RECORD_BYTES, SESSION_STORAGE_PAGE_BYTE_BUDGET, StorageConversation,
-    StorageHistoryPoint, StorageResumeState, StorageRevision, StorageSnapshot,
+    StorageHistoryPoint, StorageRevision, StorageSnapshot,
 };
 use proteus_contracts::domain::SessionId;
-use proteus_contracts::model_standard::{CanonicalMessage, ContentPart};
-use proteus_contracts::storage::journal::{
-    HistoryMutationKind, JournalEntry, JournalReadRecord, JournalRecord,
-};
+use proteus_contracts::model_standard::CanonicalMessage;
+use proteus_contracts::storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord};
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
 
-// Raw UTF-8 bytes provide a lower bound, not an estimate of the full JSON:
-// escaping can only add bytes, and non-text fields are not counted here.
-pub(crate) fn history_text_at_least(messages: &[CanonicalMessage], min_bytes: usize) -> bool {
-    let mut remaining = min_bytes;
-    for part in messages.iter().flat_map(|message| &message.parts) {
-        if let ContentPart::Text { text } = &part.payload {
-            remaining = remaining.saturating_sub(text.len());
-            if remaining == 0 {
-                break;
-            }
-        }
-    }
-    remaining == 0
-}
-
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Fold {
-    pub validation: JournalValidationState,
-    pub model_context: ModelContextProjection,
-    pub usage: UsageProjection,
-    pub session_seq: u64,
-}
 struct Terminal {
     record: JournalRecord,
-    moved_history_start: Option<usize>,
     external: Option<ExternalWitness>,
-}
-
-impl Fold {
-    /// The owned validator retains plain terminal mutations intact. Snapshot
-    /// pages can recover an appended suffix; an ACK requires the whole history.
-    pub(crate) fn terminal_history_envelope(
-        &self,
-        record: &JournalRecord,
-        allow_suffix: bool,
-    ) -> Option<(JournalRecord, usize)> {
-        use proteus_contracts::storage::journal::HistoryMutated;
-        let JournalEntry::HistoryMutated(row) = &record.entry else {
-            return None;
-        };
-        let start = match row.mutation {
-            HistoryMutationKind::Replace => 0,
-            HistoryMutationKind::Append if allow_suffix || self.validation.history().is_empty() => {
-                self.validation.history().len()
-            }
-            _ => return None,
-        };
-        if row.compaction.is_some()
-            || !row.tool_results.is_empty()
-            || !history_text_at_least(&row.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET)
-        {
-            return None;
-        }
-        let envelope = JournalRecord {
-            entry: JournalEntry::HistoryMutated(HistoryMutated {
-                messages: Vec::new(),
-                compaction: None,
-                tool_results: Vec::new(),
-                ..*row
-            }),
-            ..*record
-        };
-        Some((envelope, start))
-    }
-
-    // The current compact JSON has at least 124 bytes per message (UUID,
-    // shortest role, null phase, empty parts/name/call ID, one-byte metadata)
-    // and 117 more per Text part (UUID, User, Trace, empty string). UTF-8
-    // escaping only adds bytes. Ignore all other parts and fold fields.
-    // This bound selects a writer only; the serializer still decides what fits.
-    pub(crate) fn history_json_exceeds_limit(&self, limit: usize) -> bool {
-        const MESSAGE_MIN: usize = 124;
-        const TEXT_PART_MIN: usize = 117;
-        let history = self.validation.history();
-        let mut size = history.len().saturating_mul(MESSAGE_MIN);
-        for part in history.iter().flat_map(|message| &message.parts) {
-            if let ContentPart::Text { text } = &part.payload {
-                size = size
-                    .saturating_add(TEXT_PART_MIN)
-                    .saturating_add(text.len());
-                if size > limit {
-                    return true;
-                }
-            }
-        }
-        size > limit
-    }
-
-    pub fn apply(&mut self, id: SessionId, record: &JournalRecord) -> Result<()> {
-        self.apply_projected::<true, true>(id, record)
-    }
-
-    pub fn apply_replayed(&mut self, id: SessionId, record: JournalReadRecord) -> Result<()> {
-        self.apply_owned_projected::<true, true>(id, record, |_| {})
-    }
-
-    /// Validate an already-decoded row without copying its owned messages.
-    pub fn apply_validated_owned(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
-        self.apply_validated_replayed(id, record.into())
-    }
-
-    pub fn apply_validated_replayed(
-        &mut self,
-        id: SessionId,
-        record: JournalReadRecord,
-    ) -> Result<()> {
-        self.apply_owned_projected::<false, false>(id, record, |_| {})
-    }
-
-    pub fn apply_validated_replayed_ref(
-        &mut self,
-        id: SessionId,
-        record: &JournalReadRecord,
-    ) -> Result<()> {
-        let mut next = self.next_sequence()?;
-        self.validation.apply_decoded_ref(id, record, &mut next)?;
-        self.session_seq = record.session_seq;
-        Ok(())
-    }
-
-    fn apply_projected<const MODEL_CONTEXT: bool, const USAGE: bool>(
-        &mut self,
-        id: SessionId,
-        record: &JournalRecord,
-    ) -> Result<()> {
-        let mut next = self.next_sequence()?;
-        self.validation.apply_sequenced(id, record, &mut next)?;
-        if MODEL_CONTEXT {
-            self.model_context.apply(record);
-        }
-        if USAGE {
-            self.usage.apply(record);
-        }
-        self.session_seq = record.session_seq;
-        Ok(())
-    }
-    fn apply_owned_projected<const MODEL_CONTEXT: bool, const USAGE: bool>(
-        &mut self,
-        id: SessionId,
-        record: JournalReadRecord,
-        observe: impl FnOnce(&JournalRecord),
-    ) -> Result<()> {
-        let mut next = self.next_sequence()?;
-        let sequence = record.session_seq;
-        // Observe the validated row before its history messages move into the fold.
-        self.validation
-            .apply_decoded_for_read(id, record, &mut next, |record| {
-                if MODEL_CONTEXT {
-                    self.model_context.apply(record);
-                }
-                if USAGE {
-                    self.usage.apply(record);
-                }
-                observe(record);
-            })?;
-        self.session_seq = sequence;
-        Ok(())
-    }
-
-    fn next_sequence(&self) -> Result<u64> {
-        self.session_seq
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("journal sequence overflow"))
-    }
-
-    fn apply_context(&mut self, id: SessionId, record: JournalRecord) -> Result<()> {
-        self.apply_owned_projected::<true, false>(id, record.into(), |_| {})
-    }
-
-    pub fn revision(&self) -> StorageRevision {
-        StorageRevision {
-            session_seq: self.session_seq,
-            history_revision: self.validation.history_revision(),
-        }
-    }
-    /// Stage the validated record before moving its owned messages.
-    pub fn apply_display_read(
-        &mut self,
-        id: SessionId,
-        record: JournalReadRecord,
-        observe: impl FnOnce(&JournalRecord),
-    ) -> Result<()> {
-        self.apply_owned_projected::<true, true>(id, record, observe)
-    }
-
-    pub fn conversation(&self) -> StorageConversation {
-        StorageConversation {
-            messages: self.validation.history().to_vec(),
-            revision: self.revision(),
-            model_context: self.model_context.snapshot(),
-        }
-    }
-    pub fn resume(&self, id: SessionId) -> StorageResumeState {
-        StorageResumeState {
-            conversation: self.conversation(),
-            usage: self.usage.snapshot(id),
-            last_history_turn: self.validation.last_history_turn(),
-            interrupted_turns: self.validation.interrupted_turns(),
-        }
-    }
-    pub fn into_resume(self, id: SessionId) -> StorageResumeState {
-        let revision = self.revision();
-        let last_history_turn = self.validation.last_history_turn();
-        let interrupted_turns = self.validation.interrupted_turns();
-        StorageResumeState {
-            conversation: StorageConversation {
-                messages: self.validation.into_history(),
-                revision,
-                model_context: self.model_context.into_snapshot(),
-            },
-            usage: self.usage.into_snapshot(id),
-            last_history_turn,
-            interrupted_turns,
-        }
-    }
 }
 
 pub(crate) struct SnapshotState {
@@ -248,14 +34,11 @@ pub(crate) struct SnapshotState {
 // additional reader. At most one previously lone reader can still own a large row.
 const SHARED_BOUNDARY_BYTES: usize = 64 * 1024;
 
-enum PendingPageRecord {
-    Buffered {
-        record: JournalRecord,
-        encoded_bytes: Option<usize>,
-    },
-    OnSource {
-        encoded_bytes: usize,
-    },
+// Only a measured lookahead can cross page boundaries. Shared readers
+// retain the size but may leave the actual row pinned on the source.
+struct PendingPageRecord {
+    record: Option<JournalRecord>,
+    encoded_bytes: usize,
 }
 
 impl SnapshotState {
@@ -434,30 +217,18 @@ impl SnapshotState {
                     state.apply_projected::<false, false>(id, &record)?;
                     (record, None)
                 };
-            terminal = Some(Terminal {
-                record,
-                moved_history_start,
-                external,
-            });
+            terminal = Some((Terminal { record, external }, moved_history_start));
             Ok(())
         })?;
         // Return only the final mutation, never the preceding conversation.
         // No row can be exposed until the complete pinned fold has succeeded.
-        if let Some(Terminal {
-            record,
-            moved_history_start: Some(start),
-            ..
-        }) = &mut terminal
-            && let JournalEntry::HistoryMutated(row) = &mut record.entry
-        {
-            let mut messages = fold.validation.into_history();
-            row.messages = if *start == 0 {
-                messages
-            } else {
-                messages.split_off(*start)
-            };
+        let Some((mut terminal, start)) = terminal else {
+            return Ok(None);
+        };
+        if let Some(start) = start {
+            fold.restore_terminal_history(&mut terminal.record, start);
         }
-        Ok(terminal)
+        Ok(Some(terminal))
     }
 
     // Always drain the pinned source. Only a singleton canonical page
@@ -558,29 +329,23 @@ impl SnapshotState {
         // page checks after the backend confirms the pinned data (by a
         // read transaction or by authenticating the complete prefix).
         // External JSONL still goes through the second physical read below.
-        let mut reuse = None;
-        if terminal.is_some() && before == page_version && self.source.confirm_verified_data()? {
-            self.pending = terminal.map(|terminal| PendingPageRecord::Buffered {
-                record: terminal.record,
-                encoded_bytes: None,
-            });
+        if let Some(row) = &mut terminal
+            && before == page_version
+            && self.source.confirm_verified_data()?
+        {
+            row.external = None;
         } else if !continuing {
             if terminal.is_some() && before != page_version {
                 self.source.verify_fixed_prefix()?;
             }
-            // Without a reusable witness we must decode the row again. Drop its
-            // previous owner before rewinding, not at the end of the page.
-            if let Some(Terminal {
-                record,
-                external: Some(external),
-                ..
-            }) = terminal.take()
-                && before == page_version
-            {
-                reuse = Some((external, record));
-            }
+            // Drop the unconfirmed row before rewinding, unless its external
+            // witness can reauthenticate it during the second physical read.
+            terminal = terminal.filter(|row| row.external.is_some() && before == page_version);
             self.pending = None;
             self.source.reset_for_page(after)?;
+        } else {
+            // A continuing cursor consumes only its own measured lookahead.
+            terminal = None;
         }
         let mut records = Vec::new();
         let mut bytes = 0_usize;
@@ -588,22 +353,25 @@ impl SnapshotState {
         while records.len() < limit as usize {
             let cursor = (!sole_snapshot && !records.is_empty()).then(|| self.source.page_cursor());
             let (record, known_bytes) = match self.pending.take() {
-                Some(PendingPageRecord::Buffered {
-                    record,
-                    encoded_bytes,
-                }) => (record, encoded_bytes),
-                Some(PendingPageRecord::OnSource { encoded_bytes }) => {
-                    let record = self
-                        .source
-                        .next_with_scratch(&mut line)?
-                        .ok_or_else(|| anyhow::anyhow!("missing deferred journal record"))?;
-                    (record, Some(encoded_bytes))
+                Some(pending) => {
+                    let record = match pending.record {
+                        Some(record) => record,
+                        None => self
+                            .source
+                            .next_with_scratch(&mut line)?
+                            .ok_or_else(|| anyhow::anyhow!("missing deferred journal record"))?,
+                    };
+                    (record, Some(pending.encoded_bytes))
                 }
                 None => {
-                    let next = match reuse.take() {
-                        Some((external, record)) => self
+                    let next = match terminal.take() {
+                        Some(Terminal {
+                            record,
+                            external: Some(external),
+                        }) => self
                             .source
                             .next_reauthenticating_external(external, record)?,
+                        Some(row) => Some(row.record),
                         None => self.source.next_with_scratch(&mut line)?,
                     };
                     let Some(record) = next else { break };
@@ -622,17 +390,16 @@ impl SnapshotState {
                 "canonical record exceeds maximum"
             );
             if !records.is_empty() && bytes + record_bytes > SESSION_STORAGE_PAGE_BYTE_BUDGET {
-                self.pending = Some(if sole_snapshot || record_bytes <= SHARED_BOUNDARY_BYTES {
-                    PendingPageRecord::Buffered {
-                        record,
-                        encoded_bytes: Some(record_bytes),
-                    }
+                let record = if sole_snapshot || record_bytes <= SHARED_BOUNDARY_BYTES {
+                    Some(record)
                 } else {
                     self.source
                         .restore_page_cursor(cursor.expect("nonempty page has a cursor"))?;
-                    PendingPageRecord::OnSource {
-                        encoded_bytes: record_bytes,
-                    }
+                    None
+                };
+                self.pending = Some(PendingPageRecord {
+                    record,
+                    encoded_bytes: record_bytes,
                 });
                 break;
             }

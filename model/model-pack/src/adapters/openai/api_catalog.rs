@@ -1,5 +1,5 @@
 //! API-key endpoints publish selection metadata independently of Codex OAuth.
-use std::{collections::HashSet, time::Duration};
+use std::{borrow::Cow, collections::HashSet, time::Duration};
 
 use anyhow::{Result, anyhow};
 use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
@@ -9,13 +9,15 @@ use serde::Deserialize;
 use super::{OpenAiResponsesClient, catalog_display_name, transport::metadata_bytes};
 
 #[derive(Deserialize)]
-struct Models {
-    data: Vec<Row>,
+struct Models<'a> {
+    #[serde(borrow)]
+    data: Vec<Row<'a>>,
 }
 
 #[derive(Deserialize)]
-struct Row {
-    id: String,
+struct Row<'a> {
+    #[serde(borrow)]
+    id: Cow<'a, str>,
     display_name: Option<String>,
     name: Option<String>,
     description: Option<String>,
@@ -51,30 +53,28 @@ impl OpenAiResponsesClient {
             return Ok(None);
         }
         let raw = metadata_bytes("OpenAI model catalog", response, 8 * 1024 * 1024).await?;
-        let response: Models = serde_json::from_slice(&raw).map_err(|_| {
+        let Models { data: mut rows } = serde_json::from_slice(&raw).map_err(|_| {
             anyhow!("invalid OpenAI model catalog response: expected data with model IDs")
         })?;
         // Gateways can list the same ID via several upstreams. Keep the
         // provider's first label and ordering without importing capabilities.
         let mut seen = HashSet::new();
-        let mut models = Vec::with_capacity(response.data.len());
-        for row in response.data {
-            if row.id.trim().is_empty() || !seen.insert(row.id.clone()) {
-                continue;
-            }
-            let label = row
-                .display_name
-                .filter(|name| !name.trim().is_empty())
-                .or(row.name);
-            models.push(ModelCatalogEntry {
-                display_name: catalog_display_name(label, &row.id),
-                id: row.id,
+        rows.retain(|row| !row.id.trim().is_empty() && seen.insert(row.id.clone()));
+        drop(seen);
+        let models = rows
+            .into_iter()
+            .map(|row| ModelCatalogEntry {
+                display_name: catalog_display_name(
+                    row.display_name.into_iter().chain(row.name),
+                    &row.id,
+                ),
+                id: row.id.into_owned(),
                 description: row.description,
                 hidden: false,
                 reasoning_efforts: vec![],
                 default_reasoning_effort: None,
-            });
-        }
+            })
+            .collect();
         let catalog = ModelCatalog { models };
         catalog.validate().map_err(anyhow::Error::msg)?;
         Ok(Some(catalog))
@@ -94,7 +94,9 @@ mod tests {
             {"id":"beta", "name":"B", "description":"fixture", "reasoning_efforts":["unknown"]},
             {"id":"vendor/alpha", "name":"duplicate"},
             {"id":"   "},
-            {"id":"gamma","display_name":"G","name":"unused"}
+            {"id":"gamma","display_name":"G","name":"unused"},
+            {"id":"delta","display_name":" \u{2003}","name":" D "},
+            {"id":"epsilon","display_name":"","name":"\t"}
         ]});
         let (url, server) =
             test_http::server(vec![(200, "application/json", body.to_string())]).await;
@@ -116,7 +118,9 @@ mod tests {
             [
                 ("vendor/alpha", "vendor/alpha"),
                 ("beta", "B"),
-                ("gamma", "G")
+                ("gamma", "G"),
+                ("delta", " D "),
+                ("epsilon", "epsilon")
             ]
         );
         assert_eq!(catalog.models[1].description.as_deref(), Some("fixture"));

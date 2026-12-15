@@ -29,7 +29,7 @@ fn catalog_and_recency_observe_only_the_selected_backend_wal() {
             drop(file);
             let real_wal = matches!(kind, BackendKind::Sqlite) && len != 0;
             assert_eq!(!source_matches(&dir, kind, &before).unwrap(), real_wal);
-            let descriptor = sessions::open(kind, &dir).unwrap();
+            let descriptor = descriptor::open(kind, &dir).unwrap();
             assert_eq!(
                 descriptor.updated_at_ms,
                 if real_wal { 100_010_000 } else { 100_000_000 }
@@ -188,7 +188,7 @@ fn resident_catalog_uses_observed_descriptor_with_the_cached_projection() {
                 &state.catalog.get(session).unwrap().stamps,
                 &state.prefixes.get(session).unwrap().stamps,
             ));
-            let cached = state.catalog.entries.get_mut(session).unwrap();
+            let cached = state.catalog.get_mut(session).unwrap();
             // Model older descriptor data in the disposable, verified cache.
             // The source journal, locator and source stamps are untouched.
             cached.summary.descriptor.created_at_ms ^= 1;
@@ -239,16 +239,24 @@ fn warm_writer_reuses_stamp_storage_without_accepting_changed_metadata() {
     }
 }
 
-fn pending(f: &Fixture) -> (PathBuf, CatalogRead, Projection) {
+fn pending(f: &Fixture) -> (PathBuf, DetachedCatalog) {
     let dir = f.descriptor.local_path.clone().unwrap();
-    let descriptor = sessions::open(f.service.kind, &dir).unwrap();
-    let read = CatalogRead {
+    let descriptor = descriptor::open(f.service.kind, &dir).unwrap();
+    let source = CatalogRead {
         descriptor,
         stamps: Arc::new(source_stamp(&dir, f.service.kind).unwrap()),
-        blobs: durable::blob_stamps(&dir),
     };
-    let result = read.replay(f.service.kind, &dir, &|| false).unwrap();
-    (dir, read, result)
+    let blobs = durable::blob_stamps(&dir).unwrap();
+    let projection = source.replay(f.service.kind, &dir, Some(&blobs), &|| false);
+    assert!(projection.is_ok());
+    (
+        dir,
+        DetachedCatalog {
+            source,
+            blobs,
+            projection,
+        },
+    )
 }
 
 #[test]
@@ -316,13 +324,14 @@ fn intervening_commit_revalidates_before_publishing_a_cold_catalog() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
         f.append(vec![text("old")]);
-        let (dir, read, old) = pending(&f);
-        assert_eq!(old.0.message_count, 1);
-        assert!(Arc::ptr_eq(&old.1.stamps, &read.stamps));
+        let (dir, read) = pending(&f);
+        let (facts, prefix) = read.projection.as_ref().unwrap();
+        assert_eq!(facts.message_count, 1);
+        assert!(Arc::ptr_eq(&prefix.stamps, &read.source.stamps));
         f.append(vec![text("new")]);
         let current = f
             .service
-            .finish_catalog(&dir, read, Ok(old), false, &|| false)
+            .finish_catalog(&dir, read, false, &|| false)
             .unwrap();
         assert_eq!(current.message_count, 2);
         let cold = StorageService::new(kind);
@@ -340,7 +349,7 @@ fn retired_replay_cannot_publish_into_a_recreated_session() {
     for kind in backends() {
         let mut f = Fixture::new(kind);
         f.append(vec![text("retired")]);
-        let (dir, read, old) = pending(&f);
+        let (dir, read) = pending(&f);
         f.service
             .execute(SessionStorageRequest::Delete {
                 lease: f.lease.clone(),
@@ -360,7 +369,7 @@ fn retired_replay_cannot_publish_into_a_recreated_session() {
         else {
             panic!("expected session")
         };
-        assert_ne!(descriptor.session, read.descriptor.session);
+        assert_ne!(descriptor.session, read.source.descriptor.session);
         f.service
             .execute(SessionStorageRequest::AcquireWriter {
                 session: descriptor.session,
@@ -370,7 +379,7 @@ fn retired_replay_cannot_publish_into_a_recreated_session() {
         let before = std::fs::read(&index).ok();
         assert!(
             f.service
-                .finish_catalog(&dir, read, Ok(old), false, &|| false)
+                .finish_catalog(&dir, read, false, &|| false)
                 .is_err()
         );
         assert_eq!(before, std::fs::read(&index).ok());
@@ -396,9 +405,9 @@ fn audit_still_publishes_only_the_verified_prefix() {
         let summary = service.catalog_summary(dir, true, &|| false).unwrap();
         let state = service.lock_state().unwrap();
         assert_eq!(summary.message_count, 1);
-        assert!(state.catalog.entries.is_empty());
+        assert!(state.catalog.is_empty());
         assert_eq!(
-            state.prefixes.entries[&summary.descriptor.session]
+            state.prefixes[&summary.descriptor.session]
                 .revision
                 .session_seq,
             1
@@ -410,14 +419,18 @@ fn audit_still_publishes_only_the_verified_prefix() {
 #[test]
 fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order() {
     let fixture = Fixture::new(BackendKind::Jsonl);
-    let (dir, read, projection) = pending(&fixture);
+    let (dir, read) = pending(&fixture);
     let service = StorageService::new(BackendKind::Jsonl);
     let mut state = service.lock_state().unwrap();
-    let summary = read
-        .finish_locked(&mut state, &dir, Some(projection), true, &|| false)
-        .unwrap();
+    let summary = read.source.publish(
+        &mut state,
+        &dir,
+        Some(read.blobs),
+        read.projection.unwrap(),
+        true,
+    );
     let prefix = state.prefixes.remove(&summary.descriptor.session).unwrap();
-    assert!(state.prefixes.entries.is_empty());
+    assert!(state.prefixes.is_empty());
     let key = |i: usize| SessionLocator {
         key: format!("resident-{i}"),
         ..summary.descriptor.session.clone()
@@ -428,39 +441,39 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
         summary.message_count = seq;
         let mut prefix = prefix.clone();
         prefix.revision.session_seq = seq as u64;
-        state.prefixes.remember(Cow::Owned(key(i)), prefix);
+        state.remember_prefix(Cow::Owned(key(i)), prefix);
         state.remember_summary(Arc::new([None, None, None]), summary);
     };
     for i in 0..MAX_CATALOG_ENTRIES {
         remember(&mut state, i, 0);
     }
-    let first_key_buffer = state.prefixes.entries.front().unwrap().0.key.as_ptr();
+    let first_key_buffer = state.prefixes.front().unwrap().0.key.as_ptr();
     remember(&mut state, 0, 1);
     remember(&mut state, 0, 2);
     assert_eq!(
-        state.prefixes.entries.back().unwrap().0.key.as_ptr(),
+        state.prefixes.back().unwrap().0.key.as_ptr(),
         first_key_buffer,
         "refresh preserves the resident queue key's allocation"
     );
     assert_eq!(
-        (state.catalog.entries.len(), state.prefixes.entries.len()),
+        (state.catalog.len(), state.prefixes.len()),
         (MAX_CATALOG_ENTRIES, MAX_CATALOG_ENTRIES),
         "a refresh must not evict any other resident"
     );
-    assert_eq!(state.catalog.entries[&key(0)].summary.message_count, 2);
-    assert_eq!(state.prefixes.entries[&key(0)].revision.session_seq, 2);
+    assert_eq!(state.catalog[&key(0)].summary.message_count, 2);
+    assert_eq!(state.prefixes[&key(0)].revision.session_seq, 2);
 
     remember(&mut state, MAX_CATALOG_ENTRIES, 3);
     let expected: Vec<_> = (2..MAX_CATALOG_ENTRIES)
         .chain([0, MAX_CATALOG_ENTRIES])
         .map(key)
         .collect();
-    assert!(state.catalog.entries.keys().eq(&expected));
-    assert!(state.prefixes.entries.keys().eq(&expected));
-    assert!(!state.catalog.entries.contains_key(&key(1)));
-    assert!(!state.prefixes.entries.contains_key(&key(1)));
+    assert!(state.catalog.keys().eq(&expected));
+    assert!(state.prefixes.keys().eq(&expected));
+    assert!(!state.catalog.contains_key(&key(1)));
+    assert!(!state.prefixes.contains_key(&key(1)));
     assert_eq!(
-        (state.catalog.entries.len(), state.prefixes.entries.len()),
+        (state.catalog.len(), state.prefixes.len()),
         (MAX_CATALOG_ENTRIES, MAX_CATALOG_ENTRIES)
     );
 }
@@ -481,7 +494,7 @@ fn sidecar_load_checks_the_canonical_data_not_its_wire_spelling() {
         let expected = StorageService::new(kind)
             .catalog_summary(dir, false, &|| false)
             .unwrap();
-        let descriptor = sessions::open(kind, dir).unwrap();
+        let descriptor = descriptor::open(kind, dir).unwrap();
         let stamps = source_stamp(dir, kind).unwrap();
         let index = dir.join(".storage-catalog-v1.json");
         let canonical = std::fs::read(&index).unwrap();
@@ -552,7 +565,7 @@ fn sidecar_load_limit_still_covers_the_original_wire_bytes() {
         let expected = StorageService::new(kind)
             .catalog_summary(dir, false, &|| false)
             .unwrap();
-        let descriptor = sessions::open(kind, dir).unwrap();
+        let descriptor = descriptor::open(kind, dir).unwrap();
         let stamps = source_stamp(dir, kind).unwrap();
         let index = dir.join(".storage-catalog-v1.json");
         let mut bytes = std::fs::read(&index).unwrap();
@@ -580,7 +593,7 @@ fn blob_only_change_replays_the_candidate_once_before_catalog_publication() {
         std::fs::create_dir_all(&blobs).unwrap();
         let present = blobs.join("existing");
         std::fs::write(&present, b"old").unwrap();
-        let (dir, read, previous) = pending(&f);
+        let (dir, read) = pending(&f);
         let journal = f.descriptor.record_location.as_ref().unwrap();
         let bytes = std::fs::read(journal).unwrap();
 
@@ -589,7 +602,7 @@ fn blob_only_change_replays_the_candidate_once_before_catalog_publication() {
         crate::diagnostics::reset();
         let result = f
             .service
-            .finish_catalog(&dir, read, Ok(previous), false, &|| false)
+            .finish_catalog(&dir, read, false, &|| false)
             .unwrap();
         assert_eq!(result.message_count, 1);
         assert_eq!(crate::diagnostics::get().decoded, 1);

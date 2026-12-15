@@ -119,10 +119,7 @@ fn parse_seal<'a>(raw: &'a [u8], id: &SealBinding) -> Result<(u64, u64, &'a str)
         n <= id.layout.max_rows
             && end >= raw.len() as u64
             && end - raw.len() as u64 <= n * id.layout.max_frame_bytes as u64
-            && f.prefix.len() == 64
-            && f.prefix
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && crate::digest_hex::is_lower_sha256(f.prefix)
             && seal(id, n, end, f.prefix) == raw,
         "invalid RecordStore seal"
     );
@@ -231,6 +228,15 @@ struct FrameRef {
     hash: digest::Digest,
 }
 
+fn frame_ref(sequence: u64, offset: u64, line: &[u8]) -> FrameRef {
+    FrameRef {
+        sequence,
+        offset,
+        size: line.len(),
+        hash: digest::digest(&SHA256, line),
+    }
+}
+
 pub struct RecordFile {
     path: PathBuf,
     file: File,
@@ -313,12 +319,7 @@ impl RecordFile {
             let key = view.key;
             let sequence = view.sequence;
             validate(view)?;
-            let frame = FrameRef {
-                sequence,
-                offset,
-                size: line.len(),
-                hash: digest::digest(&SHA256, line),
-            };
+            let frame = frame_ref(sequence, offset, line);
             ensure!(
                 frames.insert(key, frame).is_none(),
                 "duplicate RecordStore frame key"
@@ -501,12 +502,7 @@ impl RecordFile {
             end,
             &digest_hex(next.clone().finish()),
         );
-        let frame = FrameRef {
-            sequence,
-            offset: start,
-            size: line.len(),
-            hash: digest::digest(&SHA256, &line),
-        };
+        let frame = frame_ref(sequence, start, &line);
         if let Err(err) = self.current() {
             self.poisoned = true;
             return Err(err);

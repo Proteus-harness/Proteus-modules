@@ -12,9 +12,13 @@ use proteus_core::core::{
 };
 use proteus_core::process_adapters::ProcessComponentConfig;
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+use tokio::{io::AsyncWriteExt, net::TcpListener};
 
-const CHILD_ROOT: &str = "PROTEUS_CODEX_DIRECT_TOOLS_TEST_ROOT";
+const CHILD: super::ColdChild = super::ColdChild {
+    test: "direct_tool_surface::direct_surface_cold_runtime_child",
+    root_env: "PROTEUS_CODEX_DIRECT_TOOLS_TEST_ROOT",
+    timeout: Duration::from_secs(25),
+};
 const WRITTEN_CONTENT: &str = "direct Codex profile tool call\n";
 
 pub(super) struct ApprovingTransport;
@@ -238,7 +242,7 @@ pub(super) async fn fixture_config(endpoint: &str) -> AppConfig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_surface_cold_runtime_child() {
-    let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+    let Some(root) = CHILD.root() else {
         return;
     };
     let config_path = root.join("config.json");
@@ -280,32 +284,6 @@ async fn direct_surface_cold_runtime_child() {
         json!({"session_dir": runtime.session_dir().unwrap(), "thread_id": thread_id}).to_string(),
     )
     .unwrap();
-}
-
-async fn run_child(root: &Path) {
-    let output = tokio::time::timeout(
-        Duration::from_secs(25),
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "direct_tool_surface::direct_surface_cold_runtime_child",
-                "--nocapture",
-            ])
-            .env(CHILD_ROOT, root)
-            .env("NO_PROXY", "127.0.0.1")
-            .env("no_proxy", "127.0.0.1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("bounded child runtime")
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "child failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn request_tool_names(request: &Value) -> HashSet<&str> {
@@ -436,12 +414,12 @@ async fn extended_codex_profile_exposes_and_executes_policy_visible_tools_direct
     .unwrap();
 
     let server = tokio::spawn(serve(listener));
-    run_child(root.path()).await;
+    CHILD.run(root.path()).await;
     assert_eq!(
         std::fs::read_to_string(root.path().join("workspace/created-by-direct-tool.txt")).unwrap(),
         WRITTEN_CONTENT
     );
-    run_child(root.path()).await;
+    CHILD.run(root.path()).await;
     let requests = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()

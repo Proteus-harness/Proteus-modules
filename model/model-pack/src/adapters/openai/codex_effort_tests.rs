@@ -87,7 +87,7 @@ async fn persistent_keeps_the_selection_and_adds_subscription_hint_on_the_wire()
     assert_eq!(body(&requests[0]), expected);
     assert_eq!(body(&requests[1]), expected);
     assert_eq!(body(&requests[2])["reasoning"], json!({"summary":"auto"}));
-    let codex = client.codex.as_ref().unwrap();
+    let codex = client.subscription();
     assert!(codex.catalog.lock().await.is_none());
 }
 
@@ -198,7 +198,7 @@ async fn profiles_do_not_share_effort_metadata_and_failed_refresh_never_uses_sta
     first.catalog().await.unwrap();
     run(&first, request("a", "ultra"), true).await;
     run(&second, request("a", "ultra"), false).await;
-    let codex = first.codex.as_ref().unwrap();
+    let codex = first.subscription();
     codex.catalog.lock().await.as_mut().unwrap().0 -= Duration::from_secs(301);
     let error = first.stream(request("a", "ultra")).await.err().unwrap();
     assert!(error.to_string().contains("429"));

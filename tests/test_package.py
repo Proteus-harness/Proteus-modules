@@ -5,6 +5,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,8 @@ import time
 import unittest
 from unittest.mock import patch
 import zipfile
+
+write_package = run_path(str(Path(__file__).with_name("module_package_fixture.py")))["write_package"]
 
 spec = importlib.util.spec_from_file_location("module_package", Path(__file__).parents[1] / "package.py")
 package = importlib.util.module_from_spec(spec)
@@ -32,13 +35,7 @@ class PackageTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         (self.root / "LICENSE").write_text("synthetic license")
         for identity in ("one", "two"):
-            folder = self.root / "components" / identity
-            folder.mkdir(parents=True)
-            (folder / "exports.json").write_text(json.dumps({"tool": [identity]}))
-            (folder / "Cargo.toml").write_text(
-                f'[package]\nname = "proteus-{identity}-module"\nversion = "1.0.0"\n'
-                f'[package.metadata.proteus]\nid = "{identity}"\nimplementation = "tool/{identity}"\n')
-            (self.root / "tool" / identity).mkdir(parents=True)
+            write_package(self.root, identity, component_name=identity, version="1.0.0")
         self.packages = package.packages(self.root)
         self.outputs = {}
         for identity, item in self.packages.items():
@@ -295,6 +292,20 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(zipped.read(entry), target.read_bytes())
                 self.assertEqual(entry.external_attr >> 16, target.stat().st_mode)
 
+    def test_failed_index_or_zip_replace_preserves_previous_files_without_temporary(self):
+        output = self.root / "dist"
+        self.build(["one"])
+        package.archive(self.packages["one"], self.outputs["one"], output, self.root)
+        previous = self.snapshot(output)
+        self.outputs["one"].write_bytes(b"updated")
+        with patch.object(package.os, "replace", side_effect=OSError("publication failed")):
+            with self.assertRaisesRegex(OSError, "publication failed"):
+                self.build(["one"])
+            self.assertEqual(self.snapshot(output), previous)
+            with self.assertRaisesRegex(OSError, "publication failed"):
+                package.archive(self.packages["one"], self.outputs["one"], output, self.root)
+            self.assertEqual(self.snapshot(output), previous)
+
     def test_reuse_rejects_changed_bytes_metadata_and_missing_digest(self):
         self.build(["one"])
         index_path = package.index_path("release", self.root)
@@ -315,6 +326,36 @@ class PackageTests(unittest.TestCase):
         return {str(path.relative_to(destination)): (path.read_bytes(), path.stat().st_mode)
                 for path in destination.rglob("*") if path.is_file()}
 
+    def assert_install_failure(self, destination, phase, at, *, fail_restore=False):
+        """Fail one matching file by ordinal or name and require the original error after rollback."""
+        owner, operation, marker = {
+            "stage": (package.shutil, "copy2", ".stage-"),
+            "backup": (package.shutil, "copy2", ".rollback-"),
+            "publish": (package.os, "replace", ".stage-"),
+        }[phase]
+        original = getattr(owner, operation)
+        copying = operation == "copy2"
+        failure = OSError("injected copy failure" if copying else "injected publication failure")
+        calls = 0
+
+        def fail(source, target):
+            nonlocal calls
+            # Copies write to the temporary; publication renames it into place.
+            if marker in Path(target if copying else source).name:
+                calls += 1
+                if at in (calls, Path(target).name):
+                    if copying:
+                        Path(target).write_bytes(b"partial")
+                    raise failure
+            if fail_restore and Path(target).name == "proteus-one-module" and ".rollback-" in Path(source).name:
+                raise OSError("injected restore failure")
+            return original(source, target)
+
+        with patch.object(owner, operation, side_effect=fail), self.assertRaises(OSError) as caught:
+            package.install(self.packages["one"], self.outputs["one"], destination, self.root)
+        self.assertIs(caught.exception, failure)
+        return failure
+
     def test_staging_and_each_publish_failure_preserve_entire_selected_package(self):
         destination = self.root / "runtime"
         package.install(self.packages["one"], self.outputs["one"], destination, self.root)
@@ -322,63 +363,28 @@ class PackageTests(unittest.TestCase):
         previous = self.snapshot(destination)
         self.outputs["one"].write_bytes(b"updated one")
         (self.root / "LICENSE").write_text("updated license")
-        real_copy = package.shutil.copy2
-        real_replace = package.os.replace
         for phase, count in (("stage", 1), ("stage", 2), ("backup", 2),
                              ("publish", 1), ("publish", 2), ("publish", 3)):
-            calls = 0
-            def copy(source, target):
-                nonlocal calls
-                selected = ((phase == "stage" and ".stage-" in str(target)) or
-                            (phase == "backup" and ".rollback-" in str(target)))
-                if selected:
-                    calls += 1
-                    if calls == count:
-                        Path(target).write_bytes(b"partial")
-                        raise OSError("injected copy failure")
-                return real_copy(source, target)
-            def publish(source, target):
-                nonlocal calls
-                if phase == "publish" and ".stage-" in str(source):
-                    calls += 1
-                    if calls == count:
-                        raise OSError("injected publication failure")
-                return real_replace(source, target)
-            with self.subTest(phase=phase, count=count), \
-                 patch.object(package.shutil, "copy2", side_effect=copy), \
-                 patch.object(package.os, "replace", side_effect=publish), self.assertRaises(OSError):
-                package.install(self.packages["one"], self.outputs["one"], destination, self.root)
+            with self.subTest(phase=phase, count=count):
+                self.assert_install_failure(destination, phase, count)
             self.assertEqual(self.snapshot(destination), previous)
 
     def test_failed_first_install_removes_new_outputs(self):
         destination = self.root / "runtime"
-        real_replace = package.os.replace
-        def fail_metadata(source, target):
-            if Path(target).name == "module.json":
-                raise OSError("injected metadata failure")
-            return real_replace(source, target)
-        with patch.object(package.os, "replace", side_effect=fail_metadata), self.assertRaises(OSError):
-            package.install(self.packages["one"], self.outputs["one"], destination, self.root)
+        self.assert_install_failure(destination, "publish", "module.json")
         self.assertEqual(self.snapshot(destination), {})
 
     def test_failed_restore_retains_previous_binary_with_diagnostic(self):
         destination = self.root / "runtime"
         package.install(self.packages["one"], self.outputs["one"], destination, self.root)
         self.outputs["one"].write_bytes(b"updated one")
-        real_replace = package.os.replace
-        def fail(source, target):
-            source, target = Path(source), Path(target)
-            if target.name == "module.json" and ".stage-" in source.name:
-                raise OSError("injected publication failure")
-            if target.name == "proteus-one-module" and ".rollback-" in source.name:
-                raise OSError("injected restore failure")
-            return real_replace(source, target)
-        with patch.object(package.os, "replace", side_effect=fail), self.assertRaises(OSError) as caught:
-            package.install(self.packages["one"], self.outputs["one"], destination, self.root)
+        error = self.assert_install_failure(destination, "publish", "module.json", fail_restore=True)
         backups = list(destination.rglob("*.rollback-*"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), b"new one")
-        self.assertIn(str(backups[0]), "\n".join(caught.exception.__notes__))
+        diagnostic = "\n".join(error.__notes__)
+        self.assertIn(str(backups[0]), diagnostic)
+        self.assertIn("injected restore failure", diagnostic)
         self.assertFalse(list(destination.rglob("*.stage-*")))
 
     def test_digest_checks_staged_bytes_before_install_or_zip_publication(self):

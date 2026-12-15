@@ -1,5 +1,6 @@
 import { Effect } from "effect";
 import { Plugin as InputRepair } from "@opencode/core/plugin/tool-input-repair";
+import { beforeExecute } from "./plugin-hooks.mjs";
 
 // The native hook must run before Core validates a workflow's execution call.
 // It has only the selected schemas; there are no tool/session host capabilities.
@@ -8,7 +9,7 @@ export async function repairNativeCall(call, specs, signal) {
     const event = { tool: call.name, input };
     const hooks = [];
     const ctx = { tool: {
-        hook: (name, callback) => Effect.sync(() => { if (name === "execute.before") hooks.push(callback); }),
+        hook: beforeExecute(hooks),
         list: () => Effect.succeed(specs.map(spec => ({ id: spec.name, name: spec.name, description: spec.description, input: spec.input_schema }))),
     } };
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {

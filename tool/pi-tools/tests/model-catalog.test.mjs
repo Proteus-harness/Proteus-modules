@@ -54,6 +54,9 @@ test('workflow binding resolves Go before invoking host callbacks', async () => 
     });
     assert.equal(answer.status,'error');
     assert.equal(answer.failure.message,'reached-host');
-    assert.throws(() => createExport(binding('workflow','pi_loop','v1',{catalog_provider:'bad'})), /Invalid/);
+    for (const catalog_provider of ['bad', ['opencode-go'], null, 'constructor', '__proto__']) {
+        assert.throws(() => createExport(binding('workflow','pi_loop','v1',{catalog_provider})), /Invalid/);
+        assert.throws(() => createExport(binding('hook','pi_compact','v1',{catalog_provider})), /Invalid/);
+    }
     assert.throws(() => createExport(binding('context','pi_context','v1',{catalog_provider:'opencode-go'})), /Invalid/);
 });
