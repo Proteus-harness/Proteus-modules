@@ -1,23 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { catalogEntry, reasoningFields } from '../catalog-presentation.mjs';
+import { catalogEntry } from '../catalog-presentation.mjs';
 
 test('bundled reasoning options can replace live options without replacing display metadata', () => {
     const live = { id: 'sample', name: 'Live name', enabled: true, status: 'deprecated',
         get variants() { throw new Error('shadowed live efforts must not be projected'); } };
     const effortModel = { variants: [{ id: 'low' }, { id: 'medium' }], settings: { reasoningEffort: 'medium' } };
-    assert.deepEqual(catalogEntry(live, { effortModel }), {
+    assert.deepEqual(catalogEntry(live, effortModel), {
         id: 'sample', display_name: 'Live name', description: null, hidden: true,
         reasoning_efforts: ['low', 'medium'], default_reasoning_effort: 'medium',
     });
 });
 
 test('a configured default not among the advertised options stays absent', () => {
-    assert.deepEqual(reasoningFields({
-        variants: [{ id: 'high' }, { id: 'low' }], settings: { reasoningEffort: 'unknown' },
-    }), { reasoning_efforts: ['high', 'low'], default_reasoning_effort: null });
-    assert.deepEqual(reasoningFields({ variants: [] }),
-        { reasoning_efforts: [], default_reasoning_effort: null });
+    const model = { id: 'fixture', enabled: true, settings: { reasoningEffort: 'unknown' } };
+    const expected = { id: 'fixture', display_name: 'fixture', description: null, hidden: false,
+        reasoning_efforts: [], default_reasoning_effort: null };
+    assert.deepEqual(catalogEntry({ ...model, variants: [{ id: 'high' }, { id: 'low' }] }),
+        { ...expected, reasoning_efforts: ['high', 'low'] });
+    assert.deepEqual(catalogEntry({ ...model, variants: [] }), expected);
 });
 
 test('catalog label uses the stable model ID only when the native name is unusable', () => {

@@ -719,7 +719,8 @@ fn owned_digest(
     id: Uuid,
     body: &[u8],
 ) -> digest::Digest {
-    let material = row_digest(binding, p.sequence, id, p.history_revision, ordinal, body);
+    let fields = [p.sequence, p.history_revision, ordinal];
+    let material = finish_row_digest(binding_digest(FORMAT, binding, id), &fields, body);
     let mut hash = digest::Context::new(&SHA256);
     hash.update(b"ConversationOwned/v1");
     for value in [

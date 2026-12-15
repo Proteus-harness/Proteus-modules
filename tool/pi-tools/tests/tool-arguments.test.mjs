@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { executionCall } from '../../../workflow/pi-runtime/tool-arguments.mjs';
-import { createCodingToolDefinitions, validateToolArguments } from '../../../workflow/pi-runtime/upstream.mjs';
+import { createCodingToolDefinitions } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/tools/index.js";
+import { validateToolArguments } from "../node_modules/@earendil-works/pi-ai/dist/index.js";
 
 const tools = createCodingToolDefinitions('/tmp');
 function native(tool, args) {

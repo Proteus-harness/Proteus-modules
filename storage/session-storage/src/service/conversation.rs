@@ -278,19 +278,19 @@ impl ConversationSnapshot {
     }
 
     fn visit_row<T>(
-        &self,
+        prefix: &VerifiedPrefix,
+        tail: &CanonicalSnapshot,
         sequence: u64,
         read: impl FnOnce(Uuid, &[u8]) -> Result<T>,
     ) -> Result<T> {
-        if sequence <= self.prefix.rows {
-            self.prefix
+        if sequence <= prefix.rows {
+            prefix
                 .stage
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Conversation stage lock poisoned"))?
                 .read(sequence, |key, body| read(Uuid::parse_str(key)?, body))
         } else {
-            self.tail
-                .read(sequence, |row| read(row.receipt.record_id, row.body))
+            tail.read(sequence, |row| read(row.receipt.record_id, row.body))
         }
     }
 }
@@ -326,13 +326,13 @@ impl RecordSnapshot for ConversationSnapshot {
             return Ok(None);
         }
         let sequence = self.cursor.position + 1;
-        let mut cursor = self.cursor.clone();
-        let record = self.visit_row(sequence, |key, body| {
-            cursor.hash.update(body);
-            decode(&self.prefix.root, self.id, sequence, key, body)
+        let record = Self::visit_row(&self.prefix, &self.tail, sequence, |key, body| {
+            let record = decode(&self.prefix.root, self.id, sequence, key, body)?;
+            // Both pinned readers return the visitor's result without another fallible step.
+            self.cursor.hash.update(body);
+            Ok(record)
         })?;
-        cursor.position = sequence;
-        self.cursor = cursor;
+        self.cursor.position = sequence;
         Ok(Some(record))
     }
 
@@ -353,7 +353,7 @@ impl RecordSnapshot for ConversationSnapshot {
         }
         let mut hash = HashContext::new(&SHA256);
         for position in 1..=sequence {
-            self.visit_row(position, |_, body| {
+            Self::visit_row(&self.prefix, &self.tail, position, |_, body| {
                 hash.update(body);
                 Ok(())
             })?;
@@ -413,6 +413,10 @@ impl WriterBackend {
 }
 
 impl JournalBackend for WriterBackend {
+    fn conversation_root(&self) -> Option<&Path> {
+        Some(&self.owner.root)
+    }
+
     fn snapshot(&mut self, _: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
         if let Some((prefix, previous, hash)) = &self.verified {
             let tail = open_tail(&self.owner)?;
@@ -445,7 +449,7 @@ impl JournalBackend for WriterBackend {
     fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
         let (prefix, _tail, hash, fold) =
             replay_pinned(&self.owner, id, &|| false, |fold, record, _| {
-                fold.apply_replayed(id, record.into())
+                fold.apply_replayed(id, record.into(), |_| {})
             })?;
         self.verified = Some((prefix, fold.revision(), hash));
         Ok(Some(fold))

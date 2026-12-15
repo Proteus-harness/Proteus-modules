@@ -63,27 +63,16 @@ struct CheckpointSuffix<'a> {
 }
 
 impl DisplayWriter {
-    pub fn new(budget: u64) -> Option<Self> {
-        Self::open(budget, None)
-    }
-
-    pub fn for_jsonl(budget: u64, source_bytes: u64) -> Option<Self> {
-        // Do not reserve a bigger transient buffer for short sources, or when
-        // the remaining staging budget offers too little space to batch.
-        if source_bytes >= LARGE_JSONL_STAGE_MIN_SOURCE_BYTES
-            && budget >= LARGE_JSONL_STAGE_BUFFER_BYTES as u64
-        {
-            Self::open(budget, Some(LARGE_JSONL_STAGE_BUFFER_BYTES))
-        } else {
-            Self::new(budget)
-        }
-    }
-
-    fn open(budget: u64, capacity: Option<usize>) -> Option<Self> {
+    pub fn new(budget: u64, jsonl_extent: Option<u64>) -> Option<Self> {
+        // Only a large physical JSONL source with enough remaining budget
+        // uses the larger transient buffer. Other sources keep the default.
+        let batch = jsonl_extent.is_some_and(|bytes| bytes >= LARGE_JSONL_STAGE_MIN_SOURCE_BYTES)
+            && budget >= LARGE_JSONL_STAGE_BUFFER_BYTES as u64;
         let file = tempfile::tempfile().ok()?;
-        let writer = match capacity {
-            Some(bytes) => BufWriter::with_capacity(bytes, file),
-            None => BufWriter::new(file),
+        let writer = if batch {
+            BufWriter::with_capacity(LARGE_JSONL_STAGE_BUFFER_BYTES, file)
+        } else {
+            BufWriter::new(file)
         };
         Some(Self {
             writer: Limited {
@@ -292,23 +281,17 @@ impl DisplayWriter {
     }
 
     pub fn finish_projection(self, revision: StorageRevision) -> Option<DisplayRecords> {
+        let bytes = self.budget - self.writer.remaining;
         // The strict fold numbers every physical record, including those omitted
         // from display. Equality therefore proves every record is a staged Append.
         let canonical_has_same_payload = self.append_records == revision.session_seq
             || (revision.session_seq == 1 && revision.history_revision == 1);
-        if canonical_has_same_payload
-            && self.budget - self.writer.remaining >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64
-        {
+        if canonical_has_same_payload && bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64 {
             // This private stage is being discarded, not published. Do not
             // write its remaining buffer just to close the temporary file.
             drop(self.writer.out.into_parts());
             return None;
         }
-        self.finish()
-    }
-
-    fn finish(self) -> Option<DisplayRecords> {
-        let bytes = self.budget - self.writer.remaining;
         let file = self.writer.out.into_inner().ok()?;
         // This private stage is complete. Small snapshots need no more read
         // buffer than their entire contents; retain normal buffering for larger ones.
@@ -340,7 +323,7 @@ fn unchanged_checkpoint_can_stay_at_the_baseline_limit() {
 
     let owner = (new_turn_id(), new_thread_id());
     let messages = [CanonicalMessage::text(MessageRole::User, "same")];
-    let mut writer = DisplayWriter::new(4096).unwrap();
+    let mut writer = DisplayWriter::new(4096, None).unwrap();
     writer.keep_checkpoint(
         owner,
         (&messages[..]).into(),
@@ -364,7 +347,7 @@ fn display_checkpoint_staging_keeps_changed_messages_and_resets_at_barriers() {
         storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION},
     };
 
-    let mut writer = DisplayWriter::new(192 * 1024).unwrap();
+    let mut writer = DisplayWriter::new(192 * 1024, None).unwrap();
     let session_id = new_session_id();
     let thread = new_thread_id();
     let turn = new_turn_id();
@@ -449,7 +432,13 @@ fn display_checkpoint_staging_keeps_changed_messages_and_resets_at_barriers() {
     stage(Checkpoint, last, None, other_turn, other_thread, 1);
     assert!(writer.checkpoint.is_none());
 
-    let mut display = writer.finish().unwrap();
+    let n = expected.len() as u64;
+    let mut display = writer
+        .finish_projection(StorageRevision {
+            session_seq: n,
+            history_revision: n,
+        })
+        .unwrap();
     display.reader.rewind().unwrap();
     let mut scratch = Vec::new();
     for record in expected {
@@ -466,9 +455,11 @@ fn finished_small_stages_bound_their_reader_without_losing_bytes() {
     let default = BufReader::new(tempfile::tempfile().unwrap()).capacity();
     for size in [0, 1, 317, 8191, 8192, 12_345] {
         let expected = vec![b'x'; size];
-        let mut writer = DisplayWriter::new(MAX_STAGING_BYTES).unwrap();
+        let mut writer = DisplayWriter::new(MAX_STAGING_BYTES, None).unwrap();
         writer.writer.write_all(&expected).unwrap();
-        let mut stage = writer.finish().unwrap();
+        let mut stage = writer
+            .finish_projection(StorageRevision::default())
+            .unwrap();
         assert_eq!(stage.bytes, size as u64);
         let capacity = if size < 8192 { size.max(1) } else { default };
         assert_eq!(stage.reader.capacity(), capacity);
@@ -482,38 +473,29 @@ fn finished_small_stages_bound_their_reader_without_losing_bytes() {
 #[cfg(test)]
 #[test]
 fn display_writer_batches_large_jsonl_and_keeps_small_default() {
-    let small = DisplayWriter::new(MAX_STAGING_BYTES)
-        .unwrap()
-        .writer
-        .out
-        .capacity();
-    assert_eq!(
-        DisplayWriter::for_jsonl(MAX_STAGING_BYTES, LARGE_JSONL_STAGE_MIN_SOURCE_BYTES - 1)
-            .unwrap()
-            .writer
-            .out
-            .capacity(),
-        small
-    );
-    assert_eq!(
-        DisplayWriter::for_jsonl(
-            LARGE_JSONL_STAGE_BUFFER_BYTES as u64 - 1,
-            LARGE_JSONL_STAGE_MIN_SOURCE_BYTES
-        )
-        .unwrap()
-        .writer
-        .out
-        .capacity(),
-        small
-    );
-    assert_eq!(
-        DisplayWriter::for_jsonl(MAX_STAGING_BYTES, LARGE_JSONL_STAGE_MIN_SOURCE_BYTES)
-            .unwrap()
-            .writer
-            .out
-            .capacity(),
-        LARGE_JSONL_STAGE_BUFFER_BYTES
-    );
+    let default = BufWriter::new(tempfile::tempfile().unwrap()).capacity();
+    let source = LARGE_JSONL_STAGE_MIN_SOURCE_BYTES;
+    let batch_budget = LARGE_JSONL_STAGE_BUFFER_BYTES as u64;
+    for (extent, budget, expected) in [
+        (None, MAX_STAGING_BYTES, default),
+        (Some(source - 1), MAX_STAGING_BYTES, default),
+        (Some(source), batch_budget - 1, default),
+        (Some(source), batch_budget, LARGE_JSONL_STAGE_BUFFER_BYTES),
+        (
+            Some(source + 1),
+            MAX_STAGING_BYTES,
+            LARGE_JSONL_STAGE_BUFFER_BYTES,
+        ),
+        (Some(0), 0, default),
+    ] {
+        let writer = DisplayWriter::new(budget, extent).unwrap();
+        assert_eq!(
+            writer.writer.out.capacity(),
+            expected,
+            "{extent:?}/{budget}"
+        );
+        assert_eq!(writer.writer.remaining, budget);
+    }
 }
 
 #[cfg(test)]
@@ -545,14 +527,18 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
             tool_results: vec![],
         }),
     };
+    let revision = StorageRevision {
+        session_seq: 1,
+        history_revision: 1,
+    };
     let mut expected_line = serde_json::to_vec(&record).unwrap();
     expected_line.push(b'\n');
     for mut writer in [
-        DisplayWriter::new(MAX_STAGING_BYTES).unwrap(),
-        DisplayWriter::for_jsonl(MAX_STAGING_BYTES, LARGE_JSONL_STAGE_MIN_SOURCE_BYTES).unwrap(),
+        DisplayWriter::new(MAX_STAGING_BYTES, None).unwrap(),
+        DisplayWriter::new(MAX_STAGING_BYTES, Some(LARGE_JSONL_STAGE_MIN_SOURCE_BYTES)).unwrap(),
     ] {
         writer.push(&record, false).unwrap();
-        let mut stage = writer.finish().unwrap();
+        let mut stage = writer.finish_projection(revision).unwrap();
         stage.reader.rewind().unwrap();
         let mut bytes = Vec::new();
         stage.reader.read_until(b'\n', &mut bytes).unwrap();
@@ -565,8 +551,8 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
     }
     let budget = LARGE_JSONL_STAGE_BUFFER_BYTES as u64;
     for mut writer in [
-        DisplayWriter::new(budget).unwrap(),
-        DisplayWriter::for_jsonl(budget, LARGE_JSONL_STAGE_MIN_SOURCE_BYTES).unwrap(),
+        DisplayWriter::new(budget, None).unwrap(),
+        DisplayWriter::new(budget, Some(LARGE_JSONL_STAGE_MIN_SOURCE_BYTES)).unwrap(),
     ] {
         for _ in 0..budget / expected_line.len() as u64 {
             writer.push(&record, false).unwrap();
@@ -575,22 +561,55 @@ fn display_writer_keeps_stage_bytes_budget_and_failed_flush_fallback() {
     }
 
     // Controlled local I/O failure on an ordinary file opened read-only.
-    // An earlier error from push or a later error from finish are both a
+    // An earlier error from push or a later error from finish_projection are both a
     // private staging failure, never a published display snapshot.
     let file = tempfile::NamedTempFile::new().unwrap();
-    let cap = DisplayWriter::new(MAX_STAGING_BYTES)
+    let cap = DisplayWriter::new(MAX_STAGING_BYTES, None)
         .unwrap()
         .writer
         .out
         .capacity();
     for capacity in [cap, LARGE_JSONL_STAGE_BUFFER_BYTES] {
-        let mut failing = DisplayWriter::new(MAX_STAGING_BYTES).unwrap();
+        let mut failing = DisplayWriter::new(MAX_STAGING_BYTES, None).unwrap();
         failing.writer.out = BufWriter::with_capacity(capacity, File::open(file.path()).unwrap());
         let projection = failing
             .push(&record, false)
             .ok()
-            .and_then(|()| failing.finish());
+            .and_then(|()| failing.finish_projection(revision));
         assert!(projection.is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn projection_finish_checks_exact_byte_boundary_and_does_not_flush_discard() {
+    let limit = SESSION_STORAGE_PAGE_BYTE_BUDGET;
+    for (bytes, appends, seq, rev, discarded) in [
+        (limit - 1, 2, 2, 2, false),
+        (limit, 2, 2, 2, true),
+        (limit + 1, 2, 2, 2, true),
+        (limit, 0, 1, 1, true),
+        (limit, 0, 1, 0, false),
+        (limit, 2, 3, 2, false),
+    ] {
+        let mut writer = DisplayWriter::new(MAX_STAGING_BYTES, None).unwrap();
+        writer.append_records = appends;
+        let file = writer.writer.out.get_ref().try_clone().unwrap();
+        writer.writer.write_all(&vec![b'x'; bytes - 1]).unwrap();
+        writer.writer.write_all(b"x").unwrap();
+        assert_eq!(file.metadata().unwrap().len(), (bytes - 1) as u64);
+        let stage = writer.finish_projection(StorageRevision {
+            session_seq: seq,
+            history_revision: rev,
+        });
+        assert_eq!(
+            stage.as_ref().map(|s| s.bytes),
+            (!discarded).then_some(bytes as u64)
+        );
+        assert_eq!(
+            file.metadata().unwrap().len(),
+            (bytes - usize::from(discarded)) as u64
+        );
     }
 }
 
@@ -768,7 +787,7 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
     };
 
     let id = new_session_id();
-    let mut writer = DisplayWriter::new(MAX_STAGING_BYTES).unwrap();
+    let mut writer = DisplayWriter::new(MAX_STAGING_BYTES, None).unwrap();
     for (index, size) in [100, 200, 64 * 1024, 300].into_iter().enumerate() {
         writer
             .push(
@@ -794,7 +813,12 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
             )
             .unwrap();
     }
-    let mut reader = writer.finish().unwrap();
+    let mut reader = writer
+        .finish_projection(StorageRevision {
+            session_seq: 4,
+            history_revision: 4,
+        })
+        .unwrap();
     reader.reader.rewind().unwrap();
     let mut scratch = Vec::new();
     for expected in 1..=2 {

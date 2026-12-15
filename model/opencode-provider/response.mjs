@@ -1,5 +1,6 @@
 import { savedPart } from './part-fields.mjs';
 import { randomUUID } from 'node:crypto';
+import { canonicalTokenUsage } from '../../components/model-runtime-js/token-usage.mjs';
 import { hasVisibleText, reasoningDelta, textDelta } from '../../components/model-runtime-js/visible-delta.mjs';
 import { assistantMessage, modelPart } from '../../components/model-runtime-js/response.mjs';
 
@@ -36,12 +37,7 @@ function canonicalUsage(usage) {
     const cacheWrite = optionalTokenCount(usage.cacheWriteInputTokens);
     const reasoning = optionalTokenCount(usage.reasoningTokens);
     if (input === null || output === null) return null;
-    return {
-        input_tokens: input, output_tokens: output,
-        cached_input_tokens: cacheRead,
-        cache_creation_input_tokens: cacheWrite,
-        reasoning_output_tokens: reasoning,
-    };
+    return canonicalTokenUsage(input, output, cacheRead, cacheWrite, reasoning);
 }
 
 function isJson(value, seen = new Set()) {

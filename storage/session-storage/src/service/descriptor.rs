@@ -1,7 +1,7 @@
 //! Resolve one session or reserve its descriptor. Catalog scans and writer
 //! acquisition consume these descriptors, not the other way around.
 use super::*;
-use crate::backend::FormatCheck;
+use crate::backend::{FormatCheck, is_legacy_journal_name};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn milliseconds(time: SystemTime) -> i64 {
@@ -39,11 +39,7 @@ pub(super) fn open_selected(
     path: &Path,
     conversation_only: bool,
 ) -> Result<StorageSessionDescriptor> {
-    let path = if path
-        .file_name()
-        .and_then(BackendKind::from_journal_file_name)
-        .is_some()
-    {
+    let path = if path.file_name().is_some_and(is_legacy_journal_name) {
         path.parent()
             .context("record location has no session parent")?
     } else {

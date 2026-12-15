@@ -223,6 +223,21 @@ impl CanonicalSnapshot {
         Ok(i64::try_from(session_seq - self.base_session_seq)?)
     }
 
+    fn read_selected<T>(
+        &self,
+        lookup: Lookup<'_>,
+        visit: impl FnOnce(CanonicalRecord<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        read_one(
+            &self.db,
+            &self.binding,
+            self.base_session_seq,
+            self.head,
+            lookup,
+            visit,
+        )
+    }
+
     /// A provisional reader can stop before fetching a large BLOB. The length
     /// and authenticated body come from the same pinned read transaction.
     /// None means the body exceeded the caller's budget, never a missing row.
@@ -232,14 +247,7 @@ impl CanonicalSnapshot {
         max_body: usize,
         visit: impl FnOnce(CanonicalRecord<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
-        read_one(
-            &self.db,
-            &self.binding,
-            self.base_session_seq,
-            self.head,
-            Lookup::Bounded(self.ordinal(session_seq)?, max_body),
-            visit,
-        )
+        self.read_selected(Lookup::Bounded(self.ordinal(session_seq)?, max_body), visit)
     }
 
     /// Seek within the already pinned logical extent and authenticate the
@@ -249,15 +257,8 @@ impl CanonicalSnapshot {
         session_seq: u64,
         visit: impl FnOnce(CanonicalRecord<'_>) -> Result<T>,
     ) -> Result<T> {
-        read_one(
-            &self.db,
-            &self.binding,
-            self.base_session_seq,
-            self.head,
-            Lookup::Sequence(self.ordinal(session_seq)?),
-            visit,
-        )?
-        .context("missing canonical Conversation record")
+        self.read_selected(Lookup::Sequence(self.ordinal(session_seq)?), visit)?
+            .context("missing canonical Conversation record")
     }
 
     /// Find a particular durable row by operation ID. Absence is only exposed
@@ -268,18 +269,9 @@ impl CanonicalSnapshot {
         visit: impl FnOnce(CanonicalRecord<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
         ensure!(!record_id.is_nil(), "missing canonical operation identity");
-        let result = read_one(
-            &self.db,
-            &self.binding,
-            self.base_session_seq,
-            self.head,
-            Lookup::RecordId(
-                record_id
-                    .hyphenated()
-                    .encode_lower(&mut Uuid::encode_buffer()),
-            ),
-            visit,
-        )?;
+        let mut key_buffer = Uuid::encode_buffer();
+        let key = record_id.hyphenated().encode_lower(&mut key_buffer);
+        let result = self.read_selected(Lookup::RecordId(key), visit)?;
         if result.is_none() {
             self.visit_after(self.base_session_seq, |_| Ok(()))?;
         }
@@ -398,12 +390,8 @@ fn read_one<T>(
         return Ok(None);
     };
     if let Lookup::Bounded(_, budget) = lookup {
-        let bytes = usize::try_from(row.get::<_, i64>(3)?)?;
-        ensure!(
-            bytes > HEADER && bytes - HEADER <= MAX_BODY,
-            "invalid canonical Conversation record size"
-        );
-        if bytes - HEADER > budget {
+        let body_len = canonical_body_len(usize::try_from(row.get::<_, i64>(3)?)?)?;
+        if body_len > budget {
             return Ok(None);
         }
     }
@@ -492,6 +480,13 @@ fn visit_rows(
     Ok(())
 }
 
+fn canonical_body_len(payload_len: usize) -> Result<usize> {
+    payload_len
+        .checked_sub(HEADER)
+        .filter(|len| (1..=MAX_BODY).contains(len))
+        .context("invalid canonical Conversation record size")
+}
+
 fn decode_record<'a>(
     binding: &ConversationBinding,
     base_session_seq: u64,
@@ -504,10 +499,7 @@ fn decode_record<'a>(
         .context("invalid canonical Conversation record ordinal")?;
     let record_id = uuid_key(row, 1, "invalid canonical Conversation record ID")?;
     let payload = sqlite_rows::payload_bytes(row, 2)?;
-    ensure!(
-        payload.len() > HEADER && payload.len() - HEADER <= MAX_BODY,
-        "invalid canonical Conversation record size"
-    );
+    canonical_body_len(payload.len())?;
     let previous = CanonicalRevision {
         session_seq: session_seq - 1,
         history_revision: u64::from_be_bytes(payload[..8].try_into()?),
@@ -546,17 +538,16 @@ fn valid_transition(previous: CanonicalRevision, current: CanonicalRevision) -> 
 
 impl CanonicalAppend<'_> {
     fn digest(&self, binding: &ConversationBinding, base_session_seq: u64) -> digest::Digest {
-        let mut hash = binding_digest(CANONICAL_FORMAT, binding, self.record_id);
-        for value in [
-            base_session_seq,
-            self.current.session_seq,
-            self.previous.history_revision,
-            self.current.history_revision,
-        ] {
-            hash.update(&value.to_be_bytes());
-        }
-        hash.update(self.body);
-        hash.finish()
+        finish_row_digest(
+            binding_digest(CANONICAL_FORMAT, binding, self.record_id),
+            &[
+                base_session_seq,
+                self.current.session_seq,
+                self.previous.history_revision,
+                self.current.history_revision,
+            ],
+            self.body,
+        )
     }
 
     fn into_receipt(self, binding: &ConversationBinding, hash: digest::Digest) -> CanonicalReceipt {

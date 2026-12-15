@@ -166,15 +166,6 @@ impl rusqlite::types::FromSql for StoredHash {
     }
 }
 
-fn fingerprint_hex(hash: &Sha256) -> String {
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(64);
-    for byte in hash.clone().finalize() {
-        write!(&mut hex, "{byte:02x}").expect("writing to String");
-    }
-    hex
-}
-
 fn save_head(
     conn: &Connection,
     revision: StorageRevision,
@@ -188,7 +179,7 @@ fn save_head(
             FORMAT,
             i64::try_from(revision.session_seq)?,
             i64::try_from(revision.history_revision)?,
-            fingerprint_hex(hash),
+            record_store::object_io::lower_hex(&hash.clone().finalize()),
             &hash.serialize()[..],
             i64::try_from(suffix_bytes)?
         ],
@@ -306,15 +297,9 @@ pub(super) fn restore(conn: &Connection, id: SessionId, head: &Head) -> Result<O
         i64::try_from(head.revision.session_seq)?
     ])?;
     while let Some(row) = rows.next()? {
-        fold.apply_replayed(
-            id,
-            record::decode_for_session(
-                id,
-                u64::try_from(row.get::<_, i64>(0)?)?,
-                payload_bytes(row, 1)?,
-            )?
-            .into(),
-        )?;
+        let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
+        let record = record::decode_for_session(id, sequence, payload_bytes(row, 1)?)?;
+        fold.apply_replayed(id, record.into(), |_| {})?;
     }
     Ok((fold.revision() == head.revision).then_some(fold))
 }
@@ -351,7 +336,7 @@ pub(super) fn stage_display(
     budget: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<crate::display::DisplayRecords>> {
-    let mut stage = crate::display::DisplayWriter::new(budget);
+    let mut stage = crate::display::DisplayWriter::new(budget, None);
     if stage.is_none() {
         return Ok(None);
     }

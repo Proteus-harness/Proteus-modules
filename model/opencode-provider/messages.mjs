@@ -85,7 +85,8 @@ export async function toNativeRequest(request, model, { signal, modelInfo } = {}
         if (!Array.isArray(message.parts)) unsupported('Invalid canonical message parts');
         const role = nativeRoles[message.role];
         if (!role) unsupported('Unsupported canonical message role');
-        const content = [];
+        // The SDK accepts a single part; stage an array only once there are two.
+        let content;
         for (let index = 0; index < message.parts.length; index++) {
             const payload = message.parts[index].payload;
             const toolCall = payload.ToolCall;
@@ -125,10 +126,13 @@ export async function toNativeRequest(request, model, { signal, modelInfo } = {}
             } else unsupported('Unsupported canonical model content: ' + Object.keys(payload).join(','));
             const extra = nativeExtras(message, index, native.type);
             // nativeExtras owns its filtered object; canonical fields still win on overlap.
-            content.push(extra === undefined ? native : Object.assign(extra, native));
+            if (extra !== undefined) native = Object.assign(extra, native);
+            if (content === undefined) content = native;
+            else if (Array.isArray(content)) content.push(native);
+            else content = [content, native];
         }
         const header = message.metadata?.opencode_native?.header;
-        messages.push({ id: message.id, role, content,
+        messages.push({ id: message.id, role, content: content ?? [],
             ...(header?.providerMetadata ? { providerMetadata: header.providerMetadata } : {}),
             ...(header?.metadata ? { metadata: header.metadata } : {}),
             ...(header?.native ? { native: header.native } : {}),

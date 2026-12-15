@@ -3,8 +3,7 @@
 //! history semantics, and must verify the external base seal before binding.
 
 use std::{
-    fmt,
-    fs::{self, OpenOptions},
+    fmt, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -149,14 +148,7 @@ impl SqliteConversationWriter {
         fs::create_dir(&slot)?;
         sync_directory(&scope)?;
         let path = slot.join(FILE_NAME);
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(&path)?;
+        let file = sqlite_rows::reserve_fresh(&path)?;
         let mut db = open_writer(&path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(sqlite_rows::WRITER_JOURNAL_SCHEMA)?;
@@ -222,7 +214,7 @@ impl SqliteConversationWriter {
         }
         let lease = lock_slot(&slot)?;
         let path = existing_database(&slot)?;
-        verify(&open_reader(&path)?)?;
+        verify(&sqlite_rows::open_untrusted_pinned(&path)?)?;
         let db = open_writer(&path)?;
         Ok(Self {
             db,
@@ -418,18 +410,12 @@ fn verify_tip(
 fn open_read_transaction(root: &Path, binding: &ConversationBinding) -> Result<Connection> {
     let (scope, slot) = paths(root, binding)?;
     canonical_directory(&scope)?;
-    open_reader(&existing_database(&slot)?)
+    sqlite_rows::open_untrusted_pinned(&existing_database(&slot)?)
 }
 
 fn open_writer(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     sqlite_rows::configure_writer(&db)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    Ok(db)
-}
-
-fn open_reader(path: &Path) -> Result<Connection> {
-    let db = sqlite_rows::open_pinned(path)?;
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
     Ok(db)
 }
@@ -607,7 +593,11 @@ impl CheckedTurn {
         current: u64,
         body: &[u8],
     ) -> Self {
-        let hash = row_digest(binding, sequence, operation_id, previous, current, body);
+        let hash = finish_row_digest(
+            binding_digest(FORMAT, binding, operation_id),
+            &[sequence, previous, current],
+            body,
+        );
         Self {
             operation_id,
             generation: binding.generation,
@@ -661,16 +651,9 @@ fn decode<'a>(
     Ok((turn, body))
 }
 
-fn row_digest(
-    identity: &ConversationBinding,
-    seq: u64,
-    key: Uuid,
-    prev: u64,
-    next: u64,
-    body: &[u8],
-) -> digest::Digest {
-    let mut hash = binding_digest(FORMAT, identity, key);
-    for value in [seq, prev, next] {
+// Each format fixes its own domain and ordered coordinates before adding the same body.
+fn finish_row_digest(mut hash: digest::Context, fields: &[u64], body: &[u8]) -> digest::Digest {
+    for value in fields {
         hash.update(&value.to_be_bytes());
     }
     hash.update(body);

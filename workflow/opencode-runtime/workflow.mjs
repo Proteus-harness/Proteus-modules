@@ -261,24 +261,22 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
     }
 }
 
-export function createWorkflowExport(binding) {
-    return createExport(binding);
-}
+export const createWorkflowExport = workflowExportFactory();
 
 // Only the installed component broker decodes both inputs and callback replies.
-export function createBrokerWorkflowExport(binding) {
-    return createExport(binding, JSON_BROKER);
-}
+export const createBrokerWorkflowExport = workflowExportFactory(JSON_BROKER);
 
-function createExport(binding, ownership) {
-    const invalid = "Invalid OpenCode workflow binding";
-    const manifest = fixedManifest(binding, { module_id: "opencode_loop", slot: "workflow" }, "select_one", invalid);
-    if (Object.keys(binding.module_config).length) throw new Error(invalid);
-    return {
-        manifest,
-        invoke(method, params, invocation) {
-            if (method !== "run") throw new Error("Unsupported workflow method " + method);
-            return workflow(params, invocation, ownership);
-        },
+function workflowExportFactory(ownership) {
+    return binding => {
+        const invalid = "Invalid OpenCode workflow binding";
+        const manifest = fixedManifest(binding, { module_id: "opencode_loop", slot: "workflow" }, "select_one", invalid);
+        if (Object.keys(binding.module_config).length) throw new Error(invalid);
+        return {
+            manifest,
+            invoke(method, params, invocation) {
+                if (method !== "run") throw new Error("Unsupported workflow method " + method);
+                return workflow(params, invocation, ownership);
+            },
+        };
     };
 }

@@ -4,7 +4,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{env, path::PathBuf};
 
-pub(super) fn key(config: &Value) -> Result<String> {
+pub(in crate::adapters::openai) fn key(config: &Value) -> Result<String> {
     if let Some(key) = config.get("api_key") {
         return Ok(nonempty(key.as_str())
             .context("invalid explicit OpenCode API key")?

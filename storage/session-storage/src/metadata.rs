@@ -1,7 +1,7 @@
 //! Metadata CAS and its operation receipt commit in one atomic document.
 use crate::io::{
     BorrowedText, atomic_write, bounded_file_eq, bounded_read, bounded_read_with_size_hint,
-    digest_hex, digest_matches, sha256_hex,
+    digest_hex, digest_matches, optional_file, sha256_hex,
 };
 use anyhow::{Result, ensure};
 use proteus_contracts::contracts::session_storage::{
@@ -16,6 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 const FILE: &str = ".storage-metadata.json";
+const OBJECTS: &str = ".metadata-objects";
 const UPLOAD_PREFIX: &str = ".blob-operation-";
 const MAX_ENVELOPE: usize = 16 * 1024 * 1024;
 // Capacity hint only for ordinary small ledgers; the read still enforces MAX_ENVELOPE.
@@ -46,17 +47,9 @@ struct Receipt<Text = String> {
 // Reads still validate every receipt, but do not need an operation index.
 type CheckedReceipts<'a> = crate::io::CheckedMap<Uuid, Receipt<BorrowedText<'a>>>;
 
-fn missing(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-}
 fn envelope_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
-    match bounded_read_with_size_hint(&dir.join(FILE), MAX_ENVELOPE, ENVELOPE_READ_HINT) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if missing(&error) => Ok(None),
-        Err(error) => Err(error),
-    }
+    let read = bounded_read_with_size_hint(&dir.join(FILE), MAX_ENVELOPE, ENVELOPE_READ_HINT);
+    optional_file(read)
 }
 
 fn load(dir: &Path) -> Result<Envelope> {
@@ -84,7 +77,6 @@ pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocume
 }
 // Both callers supply a single ASCII hex component.
 fn metadata_object_path(dir: &Path, hash: &str) -> PathBuf {
-    const OBJECTS: &str = ".metadata-objects";
     const EXTENSION: &str = ".json";
     let mut path = PathBuf::with_capacity(
         dir.as_os_str().len() + OBJECTS.len() + hash.len() + EXTENSION.len() + 2,
@@ -96,6 +88,11 @@ fn metadata_object_path(dir: &Path, hash: &str) -> PathBuf {
     path
 }
 impl StoredDocument {
+    fn checked_path(&self, dir: &Path, invalid: &str) -> Result<PathBuf> {
+        ensure!(crate::io::is_sha256_hex(&self.object_sha256), "{invalid}");
+        Ok(metadata_object_path(dir, &self.object_sha256))
+    }
+
     fn read_verified_bytes(&self, path: &Path, mismatch: &str) -> Result<Vec<u8>> {
         let bytes = bounded_read(path, SESSION_STORAGE_MAX_METADATA_BYTES)?;
         ensure!(
@@ -109,12 +106,8 @@ impl StoredDocument {
 fn hydrate(dir: &Path, stored: Option<StoredDocument>) -> Result<Option<StorageMetadataDocument>> {
     stored
         .map(|stored| {
-            ensure!(
-                crate::io::is_sha256_hex(&stored.object_sha256),
-                "invalid metadata object hash"
-            );
             let bytes = stored.read_verified_bytes(
-                &metadata_object_path(dir, &stored.object_sha256),
+                &stored.checked_path(dir, "invalid metadata object hash")?,
                 "metadata object hash mismatch",
             )?;
             let value = serde_json::from_slice(&bytes)?;
@@ -143,7 +136,7 @@ pub(crate) fn visit_blob_receipts(
     cancelled: &dyn Fn() -> bool,
     mut visit: impl FnMut(StorageBlobRef) -> Result<()>,
 ) -> Result<()> {
-    let objects = dir.join(".metadata-objects");
+    let objects = dir.join(OBJECTS);
     match std::fs::symlink_metadata(dir.join(FILE)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             ensure!(!objects.try_exists()?, "missing metadata ledger");
@@ -182,11 +175,7 @@ pub(crate) fn visit_blob_receipts(
         let Some(stored) = &receipt.document else {
             continue;
         };
-        ensure!(
-            crate::io::is_sha256_hex(&stored.object_sha256),
-            "invalid metadata object name"
-        );
-        let path = metadata_object_path(dir, &stored.object_sha256);
+        let path = stored.checked_path(dir, "invalid metadata object name")?;
         let metadata = std::fs::symlink_metadata(&path)?;
         ensure!(
             record_store::regular_unique(&metadata) && objects.canonicalize()? == objects,
@@ -277,14 +266,14 @@ fn current_document(
     if !key.ends_with(".json") || key.starts_with(".storage-") {
         return Ok(None);
     }
-    match bounded_read(&dir.join(key), SESSION_STORAGE_MAX_METADATA_BYTES) {
-        Ok(bytes) => Ok(Some(StorageMetadataDocument {
-            etag: sha256_hex(&bytes),
-            value: serde_json::from_slice(&bytes)?,
-        })),
-        Err(error) if missing(&error) => Ok(None),
-        Err(error) => Err(error),
-    }
+    let read = bounded_read(&dir.join(key), SESSION_STORAGE_MAX_METADATA_BYTES);
+    let Some(bytes) = optional_file(read)? else {
+        return Ok(None);
+    };
+    Ok(Some(StorageMetadataDocument {
+        etag: sha256_hex(&bytes),
+        value: serde_json::from_slice(&bytes)?,
+    }))
 }
 // The persisted etag commits to the raw operation UUID followed by the exact JSON object bytes.
 fn document_etag(id: Uuid, bytes: &[u8]) -> Digest {

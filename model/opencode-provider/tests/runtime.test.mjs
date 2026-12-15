@@ -41,11 +41,10 @@ test('real pinned OpenCode metadata exposes Go without config aliases or credent
     assert.equal(description.capabilities.max_input_tokens, 1_000_000);
     assert.equal(description.capabilities.max_output_tokens, 384_000);
     assert.equal(description.capabilities.supports_freeform_tools, false);
-    const info = await runtime.info(flash.id, signal());
-    assert.equal(info.settings.baseURL, 'https://opencode.ai/zen/go/v1');
-    assert.equal(info.package, '@opencode/ai/providers/openai-compatible');
-    const resolved = await runtime.resolve(flash.id, 'high', { type: 'key', key: 'synthetic-key' }, signal());
-    assert.ok(resolved.model);
+    const { model, modelInfo } = await runtime.resolve(flash.id, 'high', { type: 'key', key: 'synthetic-key' }, signal());
+    assert.ok(model);
+    assert.equal(modelInfo.settings.baseURL, 'https://opencode.ai/zen/go/v1');
+    assert.equal(modelInfo.package, '@opencode/ai/providers/openai-compatible');
     await assert.rejects(runtime.resolve(flash.id, 'xhigh', { type: 'key', key: 'synthetic-key' }, signal()), /Unsupported/);
     await assert.rejects(runtime.describe('missing', signal()), /unavailable/);
 });

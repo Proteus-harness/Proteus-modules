@@ -323,7 +323,7 @@ fn hydrate(
     if candidate.payload_bytes > *remaining as u64 {
         return Ok(None);
     }
-    let (record, _) = codec::decode(dir, session, candidate.line)?;
+    let (record, _) = codec::decode(dir, session, candidate.line, None)?;
     let bytes = compact_json_len(&record)?;
     let Some(left) = remaining.checked_sub(bytes) else {
         return Ok(None);

@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::response::from_openai_response_with_ids;
+use super::response::from_openai_response;
 use crate::adapters::sse::take_string;
 use crate::model_standard::{ModelFailure, ModelStreamEvent};
 
@@ -67,7 +67,7 @@ pub(super) fn terminal_response(
     response: Value,
     ids: &std::collections::HashMap<String, crate::domain::MessageId>,
 ) -> ModelStreamEvent {
-    match from_openai_response_with_ids(response, ids) {
+    match from_openai_response(response, Some(ids)) {
         Ok(response) => ModelStreamEvent::Response { response },
         Err(error) => ModelStreamEvent::Error {
             failure: ModelFailure::other(format!("failed to parse final response: {error}")),

@@ -1,7 +1,7 @@
 //! Lossless content-defined chunks shared by large journal payloads.
 use crate::io::{
-    MAX_PAYLOAD_BYTES, atomic_write, bounded_file_eq, bounded_read_into, digest_matches,
-    sha256_hex, sha256_matches,
+    MAX_PAYLOAD_BYTES, SharedObject::BlobChunk, atomic_write, bounded_file_eq, bounded_read_into,
+    digest_matches, sha256_hex, sha256_matches, shared_object_dir,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -50,26 +50,6 @@ const fn gear_table() -> [u64; 256] {
     table
 }
 const GEAR: [u64; 256] = gear_table();
-
-fn chunk_directory(session: &Path) -> PathBuf {
-    let mut path = session.join("blobs");
-    path.push("shared");
-    path
-}
-
-fn push_chunk_file(path: &mut PathBuf, hash: &str) -> Result<()> {
-    ensure!(crate::io::is_sha256_hex(hash), "invalid shared blob hash");
-    path.push(hash);
-    path.set_extension("bin");
-    Ok(())
-}
-
-fn chunk_file(hash: &str) -> Result<PathBuf> {
-    let mut path = PathBuf::with_capacity("shared/".len() + 64 + ".bin".len());
-    path.push("shared");
-    push_chunk_file(&mut path, hash)?;
-    Ok(path)
-}
 
 /// Gear shifts the previous state left one bit for every byte. After 64
 /// updates none of the earlier state survives. Seed only that suffix before
@@ -160,7 +140,7 @@ fn pack_inner(
         });
     }
     let mut chunks = Vec::new();
-    let mut path = chunk_directory(session);
+    let mut path = shared_object_dir(session);
     let mut remaining = bytes;
     while !remaining.is_empty() {
         let (chunk, rest) = remaining.split_at(chunk_len(remaining));
@@ -168,11 +148,8 @@ fn pack_inner(
         remaining = rest;
     }
     // If the whole body was one chunk, its checked identity is already ours.
-    let sha256 = match (
-        identity.filter(|id| std::ptr::eq(id.bytes, bytes)),
-        chunks.as_slice(),
-    ) {
-        (Some(id), _) => Cow::Borrowed(id.sha256()),
+    let sha256 = match (known_digest(bytes, identity), chunks.as_slice()) {
+        (Some(hash), _) => Cow::Borrowed(hash),
         (None, [only]) => Cow::Borrowed(only.sha256.as_ref()),
         (None, _) => Cow::Owned(sha256_hex(bytes)),
     };
@@ -194,10 +171,10 @@ fn pack_inner(
 }
 
 // Only the same immutable slice, including its length, carries this digest.
-fn packing_digest(bytes: &[u8], identity: Option<&BlobIdentity<'_>>) -> String {
+fn known_digest<'a>(bytes: &[u8], identity: Option<&'a BlobIdentity<'_>>) -> Option<&'a str> {
     identity
         .filter(|id| std::ptr::eq(id.bytes, bytes))
-        .map_or_else(|| sha256_hex(bytes), |id| id.sha256.clone())
+        .map(BlobIdentity::sha256)
 }
 
 fn store_chunk(
@@ -205,8 +182,8 @@ fn store_chunk(
     bytes: &[u8],
     identity: Option<&BlobIdentity<'_>>,
 ) -> Result<Chunk<'static>> {
-    let sha256 = packing_digest(bytes, identity);
-    push_chunk_file(path, &sha256)?;
+    let sha256 = known_digest(bytes, identity).map_or_else(|| sha256_hex(bytes), str::to_owned);
+    BlobChunk.push_file(path, &sha256)?;
     if path.try_exists()? {
         ensure!(
             bounded_file_eq(path, bytes, MAX_CHUNK)?,
@@ -301,7 +278,7 @@ pub(crate) fn chunk_files(stored: &[u8]) -> Result<Vec<PathBuf>> {
 fn files_for_chunks(chunks: &[Chunk<'_>]) -> Result<Vec<PathBuf>> {
     chunks
         .iter()
-        .map(|chunk| chunk_file(&chunk.sha256))
+        .map(|chunk| BlobChunk.relative(&chunk.sha256))
         .collect()
 }
 
@@ -356,7 +333,7 @@ fn chunk_end(chunk: &Chunk<'_>, start: usize, total: usize) -> Result<usize> {
 }
 
 fn read_verified_chunk(path: &mut PathBuf, chunk: &Chunk<'_>, content: &mut [u8]) -> Result<()> {
-    push_chunk_file(path, &chunk.sha256)?;
+    BlobChunk.push_file(path, &chunk.sha256)?;
     let count = bounded_read_into(path, MAX_CHUNK, content)?;
     ensure!(count == chunk.bytes, "shared blob chunk size mismatch");
     ensure!(
@@ -389,7 +366,7 @@ pub(crate) fn verify_expected(
     if let [chunk] = manifest.chunks.as_slice() {
         let end = chunk_end(chunk, 0, manifest.bytes)?;
         let mut content = vec![0; end];
-        read_verified_chunk(&mut chunk_directory(session), chunk, &mut content)?;
+        read_verified_chunk(&mut shared_object_dir(session), chunk, &mut content)?;
         ensure!(end == manifest.bytes, "shared blob size mismatch");
         // The verified chunk is the entire payload. Bind its authenticated
         // digest to the manifest rather than hashing the same bytes twice.
@@ -405,7 +382,7 @@ pub(crate) fn verify_expected(
     let mut scratch = Vec::new();
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut used = 0;
-    let mut path = chunk_directory(session);
+    let mut path = shared_object_dir(session);
     for (i, chunk) in manifest.chunks.iter().enumerate() {
         used = chunk_end(chunk, used, manifest.bytes)?;
         let (last, saved) = chunks.get_mut(&chunk.sha256).expect("indexed chunk");
@@ -460,7 +437,7 @@ fn unpack_checked<'a>(
     // A chunk can occur many times in one payload. Index only ranges in our
     // output; a later unpack verifies its files independently.
     let mut verified = HashMap::new();
-    let mut path = chunk_directory(session);
+    let mut path = shared_object_dir(session);
     for chunk in &manifest.chunks {
         let end = chunk_end(chunk, start, manifest.bytes)?;
         let observed = match verified.entry(chunk.sha256.as_ref()) {
@@ -562,7 +539,7 @@ mod tests {
         let chunk = dir
             .path()
             .join("blobs")
-            .join(chunk_file(&manifest.chunks[1].sha256).unwrap());
+            .join(BlobChunk.relative(&manifest.chunks[1].sha256).unwrap());
         std::fs::write(&chunk, vec![2; manifest.chunks[1].bytes]).unwrap();
         assert_eq!(
             verified_chunk_files(dir.path(), &broken, &identity)
@@ -675,7 +652,7 @@ mod tests {
             let path = dir
                 .path()
                 .join("blobs")
-                .join(chunk_file(&manifest.chunks[1].sha256).unwrap());
+                .join(BlobChunk.relative(&manifest.chunks[1].sha256).unwrap());
             for length in [MAX_CHUNK, MAX_CHUNK - 1] {
                 std::fs::write(&path, vec![42; length]).unwrap();
                 assert_eq!(
@@ -707,7 +684,7 @@ mod tests {
         let path = dir
             .path()
             .join("blobs")
-            .join(chunk_file(&manifest.chunks[0].sha256).unwrap());
+            .join(BlobChunk.relative(&manifest.chunks[0].sha256).unwrap());
         std::fs::write(path, vec![2; MAX_CHUNK]).unwrap();
         assert!(unpack(dir.path(), &packed).is_err());
     }
@@ -763,7 +740,7 @@ mod tests {
         let chunk = dir
             .path()
             .join("blobs")
-            .join(chunk_file(&manifest.chunks[0].sha256).unwrap());
+            .join(BlobChunk.relative(&manifest.chunks[0].sha256).unwrap());
         let original = std::fs::read(&chunk).unwrap();
         std::fs::write(&chunk, vec![b'!'; original.len()]).unwrap();
         assert!(unpack(dir.path(), &packed).is_err());

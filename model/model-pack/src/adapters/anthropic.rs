@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -103,12 +101,6 @@ impl AnthropicMessagesClient {
             prompt_cache,
         })
     }
-}
-
-pub fn build_anthropic_messages_adapter(config: Value) -> Result<Arc<dyn Model>> {
-    Ok(Arc::new(AnthropicMessagesClient::from_provider_config(
-        config,
-    )?))
 }
 
 #[derive(Debug, Clone, Default)]

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveModel } from '../../../workflow/pi-runtime/upstream.mjs';
+import { resolveModel } from '../../../workflow/pi-runtime/model-catalog.mjs';
 import { OPENCODE_GO_MODELS } from '../node_modules/@earendil-works/pi-ai/dist/providers/opencode-go.models.js';
 import { OPENAI_CODEX_MODELS } from '../node_modules/@earendil-works/pi-ai/dist/providers/openai-codex.models.js';
 

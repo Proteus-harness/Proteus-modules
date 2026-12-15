@@ -58,7 +58,7 @@ fn codex_parity_preserves_ordered_commentary_and_final_messages() {
     // codex-rs/codex-api/src/sse/responses.rs::parses_items_and_completed.
     let raw: Value = serde_json::from_str(CODEX_MULTI_MESSAGE_RESPONSE_FIXTURE)
         .expect("Codex multi-message fixture JSON");
-    let response = from_openai_response(raw).expect("canonical Codex-shaped response");
+    let response = from_openai_response(raw, None).expect("canonical Codex-shaped response");
 
     assert_eq!(response.messages.len(), 2);
     assert_eq!(response.messages[0].phase, Some(MessagePhase::Commentary));
@@ -124,7 +124,7 @@ fn completed_function_call_is_returned_as_executable_call() {
         "usage": { "input_tokens": 10, "output_tokens": 120 }
     });
 
-    let canonical = from_openai_response(response).unwrap();
+    let canonical = from_openai_response(response, None).unwrap();
 
     assert_eq!(canonical.finish_reason, FinishReason::ToolCalls);
     assert_eq!(canonical.tool_calls.len(), 1);
@@ -146,7 +146,7 @@ fn completed_function_call_is_returned_as_executable_call() {
 
 #[test]
 fn malformed_function_arguments_are_preserved_for_failed_result_replay() {
-    let canonical = from_openai_response(json!({
+    let response_input = json!({
         "status": "completed",
         "output": [{
             "type": "function_call",
@@ -154,8 +154,9 @@ fn malformed_function_arguments_are_preserved_for_failed_result_replay() {
             "name": "write_file",
             "arguments": "{bad"
         }]
-    }))
-    .expect("malformed tool args remain a model tool call");
+    });
+    let canonical = from_openai_response(response_input, None)
+        .expect("malformed tool args remain a model tool call");
     let call = canonical.tool_calls[0].clone();
     assert_eq!(call.args, json!("{bad"));
     assert_eq!(call.raw_arguments.as_deref(), Some("{bad"));
@@ -199,7 +200,7 @@ fn completed_custom_tool_call_is_returned_as_freeform_call() {
         "usage": { "input_tokens": 10, "output_tokens": 20 }
     });
 
-    let canonical = from_openai_response(response).unwrap();
+    let canonical = from_openai_response(response, None).unwrap();
 
     assert_eq!(canonical.finish_reason, FinishReason::ToolCalls);
     assert_eq!(canonical.tool_calls.len(), 1);
@@ -264,7 +265,7 @@ fn response_usage_includes_cache_and_reasoning_details() {
         }
     });
 
-    let canonical = from_openai_response(response).unwrap();
+    let canonical = from_openai_response(response, None).unwrap();
     let usage = canonical.usage.expect("usage");
 
     assert_eq!(usage.input_tokens, 100);
@@ -286,7 +287,7 @@ fn response_usage_does_not_wrap_counters_larger_than_the_canonical_width() {
             "output_tokens_details": {"reasoning_tokens": over + 4}
         }
     });
-    let usage = from_openai_response(response).unwrap().usage.unwrap();
+    let usage = from_openai_response(response, None).unwrap().usage.unwrap();
     assert_eq!(usage.input_tokens, u32::MAX);
     assert_eq!(usage.output_tokens, u32::MAX);
     assert_eq!(usage.cached_input_tokens, Some(u32::MAX));
@@ -317,7 +318,7 @@ fn response_cache_usage_preserves_missing_and_explicit_zero_independently() {
         if let Some(details) = details {
             raw["usage"]["input_tokens_details"] = details;
         }
-        let usage = from_openai_response(raw).unwrap().usage.unwrap();
+        let usage = from_openai_response(raw, None).unwrap().usage.unwrap();
         assert_eq!(usage.cached_input_tokens, cached);
         assert_eq!(usage.cache_creation_input_tokens, created);
     }
@@ -402,7 +403,7 @@ fn incomplete_response_is_not_accepted_as_success() {
         "usage": { "input_tokens": 10, "output_tokens": 2048 }
     });
 
-    let error = from_openai_response(response).expect_err("incomplete response must fail");
+    let error = from_openai_response(response, None).expect_err("incomplete response must fail");
 
     assert!(
         error
@@ -690,7 +691,7 @@ fn request_uses_model_profile_responses_controls() {
 
 #[test]
 fn response_item_id_does_not_replace_missing_tool_call_id() {
-    let error = from_openai_response(json!({
+    let response_input = json!({
         "status": "completed",
         "output": [{
             "type": "function_call",
@@ -698,8 +699,8 @@ fn response_item_id_does_not_replace_missing_tool_call_id() {
             "name": "write_file",
             "arguments": "{}"
         }]
-    }))
-    .unwrap_err();
+    });
+    let error = from_openai_response(response_input, None).unwrap_err();
 
     assert!(error.to_string().contains("missing call_id"));
 }
@@ -726,7 +727,7 @@ fn response_reasoning_item_is_preserved_for_the_next_request() {
         "usage": { "input_tokens": 10, "output_tokens": 20 }
     });
 
-    let canonical = from_openai_response(response).unwrap();
+    let canonical = from_openai_response(response, None).unwrap();
     assert!(matches!(
         &canonical.messages[0].parts[0].payload,
         ContentPart::Reasoning { text, signature }
@@ -920,7 +921,7 @@ fn request_serializes_hosted_tools_includes_limit_and_named_choice() {
 
 #[test]
 fn response_preserves_hosted_activity_results_and_citations() {
-    let canonical = from_openai_response(json!({
+    let response_input = json!({
         "status": "completed",
         "output": [
             {
@@ -974,8 +975,8 @@ fn response_preserves_hosted_activity_results_and_citations() {
                 }]
             }
         ]
-    }))
-    .unwrap();
+    });
+    let canonical = from_openai_response(response_input, None).unwrap();
 
     assert_eq!(canonical.finish_reason, FinishReason::Stop);
     assert!(canonical.tool_calls.is_empty());

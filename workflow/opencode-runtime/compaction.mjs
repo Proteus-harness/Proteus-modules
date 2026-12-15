@@ -12,13 +12,11 @@ import { Plugin as CompactionConfig } from "@opencode/core/config/plugin/compact
 import { summaryFinish } from "../../components/model-runtime-js/opencode/finish.mjs";
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message";
 import { inlineFileMatch } from "../../components/model-runtime-js/opencode/inline-attachment.mjs";
-import { canonical, conversationPart, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
+import { canonical, canonicalMessage, conversationPart, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
 import { nativeContext, textParts } from "./context-projection.mjs";
 import { checkpointInstructions } from "./instructions.mjs";
 import { configSchema, validateConfig } from "./compaction-config.mjs";
 import { canonicalRoles } from "../../components/model-runtime-js/opencode/roles.mjs";
-
-export { configSchema, nativeContext };
 
 function canonicalToolResult(part) {
     const value = part.result.value;
@@ -68,15 +66,14 @@ function canonicalPrompt(message) {
             data: part.media.data, mime_type: part.media.mediaType } } };
         throw new Error(`Unsupported upstream compaction prompt content ${part.type}`);
     });
-    const canonicalMessage = canonical(canonicalRoles[message.role], parts[0] ?? { Text: { text: "" } }, "runtime");
-    // Reuse the private vector only after every payload has been validated.
+    const role = canonicalRoles[message.role];
+    // Keep identity order after validation, even for an empty or sparse vector.
+    const id = randomUUID(), firstPartId = randomUUID();
     for (let index = 0; index < parts.length; index++) {
         if (!(index in parts)) continue;
-        parts[index] = index === 0 ? canonicalMessage.parts[0]
-            : conversationPart(randomUUID(), "runtime", parts[index]);
+        parts[index] = conversationPart(index === 0 ? firstPartId : randomUUID(), "runtime", parts[index]);
     }
-    canonicalMessage.parts = parts;
-    return canonicalMessage;
+    return canonicalMessage(id, role, parts);
 }
 
 /** Run the pinned complete service, redirecting every external effect to Core. */

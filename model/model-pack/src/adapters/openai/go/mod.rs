@@ -1,6 +1,7 @@
 //! Native OpenCode Go model discovery and account metadata.
 mod catalog;
 mod credentials;
+pub(super) use credentials::key;
 mod quota;
 #[cfg(test)]
 mod tests;
@@ -80,9 +81,6 @@ impl Go {
             quota: Mutex::new(None),
         }))
     }
-    pub(super) fn key(&self, config: &Value) -> Result<String> {
-        credentials::key(config)
-    }
     #[cfg(test)]
     fn contains(&self, id: &str) -> bool {
         self.models.read().unwrap().get(id).is_some()
@@ -160,7 +158,7 @@ impl Go {
         usage_url: &str,
         budgets_url: &str,
     ) -> Result<ModelQuotaSnapshot> {
-        let key = self.key(config)?;
+        let key = credentials::key(config)?;
         let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
         let fingerprint: [u8; 32] = digest.as_ref().try_into().unwrap();
         let mut cache = self.quota.lock().await;

@@ -6,7 +6,6 @@ import { readFile } from "node:fs/promises";
 import { ModelRuntime } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js";
 import {
     createInitialSystemMessage,
-    normalizeContext,
     isRetryableAssistantError,
 } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/index.js";
 import { DEFAULT_AGENT_IDENTITY } from "../../tool/pi-tools/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js";
@@ -61,7 +60,7 @@ async function context(request, model) {
     const initial = createInitialSystemMessage(systemPrompt, tools);
     // The projected history is private; reuse it for Pi's optional leading message.
     if (initial) history.unshift(initial);
-    return normalizeContext({ messages: history });
+    return { messages: history };
 }
 
 const transportCodes = new Set([

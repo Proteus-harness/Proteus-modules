@@ -1,5 +1,7 @@
 //! Atomic writes, bounded reads, and digests for local storage objects.
-pub use crate::digest_hex::{append_digest_hex, digest_hex, digest_matches, lower_hex_matches};
+pub use crate::digest_hex::{
+    append_digest_hex, digest_hex, digest_matches, is_lower_sha256, lower_hex, lower_hex_matches,
+};
 use crate::{create_dir_all_durable, sync_directory};
 use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
@@ -43,15 +45,10 @@ fn publish_staged(temp: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(unix)]
 fn discard_owned_stage(temp: &Path, file: &File) {
-    use std::os::unix::fs::MetadataExt;
     let (Ok(named), Ok(opened)) = (std::fs::symlink_metadata(temp), file.metadata()) else {
         return;
     };
-    if named.is_file()
-        && named.nlink() == 1
-        && opened.nlink() == 1
-        && (named.dev(), named.ino()) == (opened.dev(), opened.ino())
-    {
+    if crate::lease::check_same_inode(&named, &opened).is_ok() {
         let _ = std::fs::remove_file(temp);
     }
 }

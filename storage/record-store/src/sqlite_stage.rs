@@ -3,9 +3,9 @@
 //! opens a live session, resumes writes, or activates the destination.
 
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::ErrorKind,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
 };
 
@@ -75,12 +75,7 @@ pub fn write_stage_from(
     let mut scan = Seal::new(id)?;
     let parent = private_parent(path)?;
     refuse_sidecars(path)?;
-    let file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .context("reserve new SQLite stage")?;
+    let file = sqlite_rows::reserve_fresh(path).context("reserve new SQLite stage")?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     // The offline artifact is one independently readable file. Unlike the
     // legacy/live SQLite writer, its transient rollback journal cannot survive
@@ -159,9 +154,60 @@ impl PinnedStage {
         path: &Path,
         id: &StageIdentity<'_>,
         expected_seal_sha256: &str,
-        visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
+        mut visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
     ) -> Result<Self> {
-        open_stage(path, id, expected_seal_sha256, visit)
+        let mut scan = Seal::new(id)?;
+        stage_metadata(path)?;
+        ensure!(
+            crate::digest_hex::is_lower_sha256(expected_seal_sha256),
+            "invalid expected stage seal"
+        );
+        let db = sqlite_rows::open_untrusted_pinned(path)?;
+        ensure!(
+            sqlite_rows::is_writer_journal(&db)
+                && db.query_row(
+                    "SELECT count(*) FROM main.sqlite_schema
+                     WHERE type='table' AND name='stage_manifest' AND rootpage>0 AND sql=?1",
+                    [MANIFEST_SCHEMA],
+                    |row| row.get::<_, i64>(0),
+                )? == 1,
+            "incorrect SQLite stage schema"
+        );
+        let head = db.query_row(
+            "SELECT format,scope,log_id,incarnation,source_manifest,row_count,seal_sha256
+             FROM main.stage_manifest WHERE singleton=1",
+            [],
+            |row| {
+                let matches = row.get_ref(0)?.as_str()? == STAGE_FORMAT
+                    && row.get_ref(1)?.as_str()? == id.scope
+                    && row.get_ref(2)?.as_str()? == id.log_id
+                    && row.get_ref(3)?.as_str()? == id.incarnation
+                    && sqlite_rows::payload_bytes(row, 4)? == id.source_manifest
+                    && row.get_ref(6)?.as_str()? == expected_seal_sha256;
+                Ok((matches, row.get::<_, i64>(5)?))
+            },
+        )?;
+        let (matches, head) = head;
+        let head = u64::try_from(head).context("negative SQLite stage row count")?;
+        ensure!(
+            matches && head <= MAX_ROWS,
+            "SQLite stage manifest mismatch"
+        );
+        ensure!(
+            sqlite_rows::visit_strict_prefix(&db, head, PrefixRows::AllWithKey, |seq, row| {
+                let key = row.get_ref(1)?.as_str()?;
+                let body = sqlite_rows::payload_bytes(row, 2)?;
+                scan.push(seq, key, body)?;
+                visit(seq, key, body)
+            })? == PrefixStatus::Complete,
+            "incomplete or noncontiguous SQLite stage"
+        );
+        ensure!(
+            digest_matches(scan.finish(), expected_seal_sha256),
+            "SQLite stage content seal mismatch"
+        );
+        refuse_sidecars(path)?;
+        Ok(Self { db, end: head })
     }
 
     /// Free evictable pager pages without ending the authenticated read transaction.
@@ -201,67 +247,6 @@ pub fn stage_metadata(path: &Path) -> Result<fs::Metadata> {
     );
     refuse_sidecars(path)?;
     Ok(metadata)
-}
-
-fn open_stage(
-    path: &Path,
-    id: &StageIdentity<'_>,
-    expected_seal_sha256: &str,
-    mut visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
-) -> Result<PinnedStage> {
-    let mut scan = Seal::new(id)?;
-    stage_metadata(path)?;
-    ensure!(
-        crate::digest_hex::is_lower_sha256(expected_seal_sha256),
-        "invalid expected stage seal"
-    );
-    let db = sqlite_rows::open_pinned(path)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    ensure!(
-        sqlite_rows::is_writer_journal(&db)
-            && db.query_row(
-                "SELECT count(*) FROM main.sqlite_schema
-                 WHERE type='table' AND name='stage_manifest' AND rootpage>0 AND sql=?1",
-                [MANIFEST_SCHEMA],
-                |row| row.get::<_, i64>(0),
-            )? == 1,
-        "incorrect SQLite stage schema"
-    );
-    let head = db.query_row(
-        "SELECT format,scope,log_id,incarnation,source_manifest,row_count,seal_sha256
-         FROM main.stage_manifest WHERE singleton=1",
-        [],
-        |row| {
-            let matches = row.get_ref(0)?.as_str()? == STAGE_FORMAT
-                && row.get_ref(1)?.as_str()? == id.scope
-                && row.get_ref(2)?.as_str()? == id.log_id
-                && row.get_ref(3)?.as_str()? == id.incarnation
-                && sqlite_rows::payload_bytes(row, 4)? == id.source_manifest
-                && row.get_ref(6)?.as_str()? == expected_seal_sha256;
-            Ok((matches, row.get::<_, i64>(5)?))
-        },
-    )?;
-    let (matches, head) = head;
-    let head = u64::try_from(head).context("negative SQLite stage row count")?;
-    ensure!(
-        matches && head <= MAX_ROWS,
-        "SQLite stage manifest mismatch"
-    );
-    ensure!(
-        sqlite_rows::visit_strict_prefix(&db, head, PrefixRows::AllWithKey, |seq, row| {
-            let key = row.get_ref(1)?.as_str()?;
-            let body = sqlite_rows::payload_bytes(row, 2)?;
-            scan.push(seq, key, body)?;
-            visit(seq, key, body)
-        })? == PrefixStatus::Complete,
-        "incomplete or noncontiguous SQLite stage"
-    );
-    ensure!(
-        digest_matches(scan.finish(), expected_seal_sha256),
-        "SQLite stage content seal mismatch"
-    );
-    refuse_sidecars(path)?;
-    Ok(PinnedStage { db, end: head })
 }
 
 fn canonical_uuid(text: &str) -> bool {

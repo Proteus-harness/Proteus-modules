@@ -22,8 +22,9 @@ def write_module_manifest(prefix, source=None):
     exports = json.loads((source / "module-exports.json").read_text())
     version = json.loads((source / "package.json").read_text())["version"]
     digest = _package_manifest.file_sha256(binary)
-    manifest = _package_manifest.installed_manifest("opencode-runtime", version, binary.name, exports, digest)
-    manifest["model_connections"] = _package_manifest.model_connections(source / "model-connections.json", exports)
+    connections = _package_manifest.model_connections(source / "model-connections.json", exports)
+    manifest = _package_manifest.installed_manifest(
+        "opencode-runtime", version, binary.name, exports, digest, connections=connections)
     destination = prefix / "share/modules/opencode-runtime/module.json"
     _package_manifest.atomic_json(manifest, destination)
     return destination

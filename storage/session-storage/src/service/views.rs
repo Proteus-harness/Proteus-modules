@@ -85,7 +85,7 @@ impl State {
         let cached = self
             .prefixes
             .get(session)
-            .filter(|cache| cache.valid_at(dir, &stamps));
+            .filter(|cache| cache.valid_at(dir, &stamps, &|| false));
         let descriptor = self.describe_input(&input)?;
         let kind = self.kind;
         let session_id = session.session_id;
@@ -134,16 +134,19 @@ impl State {
                 .prefixes
                 .get(session)
                 .map(|cache| cache.revision.session_seq);
-            let apply =
-                |(state, boundary): &mut (Fold, Option<_>), record: JournalReadRecord, hash| {
+            let (source, (state, boundary)) = kind.replay_projected::<(Fold, Option<_>), false>(
+                dir,
+                session_id,
+                cut,
+                |_| Default::default(),
+                |(state, boundary), record, hash, _| {
                     state.apply_validated_owned(session_id, record)?;
                     if let Some(hash) = hash {
                         *boundary = Some((state.revision(), hash));
                     }
                     Ok(())
-                };
-            let (source, (state, boundary)) =
-                kind.replay_with_boundary(dir, session_id, cut, apply)?;
+                },
+            )?;
             previous_boundary = finish_replay_boundary(boundary, cut);
             let revision = state.revision();
             // The canonical reader is already pinned. Only the bounded preview

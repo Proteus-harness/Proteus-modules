@@ -224,22 +224,6 @@ fn slot_at<'a>(value: &'a mut Value, path: &[&str]) -> Option<&'a mut Value> {
     path.iter().try_fold(value, |node, key| node.get_mut(*key))
 }
 
-// Opaque data can retain spare capacity after decode. Only lift a known,
-// large string that is already as compact as the serializer's copy. Keep
-// rebuilding all surrounding objects and arrays in their original order.
-fn take_compact_opaque_leaf(format: &str, data: &mut Value) -> Option<(&'static str, String)> {
-    let item_type = data.get("type").and_then(Value::as_str);
-    let field = match (format, item_type) {
-        ("openai.responses.compaction.v1", Some("compaction")) => "encrypted_content",
-        ("anthropic.messages.redacted_thinking", Some("redacted_thinking")) => "data",
-        _ => return None,
-    };
-    let Value::String(text) = data.get_mut(field)? else {
-        return None;
-    };
-    take_compact_string(text).map(|text| (field, text))
-}
-
 // Fill only an existing empty slot emitted by the DTO serializer. Never
 // insert a key (which could change wire order) or overwrite another value.
 fn restore_string(
@@ -416,8 +400,16 @@ impl PartPayload {
                 &["payload", "FileRef", "content"],
             ),
             ContentPart::Opaque { format, data } => {
-                let (field, text) = take_compact_opaque_leaf(format, data)?;
-                Self::Opaque(field, text)
+                // Rebuild the enclosing object; lift only a known compact leaf.
+                let field = match (format.as_str(), data.get("type").and_then(Value::as_str)) {
+                    ("openai.responses.compaction.v1", Some("compaction")) => "encrypted_content",
+                    ("anthropic.messages.redacted_thinking", Some("redacted_thinking")) => "data",
+                    _ => return None,
+                };
+                let Value::String(text) = data.get_mut(field)? else {
+                    return None;
+                };
+                Self::Opaque(field, take_compact_string(text)?)
             }
             ContentPart::ReasoningSummary { text } => {
                 Self::Reasoning("ReasoningSummary", [Some(take_compact_string(text)?), None])

@@ -251,9 +251,13 @@ impl OpenAiResponsesClient {
 
     pub(super) async fn send_response(
         &self,
-        mut body: Value,
-        identity_headers: &HeaderMap,
-    ) -> Result<reqwest::Response> {
+        mut input: CanonicalModelRequest,
+        mode: ResponseMode,
+    ) -> Result<(reqwest::Response, Option<CanonicalModelRequest>)> {
+        let mut body = self.encode_body(&mut input, mode)?;
+        let identity_headers = &self.request_identity_headers(&input.client_metadata)?;
+        // Retain canonical inputs across network waits only for diagnostic replay.
+        let fallback = (mode == ResponseMode::StreamWithFallback).then_some(input);
         let url = format!("{}/responses", self.base_url);
         let bearer_headers = |key: String| -> Result<HeaderMap> {
             let mut bearer = HeaderValue::from_str(&format!("Bearer {key}"))?;
@@ -264,7 +268,7 @@ impl OpenAiResponsesClient {
         };
         let (headers, refresh) = match &self.endpoint {
             Endpoint::Api => (bearer_headers(self.api_key()?)?, None),
-            Endpoint::Go(go) => (bearer_headers(go.key(&self.secret_config)?)?, None),
+            Endpoint::Go(_) => (bearer_headers(super::go::key(&self.secret_config)?)?, None),
             Endpoint::Codex(codex) => {
                 let auth = &codex.auth;
                 // Only this mode needs asynchronous subscription metadata.
@@ -311,7 +315,7 @@ impl OpenAiResponsesClient {
         // Neither retries nor credential refresh can reuse the upload now.
         // A slow error body must not keep the encoded request alive.
         drop(request);
-        ensure_success(response).await
+        Ok((ensure_success(response).await?, fallback))
     }
 
     pub(super) async fn collect_codex_response(

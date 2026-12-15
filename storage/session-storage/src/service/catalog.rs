@@ -199,11 +199,7 @@ impl PrefixCache {
         )
     }
 
-    pub(super) fn valid_at(&self, dir: &Path, stamps: &SourceStamp) -> bool {
-        self.valid_at_with_cancellation(dir, stamps, &|| false)
-    }
-
-    pub(super) fn valid_at_with_cancellation(
+    pub(super) fn valid_at(
         &self,
         dir: &Path,
         stamps: &SourceStamp,
@@ -270,7 +266,7 @@ impl State {
         let prefix = self.prefixes.get(session)?;
         let dir = checked_path(session).ok()?;
         let stamps = source_stamp(&dir, self.kind).ok()?;
-        if *cached.stamps != stamps || !prefix.valid_at(&dir, &stamps) {
+        if *cached.stamps != stamps || !prefix.valid_at(&dir, &stamps, &|| false) {
             return None;
         }
         Some((dir, prefix, &cached.summary))
@@ -293,7 +289,7 @@ impl State {
         prefix: PrefixCache,
     ) {
         let stamps = Arc::clone(&prefix.stamps);
-        self.remember_prefix(Cow::Borrowed(&summary.descriptor.session), prefix);
+        self.remember_prefix(&summary.descriptor.session, prefix);
         self.remember_summary(stamps, summary.into_owned());
     }
 
@@ -314,10 +310,7 @@ impl State {
     ) -> Option<SessionListFacts> {
         let cached = self.catalog.get(session)?;
         if cached.stamps.as_ref() != stamps
-            || !self
-                .prefixes
-                .get(session)?
-                .valid_at_with_cancellation(dir, stamps, cancelled)
+            || !self.prefixes.get(session)?.valid_at(dir, stamps, cancelled)
         {
             return None;
         }
@@ -336,11 +329,11 @@ impl State {
         }
     }
 
-    fn remember_prefix(&mut self, session: Cow<'_, SessionLocator>, prefix: PrefixCache) {
-        if let Some(current) = self.prefixes.to_back(session.as_ref()) {
+    fn remember_prefix(&mut self, session: &SessionLocator, prefix: PrefixCache) {
+        if let Some(current) = self.prefixes.to_back(session) {
             *current = prefix;
         } else {
-            insert_new(&mut self.prefixes, session.into_owned(), prefix);
+            insert_new(&mut self.prefixes, session.clone(), prefix);
         }
     }
 }
@@ -433,7 +426,7 @@ impl CatalogRead {
             durable::save(state.kind, dir, &summary, &prefix, &blobs);
         }
         if audit {
-            state.remember_prefix(Cow::Borrowed(&summary.descriptor.session), prefix);
+            state.remember_prefix(&summary.descriptor.session, prefix);
         } else {
             state.remember_catalog_head(Cow::Borrowed(&summary), prefix);
         }

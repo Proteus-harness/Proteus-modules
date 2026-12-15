@@ -21,6 +21,10 @@ pub(crate) use sqlite::Sqlite;
 pub(crate) const JSONL_JOURNAL_FILE: &str = "journal.jsonl";
 pub(crate) const SQLITE_JOURNAL_FILE: &str = "journal.sqlite";
 
+pub(crate) fn is_legacy_journal_name(name: &OsStr) -> bool {
+    name == JSONL_JOURNAL_FILE || name == SQLITE_JOURNAL_FILE
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
@@ -61,16 +65,6 @@ impl BackendKind {
         anyhow::bail!("session contains {noun}{detail}");
     }
 
-    pub(crate) fn from_journal_file_name(name: &OsStr) -> Option<Self> {
-        if name == JSONL_JOURNAL_FILE {
-            Some(Self::Jsonl)
-        } else if name == SQLITE_JOURNAL_FILE {
-            Some(Self::Sqlite)
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn description_path(self, dir: &Path) -> PathBuf {
         dir.join(match self {
             Self::Jsonl => JSONL_JOURNAL_FILE,
@@ -104,24 +98,6 @@ impl BackendKind {
             Self::Jsonl => Jsonl::snapshot_warm(dir, id, hint),
             Self::Sqlite => Sqlite::snapshot_warm(dir, id, hint),
         }
-    }
-
-    /// Validate a snapshot and optionally remember the physical prefix digest
-    /// at a requested sequence. The backend may restart with a fresh fold.
-    pub(crate) fn replay_with_boundary<T: Default>(
-        self,
-        dir: &Path,
-        id: SessionId,
-        cut: Option<u64>,
-        apply: impl Fn(&mut T, JournalReadRecord, Option<String>) -> Result<()>,
-    ) -> Result<(Box<dyn RecordSnapshot>, T)> {
-        self.replay_projected::<T, false>(
-            dir,
-            id,
-            cut,
-            |_| T::default(),
-            |fold, row, hash, _| apply(fold, row, hash),
-        )
     }
 
     // The physical readers own the restart and validation order. A consumer
@@ -292,6 +268,12 @@ pub(crate) trait RecordSnapshot: Send {
 }
 
 pub(crate) trait JournalBackend: Send {
+    // A prepared Conversation binds its image paths to this writer's owner.
+    #[cfg(all(unix, feature = "private-conversation"))]
+    fn conversation_root(&self) -> Option<&Path> {
+        None
+    }
+
     fn snapshot(&mut self, dir: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>>;
     /// Caller holds the persistent writer lease. Only recovery may repair a torn tail.
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()>;

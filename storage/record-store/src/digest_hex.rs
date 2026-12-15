@@ -2,8 +2,7 @@
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Text shape only. Each reader still authenticates the bytes it owns.
-#[cfg(any(feature = "sealed-jsonl", all(unix, feature = "sqlite-row-io")))]
-pub(super) fn is_lower_sha256(value: &str) -> bool {
+pub fn is_lower_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -30,7 +29,8 @@ pub fn digest_hex(digest: ring::digest::Digest) -> String {
     lower_hex(digest.as_ref())
 }
 
-pub(crate) fn lower_hex(bytes: &[u8]) -> String {
+/// Encode binary bytes as canonical lowercase hexadecimal.
+pub fn lower_hex(bytes: &[u8]) -> String {
     let mut encoded = String::with_capacity(bytes.len() * 2);
     append_lower_hex(&mut encoded, bytes);
     encoded

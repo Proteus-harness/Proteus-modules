@@ -1,7 +1,8 @@
 import { piContextChunk } from "../../components/pi-runtime-js/prompt-chunk.mjs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DefaultResourceLoader, SettingsManager } from "./sdk-context.mjs";
+import { DefaultResourceLoader } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/resource-loader.js";
+import { SettingsManager } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/settings-manager.js";
 
 export async function context(params, { signal } = {}) {
     signal?.throwIfAborted();

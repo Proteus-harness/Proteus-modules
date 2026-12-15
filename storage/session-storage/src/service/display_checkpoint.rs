@@ -172,7 +172,7 @@ pub(super) fn project(
     )?;
     let payload = verified_payload(dir, &prefix.hint.fingerprint, cancelled)?;
 
-    let mut display = DisplayWriter::for_jsonl(budget, prefix.hint.extent)?;
+    let mut display = DisplayWriter::new(budget, Some(prefix.hint.extent))?;
     let source = Jsonl::read_display_prefix(
         dir,
         session.session_id,

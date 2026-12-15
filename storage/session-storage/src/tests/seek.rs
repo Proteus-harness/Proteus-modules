@@ -523,8 +523,7 @@ fn jsonl_singleton_reuses_typed_terminal_and_reauthenticates_shared_chunks() {
     let line = journal.strip_suffix(b"\n").unwrap();
     let dir = f.descriptor.local_path.as_ref().unwrap();
     let mut witness = None;
-    crate::codec::decode_with_witness(dir, warm.session.session_id, line, Some(&mut witness))
-        .unwrap();
+    crate::codec::decode(dir, warm.session.session_id, line, Some(&mut witness)).unwrap();
     let witness = witness.unwrap();
     assert!(witness.reauthenticate(dir, line).unwrap());
     assert!(!witness.reauthenticate(dir, b"changed header").unwrap());

@@ -1,21 +1,7 @@
 import { usage } from "./usage.mjs";
 import { contextText } from "../model-runtime-js/context.mjs";
+import { piResultFields } from "./tool-result.mjs";
 import { nativeHeader as legacyHeader, piStopReason } from "./assistant-header.mjs";
-
-export function piContent(result) {
-    const content = [];
-    if (result.output || result.error)
-        content.push({ type: "text", text: result.ok ? result.output : (result.error ?? result.output) });
-    for (const item of result.content) {
-        if (item.type === "text") content.push({ type: "text", text: item.text });
-        else if (item.type === "json" && item.value !== undefined)
-            content.push({ type: "text", text: JSON.stringify(item.value) });
-        else if (item.type === "image")
-            content.push({ type: "image", data: item.data, mimeType: item.mime_type });
-        else throw new Error("Unsupported tool content: " + item.type);
-    }
-    return content;
-}
 
 export { usage };
 
@@ -74,8 +60,7 @@ export function piMessage(message, model, names, onLocalUserImage) {
                 toolName: name ?? message.name,
                 toolCallId: r.call_id,
                 isError: !r.ok,
-                content: piContent(r),
-                details: r.metadata?.["pi/details"],
+                ...piResultFields(r),
                 timestamp: 0,
             };
         } else if (payload.Reasoning || payload.ReasoningSummary) {

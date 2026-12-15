@@ -1,6 +1,6 @@
 import { modelExport } from "../../../../model/pi-provider/adapter.mjs";
 import { ModelRuntime } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js";
-import { resolveModel } from "../../../../workflow/pi-runtime/upstream.mjs";
+import { resolveModel } from "../../../../workflow/pi-runtime/model-catalog.mjs";
 
 export const model = resolveModel({ model: "deepseek-v4.1-flash" }, "opencode-go");
 const binding = {

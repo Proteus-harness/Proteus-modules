@@ -37,7 +37,7 @@ struct Inventory {
 impl Inventory {
     fn image(&mut self, id: &str) -> Result<&mut Evidence> {
         ensure!(
-            attachments::valid_image_id(id),
+            crate::io::is_lower_sha256(id),
             "invalid attachment identity"
         );
         ensure!(
@@ -229,11 +229,12 @@ fn inspect(
         #[cfg(not(all(unix, feature = "private-conversation")))]
         bail!("unsupported Conversation owner")
     } else {
-        let (_, evidence) = kind.replay_with_boundary::<(Fold, Inventory)>(
+        let (_, evidence) = kind.replay_projected::<(Fold, Inventory), false>(
             &dir,
             id,
             None,
-            |(fold, images), record, _| {
+            |_| Default::default(),
+            |(fold, images), record, _, _| {
                 catalog::check_cancelled(cancelled)?;
                 images.record(&record.entry)?;
                 fold.apply_validated_owned(id, record)

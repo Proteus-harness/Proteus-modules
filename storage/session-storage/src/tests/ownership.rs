@@ -2,31 +2,24 @@ use super::*;
 use uuid::Uuid;
 
 #[test]
-fn journal_backend_classifies_only_exact_os_basenames() {
+fn journal_path_alias_accepts_only_exact_os_basenames() {
+    use crate::backend::is_legacy_journal_name;
     use std::ffi::OsStr;
 
-    assert!(matches!(
-        BackendKind::from_journal_file_name(OsStr::new("journal.jsonl")),
-        Some(BackendKind::Jsonl)
-    ));
-    assert!(matches!(
-        BackendKind::from_journal_file_name(OsStr::new("journal.sqlite")),
-        Some(BackendKind::Sqlite)
-    ));
+    assert!(is_legacy_journal_name(OsStr::new("journal.jsonl")));
+    assert!(is_legacy_journal_name(OsStr::new("journal.sqlite")));
     for name in [
         "",
         "journal",
         "Journal.jsonl",
         "journal.SQLITE",
+        "conversation.sqlite",
         "journal.jsonl.bak",
         "journal.sqlite.bak",
         "prefix-journal.jsonl",
         "nested/journal.sqlite",
     ] {
-        assert!(
-            BackendKind::from_journal_file_name(OsStr::new(name)).is_none(),
-            "{name:?}"
-        );
+        assert!(!is_legacy_journal_name(OsStr::new(name)), "{name:?}");
     }
     #[cfg(unix)]
     {
@@ -36,7 +29,7 @@ fn journal_backend_classifies_only_exact_os_basenames() {
             b"journal.jsonl\xff".as_slice(),
             b"journal.sqlite\xff".as_slice(),
         ] {
-            assert!(BackendKind::from_journal_file_name(OsStr::from_bytes(name)).is_none());
+            assert!(!is_legacy_journal_name(OsStr::from_bytes(name)));
         }
     }
 }

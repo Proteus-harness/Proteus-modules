@@ -2,11 +2,14 @@
 use anyhow::Result;
 pub(crate) use record_store::object_io::{
     append_digest_hex, atomic_write, bounded_file_eq, bounded_read, bounded_read_into,
-    bounded_read_with_size_hint, digest_hex, digest_matches, lower_hex_matches, sha256_hex,
-    sha256_matches,
+    bounded_read_with_size_hint, digest_hex, digest_matches, is_lower_sha256, lower_hex_matches,
+    sha256_hex, sha256_matches,
 };
 pub(crate) use record_store::{create_dir_all_durable, sync_directory};
-use std::borrow::{Borrow, Cow};
+use std::{
+    borrow::{Borrow, Cow},
+    path::{Path, PathBuf},
+};
 
 /// Name inside the journal blob directory, without normalizing hash spelling.
 pub(crate) fn journal_blob_stem(path: &std::path::Path) -> Option<&[u8]> {
@@ -19,6 +22,15 @@ pub(crate) fn journal_blob_stem(path: &std::path::Path) -> Option<&[u8]> {
         }
         _ => None,
     }
+}
+
+/// Optional stored documents treat only a missing file as absent.
+pub(crate) fn optional_file(read: Result<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    read.map(Some)
+        .or_else(|error| match error.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(error),
+        })
 }
 
 #[derive(Default)]
@@ -50,6 +62,41 @@ pub(crate) fn file_identity(metadata: &std::fs::Metadata) -> Option<FileIdentity
 /// still owns path spelling and content verification.
 pub(crate) fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+// Both codecs share a directory and suffix, not their admission policy.
+const SHARED_OBJECTS: &str = "shared";
+
+pub(crate) fn shared_object_dir(session: &Path) -> PathBuf {
+    let mut path = session.join("blobs");
+    path.push(SHARED_OBJECTS);
+    path
+}
+
+pub(crate) enum SharedObject {
+    BlobChunk,
+    MessageNode,
+}
+
+impl SharedObject {
+    pub(crate) fn push_file(self, path: &mut PathBuf, hash: &str) -> Result<()> {
+        match self {
+            Self::BlobChunk => anyhow::ensure!(is_sha256_hex(hash), "invalid shared blob hash"),
+            Self::MessageNode => {
+                anyhow::ensure!(is_lower_sha256(hash), "invalid shared journal message hash")
+            }
+        }
+        path.push(hash);
+        path.set_extension("bin");
+        Ok(())
+    }
+
+    pub(crate) fn relative(self, hash: &str) -> Result<PathBuf> {
+        let mut path = PathBuf::with_capacity(SHARED_OBJECTS.len() + 1 + 64 + ".bin".len());
+        path.push(SHARED_OBJECTS);
+        self.push_file(&mut path, hash)?;
+        Ok(path)
+    }
 }
 
 /// A text field in a generic read-only projection borrows plain JSON strings

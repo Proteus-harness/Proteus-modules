@@ -114,11 +114,29 @@ pub fn open_pinned(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// The staged-base and Conversation tail readers share this opening policy.
+#[cfg(all(unix, feature = "object-io"))]
+pub(super) fn open_untrusted_pinned(path: &Path) -> Result<Connection> {
+    let db = open_pinned(path)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    Ok(db)
+}
+
 pub fn configure_writer(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
     )?;
     Ok(())
+}
+
+#[cfg(all(unix, feature = "object-io"))]
+pub(super) fn reserve_fresh(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
 }
 
 pub fn max_sequence(conn: &Connection) -> Result<u64> {

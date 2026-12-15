@@ -3,17 +3,15 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use proteus_contracts::contracts::{ModelCatalog, ModelQuotaSnapshot};
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     adapters::{codex_auth::CodexAuth, secrets::read_base_url},
     contracts::{Model, ModelEventStream},
     domain::ModelRef,
     model_standard::{
-        CanonicalModelRequest, CanonicalModelResponse, ModelCapabilities, ModelFailure,
-        ModelFailureKind, ModelOperation, ModelStreamEvent,
+        CanonicalModelRequest, CanonicalModelResponse, MessagePhase, ModelCapabilities,
+        ModelFailure, ModelFailureKind, ModelOperation, ModelStreamEvent,
     },
 };
 
@@ -120,6 +118,25 @@ fn responses_capabilities() -> ModelCapabilities {
         .with_system_role(true)
         .with_developer_role(true)
         .with_cache_hints(true)
+}
+
+// Repairs keep an explicit phase slot (including null) before their content.
+fn message_item(
+    role: &str,
+    blocks: Vec<Value>,
+    phase: Option<MessagePhase>,
+    recovered_id: Option<String>,
+) -> Value {
+    let recovered = recovered_id.is_some();
+    let mut item = serde_json::Map::new();
+    item.extend(recovered_id.map(|id| ("id".into(), id.into())));
+    item.insert("type".into(), "message".into());
+    item.insert("role".into(), role.into());
+    let phase_field = || ("phase".into(), json!(phase));
+    item.extend(recovered.then(phase_field));
+    item.insert("content".into(), Value::Array(blocks));
+    item.extend((!recovered && phase.is_some()).then(phase_field));
+    Value::Object(item)
 }
 
 // A catalog name is presentation only; keep usable provider spelling verbatim.
@@ -241,16 +258,6 @@ impl OpenAiResponsesClient {
     }
 }
 
-pub fn build_codex_responses_adapter(config: Value) -> Result<Arc<dyn Model>> {
-    Ok(Arc::new(OpenAiResponsesClient::from_codex_config(config)?))
-}
-
-pub fn build_openai_responses_adapter(config: Value) -> Result<Arc<dyn Model>> {
-    Ok(Arc::new(OpenAiResponsesClient::from_provider_config(
-        config,
-    )?))
-}
-
 impl OpenAiPromptCacheConfig {
     fn from_provider_config(config: &Value) -> Self {
         Self {
@@ -345,33 +352,22 @@ impl OpenAiResponsesClient {
 
     async fn complete_response(
         &self,
-        mut request: CanonicalModelRequest,
+        request: CanonicalModelRequest,
     ) -> Result<CanonicalModelResponse> {
-        let body = self.encode_body(&mut request, ResponseMode::Complete)?;
-        let identity_headers = self.request_identity_headers(&request.client_metadata)?;
-        drop(request);
-        let response = self.send_response(body, &identity_headers).await?;
+        let (response, _) = self.send_response(request, ResponseMode::Complete).await?;
         let response: Value = response.json().await?;
 
-        from_openai_response(response)
+        from_openai_response(response, None)
     }
 
-    async fn stream_response(
-        &self,
-        mut request: CanonicalModelRequest,
-    ) -> Result<ModelEventStream> {
+    async fn stream_response(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
         let compact = request.operation == ModelOperation::Compact;
         let mode = if self.stream_error_fallback && !compact {
             ResponseMode::StreamWithFallback
         } else {
             ResponseMode::Stream
         };
-        let body = self.encode_body(&mut request, mode)?;
-        let identity_headers = self.request_identity_headers(&request.client_metadata)?;
-        // Only diagnostic fallback needs the canonical request after encoding.
-        // Drop it before network waits when replay is disabled (including Codex).
-        let fallback_request = (mode == ResponseMode::StreamWithFallback).then_some(request);
-        let response = self.send_response(body, &identity_headers).await?;
+        let (response, fallback_request) = self.send_response(request, mode).await?;
 
         // reqwest bytes_stream → eventsource-stream Event → наши ModelStreamEvent.
         // State-parser хранит накопленные text parts / tool_calls / usage и

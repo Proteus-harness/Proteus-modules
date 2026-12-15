@@ -124,7 +124,7 @@ test("actual native patch supports add/update/move/delete and verifies before ef
 });
 
 test("native PNG reader output has a compatible native context projection", async t => {
-    const { nativeContext } = await import("../compaction.mjs");
+    const { nativeContext } = await import("../context-projection.mjs");
     const { canonical } = await import("../../../components/module-runtime-js/canonical.mjs");
     const cwd = await fixture(t), path = resolve(cwd, "pixel.png");
     const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";

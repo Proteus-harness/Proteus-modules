@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
-use super::AnthropicPromptCacheConfig;
+use super::{AnthropicPromptCacheConfig, thinking::RedactedThinking};
 use crate::{
     adapters::context_render::{
         context_text_block, file_reference_block, into_instruction_text, join_paragraphs,
@@ -282,11 +282,11 @@ fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> 
                         "anthropic.messages does not support opaque format '{format}'"
                     ));
                 }
-                if data.get("type").and_then(Value::as_str) != Some("redacted_thinking")
-                    || data.get("data").and_then(Value::as_str).is_none()
-                {
-                    return Err(anyhow!("invalid opaque redacted_thinking block"));
-                }
+                anyhow::ensure!(
+                    data["type"] == "redacted_thinking"
+                        && RedactedThinking::validate(&data).is_ok(),
+                    "invalid opaque redacted_thinking block"
+                );
                 blocks.push(data);
             }
             ContentPart::Image { image } => {

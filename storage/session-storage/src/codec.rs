@@ -207,14 +207,6 @@ pub(crate) fn encode_cached(
     Ok((line, blobs))
 }
 
-pub(crate) fn decode(
-    session: &Path,
-    session_id: SessionId,
-    line: &[u8],
-) -> Result<(JournalRecord, bool)> {
-    decode_with_witness(session, session_id, line, None)
-}
-
 /// A small exact journal line and the descriptor from its successful decode.
 /// Reuse still has to reopen and authenticate the external body.
 pub(crate) struct ExternalWitness {
@@ -235,7 +227,7 @@ impl ExternalWitness {
     }
 }
 
-pub(crate) fn decode_with_witness(
+pub(crate) fn decode(
     session: &Path,
     session_id: SessionId,
     line: &[u8],
@@ -406,7 +398,7 @@ fn fresh_and_reused_canonical_blob_have_identical_journal_bytes_and_touched_path
     );
     assert_eq!(std::fs::read(manifest_path).unwrap(), manifest_bytes);
     assert_eq!(
-        decode(dir.path(), record.session_id, &line).unwrap(),
+        decode(dir.path(), record.session_id, &line, None).unwrap(),
         (record, true)
     );
 }

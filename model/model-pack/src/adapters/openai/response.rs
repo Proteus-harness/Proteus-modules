@@ -13,11 +13,7 @@ use crate::{
 
 #[path = "response/item.rs"]
 mod item;
-pub(super) use item::{parse_message_phase, parse_output_item};
-
-pub(super) fn from_openai_response(response: Value) -> Result<CanonicalModelResponse> {
-    from_openai_response_with_ids(response, &HashMap::new())
-}
+pub(super) use item::{ItemPhase, parse_message_phase, parse_output_item};
 
 pub(super) fn indexed_item_key(index: usize) -> String {
     format!("output:{index}")
@@ -29,9 +25,9 @@ pub(super) fn item_key(item: &Value, index: usize) -> Cow<'_, str> {
         .map_or_else(|| Cow::Owned(indexed_item_key(index)), Cow::Borrowed)
 }
 
-pub(super) fn from_openai_response_with_ids(
+pub(super) fn from_openai_response(
     response: Value,
-    ids: &HashMap<String, crate::domain::MessageId>,
+    ids: Option<&HashMap<String, crate::domain::MessageId>>,
 ) -> Result<CanonicalModelResponse> {
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
         return Err(anyhow!("OpenAI API error: {error}"));
@@ -40,6 +36,7 @@ pub(super) fn from_openai_response_with_ids(
         return Err(anyhow!(incomplete_response_message(&response)));
     }
 
+    let ids = ids.filter(|map| !map.is_empty());
     let mut messages = Vec::new();
     let mut tool_calls = Vec::new();
 
@@ -50,10 +47,10 @@ pub(super) fn from_openai_response_with_ids(
         .iter()
         .enumerate()
     {
-        if let Some(mut message) = parse_output_item(item, Some(&mut tool_calls))? {
-            if !ids.is_empty()
-                && let Some(id) = ids.get(item_key(item, index).as_ref())
-            {
+        if let Some(mut message) =
+            parse_output_item(item, Some(&mut tool_calls), ItemPhase::FromMessage)?
+        {
+            if let Some(id) = ids.and_then(|map| map.get(item_key(item, index).as_ref())) {
                 message.id = *id;
             }
             messages.push(message);

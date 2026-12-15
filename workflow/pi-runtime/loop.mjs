@@ -1,14 +1,34 @@
 import { initialProgress, checkpointInput, failedRun } from "../../components/module-runtime-js/workflow-history.mjs";
-import { runAgentLoop, buildSystemPrompt, createToolDefinition, SETTINGS_DEFAULTS, retryDelayMs } from "./sdk-loop.mjs";
-import { convertToLlm, estimateContextTokens, resolveModel } from "./sdk-sampling.mjs";
+import { runAgentLoop } from "../../tool/pi-tools/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js";
+import { buildSystemPrompt } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js";
+import { createToolDefinition } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/tools/index.js";
+import { SETTINGS_DEFAULTS } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/settings-defaults.js";
+import { retryDelayMs } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/utils/retry.js";
+import { convertToLlm } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/messages.js";
+import { estimateContextTokens } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js";
+import { resolveModel } from "./model-catalog.mjs";
 import { piPromptMarker } from "../../components/pi-runtime-js/prompt-chunk.mjs";
 import { executionCall } from "./tool-arguments.mjs";
 import * as workflowEvents from "../../components/module-runtime-js/workflow-events.mjs";
 import { appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
-import { assistant, finishedStream, piContent, piMessage, piMessages } from "../../components/pi-runtime-js/messages.mjs";
+import { assistant, finishedStream, piMessages } from "../../components/pi-runtime-js/messages.mjs";
+import { piResultFields } from "../../components/pi-runtime-js/tool-result.mjs";
 import { codingPackage, codingToolNames } from "../../components/pi-runtime-js/coding-profile.mjs";
 
 import { receiveModelResponse, samplingInput } from "../../components/module-runtime-js/model-stream.mjs";
+
+function convertWorkflowMessages(messages) {
+    if (!Array.isArray(messages) || Object.getPrototypeOf(messages) !== Array.prototype)
+        return convertToLlm(messages);
+    // The SDK owns this transcript and our stream reads Core's history instead.
+    // Legacy native headers can still require Pi's full role conversion.
+    for (const message of messages) {
+        const role = message?.role;
+        if (role !== "system" && role !== "user" && role !== "assistant" && role !== "toolResult")
+            return convertToLlm(messages);
+    }
+    return messages;
+}
 
 function piRetryDelay(failure, attempt) {
     const policy = SETTINGS_DEFAULTS.retry;
@@ -23,15 +43,20 @@ function initialLoopHistory(history, model, prompt) {
     initial.unshift({ role: "system", content: prompt, timestamp: 0 });
     const tail = first.slice(-1);
 
-    function estimateHistoryTokens(messages, currentModel, usageAnchor) {
+    function estimateHistoryTokens(messages, usageAnchor) {
         // A trailing tool result can fire message_end and append a row before the first request.
         if (first && first.length !== messages.length) first = undefined;
-        const projected = first ?? piMessages(messages, currentModel);
+        const projected = first ?? piMessages(messages, model);
         const anchor = usageAnchor ? messages.findIndex((m) => m.id === usageAnchor.id) : -1;
         if (anchor >= 0) {
-            // Project the usage override separately, not into the SDK's row.
-            if (first) projected[anchor] = piMessage(messages[anchor], currentModel, new Map());
-            projected[anchor].usage.totalTokens = usageAnchor.tokens;
+            const row = projected[anchor];
+            const usage = row.usage;
+            const native = first ? messages[anchor].metadata?.pi_native : undefined;
+            // New counters belong to the SDK row; saved native counters already share the journal object.
+            if (first && usage && typeof usage === "object"
+                && usage !== native?.header?.usage && usage !== native?.usage) {
+                projected[anchor] = { ...row, usage: { ...usage, totalTokens: usageAnchor.tokens } };
+            } else usage.totalTokens = usageAnchor.tokens;
         }
         first = undefined;
         return estimateContextTokens(projected).tokens;
@@ -100,14 +125,9 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
                 const result = await hostCall("host.tools.execute", { task, call: { ...binding.execution_call, args } });
                 results.set(id, result);
                 if (!result.ok) throw new Error(result.error ?? result.output);
-                return {
-                    content: piContent(result),
-                    details: result.metadata?.["pi/details"],
-                    structuredContent: result.metadata?.["pi/structured_content"] ?? undefined,
-                };
+                return piResultFields(result, "live");
             },
         }));
-        let finalText = "";
         const previousUsage = runtime.model_context?.at(-1);
         let usageAnchor =
             previousUsage?.kind === "usage"
@@ -127,7 +147,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
                 reason: "pi_before_sampling",
             });
             const { request } = input;
-            input.token_estimate = estimateHistoryTokens(messages, model, usageAnchor);
+            input.token_estimate = estimateHistoryTokens(messages, usageAnchor);
             const prepared = await hostCall("host.context.prepare", { input });
             const p = prepared.output;
             if (p.changed) {
@@ -142,12 +162,6 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             if (answer.stopReason === "error")
                 throw new Error("Pi model stopped with " + reply.finish_reason);
             usageAnchor = { id: reply.messages.at(-1)?.id, tokens: answer.usage.totalTokens };
-            {
-                const fragments = [];
-                for (const part of answer.content)
-                    if (part.type === "text") fragments.push(part.text);
-                finalText = fragments.join("\n");
-            }
             messages.push(...reply.messages);
             progress.new_messages.push(...reply.messages);
             for (const call of reply.tool_calls)
@@ -174,7 +188,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             pending.delete(msg.toolCallId);
             results.delete(msg.toolCallId);
         };
-        await runAgentLoop(
+        const answer = (await runAgentLoop(
             tail,
             {
                 messages: piHistory,
@@ -183,7 +197,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             {
                 model,
                 reasoning: runtime.reasoning.effort,
-                convertToLlm,
+                convertToLlm: convertWorkflowMessages,
                 finishTurn: async () => {
                     await checkpoint();
                 },
@@ -191,7 +205,11 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             trace,
             signal,
             streamFn,
-        );
+        )).findLast(message => message.role === "assistant");
+        const fragments = [];
+        for (const part of answer?.content ?? [])
+            if (part.type === "text") fragments.push(part.text);
+        const finalText = fragments.join("\n");
         const output = { text: finalText, metadata: { workflow: "pi_loop" } };
         await workflowEvents.turnFinished(hostCall, output);
         return { status: "success", result: { output, ...progress } };

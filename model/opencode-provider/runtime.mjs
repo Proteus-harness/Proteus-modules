@@ -11,8 +11,6 @@ import { metadataReads } from '../../components/model-runtime-js/metadata-read.m
 import { chatDescriptor } from '../../components/model-runtime-js/descriptor.mjs';
 import { catalogEntry } from './catalog-presentation.mjs';
 
-export { catalogEntry };
-
 const nativeResolveModel = deferredImport(
     () => import('../../workflow/opencode-runtime/node_modules/@opencode/core/dist/model-resolver.js'),
     ({ resolveModel }) => {
@@ -82,7 +80,7 @@ function cacheable(value) {
 // to its owner, while image/audio generators and zero-token decision rows cannot run here.
 const supportsChat = model => model.capabilities.input.includes('text') &&
     model.capabilities.output.includes('text') && model.limit.context > 0 && model.limit.output > 0;
-export function descriptor(model) {
+function descriptor(model) {
     return chatDescriptor('opencode', {
         tools: model.capabilities.tools,
         parallel: model.capabilities.tools,
@@ -191,7 +189,6 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
         return { ...model, package: model.package ?? provider.package,
             settings: mergeOverlay(provider.settings, model.settings) };
     }
-    function info(id, signal) { return lookup(id, signal, effectiveInfo); }
     return {
         async catalog(signal) {
             const live = await snapshot(signal);
@@ -206,16 +203,14 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
             for (let index = 0; index < models.length; index++) {
                 const model = models[index];
                 const effortModel = local?.get(model.id);
-                models[index] = effortModel && eligible(effortModel)
-                    ? catalogEntry(model, { effortModel }) : catalogEntry(model);
+                models[index] = catalogEntry(model, effortModel && eligible(effortModel) ? effortModel : model);
             }
             return { models };
         },
         describe(id, signal) { return lookup(id, signal, descriptor); },
         async environment(signal, id) { return (await lookup(id, signal)).environment; },
-        info,
         async resolve(id, effort, credential, signal) {
-            const modelInfo = await info(id, signal);
+            const modelInfo = await lookup(id, signal, effectiveInfo);
             if (effort != null && !modelInfo.variants.some(variant => variant.id === effort))
                 throw new Error('Unsupported OpenCode reasoning effort: ' + effort);
             signal?.throwIfAborted();

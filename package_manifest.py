@@ -70,9 +70,9 @@ def file_sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def installed_manifest(identity, version, binary, exports, digest):
-    return {"id": identity, "version": version, "command": [f"bin/{binary}"],
-            "exports": exports, "sha256": digest}
+def installed_manifest(identity, version, binary, exports, digest, *, connections=None):
+    return {"id": identity, "version": version, "command": [f"bin/{binary}"], "exports": exports, "sha256": digest,
+            **({"model_connections": connections} if connections is not None else {})}
 
 
 @contextmanager

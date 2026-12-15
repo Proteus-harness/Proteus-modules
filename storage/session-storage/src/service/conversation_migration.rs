@@ -9,8 +9,8 @@ use super::{
     control::{self, Control, ConversationOwner},
     ensure,
     prepared::{
-        LegacySource, PREPARED_RECEIPT, SOURCE_SCHEMA, carrier, exists, load_prepared,
-        managed_root, source_metadata_sha256,
+        LegacySource, PREPARED_RECEIPT, SOURCE_SCHEMA, carrier, empty_receiver_tip, exists,
+        load_prepared, managed_root, source_metadata_sha256,
     },
     receiver::{inspect_images, verify_contents, write_receiver},
 };
@@ -21,9 +21,7 @@ use crate::{
     io::{atomic_write, sync_directory},
 };
 use proteus_contracts::record_store::conversation::Sha256;
-use record_store::sqlite_conversation::{
-    Boundary, ExpectedTip, reserve_canonical_genesis, verify_quiescent,
-};
+use record_store::sqlite_conversation::{reserve_canonical_genesis, verify_quiescent};
 use std::fs::{self, File};
 
 mod rollback;
@@ -147,13 +145,7 @@ pub fn verify_prepared(destination: &Path) -> Result<PreparedConversation> {
     verify_quiescent(
         &artifact.root,
         &carrier(launch),
-        ExpectedTip {
-            boundary: Boundary {
-                sequence: 0,
-                history_revision: launch.base_history_revision,
-            },
-            terminal: None,
-        },
+        empty_receiver_tip(launch.base_history_revision),
     )?;
     Ok(artifact.prepared)
 }

@@ -1,14 +1,3 @@
-export {
-    convertToLlm,
-    createCompactionSummaryMessage,
-} from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/messages.js";
-export {
-    prepareCompaction,
-    compact,
-    shouldCompact,
-    estimateContextTokens,
-    DEFAULT_COMPACTION_SETTINGS,
-} from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js";
 import { OPENAI_CODEX_MODELS } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/providers/openai-codex.models.js";
 import { OPENCODE_GO_MODELS } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/providers/opencode-go.models.js";
 

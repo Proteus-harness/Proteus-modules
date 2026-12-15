@@ -1,4 +1,5 @@
 import { canonical, NATIVE_SYSTEM_PRIORITY } from "../../components/module-runtime-js/canonical.mjs";
+import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/messages.js";
 import { piHistoryProjector, piMessages, assistant, finishedStream } from "../../components/pi-runtime-js/messages.mjs";
 import {
     prepareCompaction,
@@ -6,10 +7,8 @@ import {
     shouldCompact,
     estimateContextTokens,
     DEFAULT_COMPACTION_SETTINGS,
-    convertToLlm,
-    createCompactionSummaryMessage,
-    resolveModel,
-} from "./sdk-sampling.mjs";
+} from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js";
+import { resolveModel } from "./model-catalog.mjs";
 
 export function preparation(params, invocation) {
     return prepare(params, invocation, false);
@@ -92,8 +91,7 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
         request.reasoning.effort,
         streamFn,
     );
-    const text = convertToLlm([createCompactionSummaryMessage(summary.summary, summary.tokensBefore, 0)])[0]
-        .content[0].text;
+    const text = COMPACTION_SUMMARY_PREFIX + summary.summary + COMPACTION_SUMMARY_SUFFIX;
     const compacted = canonical("User", { Text: { text } }, "compactor");
     compacted.metadata = { pi_compaction: summary };
     const cut = messages.findIndex((m) => m.id === summary.firstKeptEntryId);

@@ -74,10 +74,7 @@ impl Jsonl {
         let replayed_version = source.source_version()?;
         if replayed_version != version {
             source.verify_fixed_prefix()?;
-            ensure!(
-                source.source_version()? == replayed_version,
-                "journal changed during snapshot capture"
-            );
+            source.require_version(replayed_version, "journal changed during snapshot capture")?;
         }
         Ok((source, fold))
     }
@@ -124,10 +121,7 @@ impl Jsonl {
             }
         }
         ensure!(sequence == last_seq, "display source revision changed");
-        ensure!(
-            source.source_version()? == version,
-            "journal changed during display read"
-        );
+        source.require_version(version, "journal changed during display read")?;
         source.reset()?;
         Ok(Box::new(source))
     }
@@ -151,12 +145,9 @@ impl Jsonl {
         );
         source.frames.position(extent, hash)?;
         let fold = replay_records_with(&mut source, None, fold, &|fold, record, _, _| {
-            fold.apply_replayed(id, record)
+            fold.apply_replayed(id, record, |_| {})
         })?;
-        ensure!(
-            source.source_version()? == version,
-            "journal changed during suffix recovery"
-        );
+        source.require_version(version, "journal changed during suffix recovery")?;
         Ok((source.frames, fold))
     }
 }
@@ -208,6 +199,11 @@ pub(crate) struct JsonlSnapshot {
     page_boundary: Option<(u64, PageCursor)>,
 }
 impl JsonlSnapshot {
+    fn require_version(&self, expected: Option<SourceVersion>, error: &'static str) -> Result<()> {
+        ensure!(self.source_version()? == expected, error);
+        Ok(())
+    }
+
     pub(crate) fn into_hint(self) -> PrefixHint {
         PrefixHint {
             extent: self.extent(),
@@ -314,7 +310,9 @@ impl RecordSnapshot for JsonlSnapshot {
         self.next_with_scratch(&mut Vec::new())
     }
     fn next_with_scratch(&mut self, line: &mut Vec<u8>) -> Result<Option<JournalRecord>> {
-        self.next_decoding(line, codec::decode)
+        self.next_decoding(line, |dir, id, payload| {
+            codec::decode(dir, id, payload, None)
+        })
     }
     fn next_replaying(
         &mut self,
@@ -331,7 +329,7 @@ impl RecordSnapshot for JsonlSnapshot {
         witness: &mut Option<codec::ExternalWitness>,
     ) -> Result<Option<JournalRecord>> {
         self.next_decoding(line, |dir, id, payload| {
-            codec::decode_with_witness(dir, id, payload, Some(witness))
+            codec::decode(dir, id, payload, Some(witness))
         })
     }
     fn next_reauthenticating_external(
@@ -344,7 +342,7 @@ impl RecordSnapshot for JsonlSnapshot {
                 return Ok((record, true));
             }
             drop(record);
-            codec::decode(dir, id, payload)
+            codec::decode(dir, id, payload, None)
         })
     }
     fn confirm_verified_data(&self) -> Result<bool> {

@@ -143,7 +143,8 @@ fn compact_encoding_preserves_controls_tools_and_history_but_removes_output_sche
 #[test]
 fn opaque_round_trip_preserves_sequence_and_repeated_compaction_input() {
     let item = checkpoint();
-    let response = from_openai_response(json!({"status":"completed","output":[item]})).unwrap();
+    let response =
+        from_openai_response(json!({"status":"completed","output":[item]}), None).unwrap();
     assert_eq!(canonical_checkpoint(&response), &checkpoint());
     let mut messages = vec![CanonicalMessage::text(MessageRole::User, "retained user")];
     messages.extend(response.messages);
@@ -178,7 +179,7 @@ fn malformed_checkpoint_cannot_be_decoded_or_replayed_as_another_item() {
         );
         assert!(to_openai_request(&request).is_err(), "{item}");
         if item["type"] == "compaction" {
-            assert!(from_openai_response(json!({"output":[item]})).is_err());
+            assert!(from_openai_response(json!({"output":[item]}), None).is_err());
         }
     }
 }
@@ -187,7 +188,7 @@ fn malformed_checkpoint_cannot_be_decoded_or_replayed_as_another_item() {
 async fn checkpoint_survives_cold_history_and_cannot_be_sent_to_an_unsupported_endpoint() {
     use crate::domain::{new_session_id, new_thread_id};
     use proteus_core::core::SessionStore;
-    let response = from_openai_response(json!({"output":[checkpoint()]})).unwrap();
+    let response = from_openai_response(json!({"output":[checkpoint()]}), None).unwrap();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let store = SessionStore::new(

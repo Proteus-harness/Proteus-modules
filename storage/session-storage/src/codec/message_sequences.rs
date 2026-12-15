@@ -1,7 +1,7 @@
 //! Content-addressed conversation prefixes shared by JSONL records.
 use crate::io::{
-    MAX_PAYLOAD_BYTES, atomic_write, bounded_file_eq, bounded_read_with_size_hint,
-    compact_json_len, digest_hex, sha256_matches,
+    MAX_PAYLOAD_BYTES, SharedObject::MessageNode as NodeFile, atomic_write, bounded_file_eq,
+    bounded_read_with_size_hint, compact_json_len, digest_hex, sha256_matches, shared_object_dir,
 };
 use anyhow::{Context, Result, ensure};
 use hashlink::LinkedHashMap;
@@ -14,6 +14,7 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::Metadata,
     path::{Path, PathBuf},
@@ -121,14 +122,14 @@ pub(super) fn pack(
             // Only the journal and filename need the hexadecimal spelling.
             let digest = digest(&SHA256, &bytes);
             let hash = digest_hex(digest);
-            let path = shared.get_or_insert_with(|| session.join("blobs").join("shared"));
-            push_node_file(path, &hash)?;
+            let path = shared.get_or_insert_with(|| shared_object_dir(session));
+            NodeFile.push_file(path, &hash)?;
             if verified.ensure_node(
                 path,
                 digest.as_ref().try_into().expect("SHA-256 length"),
                 &bytes,
             )? {
-                files.push(node_path(&hash)?);
+                files.push(NodeFile.relative(&hash)?);
             }
             path.pop();
             previous = Some(hash);
@@ -319,13 +320,13 @@ fn visit_reverse<T>(
     let mut next = sequence.head;
     let mut remaining = sequence.count;
     let mut total_bytes: usize = 2;
-    let mut path = session.join("blobs").join("shared");
+    let mut path = shared_object_dir(session);
     loop {
         ensure!(
             remaining > 0,
             "shared journal message prefix has too many nodes"
         );
-        push_node_file(&mut path, &next)?;
+        NodeFile.push_file(&mut path, &next)?;
         let group = read(&path, &mut next)?;
         path.pop();
         let count = (remaining - 1) % GROUP_SIZE + 1;
@@ -353,21 +354,18 @@ fn visit_reverse<T>(
     Ok(())
 }
 
-// Advance the current-hash buffer without owning another copy of a cached link.
-fn follow_previous(cursor: &mut String, previous: Option<&str>) -> bool {
+// Reuse the cursor for cached links and move the allocation for owned links.
+fn follow_link<'a>(cursor: &mut String, previous: Option<impl Into<Cow<'a, str>>>) -> bool {
     let Some(previous) = previous else {
         return false;
     };
-    cursor.clear();
-    cursor.push_str(previous);
-    true
-}
-
-fn follow_owned(cursor: &mut String, previous: Option<String>) -> bool {
-    let Some(previous) = previous else {
-        return false;
-    };
-    *cursor = previous;
+    match previous.into() {
+        Cow::Borrowed(previous) => {
+            cursor.clear();
+            cursor.push_str(previous);
+        }
+        Cow::Owned(previous) => *cursor = previous,
+    }
     true
 }
 
@@ -412,7 +410,7 @@ fn read_page(path: &Path, cursor: &mut String) -> Result<Group<Vec<CanonicalMess
     }
     let json_bytes = json_bytes?;
     cache_stamp(path, before, encoded_bytes)?;
-    let has_previous = follow_owned(cursor, node.previous);
+    let has_previous = follow_link(cursor, node.previous);
     Ok(Group {
         count: value.len(),
         value,
@@ -430,7 +428,7 @@ impl NodeCache {
         {
             return Ok((
                 cached.node.messages.clone(),
-                follow_previous(cursor, cached.node.previous.as_deref()),
+                follow_link(cursor, cached.node.previous.as_deref()),
             ));
         }
         if let Some(stale) = self.nodes.remove(hash) {
@@ -452,7 +450,7 @@ impl NodeCache {
             }
             let key = hash.to_owned();
             let messages = node.messages.clone();
-            let has_previous = follow_previous(cursor, node.previous.as_deref());
+            let has_previous = follow_link(cursor, node.previous.as_deref());
             self.nodes.insert(
                 key,
                 CachedNode {
@@ -464,30 +462,9 @@ impl NodeCache {
             self.bytes += encoded_bytes;
             return Ok((messages, has_previous));
         }
-        let has_previous = follow_owned(cursor, node.previous);
+        let has_previous = follow_link(cursor, node.previous);
         Ok((node.messages, has_previous))
     }
-}
-
-fn node_path(hash: &str) -> Result<PathBuf> {
-    // Each newly written node keeps its relative name in the append inventory.
-    let mut path = PathBuf::with_capacity("shared/".len() + 64 + ".bin".len());
-    path.push("shared");
-    push_node_file(&mut path, hash)?;
-    Ok(path)
-}
-
-fn push_node_file(path: &mut PathBuf, hash: &str) -> Result<()> {
-    ensure!(
-        hash.len() == 64
-            && hash
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        "invalid shared journal message hash"
-    );
-    path.push(hash);
-    path.set_extension("bin");
-    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -526,7 +503,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = br#"{"previous":null,"messages":[]}"#;
         let hash = sha256_hex(bytes);
-        let path = dir.path().join(node_path(&hash).unwrap());
+        let path = dir.path().join(NodeFile.relative(&hash).unwrap());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut cache = NodeCache::default();
         for _ in 0..3 {
@@ -544,6 +521,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let blobs = dir.path().join("blobs");
         std::fs::create_dir_all(blobs.join("shared")).unwrap();
+        let file = |hash: &str| blobs.join(NodeFile.relative(hash).unwrap());
         let nodes: Vec<_> = (0..4)
             .map(|index| {
                 let message = CanonicalMessage::text(
@@ -556,16 +534,14 @@ mod tests {
                 })
                 .unwrap();
                 let hash = sha256_hex(&bytes);
-                std::fs::write(blobs.join(node_path(&hash).unwrap()), bytes).unwrap();
+                std::fs::write(file(&hash), bytes).unwrap();
                 hash
             })
             .collect();
         let mut cache = NodeCache::default();
         let read = |index: usize, cache: &mut NodeCache| {
             let hash = &nodes[index];
-            cache
-                .read(&blobs.join(node_path(hash).unwrap()), &mut hash.clone())
-                .unwrap();
+            cache.read(&file(hash), &mut hash.clone()).unwrap();
         };
         for index in [0, 1, 2, 0, 3] {
             read(index, &mut cache);
@@ -576,19 +552,40 @@ mod tests {
         assert!(cache.nodes.contains_key(&nodes[3]));
         assert!(cache.bytes <= MAX_CACHED_BYTES);
 
-        std::fs::write(blobs.join(node_path(&nodes[0]).unwrap()), b"changed").unwrap();
-        assert!(
-            cache
-                .read(
-                    &blobs.join(node_path(&nodes[0]).unwrap()),
-                    &mut nodes[0].clone()
-                )
-                .is_err()
-        );
+        std::fs::write(file(&nodes[0]), b"changed").unwrap();
+        assert!(cache.read(&file(&nodes[0]), &mut nodes[0].clone()).is_err());
         assert!(!cache.nodes.contains_key(&nodes[0]));
         assert_eq!(
             cache.bytes,
             cache.nodes.values().map(|node| node.bytes).sum::<usize>()
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_node_names_and_legacy_digest_shapes_stay_distinct() {
+    for byte in 0..=127_u8 {
+        for position in 0..64 {
+            let mut hash = [b'a'; 64];
+            hash[position] = byte;
+            let hash = std::str::from_utf8(&hash).unwrap();
+            let lower = byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+            match NodeFile.relative(hash) {
+                Ok(path) => {
+                    assert!(lower);
+                    assert_eq!(path, Path::new("shared").join(format!("{hash}.bin")));
+                }
+                Err(error) => {
+                    assert!(!lower);
+                    assert_eq!(error.to_string(), "invalid shared journal message hash");
+                }
+            }
+            assert_eq!(crate::io::is_sha256_hex(hash), byte.is_ascii_hexdigit());
+        }
+    }
+    for hash in ["a".repeat(63), "a".repeat(65), "é".repeat(32)] {
+        assert!(NodeFile.relative(&hash).is_err());
+        assert!(!crate::io::is_sha256_hex(&hash));
     }
 }

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, time::Duration};
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -77,8 +77,12 @@ impl FakeModelClient {
 
         // Split only as the consumer asks for each delta.
         let stream = async_stream::stream! {
-            for message in &response.messages {
-                let text = text_for_deltas(message);
+            // The fake response always owns one assistant part, either text or a tool call.
+            if let [message] = response.messages.as_slice()
+                && let [part] = message.parts.as_slice()
+                && let ContentPart::Text { text } = &part.payload
+                && !text.trim_start().is_empty()
+            {
                 for word in text.split_inclusive(char::is_whitespace) {
                     if let Some(delay) = delay {
                         tokio::time::sleep(delay).await;
@@ -96,54 +100,52 @@ impl FakeModelClient {
     }
 }
 
-// A normal fake reply has one visible text part. Borrow it across polls rather
-// than keeping a second complete answer alive while emitting individual words.
-// Delegate multipart and non-text content to the canonical display projection.
-fn text_for_deltas(message: &CanonicalMessage) -> Cow<'_, str> {
-    if let [part] = message.parts.as_slice()
-        && let ContentPart::Text { text } = &part.payload
-    {
-        return Cow::Borrowed(if text.trim_start().is_empty() {
-            ""
-        } else {
-            text
-        });
-    }
-    Cow::Owned(message.display_text())
-}
-
 fn fake_response(request: CanonicalModelRequest) -> CanonicalModelResponse {
+    let envelope = |message: CanonicalMessage| {
+        let (calls, finish) = if let [part] = message.parts.as_slice()
+            && let ContentPart::ToolCall { call } = &part.payload
+        {
+            (vec![call.clone()], FinishReason::ToolCalls)
+        } else {
+            (Vec::new(), FinishReason::Stop)
+        };
+        CanonicalModelResponse::new(message, calls, finish)
+            .with_provider_metadata(json!({"provider": "fake"}))
+    };
     for message in request.messages.iter().rev() {
         // Even empty user text wins over any tool results in the same row.
         if message.role == MessageRole::User {
             for part in &message.parts {
                 if let ContentPart::Text { text } = &part.payload {
-                    return user_response(&request, text);
+                    return envelope(user_message(&request, text));
                 }
             }
         }
         for part in message.parts.iter().rev() {
             if let ContentPart::ToolResult { result } = &part.payload {
-                return text_response(format!(
-                    "Fake final answer after tool result:\n{}",
-                    result.text_or_status()
+                return envelope(CanonicalMessage::text(
+                    MessageRole::Assistant,
+                    format!(
+                        "Fake final answer after tool result:\n{}",
+                        result.text_or_status()
+                    ),
                 ));
             }
         }
     }
-    user_response(&request, "")
+    envelope(user_message(&request, ""))
 }
 
-fn user_response(request: &CanonicalModelRequest, user_text: &str) -> CanonicalModelResponse {
+fn user_message(request: &CanonicalModelRequest, user_text: &str) -> CanonicalMessage {
     // The process tool read_file is only available when explicitly exposed.
     let trigger = user_text.trim();
     if let Some(path) = parse_read_file_request(trigger)
         && request.tools.iter().any(|tool| tool.name == "read_file")
     {
-        return tool_response("read_file", json!({ "path": path }));
+        return tool_message("read_file", json!({ "path": path }));
     }
     if smoke_trigger(trigger, "apply_patch") {
-        return tool_response(
+        return tool_message(
             "apply_patch",
             json!({ "patch": "*** Begin Patch\n*** Add File: smoke.txt\n+smoke\n*** End Patch" }),
         );
@@ -151,7 +153,7 @@ fn user_response(request: &CanonicalModelRequest, user_text: &str) -> CanonicalM
     if smoke_trigger(trigger, "request_user_input")
         || trigger.eq_ignore_ascii_case("ask_user_input")
     {
-        return tool_response(
+        return tool_message(
             "request_user_input",
             json!({
                 "title": "Smoke input",
@@ -165,7 +167,7 @@ fn user_response(request: &CanonicalModelRequest, user_text: &str) -> CanonicalM
         );
     }
     if let Some(fact) = parse_remember_fact_request(trigger) {
-        return tool_response("remember_fact", json!({ "kind": "fact", "content": fact }));
+        return tool_message("remember_fact", json!({ "kind": "fact", "content": fact }));
     }
 
     let context_chunks = request
@@ -174,26 +176,18 @@ fn user_response(request: &CanonicalModelRequest, user_text: &str) -> CanonicalM
         .flat_map(|message| &message.parts)
         .filter(|part| matches!(&part.payload, ContentPart::Context { .. }))
         .count();
-    text_response(format!(
-        "Fake final answer. task={user_text:?}; context_chunks={context_chunks}; tools={}",
-        request.tools.len()
-    ))
-}
-
-fn text_response(text: String) -> CanonicalModelResponse {
-    let message = CanonicalMessage::text(MessageRole::Assistant, text);
-    CanonicalModelResponse::new(message, Vec::new(), FinishReason::Stop)
-        .with_provider_metadata(json!({"provider": "fake"}))
-}
-
-fn tool_response(name: &str, args: serde_json::Value) -> CanonicalModelResponse {
-    let call = ToolCall::new(new_call_id(), name, args);
-    let message = CanonicalMessage::new(
+    CanonicalMessage::text(
         MessageRole::Assistant,
-        vec![ContentPart::ToolCall { call: call.clone() }],
-    );
-    CanonicalModelResponse::new(message, vec![call], FinishReason::ToolCalls)
-        .with_provider_metadata(json!({"provider": "fake"}))
+        format!(
+            "Fake final answer. task={user_text:?}; context_chunks={context_chunks}; tools={}",
+            request.tools.len()
+        ),
+    )
+}
+
+fn tool_message(name: &str, args: serde_json::Value) -> CanonicalMessage {
+    let call = ToolCall::new(new_call_id(), name, args);
+    CanonicalMessage::new(MessageRole::Assistant, vec![ContentPart::ToolCall { call }])
 }
 
 fn parse_remember_fact_request(trimmed: &str) -> Option<&str> {
@@ -245,29 +239,28 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_delta_text_preserves_the_canonical_display_projection() {
-        let single = CanonicalMessage::text(MessageRole::Assistant, "  visible 🦀  ");
-        assert!(matches!(text_for_deltas(&single), Cow::Borrowed(_)));
-        let mixed = CanonicalMessage::new(
-            MessageRole::Assistant,
-            vec![
-                ContentPart::Text {
-                    text: "first".into(),
-                },
-                ContentPart::ReasoningSummary {
-                    text: "not visible".into(),
-                },
-                ContentPart::Text {
-                    text: "second".into(),
-                },
-            ],
-        );
-        for message in [
-            single,
-            mixed,
-            CanonicalMessage::text(MessageRole::Assistant, "\u{2003}"),
+    fn fake_reply_has_one_part_and_uses_it_as_the_tool_call_authority() {
+        for prompt in [
+            "normal reply",
+            "apply_patch",
+            "request_user_input",
+            "remember_fact test",
         ] {
-            assert_eq!(text_for_deltas(&message).as_ref(), message.display_text());
+            let request = CanonicalModelRequest::new(
+                ModelRef::new("fake", "x"),
+                vec![CanonicalMessage::text(MessageRole::User, prompt)],
+            );
+            let response = fake_response(request);
+            crate::model_standard::validate_model_response_structure(&response).unwrap();
+            assert_eq!(response.messages.len(), 1);
+            let [part] = response.messages[0].parts.as_slice() else {
+                panic!("fake reply must have exactly one part");
+            };
+            match &part.payload {
+                ContentPart::Text { .. } => assert_eq!(prompt, "normal reply"),
+                ContentPart::ToolCall { call } => assert_eq!(response.tool_calls, [call.clone()]),
+                other => panic!("unexpected fake payload: {other:?}"),
+            }
         }
     }
 

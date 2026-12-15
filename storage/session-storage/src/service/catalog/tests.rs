@@ -441,7 +441,7 @@ fn refreshing_a_full_catalog_preserves_other_residents_and_renews_eviction_order
         summary.message_count = seq;
         let mut prefix = prefix.clone();
         prefix.revision.session_seq = seq as u64;
-        state.remember_prefix(Cow::Owned(key(i)), prefix);
+        state.remember_prefix(&summary.descriptor.session, prefix);
         state.remember_summary(Arc::new([None, None, None]), summary);
     };
     for i in 0..MAX_CATALOG_ENTRIES {

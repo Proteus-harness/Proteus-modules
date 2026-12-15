@@ -25,10 +25,8 @@ pub(super) struct RedactedThinking(Value);
 
 impl RedactedThinking {
     pub(super) fn validate(block: &Value) -> Result<(), &'static str> {
-        if block.get("data").and_then(Value::as_str).is_none() {
-            return Err("redacted_thinking missing opaque data");
-        }
-        Ok(())
+        const MISSING_DATA: &str = "redacted_thinking missing opaque data";
+        block["data"].is_string().then_some(()).ok_or(MISSING_DATA)
     }
 
     pub(super) fn parse(block: Cow<'_, Value>) -> Result<Self, &'static str> {

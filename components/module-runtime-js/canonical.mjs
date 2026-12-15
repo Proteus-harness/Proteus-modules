@@ -28,16 +28,14 @@ export function nativeSystemInstruction(text) {
     return { kind: "System", text, priority: NATIVE_SYSTEM_PRIORITY };
 }
 
+export function canonicalMessage(id, role, parts) {
+    return { id, role, phase: null, parts, name: null,
+        tool_call_id: parts[0]?.payload.ToolResult?.result.call_id ?? null, metadata: null };
+}
+
 export function canonical(role, payload, provenance, binding) {
-    return {
-        id: binding?.message_id ?? randomUUID(),
-        role,
-        phase: null,
-        parts: [conversationPart(binding?.part_id ?? randomUUID(), provenance, payload)],
-        name: null,
-        tool_call_id: payload.ToolResult?.result.call_id ?? null,
-        metadata: null,
-    };
+    return canonicalMessage(binding?.message_id ?? randomUUID(), role,
+        [conversationPart(binding?.part_id ?? randomUUID(), provenance, payload)]);
 }
 
 export function beforeModelTools(task, phase) {

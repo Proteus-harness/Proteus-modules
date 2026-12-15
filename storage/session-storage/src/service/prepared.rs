@@ -91,6 +91,17 @@ pub(super) fn with_stage_address<T>(
     use_stage(&stage_path(root), &identity)
 }
 
+// The physical tail is empty even when the independently sealed base has rows.
+pub(super) fn empty_receiver_tip(history_revision: u64) -> ExpectedTip<'static> {
+    ExpectedTip {
+        boundary: Boundary {
+            sequence: 0,
+            history_revision,
+        },
+        terminal: None,
+    }
+}
+
 /// A legacy session can predate the ledger. Its offline preparation and an
 /// interrupted activation must remain retryable until the receiver has writes.
 pub(super) fn check_missing_control(dir: &Path) -> Result<()> {
@@ -122,13 +133,7 @@ pub(super) fn check_missing_control(dir: &Path) -> Result<()> {
         Err(_) => verify_quiescent(
             &root,
             &binding,
-            ExpectedTip {
-                boundary: Boundary {
-                    sequence: 0,
-                    history_revision: prepared.source_revision.history_revision,
-                },
-                terminal: None,
-            },
+            empty_receiver_tip(prepared.source_revision.history_revision),
         )?,
     }
     Ok(())

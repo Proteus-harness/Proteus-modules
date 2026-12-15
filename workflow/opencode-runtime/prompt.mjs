@@ -3,8 +3,6 @@ import { projectInstructions } from "./instructions.mjs";
 import { nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
 import { nativeSystemPrompt } from "./system-prompt.mjs";
 
-export { nativeSystemPrompt };
-
 export function createPromptExport(binding) {
     const manifest = fixedManifest(binding, { slot: "hook", module_id: "opencode_prompt" }, "ordered_many");
     if (Object.keys(binding.module_config).some(key => key !== "agent_system")) throw new Error("Unknown OpenCode prompt config field");

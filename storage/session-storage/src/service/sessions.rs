@@ -219,11 +219,6 @@ impl State {
         // the admission data and delete receipts, through history recovery.
         drop((control.deletes, descriptor, input));
         #[cfg(all(unix, feature = "private-conversation"))]
-        let conversation_root = control
-            .conversation
-            .as_ref()
-            .map(|owner| owner.root.clone());
-        #[cfg(all(unix, feature = "private-conversation"))]
         let backend = match control.conversation {
             Some(owner) => conversation::WriterBackend::open(owner)?,
             None if self.conversation_only => bail!("missing Conversation owner"),
@@ -233,8 +228,6 @@ impl State {
         let backend = self.kind.backend();
         let mut writer = Writer {
             generation: control.generation,
-            #[cfg(all(unix, feature = "private-conversation"))]
-            conversation_root,
             tokens: HashSet::new(),
             _ownership: ownership,
             backend,

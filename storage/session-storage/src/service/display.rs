@@ -112,7 +112,7 @@ impl StorageService {
         {
             let mut state = lock_for_read(&self.state, cancelled)?;
             checked_path(&session)?;
-            if prefix.valid_at_with_cancellation(&dir, &stamps, cancelled)
+            if prefix.valid_at(&dir, &stamps, cancelled)
                 && catalog::source_matches(&dir, self.kind, &stamps)?
             {
                 return state.publish_display(Some(prepared));
@@ -138,7 +138,7 @@ impl StorageService {
              at_end: bool|
              -> Result<()> {
                 check_cancelled(cancelled)?;
-                state.apply_display_read(session.session_id, record, |record| {
+                state.apply_replayed(session.session_id, record, |record| {
                     stage_display(display, record, at_end)
                 })?;
                 if let Some(hash) = boundary {
@@ -150,7 +150,7 @@ impl StorageService {
             BackendKind::Jsonl if !cfg!(unix) => {
                 let mut source = self.kind.backend().snapshot(&dir, session.session_id)?;
                 let version = source.source_version()?;
-                let writer = DisplayWriter::for_jsonl(budget, source.extent());
+                let writer = DisplayWriter::new(budget, Some(source.extent()));
                 let mut staged = initialize(writer);
                 if !source.try_visit_rows(cut, &mut |record, hash| {
                     apply(&mut staged, record.into(), hash, false)
@@ -171,12 +171,7 @@ impl StorageService {
                 &dir,
                 session.session_id,
                 cut,
-                |extent| {
-                    initialize(match extent {
-                        Some(extent) => DisplayWriter::for_jsonl(budget, extent),
-                        None => DisplayWriter::new(budget),
-                    })
-                },
+                |extent| initialize(DisplayWriter::new(budget, extent)),
                 apply,
             )?,
         };
@@ -256,11 +251,11 @@ impl StorageService {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionStorageResponse> {
         let id = session.session_id;
-        let mut display = DisplayWriter::new(budget);
+        let mut display = DisplayWriter::new(budget, None);
         let observed = cache::SourceFiles::observe(owner);
         let (mut source, fold) =
             conversation::replay(owner, id, cancelled, |fold, record, head| {
-                fold.apply_display_read(id, record.into(), |record| {
+                fold.apply_replayed(id, record.into(), |record| {
                     stage_display(&mut display, record, record.session_seq == head.session_seq)
                 })
             })?;

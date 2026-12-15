@@ -122,31 +122,23 @@ fn path(dir: &Path) -> Result<PathBuf> {
 }
 fn read<Deletes: serde::de::DeserializeOwned>(dir: &Path) -> Result<Option<Control<Deletes>>> {
     let path = path(dir)?;
-    match crate::io::bounded_read_with_size_hint(&path, CONTROL_MAX_BYTES, CONTROL_READ_HINT) {
-        Ok(bytes) => {
-            let control: Control<Deletes> = serde_json::from_slice(&bytes)?;
-            #[cfg(all(unix, feature = "private-conversation"))]
-            control.validate_owner(dir)?;
-            Ok(Some(control))
-        }
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            // A copied session directory may have lost its sibling ledger.
-            // Never turn that into permission to fork a new legacy journal.
-            #[cfg(all(unix, feature = "private-conversation"))]
-            super::prepared::check_missing_control(dir)?;
-            #[cfg(not(all(unix, feature = "private-conversation")))]
-            ensure!(
-                !dir.join(".conversation").try_exists()?,
-                "missing storage control for Conversation"
-            );
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+    let read = crate::io::bounded_read_with_size_hint(&path, CONTROL_MAX_BYTES, CONTROL_READ_HINT);
+    let Some(bytes) = crate::io::optional_file(read)? else {
+        // A copied session directory may have lost its sibling ledger.
+        // Never turn that into permission to fork a new legacy journal.
+        #[cfg(all(unix, feature = "private-conversation"))]
+        super::prepared::check_missing_control(dir)?;
+        #[cfg(not(all(unix, feature = "private-conversation")))]
+        ensure!(
+            !dir.join(".conversation").try_exists()?,
+            "missing storage control for Conversation"
+        );
+        return Ok(None);
+    };
+    let control: Control<Deletes> = serde_json::from_slice(&bytes)?;
+    #[cfg(all(unix, feature = "private-conversation"))]
+    control.validate_owner(dir)?;
+    Ok(Some(control))
 }
 pub(super) fn load(dir: &Path) -> Result<Control> {
     Ok(read(dir)?.unwrap_or_default())

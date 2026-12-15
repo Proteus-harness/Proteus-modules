@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildPrompt, estimateContext, estimatePrompt, recentUserMessages } from "@opencode/core/session/compaction";
 import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
-import { createCompactionExport, nativeContext, runNativeCompaction } from "../compaction.mjs";
+import { createCompactionExport, runNativeCompaction } from "../compaction.mjs";
+import { nativeContext } from "../context-projection.mjs";
 
 const binding = config => ({ slot: "hook", module_id: "opencode_compact", contract_version: "v1", composition: "ordered_many", module_config: config });
 const text = message => message.parts.flatMap(part => part.payload.Text ? [part.payload.Text.text] : []).join("\n");

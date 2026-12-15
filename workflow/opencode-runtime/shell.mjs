@@ -14,8 +14,6 @@ import * as SessionEnvironment from "@opencode/core/session/environment";
 import * as PluginHooks from "@opencode/core/plugin/hooks";
 import { nativeGlobal } from "./runtime-paths.mjs";
 
-export { nativeGlobal };
-
 export function shellNodes(cwd) {
     const values = new Map();
     const environment = Layer.effect(Environment.Service, Effect.gen(function* () {

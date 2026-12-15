@@ -9,12 +9,18 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 
+pub(crate) enum ItemPhase {
+    FromMessage,
+    Parsed(Option<MessagePhase>),
+}
+
 pub(crate) fn parse_output_item(
     item: &Value,
     calls: Option<&mut Vec<ToolCall>>,
+    phase: ItemPhase,
 ) -> Result<Option<CanonicalMessage>> {
     let part = match item.get("type").and_then(Value::as_str) {
-        Some("message") => return parse_message(item).map(Some),
+        Some("message") => return parse_message(item, phase).map(Some),
         Some("reasoning") => {
             let text = reasoning_summary(item);
             let signature = item
@@ -64,7 +70,7 @@ pub(crate) fn parse_output_item(
     )))
 }
 
-fn parse_message(item: &Value) -> Result<CanonicalMessage> {
+fn parse_message(item: &Value, phase: ItemPhase) -> Result<CanonicalMessage> {
     if item.get("role").and_then(Value::as_str) != Some("assistant") {
         return Err(anyhow!("OpenAI output message must use assistant role"));
     }
@@ -94,9 +100,10 @@ fn parse_message(item: &Value) -> Result<CanonicalMessage> {
     if !refusal_parts.is_empty() {
         message.metadata = json!({"refusal_part_indices": refusal_parts});
     }
-    if let Some(phase) = parse_message_phase(item)? {
-        message = message.with_phase(phase);
-    }
+    message.phase = match phase {
+        ItemPhase::FromMessage => parse_message_phase(item)?,
+        ItemPhase::Parsed(phase) => phase,
+    };
     Ok(message)
 }
 

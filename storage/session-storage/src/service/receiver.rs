@@ -3,7 +3,7 @@
 use super::{
     Context, Fold, JournalRecord, Path, Result, SESSION_STORAGE_MAX_BLOB_BYTES, StorageBlobRef,
     StorageRevision, StorageSessionDescriptor, Uuid,
-    attachments::{check_images, valid_image_id},
+    attachments::check_images,
     control::{Control, ConversationOwner},
     ensure,
     prepared::{
@@ -250,7 +250,7 @@ pub(super) fn inspect_images(
     let mut images = Vec::new();
     for entry in fs::read_dir(&source)? {
         if let Ok(name) = entry?.file_name().into_string()
-            && valid_image_id(&name)
+            && crate::io::is_lower_sha256(&name)
         {
             images.push(StorageBlobRef {
                 sha256: name,

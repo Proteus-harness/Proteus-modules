@@ -62,10 +62,10 @@ async fn multipart_message_and_custom_tool_survive_journal_round_trip() {
         "type": "custom_tool_call", "call_id": "call_patch", "name": "apply_patch",
         "input": input
     });
-    let response = from_openai_response(json!({
+    let response_input = json!({
         "status": "completed", "output": [message.clone(), custom.clone()]
-    }))
-    .expect("provider response");
+    });
+    let response = from_openai_response(response_input, None).expect("provider response");
     let mut history = response.messages;
     history.push(CanonicalMessage::new(
         MessageRole::Tool,
@@ -113,7 +113,7 @@ async fn refusal_reason_and_metadata_survive_cold_history_and_next_request() {
         json!([{ "type":"refusal", "refusal":"Cannot comply." }]),
         json!([{ "type":"output_text", "text":"Explanation" }, { "type":"refusal", "refusal":"Cannot comply." }]),
     ] {
-        let response = from_openai_response(json!({"status":"completed","output":[{"type":"message","role":"assistant","content":content}]})).unwrap();
+        let response = from_openai_response(json!({"status":"completed","output":[{"type":"message","role":"assistant","content":content}]}), None).unwrap();
         let message = response.messages[0].clone();
         assert!(message.display_text().contains("Cannot comply."));
         let root = tempfile::tempdir().unwrap();

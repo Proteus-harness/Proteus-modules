@@ -90,7 +90,12 @@ pub(in crate::adapters) fn effective_capability(
             .ok_or_else(|| anyhow::anyhow!("openai capabilities.{key} must be a boolean"));
     }
     Ok(optional_bool(config, key)?.unwrap_or_else(|| {
-        key == "supports_compaction" && super::compaction::default_support(config)
+        key == "supports_compaction"
+            && super::is_public_api(
+                config["base_url"]
+                    .as_str()
+                    .unwrap_or(super::OPENAI_BASE_URL),
+            )
     }))
 }
 

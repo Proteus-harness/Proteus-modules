@@ -2,7 +2,7 @@ import { test } from "node:test";
 import { scriptedPiStream } from "./fixtures/pi-native-stream.mjs";
 import assert from "node:assert/strict";
 import { streamSimple } from "../node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js";
-import { resolveModel } from "../../../workflow/pi-runtime/upstream.mjs";
+import { resolveModel } from "../../../workflow/pi-runtime/model-catalog.mjs";
 import { piMessages } from "../../../components/pi-runtime-js/messages.mjs";
 import { model, requestFor, withModelStream } from "./fixtures/pi-provider.mjs";
 

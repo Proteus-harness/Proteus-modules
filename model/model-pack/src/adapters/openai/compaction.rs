@@ -4,14 +4,6 @@ use serde_json::Value;
 
 pub(crate) const FORMAT: &str = "openai.responses.compaction.v1";
 
-pub(crate) fn default_support(config: &Value) -> bool {
-    let base = config
-        .get("base_url")
-        .and_then(Value::as_str)
-        .unwrap_or(super::OPENAI_BASE_URL);
-    super::is_public_api(base)
-}
-
 pub(super) fn is_checkpoint(item: &Value) -> bool {
     matches!(
         item.get("type").and_then(Value::as_str),

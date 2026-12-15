@@ -49,14 +49,14 @@ impl State {
         let session = &commit.lease.session;
         let writer = leased_writer(&mut self.writers, &commit.lease)?;
         #[cfg(all(unix, feature = "private-conversation"))]
-        if let Some(root) = &writer.conversation_root {
+        if let Some(root) = writer.backend.conversation_root() {
             attachments::bind_image_paths(root, &mut record.entry)?;
         }
         let fold = writer.recovered_fold(session, self.kind, &mut self.suspended)?;
         let actual = fold.revision();
         if actual != commit.expected || fold.validation.contains_record_id(&record.record_id) {
             #[cfg(all(unix, feature = "private-conversation"))]
-            let legacy = writer.conversation_root.is_none();
+            let legacy = writer.backend.conversation_root().is_none();
             if let Some((before, ack)) =
                 self.inspect_commit(session, commit.operation_id, &|| false)?
             {

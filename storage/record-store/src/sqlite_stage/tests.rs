@@ -46,7 +46,14 @@ fn dense_cold_opaque_rows_survive_without_sidecars() {
     )
     .unwrap();
     assert_eq!(receipt.rows, 2);
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
     let before = fs::read(&path).unwrap();
+    let duplicate = write_stage(&path, &id, []).unwrap_err();
+    assert_eq!(
+        duplicate.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
     let mut rows = Vec::new();
     let cold = verify_stage(&path, &id, &receipt.seal_sha256, |seq, key, body| {
         rows.push((seq, key.to_owned(), body.to_vec()));

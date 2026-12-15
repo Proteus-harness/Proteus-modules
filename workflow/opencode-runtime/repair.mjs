@@ -10,7 +10,11 @@ export async function repairNativeCall(call, specs, signal) {
     const hooks = [];
     const ctx = { tool: {
         hook: beforeExecute(hooks),
-        list: () => Effect.succeed(specs.map(spec => ({ id: spec.name, name: spec.name, description: spec.description, input: spec.input_schema }))),
+        // The pinned repair plugin only looks up the first exact tool ID.
+        list: () => {
+            const spec = specs.find(spec => spec.name === event.tool);
+            return Effect.succeed(spec ? [{ id: spec.name, name: spec.name, description: spec.description, input: spec.input_schema }] : []);
+        },
     } };
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
         yield* InputRepair.effect(ctx);

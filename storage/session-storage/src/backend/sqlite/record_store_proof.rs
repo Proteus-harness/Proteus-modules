@@ -92,11 +92,7 @@ impl Receipt {
                 && r.minimum <= r.maximum
                 && (i64::from(r.minimum) * r.count as i64..=i64::from(r.maximum) * r.count as i64)
                     .contains(&r.sum)
-                && self.input_sha256.len() == 64
-                && self
-                    .input_sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                && crate::io::is_lower_sha256(&self.input_sha256),
             "invalid aggregate receipt"
         );
         Ok(())

@@ -1,4 +1,5 @@
 import { importPi } from "./package-entry.mjs";
+import { piResultMetadata } from "../../components/pi-runtime-js/tool-result.mjs";
 import { codingPackage, codingToolNames } from "../../components/pi-runtime-js/coding-profile.mjs";
 export { importPi };
 const { createCodingToolDefinitions, createToolDefinition } = await importPi("./core/tools/index.js");
@@ -42,7 +43,7 @@ export function toToolResult(callId, value, failure) {
     return {
         call_id: callId, ok: value.isError !== true, output,
         content, error: value.isError ? output : null,
-        metadata: { "pi/details": value.details ?? null, "pi/structured_content": value.structuredContent ?? null },
+        metadata: piResultMetadata(value),
     };
 }
 

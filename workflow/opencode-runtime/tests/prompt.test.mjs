@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { make, render } from "@opencode/core/session/system-prompt";
-import { nativeSystemPrompt, createPromptExport } from "../prompt.mjs";
+import { createPromptExport } from "../prompt.mjs";
+import { nativeSystemPrompt } from "../system-prompt.mjs";
 
 test("native generic template dynamically reflects actual tool names", async () => {
     const model = { provider: "test", model: "unmatched-model" };

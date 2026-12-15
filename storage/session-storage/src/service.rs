@@ -85,8 +85,6 @@ struct State {
 struct Writer {
     // State::writers owns the full locator. No single handle owns this writer.
     generation: Uuid,
-    #[cfg(all(unix, feature = "private-conversation"))]
-    conversation_root: Option<PathBuf>,
     tokens: HashSet<Uuid>,
     backend: Box<dyn JournalBackend>,
     fold: Option<Fold>,
@@ -608,10 +606,13 @@ impl Writer {
             }
             let stamps = catalog::source_stamp(dir, kind)?;
             let blobs = catalog::durable::blob_stamps(dir);
-            let (source, fold) =
-                kind.replay_with_boundary(dir, id, None, |fold: &mut Fold, record, _| {
-                    fold.apply_replayed(id, record)
-                })?;
+            let (source, fold) = kind.replay_projected::<Fold, false>(
+                dir,
+                id,
+                None,
+                |_| Fold::default(),
+                |fold, record, _, _| fold.apply_replayed(id, record, |_| {}),
+            )?;
             self.head = blobs
                 .filter(|blobs| {
                     catalog::durable::matches_source_and_blobs(dir, kind, &stamps, blobs)

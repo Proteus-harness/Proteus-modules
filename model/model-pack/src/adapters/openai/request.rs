@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
-use super::{OpenAiPromptCacheConfig, model_profile::OpenAiModelProfile};
+use super::{OpenAiPromptCacheConfig, message_item, model_profile::OpenAiModelProfile};
 use crate::{
     adapters::context_render::{
         context_text_block, file_reference_block, instruction_text, into_instruction_text,
@@ -398,6 +398,7 @@ fn to_openai_input(
     // Function results are the default, even when the call is absent from the
     // retained history. Only preceding freeform calls need an index entry.
     let mut freeform_call_ids = HashSet::new();
+    let user_item = |block| message_item("user", vec![block], None, None);
     for message in messages {
         let (role, text_type, phase) = match &message.role {
             MessageRole::System => ("system", "input_text", None),
@@ -406,15 +407,9 @@ fn to_openai_input(
             MessageRole::Tool => ("tool", "input_text", None),
             _ => ("user", "input_text", None),
         };
-        // Each text/image run keeps the message's role and phase, including
-        // runs after a tool call. Use the same phase encoding as SSE repair.
-        let run_item = |blocks| {
-            let mut item = message_item(role, blocks);
-            if let Some(phase) = phase {
-                item["phase"] = json!(phase);
-            }
-            item
-        };
+        // Even runs after a tool call retain the message's role and phase.
+        let run_item = |blocks| message_item(role, blocks, phase, None);
+
         let mut blocks: Option<Vec<Value>> = None;
         for part in &mut message.parts {
             // Citations have no model-facing item and do not split a content run.
@@ -447,7 +442,7 @@ fn to_openai_input(
                         }
                         Cow::Owned(owned)
                     };
-                    message_item("user", vec![context_text_block("input_text", chunk)])
+                    user_item(context_text_block("input_text", chunk))
                 }
                 ContentPart::ToolCall { call } => {
                     openai_tool_call(call, &mut freeform_call_ids, keep_history)?
@@ -517,14 +512,13 @@ fn to_openai_input(
                         data.clone()
                     }
                 }
-                ContentPart::FileRef { path, content } => message_item(
-                    "user",
-                    vec![file_reference_block("input_text", path, content.as_deref())],
-                ),
-                ContentPart::Patch { patch } => message_item(
-                    "assistant",
-                    vec![text_block("output_text", patch.content.clone())],
-                ),
+                ContentPart::FileRef { path, content } => {
+                    user_item(file_reference_block("input_text", path, content.as_deref()))
+                }
+                ContentPart::Patch { patch } => {
+                    let block = text_block("output_text", patch.content.clone());
+                    message_item("assistant", vec![block], None, None)
+                }
                 _ => continue,
             };
             input.push(item);
@@ -537,12 +531,6 @@ fn to_openai_input(
         }
     }
     Ok(input)
-}
-
-fn message_item(role: &str, blocks: Vec<Value>) -> Value {
-    let mut message = json!({ "type": "message", "role": role, "content": null });
-    message["content"] = Value::Array(blocks);
-    message
 }
 
 // The latest preceding call with this ID sets the result type. Both surfaces
@@ -594,7 +582,7 @@ fn openai_tool_output(
     supports_image_input: bool,
     keep_history: bool,
 ) -> Result<Value> {
-    use super::super::images::tool_images;
+    use super::super::images::{data_url_parts, tool_images};
 
     if !supports_image_input && tool_images(&result.content).next().is_some() {
         return Err(anyhow!(
@@ -610,10 +598,8 @@ fn openai_tool_output(
     if !supports_image_input {
         return Ok(Value::String(text));
     }
-    let images = tool_images(&result.content).map(|(mime_type, data)| {
-        // Joining borrowed pieces builds the complete URL in one buffer.
-        openai_image_block(["data:", mime_type, ";base64,", data].concat())
-    });
+    let images = tool_images(&result.content)
+        .map(|(mime_type, data)| openai_image_block(data_url_parts(mime_type, data).concat()));
     Ok(tool_result_content("input_text", text, images))
 }
 

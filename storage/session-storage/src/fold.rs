@@ -112,8 +112,14 @@ impl Fold {
         self.apply_projected::<true, true>(id, record)
     }
 
-    pub fn apply_replayed(&mut self, id: SessionId, record: JournalReadRecord) -> Result<()> {
-        self.apply_owned_projected::<true, true>(id, record, |_| {})
+    /// Observe the validated row before its owned messages move into the fold.
+    pub fn apply_replayed(
+        &mut self,
+        id: SessionId,
+        record: JournalReadRecord,
+        observe: impl FnOnce(&JournalRecord),
+    ) -> Result<()> {
+        self.apply_owned_projected::<true, true>(id, record, observe)
     }
 
     /// Validate a plain row or a row with origins without copying messages.
@@ -191,16 +197,6 @@ impl Fold {
             history_revision: self.validation.history_revision(),
         }
     }
-    /// Stage the validated record before moving its owned messages.
-    pub fn apply_display_read(
-        &mut self,
-        id: SessionId,
-        record: JournalReadRecord,
-        observe: impl FnOnce(&JournalRecord),
-    ) -> Result<()> {
-        self.apply_owned_projected::<true, true>(id, record, observe)
-    }
-
     pub fn conversation(&self) -> StorageConversation {
         StorageConversation {
             messages: self.validation.history().to_vec(),
@@ -231,4 +227,47 @@ impl Fold {
             interrupted_turns,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_observer_only_receives_validated_rows_before_payload_moves() {
+    use crate::tests::text;
+    use proteus_contracts::{
+        domain::{new_record_id, new_session_id, new_thread_id},
+        storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION},
+    };
+    let id = new_session_id();
+    let message = text("record available before moving its message");
+    let record = JournalRecord {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        record_id: new_record_id(),
+        session_seq: 1,
+        timestamp_ms: 17,
+        session_id: id,
+        execution_id: None,
+        thread_id: Some(new_thread_id()),
+        turn_id: None,
+        entry: JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision: 0,
+            new_revision: 1,
+            mutation: HistoryMutationKind::Append,
+            messages: vec![message.clone()],
+            compaction: None,
+            tool_results: vec![],
+        }),
+    };
+    let mut fold = Fold::default();
+    let mut calls = 0;
+    fold.apply_replayed(id, record.clone().into(), |observed| {
+        assert_eq!(observed, &record);
+        calls += 1;
+    })
+    .unwrap();
+    let history_before = fold.revision();
+    let repeated = fold.apply_replayed(id, record.into(), |_| calls += 1);
+    assert!(repeated.is_err());
+    assert_eq!(calls, 1);
+    assert_eq!(fold.revision(), history_before);
+    assert_eq!(fold.validation.history(), &[message]);
 }

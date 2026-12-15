@@ -84,16 +84,8 @@ entry_messages!(visit_messages, from_ref);
 #[cfg(all(unix, feature = "private-conversation"))]
 entry_messages!(visit_messages_mut, from_mut, mut);
 
-// Image IDs are lowercase, unlike historical mixed-case journal blob names.
-pub(super) fn valid_image_id(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 pub(super) fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {
-    ensure!(valid_image_id(sha256), "invalid blob hash");
+    ensure!(crate::io::is_lower_sha256(sha256), "invalid blob hash");
     ensure!(
         bytes <= SESSION_STORAGE_MAX_BLOB_BYTES,
         "blob exceeds maximum"

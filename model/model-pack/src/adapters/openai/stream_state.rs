@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::{
     compaction::Checkpoint,
     errors::{failure_from_sse_error, failure_from_sse_failed, incomplete_response_message},
-    response::{item_key, parse_message_phase, parse_output_item},
+    response::{ItemPhase, item_key, parse_message_phase, parse_output_item},
     stream::{finalize_completed_event, translate_tool_call_delta},
 };
 use crate::{
@@ -122,7 +122,7 @@ impl OpenAiStreamState {
                 if !done {
                     return None;
                 }
-                let mut message = match parse_output_item(item, None) {
+                let mut message = match parse_output_item(item, None, ItemPhase::Parsed(phase)) {
                     Ok(message) => message?,
                     Err(error) => return invalid(error),
                 };
@@ -246,26 +246,17 @@ fn reconstruct_item(
     phase: Option<MessagePhase>,
     parts: impl Iterator<Item = (String, bool)>,
 ) -> Value {
-    let mut item = json!({
-        "id": null, "type": "message", "role": "assistant", "phase": phase,
-        "content": [],
-    });
-    item["id"] = Value::String(key);
-    item["content"] = Value::Array(
-        parts
-            .map(|(text, refusal)| {
-                let (kind, field) = if refusal {
-                    ("refusal", "refusal")
-                } else {
-                    ("output_text", "text")
-                };
-                let mut part = json!({"type": kind});
-                part[field] = Value::String(text);
-                part
-            })
-            .collect(),
-    );
-    item
+    let blocks = parts
+        .map(|(text, refusal)| {
+            if !refusal {
+                return crate::adapters::context_render::text_block("output_text", text);
+            }
+            let mut part = json!({"type": "refusal"});
+            part["refusal"] = Value::String(text);
+            part
+        })
+        .collect();
+    super::message_item("assistant", blocks, phase, Some(key))
 }
 
 #[cfg(test)]

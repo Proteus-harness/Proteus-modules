@@ -134,46 +134,50 @@ fn active_owner_description(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(any(feature = "sealed-jsonl", all(unix, feature = "object-io")))]
+pub fn regular_unique(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_file() && metadata.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+#[cfg(any(feature = "sealed-jsonl", all(unix, feature = "object-io")))]
+pub(super) fn check_same_inode(named: &fs::Metadata, opened: &fs::Metadata) -> Result<()> {
+    anyhow::ensure!(
+        regular_unique(named) && regular_unique(opened),
+        "invalid RecordStore lock"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            (named.dev(), named.ino()) == (opened.dev(), opened.ino()),
+            "RecordStore lock moved"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "sealed-jsonl")]
-pub use existing::{ExistingSlotLock, check_same_lock, regular_unique};
+pub use existing::{ExistingSlotLock, check_same_lock};
 
 #[cfg(feature = "sealed-jsonl")]
 mod existing {
-    use super::{File, LockedSlotFile, Path, Result, fs, ownership_path};
+    use super::{File, LockedSlotFile, Path, Result, fs, ownership_path, regular_unique};
     use anyhow::ensure;
 
     /// Lock an existing inode without creating it or rewriting its diagnostic PID.
     pub struct ExistingSlotLock(LockedSlotFile);
 
-    pub fn regular_unique(metadata: &fs::Metadata) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            metadata.is_file() && metadata.nlink() == 1
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = metadata;
-            false
-        }
-    }
-
     pub fn check_same_lock(path: &Path, file: &File) -> Result<()> {
-        let named = fs::symlink_metadata(path)?;
-        let opened = file.metadata()?;
-        ensure!(
-            regular_unique(&named) && regular_unique(&opened),
-            "invalid RecordStore lock"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                (named.dev(), named.ino()) == (opened.dev(), opened.ino()),
-                "RecordStore lock moved"
-            );
-        }
-        Ok(())
+        super::check_same_inode(&fs::symlink_metadata(path)?, &file.metadata()?)
     }
 
     impl ExistingSlotLock {

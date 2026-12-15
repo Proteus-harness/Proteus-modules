@@ -226,9 +226,8 @@ def _stage_module(package, binary, destination, root, allocate, expected_sha256)
     staged[metadata] = allocate(metadata)
     with staged[metadata].open("w") as stream:
         manifest = _package_manifest.installed_manifest(
-            package.identity, package.version, package.binary, package.exports, digest)
-        if package.model_connections:
-            manifest["model_connections"] = package.model_connections
+            package.identity, package.version, package.binary, package.exports, digest,
+            connections=package.model_connections or None)
         json.dump(manifest, stream, ensure_ascii=False, indent=2)
         stream.write("\n")
     return staged
