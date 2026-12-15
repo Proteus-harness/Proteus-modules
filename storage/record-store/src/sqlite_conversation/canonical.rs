@@ -40,6 +40,7 @@ pub struct CanonicalRecord<'a> {
 
 pub struct CanonicalWriter {
     inner: SqliteConversationWriter,
+    data_version: i64,
     base_session_seq: u64,
 }
 
@@ -75,6 +76,7 @@ pub fn reserve_canonical_genesis(
     }
     tx.commit()?;
     Ok(CanonicalWriter {
+        data_version: data_version(&inner.db)?,
         inner,
         base_session_seq,
     })
@@ -112,7 +114,44 @@ fn verify_genesis(
     Ok(canonical)
 }
 
+fn data_version(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+}
+
+// A checkpoint covers the exact carrier bytes, sealed donor, head and
+// caller-owned typed projection. Its key belongs to the trusted service.
+fn checkpoint_digest(
+    db: &Connection,
+    binding: &ConversationBinding,
+    base: u64,
+    head: CanonicalRevision,
+    body: &[u8],
+) -> Result<(digest::Digest, digest::Digest)> {
+    let physical = physical_digest(db)?;
+    let mut hash = binding_digest("proteus-writer-checkpoint/v1", binding, Uuid::nil());
+    hash.update(physical.as_ref());
+    let signed = finish_row_digest(hash, &[base, head.session_seq, head.history_revision], body);
+    Ok((physical, signed))
+}
+
 impl CanonicalWriter {
+    pub fn seal_checkpoint(
+        &self,
+        key: &ring::hmac::Key,
+        head: CanonicalRevision,
+        body: &[u8],
+    ) -> Result<ring::hmac::Tag> {
+        let tx = self.inner.db.unchecked_transaction()?;
+        ensure!(
+            read_state(&tx, &self.inner.binding, self.base_session_seq)? == head
+                && data_version(&tx)? == self.data_version,
+            "external change before checkpoint"
+        );
+        let (_, digest) =
+            checkpoint_digest(&tx, &self.inner.binding, self.base_session_seq, head, body)?;
+        Ok(ring::hmac::sign(key, digest.as_ref()))
+    }
+
     /// Admit a new writer only after verifying the full existing tail under
     /// the receiver lease. The caller independently validates the sealed base.
     pub fn open(root: &Path, binding: &ConversationBinding, base_session_seq: u64) -> Result<Self> {
@@ -144,6 +183,7 @@ impl CanonicalWriter {
         })?;
         Ok((
             Self {
+                data_version: data_version(&inner.db)?,
                 inner,
                 base_session_seq,
             },
@@ -339,6 +379,30 @@ impl CanonicalSnapshot {
             self.visited.set(true);
         }
         Ok(())
+    }
+
+    /// The caller must supply the same private service key used at seal time.
+    pub fn authenticate_checkpoint(
+        &self,
+        key: &ring::hmac::Key,
+        body: &[u8],
+        tag: &[u8],
+    ) -> Result<VerifiedTail> {
+        let (digest, signed) = checkpoint_digest(
+            &self.db,
+            &self.binding,
+            self.base_session_seq,
+            self.head,
+            body,
+        )?;
+        ring::hmac::verify(key, signed.as_ref(), tag)
+            .map_err(|_| anyhow::anyhow!("invalid checkpoint"))?;
+        Ok(VerifiedTail {
+            binding: self.binding.clone(),
+            base: self.base_session_seq,
+            head: self.head,
+            digest,
+        })
     }
 
     pub fn verified_tail(&self) -> Result<VerifiedTail> {

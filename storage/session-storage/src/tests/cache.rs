@@ -427,3 +427,59 @@ fn long_conversation_validates_parallel_decodes_in_record_order() {
     assert_eq!(revision, f.revision);
     assert_eq!(crate::diagnostics::get().decoded, 135);
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn authenticated_writer_checkpoint_survives_restart_and_rejects_edits_and_stale_heads() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    for i in 0..128 {
+        f.append_owned(vec![text(&format!("row {i}"))]);
+    }
+    let path = f
+        .descriptor
+        .local_path
+        .as_ref()
+        .unwrap()
+        .join(".storage-writer-v1");
+    let session = f.descriptor.session.clone();
+    let source = f.snapshot();
+    f.service
+        .execute(HibernateWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    let restart = |f: &mut Fixture| {
+        drop(std::mem::replace(
+            &mut f.service,
+            StorageService::conversation(),
+        ));
+        crate::diagnostics::reset();
+        let Writer { lease, revision } = f
+            .service
+            .execute(AcquireWriter {
+                session: session.clone(),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(revision, f.revision);
+        f.lease = lease;
+        crate::diagnostics::get().decoded
+    };
+    assert_eq!(restart(&mut f), 0);
+    assert_eq!(f.snapshot().content_sha256, source.content_sha256);
+    let mut corrupted = saved.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, corrupted).unwrap();
+    assert_eq!(restart(&mut f), 128);
+    std::fs::write(&path, saved).unwrap();
+    assert_eq!(restart(&mut f), 0);
+    f.append_owned(vec![text("new message")]);
+    let advanced = f.snapshot();
+    assert_eq!(restart(&mut f), 129);
+    assert_eq!(f.snapshot().content_sha256, advanced.content_sha256);
+}

@@ -248,13 +248,19 @@ fn ordinary_conversation_preview_stops_at_resets_and_oversized_rows() {
             source_matches: false,
         }
     );
-    // The hard wire budget applies to the entire batch.
-    commit(&mut client, batch(rows.revision, 513));
+    // The bounded preview keeps the newest complete messages of a large batch.
+    let mut expected = commit(&mut client, batch(rows.revision, 513)).record;
+    let JournalEntry::HistoryMutated(change) = &mut expected.entry else {
+        panic!()
+    };
+    change.messages.drain(..change.messages.len() - 100);
+    let preview = reader.execute(request.clone());
+    request.validate_response(&preview).unwrap();
     assert_eq!(
-        reader.execute(request),
+        preview,
         SessionStorageResponse::DisplayTail {
-            records: vec![],
-            source_matches: false,
+            records: vec![expected],
+            source_matches: false
         }
     );
 }
@@ -387,4 +393,40 @@ fn native_delete_and_recreation_fence_the_original_reservation() {
         acquire(&mut cold, &reopened.session).0.generation,
         current.generation
     );
+}
+
+#[test]
+fn negotiated_prefix_miss_never_commits_partial_history() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let offered = ["compact_commit_ack", "commit_prefix_v1"];
+    let (mut client, features) = Client::with_features("conversation", &offered);
+    assert_eq!(features, json!(offered));
+    let descriptor = create(&mut client, root.path(), workspace.path());
+    let (lease, start) = acquire(&mut client, &descriptor.session);
+    let seed = CanonicalMessage::text(MessageRole::User, "a".repeat(70_000));
+    let first = append(lease.clone(), start, seed.clone());
+    let digest = record_store::object_io::sha256_hex(&serde_json::to_vec(&first.entry).unwrap());
+    client.send(&SessionStorageRequest::Commit { commit: first });
+    let reply = client.receive();
+    assert_eq!(reply["result"]["result"], "committed_unchanged");
+    assert_eq!(reply["result"]["entry_sha256"], digest);
+    assert!(reply.to_string().len() < 1024);
+    let revision = serde_json::from_value(reply["result"]["revision"].clone()).unwrap();
+    let mut change = append(
+        lease.clone(),
+        revision,
+        CanonicalMessage::text(MessageRole::User, "suffix"),
+    );
+    let JournalEntry::HistoryMutated(ref mut edit) = change.entry else {
+        panic!()
+    };
+    edit.mutation = HistoryMutationKind::Checkpoint;
+    let mut wire = serde_json::to_value(SessionStorageRequest::Commit { commit: change }).unwrap();
+    wire["prefix"] = json!({"references":[[0,seed.id]],"entry_sha256":"0".repeat(64)});
+    client.send_params(wire);
+    assert_eq!(client.receive()["result"], json!({"result":"prefix_miss"}));
+    let state = resume(&mut client, &lease);
+    assert_eq!(state.revision, revision);
+    assert_eq!(state.messages, vec![seed]);
 }

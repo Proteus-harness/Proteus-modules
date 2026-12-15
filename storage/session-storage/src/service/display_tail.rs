@@ -76,6 +76,22 @@ impl StorageService {
             {
                 return publish((vec![], true), None);
             }
+            // WAL checkpointing changes file stamps even when the stored rows
+            // are identical. A signed projection can still prove this exact tip.
+            if let Some(candidate) = source.as_ref()
+                && candidate.session == session
+                && {
+                    let state = lock_for_read(&self.state, cancelled)?;
+                    !state.writers.contains_key(&session)
+                }
+                && let Some((snapshot, saved)) = conversation::load_checkpoint(&owner)
+                && snapshot.revision() == candidate.revision
+                && crate::backend::RecordSnapshot::fingerprint(&snapshot)
+                    == candidate.content_sha256
+            {
+                lock_for_read(&self.state, cancelled)?.admission = Some(saved);
+                return publish((vec![], true), None);
+            }
             let records = conversation_tail(&owner, session.session_id, cancelled)?;
             return publish((records, false), None);
         }

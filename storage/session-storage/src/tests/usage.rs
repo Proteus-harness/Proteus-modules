@@ -517,3 +517,45 @@ fn live_conversation_usage_does_not_replay_or_substitute_a_newer_turn() {
     assert_eq!(read(&f, &old), first);
     assert!(crate::diagnostics::get().decoded > 0);
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn plain_snapshot_seeds_the_writer_with_full_usage_after_a_cold_miss() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    for i in 0..128 {
+        f.append_owned(vec![text(&i.to_string())]);
+    }
+    add_turn(&mut f, false);
+    let before = f
+        .service
+        .execute(Resume {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    drop(std::mem::replace(
+        &mut f.service,
+        StorageService::conversation(),
+    ));
+    crate::diagnostics::reset();
+    let source = f.snapshot();
+    assert_eq!(
+        crate::diagnostics::get().decoded,
+        source.revision.session_seq
+    );
+    let Writer { lease, .. } = f
+        .service
+        .execute(AcquireWriter {
+            session: f.descriptor.session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(f.service.execute(Resume { lease }).unwrap(), before);
+    assert_eq!(
+        crate::diagnostics::get().decoded,
+        source.revision.session_seq
+    );
+}

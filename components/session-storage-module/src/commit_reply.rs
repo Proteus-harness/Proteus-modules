@@ -1,0 +1,108 @@
+//! An unchanged large entry can be reconstructed from the initiating commit.
+use proteus_module_sdk::contracts::{
+    contracts::{SessionStorageRequest, SessionStorageResponse, StorageRecordAttribution},
+    storage::journal::JournalEntry,
+};
+use record_store::object_io::sha256_hex;
+use serde_json::{Value, json};
+
+// The SDK is pinned to a Core revision predating this optional feature.
+pub(super) const FEATURE: &str = "compact_commit_ack";
+const MIN_COMPACT_ENTRY_BYTES: usize = 64 * 1024;
+
+pub(super) fn request_digest(request: &SessionStorageRequest) -> Option<String> {
+    let SessionStorageRequest::Commit { commit } = request else {
+        return None;
+    };
+    if !matches!(
+        commit.entry,
+        JournalEntry::HistoryMutated(_) | JournalEntry::ModelRequestRecorded(_)
+    ) {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&commit.entry).ok()?;
+    (bytes.len() >= MIN_COMPACT_ENTRY_BYTES).then(|| sha256_hex(&bytes))
+}
+
+pub(super) fn compact(response: &SessionStorageResponse, expected_digest: String) -> Option<Value> {
+    let SessionStorageResponse::Committed { ack } = response else {
+        return None;
+    };
+    let record = &ack.record;
+    let bytes = serde_json::to_vec(&record.entry).ok()?;
+    if sha256_hex(&bytes) != expected_digest {
+        // Redaction and image-path rebinding must return the actual entry.
+        return None;
+    }
+    Some(json!({
+        "result": "committed_unchanged",
+        "operation_id": ack.operation_id,
+        "revision": ack.revision,
+        "schema_version": record.schema_version,
+        "record_id": record.record_id,
+        "session_seq": record.session_seq,
+        "timestamp_ms": record.timestamp_ms,
+        "session_id": record.session_id,
+        "attribution": StorageRecordAttribution {
+            execution_id: record.execution_id,
+            thread_id: record.thread_id,
+            turn_id: record.turn_id,
+        },
+        "entry_sha256": expected_digest,
+    }))
+}
+
+pub(super) const PREFIX: &str = "commit_prefix_v1";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Prefix {
+    references: Vec<(usize, uuid::Uuid)>,
+    entry_sha256: String,
+}
+
+// A miss never executes a write. The normal complete request can then
+// retry with the same operation ID, including after a worker restart.
+pub(super) fn expand(
+    service: &session_storage::StorageService,
+    request: &mut SessionStorageRequest,
+    prefix: Prefix,
+) -> Option<String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (service, request, prefix);
+        None
+    }
+    #[cfg(unix)]
+    {
+        let SessionStorageRequest::Commit { commit } = request else {
+            return None;
+        };
+        let saved = service.commit_prefix(commit, &prefix.references)?;
+        let suffix = match &mut commit.entry {
+            JournalEntry::HistoryMutated(change)
+                if change.mutation
+                    == proteus_contracts::storage::journal::HistoryMutationKind::Checkpoint
+                    && change.compaction.is_none() =>
+            {
+                &mut change.messages
+            }
+            JournalEntry::ModelRequestRecorded(model) => &mut model.request.messages,
+            _ => return None,
+        };
+        let mut expanded = Vec::with_capacity(saved.len() + suffix.len());
+        let mut inline = std::mem::take(suffix).into_iter();
+        for ((index, _), message) in prefix.references.into_iter().zip(saved) {
+            let skip = index.checked_sub(expanded.len())?;
+            if skip > inline.len() {
+                return None;
+            }
+            expanded.extend(inline.by_ref().take(skip));
+            expanded.push(message);
+        }
+        expanded.extend(inline);
+        *suffix = expanded;
+        let digest = request_digest(request)?;
+        (digest == prefix.entry_sha256).then_some(digest)
+    }
+}

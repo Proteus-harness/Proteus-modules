@@ -77,7 +77,18 @@ impl State {
                 (pinned, fold.revision(), false)
             } else {
                 observed = cache::SourceFiles::observe(&owner);
-                conversation::validated_snapshot(&owner, id)?
+                if let Some((snapshot, saved)) = conversation::load_checkpoint(&owner) {
+                    let revision = snapshot.revision();
+                    self.admission = Some(saved);
+                    (
+                        Box::new(snapshot) as Box<dyn crate::backend::RecordSnapshot>,
+                        revision,
+                        false,
+                    )
+                } else {
+                    let slot = (!self.writers.contains_key(session)).then_some(&mut self.admission);
+                    conversation::validated_snapshot(&owner, id, slot)?
+                }
             };
             let issue = reserve_snapshot(revision, source.fingerprint());
             input.checked()?;

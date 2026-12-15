@@ -16,6 +16,7 @@ use proteus_module_sdk::{
 use serde_json::Value;
 use session_storage::StorageService;
 
+mod commit_reply;
 mod display_reply;
 #[cfg(all(unix, feature = "private-conversation"))]
 mod private_conversation;
@@ -51,14 +52,23 @@ struct StorageExport {
     projection_negotiated: bool,
     tail_negotiated: bool,
     retention_negotiated: bool,
+    compact_commit_ack: bool,
+    commit_prefix: bool,
 }
 
 impl Export for StorageExport {
     fn manifest(&self) -> ProcessComponentExportManifest {
-        self.standard.manifest()
+        let mut manifest = self.standard.manifest();
+        if self.compact_commit_ack {
+            manifest.module_features.push(commit_reply::FEATURE.into());
+        }
+        if self.commit_prefix {
+            manifest.module_features.push(commit_reply::PREFIX.into());
+        }
+        manifest
     }
 
-    fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
+    fn invoke(&self, method: &str, mut params: Value, host: &HostBridge) -> Result<Value> {
         if method != PROCESS_SESSION_STORAGE_EXECUTE_METHOD {
             return self.standard.invoke(method, params, host);
         }
@@ -88,12 +98,34 @@ impl Export for StorageExport {
             _ => return self.standard.invoke(method, params, host),
         };
         // StorageService validates before admission on both paths.
-        let request = serde_json::from_value(params)?;
+        let prefix = if self.commit_prefix && params["operation"] == "commit" {
+            params.as_object_mut().and_then(|p| p.remove("prefix"))
+        } else {
+            None
+        };
+        let mut request = serde_json::from_value(params)?;
         let service = &self.backend.0;
+        let entry_digest = if let Some(prefix) = prefix {
+            let Some(digest) =
+                commit_reply::expand(service, &mut request, serde_json::from_value(prefix)?)
+            else {
+                return Ok(serde_json::json!({"result":"prefix_miss"}));
+            };
+            Some(digest)
+        } else {
+            self.compact_commit_ack
+                .then(|| commit_reply::request_digest(&request))
+                .flatten()
+        };
         let response = match route {
             Writer => service.execute(request)?,
             Cancellable => service.execute_with_cancellation(request, &|| host.is_cancelled())?,
         };
+        if let Some(digest) = entry_digest
+            && let Some(reply) = commit_reply::compact(&response, digest)
+        {
+            return Ok(reply);
+        }
         display_reply::into_value(response, route)
     }
 }
@@ -118,6 +150,15 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     }
     let service = StorageService::conversation();
     let backend = Backend(Arc::new(service));
+    let compact_commit_ack = binding
+        .host_features
+        .iter()
+        .any(|feature| feature == commit_reply::FEATURE);
+    let commit_prefix = compact_commit_ack
+        && binding
+            .host_features
+            .iter()
+            .any(|f| f == commit_reply::PREFIX);
     let standard = SessionStorageExport::new(binding, backend.clone())?;
     let features = standard.manifest().module_features;
     let projection_negotiated = features
@@ -131,6 +172,8 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         backend,
         projection_negotiated,
         tail_negotiated,
+        compact_commit_ack,
+        commit_prefix,
         retention_negotiated: features
             .iter()
             .any(|feature| feature == SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE),

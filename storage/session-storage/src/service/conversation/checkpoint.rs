@@ -1,0 +1,194 @@
+//! A writer can resume its bounded projection across worker restarts.
+//! Every missing, stale or malformed checkpoint falls back to strict replay.
+use super::*;
+use ring::hmac;
+use sha2::digest::common::hazmat::SerializableState;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+
+const FILE: &str = ".storage-writer-v1";
+const TAG: usize = 32;
+const LIMIT: usize = suspended::MAX_BYTES + 512;
+
+#[cfg(not(test))]
+fn key(create: bool) -> Result<hmac::Key> {
+    let home = std::env::home_dir().context("no account home")?;
+    key_in(&home, create)
+}
+
+#[cfg(test)]
+fn key(_: bool) -> Result<hmac::Key> {
+    static KEY: std::sync::OnceLock<hmac::Key> = std::sync::OnceLock::new();
+    Ok(KEY
+        .get_or_init(|| {
+            hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new()).unwrap()
+        })
+        .clone())
+}
+
+fn key_in(home: &Path, create: bool) -> Result<hmac::Key> {
+    use ring::rand::SecureRandom;
+    let uid = home.metadata()?.uid();
+    let dir = home.join(".cache/proteus-session");
+    for path in [home, dir.parent().unwrap(), &dir] {
+        if create && path != home {
+            match std::fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            meta.is_dir()
+                && meta.uid() == uid
+                && meta.mode() & (if path == dir { 0o077 } else { 0o022 }) == 0,
+            "untrusted checkpoint directory"
+        );
+    }
+    let path = dir.join("writer.key");
+    if create && !path.try_exists()? {
+        let mut raw = [0; 32];
+        ring::rand::SystemRandom::new()
+            .fill(&mut raw)
+            .map_err(|_| anyhow::anyhow!("checkpoint randomness unavailable"))?;
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        temp.write_all(&raw)?;
+        temp.as_file().sync_all()?;
+        if let Err(err) = temp.persist_noclobber(&path)
+            && err.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(err.error.into());
+        }
+    }
+    use rustix::fs::{Mode, OFlags, open};
+    let mut file = std::fs::File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.uid() == uid
+            && meta.mode() & 0o077 == 0
+            && meta.nlink() == 1
+            && meta.len() == 32,
+        "invalid checkpoint key"
+    );
+    let mut raw = [0; 32];
+    file.read_exact(&mut raw)?;
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, &raw))
+}
+
+fn identity(owner: &ConversationOwner) -> Result<ring::digest::Digest> {
+    Ok(ring::digest::digest(
+        &ring::digest::SHA256,
+        &serde_json::to_vec(owner)?,
+    ))
+}
+
+pub(super) fn save(backend: &WriterBackend, file: &std::fs::File) -> Result<()> {
+    let Some((_, head, hash)) = &backend.verified else {
+        return Ok(());
+    };
+    if head.session_seq < 128 {
+        return Ok(());
+    }
+    let len = usize::try_from(file.metadata()?.len())?;
+    ensure!(len <= suspended::MAX_BYTES, "fold too large");
+    let mut body = Vec::with_capacity(len + 512);
+    body.extend_from_slice(identity(&backend.owner)?.as_ref());
+    body.extend_from_slice(&hash.serialize());
+    let offset = body.len();
+    body.resize(offset + len, 0);
+    file.read_exact_at(&mut body[offset..], 0)?;
+    let tag = backend
+        .writer
+        .seal_checkpoint(&key(true)?, position(*head), &body)?;
+    ensure!(
+        backend.verified_conversation_files(),
+        "source changed during checkpoint"
+    );
+    let dir = backend
+        .owner
+        .root
+        .parent()
+        .context("missing session directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(tag.as_ref())?;
+    temp.write_all(&body)?;
+    temp.persist(dir.join(FILE))?;
+    Ok(())
+}
+
+pub(super) fn load(owner: &ConversationOwner) -> Result<(ConversationSnapshot, Box<Admission>)> {
+    let path = owner
+        .root
+        .parent()
+        .context("missing session directory")?
+        .join(FILE);
+    let mut bytes = prepared::read_regular(&path, LIMIT)?;
+    let (tag, body) = bytes
+        .split_at_checked(TAG)
+        .context("missing checkpoint tag")?;
+    let tail = open_tail(owner)?;
+    let proof = tail.authenticate_checkpoint(&key(false)?, body, tag)?;
+    let (id, rest) = body
+        .split_at_checked(32)
+        .context("missing checkpoint owner")?;
+    ensure!(
+        id == identity(owner)?.as_ref(),
+        "different checkpoint owner"
+    );
+    let (state, data) = rest
+        .split_at_checked(HashContext::new().serialize().len())
+        .context("missing digest")?;
+    let hash = HashContext::deserialize(&state.try_into()?)
+        .map_err(|_| anyhow::anyhow!("invalid digest"))?;
+    let offset = bytes.len() - data.len();
+    let artifact = prepared::load_prepared(&owner.root)?;
+    ensure!(
+        artifact.prepared.launch == owner.launch
+            && artifact.prepared.source_revision == owner.source_revision,
+        "changed donor"
+    );
+    let stage = artifact.open_stage(|_, _, _| Ok(()))?;
+    ensure!(
+        stage.rows() == owner.source_revision.session_seq,
+        "changed donor boundary"
+    );
+    let prefix = Arc::new(VerifiedPrefix {
+        stage: StageMutex::new(stage),
+        root: Box::from(owner.root.as_path()),
+        rows: owner.source_revision.session_seq,
+    });
+    let snapshot =
+        ConversationSnapshot::new(prefix, tail, owner.launch.binding.session_id, hash.clone());
+    bytes.drain(..offset);
+    Ok((
+        snapshot,
+        Box::new(Admission {
+            owner: owner.clone(),
+            hash,
+            proof,
+            fold: SavedFold::Authenticated(bytes),
+        }),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn checkpoint_key_is_private_stable_and_not_followed_through_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(key_in(dir.path(), false).is_err());
+    let tag = hmac::sign(&key_in(dir.path(), true).unwrap(), b"bound");
+    hmac::verify(&key_in(dir.path(), false).unwrap(), b"bound", tag.as_ref()).unwrap();
+    let key = dir.path().join(".cache/proteus-session/writer.key");
+    let other = dir.path().join("other");
+    std::fs::rename(&key, &other).unwrap();
+    symlink(&other, &key).unwrap();
+    assert!(key_in(dir.path(), true).is_err());
+}

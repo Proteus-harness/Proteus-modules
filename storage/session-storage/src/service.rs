@@ -147,6 +147,28 @@ impl StorageService {
     pub fn supports_display_tail(&self) -> bool {
         true
     }
+    /// Reconstruct a transport delta only from a live writer at the named
+    /// revision. The adapter checks the complete entry digest before execute.
+    #[cfg(all(unix, feature = "private-conversation"))]
+    pub fn commit_prefix(
+        &self,
+        commit: &StorageCommit,
+        refs: &[(usize, Uuid)],
+    ) -> Option<Vec<proteus_contracts::model_standard::CanonicalMessage>> {
+        let mut state = self.lock_state().ok()?;
+        let writer = leased_writer(&mut state.writers, &commit.lease).ok()?;
+        let fold = writer.fold.as_ref()?;
+        if fold.revision() != commit.expected {
+            return None;
+        }
+        // A single forward pass also prevents repeating an ID to amplify a
+        // small request into many copies of the same large message.
+        let mut history = fold.validation.history().iter();
+        refs.iter()
+            .map(|(_, id)| history.find(|message| message.id == *id).cloned())
+            .collect()
+    }
+
     /// Durable operations finish under the service lock even if a caller stops
     /// waiting. Session identity and disposable cache reads only consult disk
     /// and can serve a pinned display while another request validates a journal.

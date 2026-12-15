@@ -6,7 +6,7 @@ use std::{
     io::{BufReader, BufWriter, Seek, Write},
 };
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct SuspendedWriter {
     session: SessionLocator,
@@ -176,6 +176,7 @@ impl State {
             && let Ok(dir) = checked_path(&lease.session)
             && let Some(staged) = StagedFold::capture(&dir, fold)
         {
+            writer.backend.checkpoint_conversation(&staged.0);
             self.suspended = Some(SuspendedWriter {
                 session: lease.session.clone(),
                 head: None,

@@ -70,6 +70,9 @@ impl Client {
         serde_json::from_str(&line).unwrap()
     }
     fn send(&mut self, request: &SessionStorageRequest) {
+        self.send_params(serde_json::to_value(request).unwrap());
+    }
+    fn send_params(&mut self, request: Value) {
         self.sequence += 1;
         let id = format!("h:1:{}", self.sequence);
         let frame = json!({"jsonrpc":"2.0","id":id,"method":"execute","params":{
@@ -360,7 +363,11 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
             let name = path.file_name().unwrap().to_string_lossy();
-            name.starts_with(".storage-cache-") && name.ends_with(".json")
+            // The source witness is independent of the requested page.
+            let witness = record_store::object_io::sha256_hex(b"conversation-display-source-v1");
+            name.starts_with(".storage-cache-")
+                && name.ends_with(".json")
+                && name != format!(".storage-cache-{witness}.json")
         })
         .collect();
     assert_eq!(files.len(), 1);
