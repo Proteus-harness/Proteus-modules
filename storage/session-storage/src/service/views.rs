@@ -55,7 +55,12 @@ fn reserve_snapshot(
 }
 
 impl State {
-    pub(super) fn prepare_snapshot(&mut self, input: locator::Input) -> Result<SnapshotState> {
+    // The flag describes temporary history already freed during capture.
+    // It has no bearing on how long the pinned reader stays alive.
+    pub(super) fn prepare_snapshot(
+        &mut self,
+        input: locator::Input,
+    ) -> Result<(SnapshotState, bool)> {
         let dir = &input.checked()?.path;
         let session = input.session();
         #[cfg(all(unix, feature = "private-conversation"))]
@@ -74,9 +79,7 @@ impl State {
             input.checked()?;
             let identity = issue(input.into_session());
             self.cache_source = observed.and_then(|files| files.verified(&identity, &owner));
-            let mut snapshot = SnapshotState::new(identity, source, true, None)?;
-            snapshot.large_capture = large;
-            return Ok(snapshot);
+            return Ok((SnapshotState::new(identity, source, true, None)?, large));
         }
         let stamps = catalog::source_stamp(dir, self.kind)?;
         let cached = self
@@ -163,7 +166,10 @@ impl State {
         };
         let identity = fresh_snapshot(input.into_session(), revision, source.fingerprint());
         source.reset()?;
-        SnapshotState::new(identity, source, verified, previous_boundary)
+        Ok((
+            SnapshotState::new(identity, source, verified, previous_boundary)?,
+            false,
+        ))
     }
     // Both readers issue the handle only when admitting the snapshot.
     pub(super) fn publish_snapshot(&mut self, prepared: SnapshotState) -> StorageSnapshot {

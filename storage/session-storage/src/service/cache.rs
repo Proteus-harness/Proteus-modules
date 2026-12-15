@@ -165,10 +165,8 @@ impl State {
             input.checked()?;
             return Ok(true);
         }
-        Ok(
-            snapshot_prefix_identity(&self.prepare_snapshot(input)?.identity)
-                == snapshot_prefix_identity(source),
-        )
+        let (fresh, _) = self.prepare_snapshot(input)?;
+        Ok(snapshot_prefix_identity(&fresh.identity) == snapshot_prefix_identity(source))
     }
 
     pub(super) fn write_cache(

@@ -28,9 +28,6 @@ pub(crate) struct SnapshotState {
     pending: Option<PendingPageRecord>,
     pub(crate) display: Option<crate::display::DisplayRecords>,
     served_record_bytes: usize,
-    // A source comparison may release a large validation fold without
-    // ever requesting a record page.
-    pub(crate) large_capture: bool,
 }
 // A lone sequential reader reuses its look-ahead without another disk read.
 // Once other snapshots are open, cap the encoded size retained by each
@@ -63,7 +60,6 @@ impl SnapshotState {
             pending: None,
             display: None,
             served_record_bytes: 0,
-            large_capture: false,
         })
     }
     /// Reusing a resident semantic projection is safe only for a fully verified
@@ -88,8 +84,7 @@ impl SnapshotState {
         Ok(())
     }
     pub(crate) fn released_large_payload(&self) -> bool {
-        self.large_capture
-            || self.served_record_bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET
+        self.served_record_bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET
             || self
                 .display
                 .as_ref()

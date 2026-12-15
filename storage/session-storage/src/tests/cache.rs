@@ -3,6 +3,37 @@ use proteus_contracts::contracts::StorageMetadataDocument;
 
 #[cfg(all(unix, feature = "private-conversation"))]
 #[test]
+fn large_validation_is_reclaimed_before_the_first_page_and_not_again_on_an_unused_handle() {
+    use SessionStorageRequest::*;
+    for (size, expected) in [(64, 0), (SESSION_STORAGE_PAGE_BYTE_BUDGET, 1)] {
+        let mut f = Fixture::new(BackendKind::Jsonl);
+        f.append_owned(vec![CanonicalMessage::text(
+            MessageRole::User,
+            "x".repeat(size),
+        )]);
+        f.service
+            .execute(ReleaseWriter {
+                lease: f.lease.clone(),
+            })
+            .unwrap();
+        let path = f.descriptor.local_path.clone().unwrap();
+        crate::activate_conversation(&path, f.descriptor.session.session_id).unwrap();
+        let SessionStorageResponse::Session { descriptor } =
+            f.service.execute(Open { path }).unwrap()
+        else {
+            panic!("missing migrated locator")
+        };
+        f.descriptor = descriptor;
+        crate::diagnostics::reset();
+        let snapshot = f.snapshot();
+        assert_eq!(crate::diagnostics::get().allocator_releases, expected);
+        f.service.execute(ReleaseSnapshot { snapshot }).unwrap();
+        assert_eq!(crate::diagnostics::get().allocator_releases, expected);
+    }
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
 fn conversation_pages_share_validation_only_for_the_exact_unchanged_source() {
     use SessionStorageRequest::*;
     use SessionStorageResponse::*;

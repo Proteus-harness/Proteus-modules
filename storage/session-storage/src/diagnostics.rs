@@ -5,6 +5,7 @@ pub(crate) struct Counters {
     pub decoded: u64,
     pub fingerprint_bytes: u64,
     pub jsonl_replay_bytes: u64,
+    pub allocator_releases: u64,
 }
 #[cfg(test)]
 thread_local! { static COUNTERS:std::cell::Cell<Counters> = std::cell::Cell::new(Counters::default()); }
@@ -15,6 +16,13 @@ pub(crate) fn reset() {
 #[cfg(test)]
 pub(crate) fn get() -> Counters {
     COUNTERS.get()
+}
+#[cfg(test)]
+pub(crate) fn allocator_release() {
+    COUNTERS.set(Counters {
+        allocator_releases: COUNTERS.get().allocator_releases + 1,
+        ..COUNTERS.get()
+    });
 }
 pub(crate) fn decoded() {
     #[cfg(test)]

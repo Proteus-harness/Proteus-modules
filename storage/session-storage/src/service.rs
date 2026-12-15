@@ -239,8 +239,7 @@ impl StorageService {
                         .released_large_payload();
                 state.snapshots.remove(snapshot.snapshot_id.as_str());
                 drop(state);
-                // At release, both the temporary validation history and any
-                // large page replies have gone away. Trim once outside the lock.
+                // Large page replies and the display stage are now gone.
                 if released_large_payload {
                     release_allocator_pages();
                 }
@@ -277,10 +276,16 @@ impl StorageService {
             Commit { commit } => self.lock_state()?.commit(commit),
             OpenSnapshot { session } => {
                 let mut state = self.lock_state()?;
-                let prepared = state.prepare_snapshot(locator::decode(session)?)?;
-                Ok(SessionStorageResponse::Snapshot {
-                    snapshot: state.publish_snapshot(prepared),
-                })
+                let (prepared, released_history) =
+                    state.prepare_snapshot(locator::decode(session)?)?;
+                let snapshot = state.publish_snapshot(prepared);
+                drop(state);
+                // Return the temporary validation allocation before Core loads
+                // its own history. The reader itself only needs the pinned source.
+                if released_history {
+                    release_allocator_pages();
+                }
+                Ok(SessionStorageResponse::Snapshot { snapshot })
             }
             CompareSnapshots { snapshot, prefix } => {
                 let mut state = self.lock_state()?;
@@ -506,6 +511,8 @@ fn publish_derived(
 }
 
 fn release_allocator_pages() {
+    #[cfg(test)]
+    crate::diagnostics::allocator_release();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
