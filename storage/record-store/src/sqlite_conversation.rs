@@ -25,6 +25,7 @@ const FORMAT: &str = "sqlite-conversation-attempt/v1";
 
 mod attempt;
 mod canonical;
+mod chunks;
 pub use attempt::{
     AttemptOwner, AttemptReceipt, AttemptStatus, FactReceipt, OpenOutcome, OwnedTerminalStatus,
     RecoveredAttempt, RecoveredFact, read_conversation_attempt, read_owned_terminal_status,
@@ -234,9 +235,15 @@ fn insert_journal_row(
     current: u64,
     hash: &digest::Digest,
     body: &[u8],
+    packed: bool,
 ) -> Result<usize> {
     let mut bytes = Vec::with_capacity(HEADER + body.len());
-    bytes.extend_from_slice(&previous.to_be_bytes());
+    let encoded_previous = if packed {
+        previous | chunks::PACKED
+    } else {
+        previous
+    };
+    bytes.extend_from_slice(&encoded_previous.to_be_bytes());
     bytes.extend_from_slice(&current.to_be_bytes());
     bytes.extend_from_slice(hash.as_ref());
     bytes.extend_from_slice(body);
@@ -294,7 +301,9 @@ fn commit_terminal(
     let body = request.body;
     let turn = CheckedTurn::from_row(binding, sequence, operation_id, previous, current, body);
     ensure!(
-        insert_journal_row(tx, sequence, &key, previous, current, &turn.hash, body)? == 1,
+        insert_journal_row(
+            tx, sequence, &key, previous, current, &turn.hash, body, false
+        )? == 1,
         "Conversation head changed during commit"
     );
     Ok(turn.into_receipt())
@@ -470,7 +479,7 @@ fn verify_terminal_prefix<T>(
 fn verify_schema_for(db: &Connection, canonical_schema: Option<&str>) -> Result<()> {
     // The exact journal DDL generates one implicit index for UNIQUE(record_id).
     // Do not permit extra schema objects to participate in a writer transaction.
-    let sql = "SELECT count(*)=?4 \
+    let sql = "SELECT count(*)=?4 + count(CASE WHEN ?5 IS NOT NULL AND type='table' AND name='conversation_chunks' AND tbl_name=name AND rootpage>0 AND sql=?6 THEN 1 END) \
             AND count(CASE WHEN type='table' AND name='conversation_head' \
                 AND tbl_name='conversation_head' AND rootpage>0 AND sql=?1 THEN 1 END)=1 \
             AND count(CASE WHEN type='index' AND name='sqlite_autoindex_journal_1' \
@@ -497,6 +506,7 @@ fn verify_schema_for(db: &Connection, canonical_schema: Option<&str>) -> Result<
         attempt::FACT_SCHEMA,
         10 + i64::from(canonical_schema.is_some()),
         canonical_schema,
+        chunks::SCHEMA,
     ];
     let valid = |row: &rusqlite::Row<'_>| row.get::<_, bool>(0);
     // Reuse only the compiled query on writers. A pinned reader checks its schema once.

@@ -126,12 +126,23 @@ fn conversation_tail(
     {
         check_cancelled(cancelled)?;
         let seq = previous + 1;
-        // A single batch can hold hundreds of short messages. Let the newest
-        // batch fill one wire page so that its last messages can be shown
-        // immediately. A large single message and older rows keep the usual cap.
-        let newest = seq == tail.head().session_seq;
-        let limit = if newest { wire } else { remaining };
-        let Some((record, bytes)) = tail.read_bounded(seq, limit, |row| {
+        // Settlement is often the last row after a large checkpoint. Admit
+        // one bounded batch behind it; the response still fits one wire page.
+        let latest = seq == tail.head().session_seq
+            || (seq + 1 == tail.head().session_seq
+                && matches!(
+                    records.last(),
+                    Some(JournalRecord {
+                        entry: JournalEntry::TurnSettled(_),
+                        ..
+                    })
+                ));
+        let limit = if latest {
+            2 * SESSION_STORAGE_PAGE_BYTE_BUDGET
+        } else {
+            remaining
+        };
+        let Some((mut record, bytes)) = tail.read_bounded(seq, limit, |row| {
             let record =
                 conversation::decode(&owner.root, id, seq, row.receipt.record_id, row.body)?;
             Ok((record, row.body.len()))
@@ -151,6 +162,9 @@ fn conversation_tail(
         if !record.entry.kind().is_display_record() {
             continue;
         }
+        if bytes > wire && latest {
+            trim_preview(&mut record, wire)?;
+        }
         let Some(left) = wire.checked_sub(compact_json_len(&record)?) else {
             break;
         };
@@ -163,6 +177,29 @@ fn conversation_tail(
     }
     records.reverse();
     Ok(records)
+}
+
+// Display only. Never truncate a message or modify the authoritative snapshot.
+#[cfg(all(unix, feature = "private-conversation"))]
+fn trim_preview(record: &mut JournalRecord, budget: usize) -> Result<()> {
+    loop {
+        let JournalEntry::HistoryMutated(change) = &mut record.entry else {
+            break;
+        };
+        let count = change.messages.len();
+        if count <= 1 || change.compaction.is_some() {
+            break;
+        }
+        let keep = (count / 2).min(100);
+        change.messages.drain(..count - keep);
+        change
+            .tool_results
+            .retain(|binding| change.messages.iter().any(|m| m.id == binding.message_id));
+        if compact_json_len(record)? <= budget {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {

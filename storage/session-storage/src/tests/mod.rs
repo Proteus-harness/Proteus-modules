@@ -29,9 +29,12 @@ pub(crate) struct Fixture {
 }
 impl Fixture {
     pub(crate) fn new(kind: BackendKind) -> Self {
+        Self::with_service(StorageService::new(kind))
+    }
+    fn with_service(service: StorageService) -> Self {
         let root = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let service = StorageService::new(kind);
+
         let SessionStorageResponse::Session { descriptor } = service
             .execute(SessionStorageRequest::Create {
                 config_root: root.path().to_owned(),

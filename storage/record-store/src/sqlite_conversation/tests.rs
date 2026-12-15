@@ -592,8 +592,8 @@ fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix()
     let mut writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
 
     let first_id = Uuid::new_v4();
-    // Larger than the private attempt wire limit. Content is persisted as a
-    // single literal row with the original canonical sequence and UUID.
+    // Larger than the private attempt wire limit. The logical row preserves
+    // the original canonical sequence and UUID.
     let first_body = vec![b'x'; (1 << 20) + 17];
     let first = |body| CanonicalAppend {
         record_id: first_id,
@@ -678,6 +678,152 @@ fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix()
     assert!(reserve_canonical_genesis(root.path(), &binding, base).is_err());
     let mut reopened = CanonicalWriter::open(root.path(), &binding, base).unwrap();
     assert_eq!(reopened.append(second()).unwrap(), second_receipt);
+}
+
+fn deterministic_bytes(len: usize) -> Vec<u8> {
+    let mut state = 0xb742_91cb_ee21_37a1u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+#[test]
+fn growing_canonical_history_shares_bytes_across_shifted_revisions() {
+    let root = private_root();
+    let binding = binding();
+    let base = 17;
+    drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
+    let mut writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
+    let path = canonical_path(root.path(), &binding).unwrap();
+    let page_bytes = || {
+        let db = Connection::open(&path).unwrap();
+        let pages: i64 = db
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        let size: i64 = db
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        pages * size
+    };
+    let empty_bytes = page_bytes();
+    let history = deterministic_bytes(768 * 1024);
+    let mut halfway = 0;
+    let mut previous = canonical_revision(base, 4);
+    let mut expected = Vec::new();
+    for revision in 0..24 {
+        // Prefix offsets change as the envelope grows. The latest history
+        // extends the common prefix and carries a different trailing field.
+        let mut body = format!("record {revision}: {}", "x".repeat(revision * 3)).into_bytes();
+        body.extend_from_slice(&history[..(revision + 1) * 32 * 1024]);
+        body.extend_from_slice(format!("end of record {revision}").as_bytes());
+        let current = canonical_revision(previous.session_seq + 1, previous.history_revision + 1);
+        let receipt = writer
+            .append(CanonicalAppend {
+                record_id: Uuid::new_v4(),
+                previous,
+                current,
+                body: &body,
+            })
+            .unwrap();
+        if revision == 11 {
+            halfway = page_bytes() - empty_bytes;
+        }
+        expected.push((receipt, body));
+        previous = current;
+    }
+    drop(writer);
+
+    let logical_bytes = expected
+        .iter()
+        .map(|(_, body)| body.len() as i64)
+        .sum::<i64>();
+    let growth = page_bytes() - empty_bytes;
+    // With full snapshots doubling the step count costs ~3.85x.
+    // Allow page splits and partially filled blocks, not a quadratic slope.
+    eprintln!("12 steps: {halfway} B, 24 steps: {growth} B");
+    assert!(
+        growth * 2 < halfway * 5,
+        "SQLite growth: {halfway} -> {growth}"
+    );
+    assert!(
+        growth < logical_bytes / 3,
+        "SQLite grew by {growth} bytes for {logical_bytes} logical bytes"
+    );
+    let snapshot = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    assert_eq!(snapshot.head(), previous);
+    let mut replay = expected.iter();
+    snapshot
+        .visit_after(base, |record| {
+            let (receipt, body) = replay.next().expect("an unexpected extra row");
+            assert_eq!(&record.receipt, receipt);
+            assert_eq!(record.body, body.as_slice());
+            Ok(())
+        })
+        .unwrap();
+    assert!(replay.next().is_none());
+
+    let (receipt, body) = expected.last().unwrap();
+    assert!(
+        snapshot
+            .read_bounded(
+                receipt.current.session_seq,
+                body.len() - 1,
+                |_| -> Result<()> {
+                    panic!("physical size must not substitute for the logical body length")
+                }
+            )
+            .unwrap()
+            .is_none()
+    );
+    snapshot
+        .read_bounded(receipt.current.session_seq, body.len(), |record| {
+            assert_eq!(&record.receipt, receipt);
+            assert_eq!(record.body, body.as_slice());
+            Ok(())
+        })
+        .unwrap()
+        .expect("the logical body fits the budget exactly");
+}
+
+#[test]
+fn canonical_chunk_corruption_blocks_read_and_cold_writer_admission() {
+    let root = private_root();
+    let binding = binding();
+    let base = 8;
+    drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
+    let mut writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
+    writer
+        .append(CanonicalAppend {
+            record_id: Uuid::new_v4(),
+            previous: canonical_revision(base, 4),
+            current: canonical_revision(base + 1, 5),
+            body: &deterministic_bytes(256 * 1024),
+        })
+        .unwrap();
+    drop(writer);
+
+    let path = canonical_path(root.path(), &binding).unwrap();
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE conversation_chunks SET body=zeroblob(length(body))
+             WHERE key=(SELECT key FROM conversation_chunks LIMIT 1)",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+
+    let snapshot = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    assert!(snapshot.read(base + 1, |_| Ok(())).is_err());
+    assert!(snapshot.visit_after(base, |_| Ok(())).is_err());
+    assert!(CanonicalWriter::open(root.path(), &binding, base).is_err());
 }
 
 #[test]

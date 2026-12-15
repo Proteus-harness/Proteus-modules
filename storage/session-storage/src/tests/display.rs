@@ -258,6 +258,37 @@ fn page(f: &Fixture, snapshot: &StorageSnapshot, after_seq: u64) -> StorageRecor
     page
 }
 
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn oversized_conversation_preview_keeps_complete_recent_messages_only() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    let messages: Vec<_> = (0..128)
+        .map(|i| text(&format!("{i}:{}", "z".repeat(36 * 1024))))
+        .collect();
+    f.append(messages.clone());
+    let SessionStorageResponse::DisplayTail {
+        records,
+        source_matches,
+    } = f
+        .service
+        .execute(SessionStorageRequest::ReadDisplayTail {
+            session: f.descriptor.session.clone(),
+            source: None,
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!source_matches);
+    assert!(serde_json::to_vec(&records).unwrap().len() < SESSION_STORAGE_PAGE_BYTE_BUDGET);
+    let JournalEntry::HistoryMutated(change) = &records[0].entry else {
+        panic!()
+    };
+    assert_eq!(change.messages, messages[64..]);
+    let snapshot = f.snapshot();
+    assert_eq!(snapshot.revision.session_seq, 1);
+}
+
 #[test]
 fn display_tail_only_confirms_a_cache_matching_the_current_durable_source() {
     let mut f = Fixture::new(BackendKind::Jsonl);

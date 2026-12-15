@@ -181,8 +181,21 @@ impl CanonicalWriter {
         let ordinal = append.current.session_seq - base;
         let previous = append.previous.history_revision;
         let current = append.current.history_revision;
+        let root = (append.body.len() >= chunks::MIN_BODY)
+            .then(|| chunks::store(&tx, append.body))
+            .transpose()?;
+        let stored = root.as_ref().map_or(append.body, |r| r.as_slice());
         ensure!(
-            insert_journal_row(&tx, ordinal, key, previous, current, &hash, append.body)? == 1,
+            insert_journal_row(
+                &tx,
+                ordinal,
+                key,
+                previous,
+                current,
+                &hash,
+                stored,
+                root.is_some()
+            )? == 1,
             "canonical Conversation head moved during append"
         );
         tx.commit()?;
@@ -278,7 +291,7 @@ impl CanonicalSnapshot {
         Ok(result)
     }
 
-    /// Visit the complete suffix once, without copying row bodies. Observations
+    /// Visit the complete suffix once, reusing one buffer for shared records. Observations
     /// are provisional until the visit reaches and authenticates the pinned head.
     pub fn visit_after(
         &self,
@@ -380,7 +393,7 @@ fn read_one<T>(
         Lookup::Bounded(seq, budget) => stmt.query([
             seq,
             (HEADER + 1) as i64,
-            (HEADER + budget.min(MAX_BODY)) as i64,
+            (HEADER + budget.clamp(chunks::ROOT, MAX_BODY)) as i64,
         ])?,
     };
     let Some(row) = rows.next()? else {
@@ -391,11 +404,22 @@ fn read_one<T>(
     };
     if let Lookup::Bounded(_, budget) = lookup {
         let body_len = canonical_body_len(usize::try_from(row.get::<_, i64>(3)?)?)?;
-        if body_len > budget {
+        let logical = if body_len == chunks::ROOT {
+            let bytes = sqlite_rows::payload_bytes(row, 2)?;
+            if bytes[0] & 0x80 != 0 {
+                chunks::length(&bytes[HEADER..])?
+            } else {
+                body_len
+            }
+        } else {
+            body_len
+        };
+        if logical > budget {
             return Ok(None);
         }
     }
-    let record = decode_record(binding, base_session_seq, row)?;
+    let mut scratch = chunks::Reader::default();
+    let record = decode_record(db, binding, base_session_seq, row, &mut scratch)?;
     let current = record.receipt.current;
     ensure!(
         current.session_seq <= head.session_seq
@@ -467,8 +491,9 @@ fn visit_rows(
     } else {
         stmt.query([i64::try_from(at.session_seq - base_session_seq)?])?
     };
+    let mut scratch = chunks::Reader::sequential();
     while let Some(row) = rows.next()? {
-        let record = decode_record(binding, base_session_seq, row)?;
+        let record = decode_record(db, binding, base_session_seq, row, &mut scratch)?;
         ensure!(
             record.receipt.previous == at && record.receipt.current.session_seq <= head.session_seq,
             "discontinuous canonical Conversation tail"
@@ -488,9 +513,11 @@ fn canonical_body_len(payload_len: usize) -> Result<usize> {
 }
 
 fn decode_record<'a>(
+    db: &Connection,
     binding: &ConversationBinding,
     base_session_seq: u64,
     row: &'a rusqlite::Row<'_>,
+    scratch: &'a mut chunks::Reader,
 ) -> Result<CanonicalRecord<'a>> {
     let ordinal = u64::try_from(row.get::<_, i64>(0)?)?;
     let session_seq = ordinal
@@ -502,7 +529,7 @@ fn decode_record<'a>(
     canonical_body_len(payload.len())?;
     let previous = CanonicalRevision {
         session_seq: session_seq - 1,
-        history_revision: u64::from_be_bytes(payload[..8].try_into()?),
+        history_revision: u64::from_be_bytes(payload[..8].try_into()?) & !chunks::PACKED,
     };
     let current = CanonicalRevision {
         session_seq,
@@ -513,7 +540,11 @@ fn decode_record<'a>(
             && valid_transition(previous, current),
         "invalid canonical Conversation record revision"
     );
-    let body = &payload[HEADER..];
+    let body = if payload[0] & 0x80 != 0 {
+        scratch.load(db, &payload[HEADER..])?
+    } else {
+        &payload[HEADER..]
+    };
     let row = CanonicalAppend {
         record_id,
         previous,
