@@ -18,6 +18,7 @@ import { nativeContext } from "./context-projection.mjs";
 import { appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, requestContextPart } from "../../components/module-runtime-js/canonical.mjs";
 import { receiveModelResponse, samplingInput } from "../../components/module-runtime-js/model-stream.mjs";
 import { createRetryDelay } from "./retry.mjs";
+import * as workflowEvents from "../../components/module-runtime-js/workflow-events.mjs";
 
 function withContext(messages, chunks) {
     if (!chunks.length) return messages;
@@ -91,7 +92,6 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
     let borrowed = jsonBroker && Array.isArray(history);
     let messages = borrowed ? history : [...history];
     let progress = initialProgress(runtime);
-    const emit = (event) => hostCall("host.events.emit", { event });
     async function checkpoint(bindings, target, history = progress) {
         const ack = await hostCall("host.history.checkpoint", checkpointInput(history, bindings, target));
         if (ack.revision != null) {
@@ -120,11 +120,9 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
     }
     try {
         if (runtime.intent) throw new Error("Unsupported OpenCode workflow intent " + runtime.intent);
-        await emit({ TaskReceived: { task } });
+        await workflowEvents.taskReceived(hostCall, task);
         const context = await hostCall("host.context.build", { task });
-        await emit({
-            ContextBuilt: { chunks: context.chunks.length, token_estimate: context.token_estimate },
-        });
+        await workflowEvents.contextBuilt(hostCall, context);
         const ref = runtime.model_ref;
         let text = "";
         let measured = runtime.model_context?.at(-1);
@@ -172,7 +170,7 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
             // The model reply no longer needs the sampling-only context vector.
             request.messages = messages;
             recoverOverflow = true;
-            await emit({ ModelResponseReceived: { finish_reason: reply.finish_reason } });
+            await workflowEvents.modelResponseReceived(hostCall, reply.finish_reason);
             // The JSON broker's callback response is independent of the host's
             // later checkpoint ACK. Collect its text while projecting the events.
             const fragments = jsonBroker ? [] : undefined;
@@ -256,7 +254,7 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
             if (!outcome.needsContinuation) break;
         }
         const output = { text, metadata: { workflow: "opencode_loop" } };
-        await emit({ TurnFinished: { output } });
+        await workflowEvents.turnFinished(hostCall, output);
         return { status: "success", result: { output, ...progress } };
     } catch (error) {
         return failedRun(error, progress);

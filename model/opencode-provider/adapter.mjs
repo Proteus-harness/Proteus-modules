@@ -8,6 +8,7 @@ import { createCredentialReader } from './credentials.mjs';
 import { configSchema, validConfig } from './config-schema.mjs';
 import { modelManifest } from '../../components/model-runtime-js/descriptor.mjs';
 import { createGoQuotaReader } from '../../components/model-runtime-js/opencode-go-quota.mjs';
+import { modelEventDelivery } from '../../components/model-runtime-js/event-delivery.mjs';
 
 const streamParts = deferredImport(
     () => Promise.all([import('./messages.mjs'), import('./response.mjs')]),
@@ -87,7 +88,7 @@ export function modelExport(binding, dependencies = {}) {
             }
             if (method === 'describe') return runtime.describe(params.model.model, signal);
             if (method !== 'stream') throw new Error('Unsupported OpenCode model operation');
-            let count = 0;
+            const delivery = modelEventDelivery(hostCall);
             let collector;
             try {
                 const r = params.request;
@@ -101,20 +102,14 @@ export function modelExport(binding, dependencies = {}) {
                 const request = await toNativeRequest(r, resolved.model, { signal, modelInfo: resolved.modelInfo });
                 await stream(request, signal, async event => {
                     const events = collector.accept(event, params.stream);
-                    if (params.stream) for (const event of events) {
-                        // Process model callbacks start at zero. Count only
-                        // acknowledged deliveries so terminal event_count is
-                        // the number Core actually accepted.
-                        await hostCall('host.model.emit', { sequence: count, event });
-                        count++;
-                    }
+                    if (params.stream) for (const event of events) await delivery.emit(event);
                 });
-                return { event_count: count, terminal: { kind: 'response', response: collector.finish() } };
+                return { event_count: delivery.count, terminal: { kind: 'response', response: collector.finish() } };
             } catch (error) {
                 const started = collector?.started ?? false;
                 const failure = modelFailure(error, { signal, started });
                 if (collector) failure.completed_messages = collector.completedMessages;
-                return { event_count: count, terminal: { kind: started ? 'stream_error' : 'request_error',
+                return { event_count: delivery.count, terminal: { kind: started ? 'stream_error' : 'request_error',
                     failure } };
             }
         },

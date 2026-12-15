@@ -13,6 +13,7 @@ import { DEFAULT_AGENT_IDENTITY } from "../../tool/pi-tools/node_modules/@earend
 import { piModelProjector } from "../../components/pi-runtime-js/messages.mjs";
 import { hasVisibleText, reasoningDelta, textDelta } from "../../components/model-runtime-js/visible-delta.mjs";
 import { canonicalAnswer } from "./response.mjs";
+import { modelEventDelivery } from "../../components/model-runtime-js/event-delivery.mjs";
 
 // Node's module entry point does not run the native CLI's proxy bootstrap.
 import undici from "../../tool/pi-tools/node_modules/undici/index.js";
@@ -157,7 +158,7 @@ export function modelExport(binding) {
             if (method !== "stream") throw new Error("Unsupported Pi model operation " + method);
             const r = params.request,
                 id = randomUUID();
-            let sequence = 0;
+            const delivery = modelEventDelivery(hostCall);
             let started = false;
             let nativeMessage;
             try {
@@ -197,22 +198,19 @@ export function modelExport(binding) {
                             if (text !== undefined) event = reasoningDelta(id, text);
                         }
                     } else if (e.type === "thinking_end") visibleThinking?.end(e.contentIndex);
-                    if (event) {
-                        await hostCall("host.model.emit", { sequence, event });
-                        sequence++;
-                    }
+                    if (event) await delivery.emit(event);
                 }
                 const message = await stream.result();
                 nativeMessage = message;
                 if (message.stopReason === "error" || message.stopReason === "aborted")
                     throw new Error(message.errorMessage ?? message.stopReason);
                 return {
-                    event_count: sequence,
+                    event_count: delivery.count,
                     terminal: { kind: "response", response: canonicalAnswer(message, id) },
                 };
             } catch (error) {
                 return {
-                    event_count: sequence,
+                    event_count: delivery.count,
                     terminal: {
                         kind: "stream_error",
                         failure: modelFailure(error, { signal, started, nativeMessage }),

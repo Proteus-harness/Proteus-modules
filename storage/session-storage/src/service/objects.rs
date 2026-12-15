@@ -3,9 +3,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 mod staging;
 
-fn read_path(session: &SessionLocator, sha256: &str, bytes: u64) -> Result<PathBuf> {
-    let (dir, owner) = checked_storage_paths(session)?;
-    object_path(owner.as_deref().unwrap_or(&dir), sha256, bytes)
+// Payloads follow the active owner, while upload receipts stay at the session.
+fn locate_blob(session: &SessionLocator, sha256: &str, bytes: u64) -> Result<(PathBuf, PathBuf)> {
+    let (session_dir, owner) = checked_storage_paths(session)?;
+    let path = object_path(owner.as_deref().unwrap_or(&session_dir), sha256, bytes)?;
+    Ok((session_dir, path))
 }
 
 pub(super) enum ReadSize {
@@ -32,7 +34,7 @@ pub(super) fn read_blob(
             (None, n, "blob hash mismatch")
         }
     };
-    let path = read_path(&session, &sha256, expected.unwrap_or(0))?;
+    let (_, path) = locate_blob(&session, &sha256, expected.unwrap_or(0))?;
     let bytes =
         crate::io::bounded_read_with_size_hint(&path, maximum as usize, BLOB_READ_HINT_MAX_BYTES)?;
     let len = bytes.len() as u64;
@@ -184,12 +186,7 @@ impl State {
         expected: StorageBlobRef,
     ) -> Result<SessionStorageResponse> {
         leased_writer(&mut self.writers, &lease)?;
-        let (dir, owner) = checked_storage_paths(&lease.session)?;
-        let path = object_path(
-            owner.as_deref().unwrap_or(&dir),
-            &expected.sha256,
-            expected.bytes,
-        )?;
+        let (receipt_dir, path) = locate_blob(&lease.session, &expected.sha256, expected.bytes)?;
         let bytes = decode_blob(data)?;
         ensure!(
             bytes.len() as u64 == expected.bytes
@@ -206,7 +203,7 @@ impl State {
         }
         // The receipt only needs the validated descriptor, not the blob body.
         drop(bytes);
-        crate::metadata::record_upload(&dir, operation_id, &expected)?;
+        crate::metadata::record_upload(&receipt_dir, operation_id, &expected)?;
         Ok(SessionStorageResponse::Blob {
             blob: expected,
             local_path: Some(std::fs::canonicalize(path)?),

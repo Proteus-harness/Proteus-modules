@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { message, reply, toolReply } from "../../../tests/fixtures/workflow-model.mjs";
 import { preparation } from "../compaction.mjs";
 import { workflow } from "../loop.mjs";
+import { checkpointedRead } from "../../../tests/fixtures/workflow-bound-read.mjs";
 const request = {
     model: { provider: "openai_codex", model: "gpt-6.1-sol" },
     reasoning: { effort: "high", summary: true },
@@ -54,8 +55,8 @@ test("upstream loop dispatches the model call once through the bound registry an
         input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
     };
     let steps = 0,
-        tracked = [],
         sampled;
+    const read = checkpointedRead();
     const result = await workflow(
         {
             task: { cwd: "/work", text: "read the file" },
@@ -88,21 +89,8 @@ test("upstream loop dispatches the model call once through the bound registry an
                 if (method === "host.model.stream.next") {
                     return { type: "response", response: sampled };
                 }
-                if (method === "host.history.checkpoint") {
-                    tracked = p.tool_results;
-                    return { revision: null };
-                }
-                if (method === "host.tools.execute") {
-                    assert.equal(tracked[0].execution_call.id, p.call.id);
-                    return {
-                        call_id: p.call.id,
-                        ok: true,
-                        output: "test result",
-                        error: null,
-                        content: [],
-                        metadata: null,
-                    };
-                }
+                if (method === "host.history.checkpoint") return read.checkpoint(p);
+                if (method === "host.tools.execute") return read.execute(p);
                 if (method === "host.events.emit") return {};
                 throw Error(method);
             },

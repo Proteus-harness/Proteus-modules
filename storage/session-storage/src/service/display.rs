@@ -183,9 +183,7 @@ impl StorageService {
         if let Some(writer) = &mut display {
             writer.finish_checkpoint_comparisons();
         }
-        let previous_boundary = previous_boundary.or_else(|| {
-            (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
-        });
+        let previous_boundary = views::finish_replay_boundary(previous_boundary, cut);
         let identity =
             views::fresh_snapshot(session.clone(), state.revision(), source.fingerprint());
         let head = blobs.map(|blobs| {

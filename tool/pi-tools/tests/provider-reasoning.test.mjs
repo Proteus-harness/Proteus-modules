@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { scriptedPiStream } from "./fixtures/pi-native-stream.mjs";
 import assert from "node:assert/strict";
 import { streamSimple } from "../node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js";
 import { resolveModel } from "../../../workflow/pi-runtime/upstream.mjs";
@@ -84,15 +85,12 @@ test("redacted thinking and its opaque signature never become visible stream tex
             { type: "text", text: "Ответ." },
         ],
     };
-    const { frames, result } = await invoke(() => ({
-        async *[Symbol.asyncIterator]() {
-            yield { type: "start" };
-            yield { type: "thinking_delta", contentIndex: 0, delta: "[redacted]", partial: message };
-            yield { type: "thinking_delta", contentIndex: 1, delta: "not thinking", partial: message };
-            yield { type: "text_delta", delta: "Ответ." };
-        },
-        async result() { return message; },
-    }));
+    const { frames, result } = await invoke(() => scriptedPiStream(async function* () {
+        yield { type: "start" };
+        yield { type: "thinking_delta", contentIndex: 0, delta: "[redacted]", partial: message };
+        yield { type: "thinking_delta", contentIndex: 1, delta: "not thinking", partial: message };
+        yield { type: "text_delta", delta: "Ответ." };
+    }, () => message));
     assert.equal(result.terminal.kind, "response");
     assert.equal(result.event_count, 1);
     assert.deepEqual(frames.map(frame => Object.keys(frame.event)), [["TextDelta"]]);
@@ -122,18 +120,15 @@ test("multiple readable thinking blocks stream the same text as the canonical re
             { type: "thinking", thinking: "\nВторое." },
         ],
     };
-    const { frames, result } = await invoke(() => ({
-        async *[Symbol.asyncIterator]() {
-            yield { type: "start" };
-            for (const [contentIndex, deltas] of [[0, [" \t", "Первое", " "]], [1, ["[redacted]"]],
-                [2, ["\n", "\t\u0085"]], [3, ["\n", "Второе."]]]) {
-                for (const delta of deltas)
-                    yield { type: "thinking_delta", contentIndex, delta, partial: message };
-                yield { type: "thinking_end", contentIndex, partial: message };
-            }
-        },
-        async result() { return message; },
-    }));
+    const { frames, result } = await invoke(() => scriptedPiStream(async function* () {
+        yield { type: "start" };
+        for (const [contentIndex, deltas] of [[0, [" \t", "Первое", " "]], [1, ["[redacted]"]],
+            [2, ["\n", "\t\u0085"]], [3, ["\n", "Второе."]]]) {
+            for (const delta of deltas)
+                yield { type: "thinking_delta", contentIndex, delta, partial: message };
+            yield { type: "thinking_end", contentIndex, partial: message };
+        }
+    }, () => message));
     assert.equal(result.terminal.kind, "response");
     const canonical = result.terminal.response.messages[0];
     const expected = " \tПервое \n\nВторое.";
@@ -176,16 +171,13 @@ test("ordered Pi text blocks stream the same display text as a reopened answer",
     const message = { role: "assistant", provider: model.provider, api: model.api, model: model.id,
         timestamp: 0, stopReason: "stop", content,
         usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 } };
-    const { frames, result } = await invoke(() => ({
-        async *[Symbol.asyncIterator]() {
-            for (const [contentIndex, block] of content.entries()) {
-                for (const delta of (block.text ?? block.thinking))
-                    yield { type: block.type + "_delta", delta, contentIndex, partial: message };
-                yield { type: block.type + "_end", contentIndex, partial: message };
-            }
-        },
-        async result() { return message; },
-    }));
+    const { frames, result } = await invoke(() => scriptedPiStream(async function* () {
+        for (const [contentIndex, block] of content.entries()) {
+            for (const delta of (block.text ?? block.thinking))
+                yield { type: block.type + "_delta", delta, contentIndex, partial: message };
+            yield { type: block.type + "_end", contentIndex, partial: message };
+        }
+    }, () => message));
     assert.equal(result.terminal.kind, "response");
     assert.equal(frames.map(f => f.event.TextDelta?.text ?? "").join(""), " A \n\nB!");
     assert.equal(frames.map(f => f.event.ReasoningDelta?.text ?? "").join(""), "idea");
@@ -195,35 +187,29 @@ test("ordered Pi text blocks stream the same display text as a reopened answer",
 });
 
 test("Pi separates visible blocks, not indices waiting for text", async () => {
-    const { frames, result } = await invoke(() => ({
-        async *[Symbol.asyncIterator]() {
-            yield { type: "text_delta", contentIndex: 1, delta: " " };
-            yield { type: "text_delta", contentIndex: 0, delta: "A" };
-            yield { type: "text_delta", contentIndex: 2, delta: "\t" };
-            yield { type: "text_end", contentIndex: 2 };
-            yield { type: "text_delta", contentIndex: 0, delta: "!" };
-            yield { type: "text_delta", contentIndex: 1, delta: "B" };
-        },
-        async result() {
-            return { role: "assistant", provider: model.provider, api: model.api, model: model.id,
-                timestamp: 0, stopReason: "stop",
-                usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3 },
-                content: [{ type: "text", text: "A!" }, { type: "text", text: " B" }, { type: "text", text: "\t" }] };
-        },
+    const { frames, result } = await invoke(() => scriptedPiStream(async function* () {
+        yield { type: "text_delta", contentIndex: 1, delta: " " };
+        yield { type: "text_delta", contentIndex: 0, delta: "A" };
+        yield { type: "text_delta", contentIndex: 2, delta: "\t" };
+        yield { type: "text_end", contentIndex: 2 };
+        yield { type: "text_delta", contentIndex: 0, delta: "!" };
+        yield { type: "text_delta", contentIndex: 1, delta: "B" };
+    }, () => {
+        return { role: "assistant", provider: model.provider, api: model.api, model: model.id,
+            timestamp: 0, stopReason: "stop",
+            usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3 },
+            content: [{ type: "text", text: "A!" }, { type: "text", text: " B" }, { type: "text", text: "\t" }] };
     }));
     assert.equal(result.event_count, 3);
     assert.deepEqual(frames.map(frame => frame.event.TextDelta.text), ["A", "!", "\n B"]);
 });
 
 test("Pi counts only acknowledged model events on host rejection", async () => {
-    const { frames, result } = await invoke(() => ({
-        async *[Symbol.asyncIterator]() {
-            yield { type: "start" };
-            yield { type: "text_delta", delta: "first" };
-            yield { type: "text_delta", delta: "second" };
-        },
-        async result() { assert.fail("rejected stream must not finish"); },
-    }), true, model, request, ({ sequence }) => {
+    const { frames, result } = await invoke(() => scriptedPiStream(async function* () {
+        yield { type: "start" };
+        yield { type: "text_delta", delta: "first" };
+        yield { type: "text_delta", delta: "second" };
+    }, () => { assert.fail("rejected stream must not finish"); }), true, model, request, ({ sequence }) => {
         if (sequence === 1) throw new Error("fixture callback declined");
     });
     assert.equal(result.terminal.kind, "stream_error");

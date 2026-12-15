@@ -19,6 +19,16 @@ impl SnapshotState {
     }
 }
 
+/// Keep a replay witness; only a requested zero cut can be synthesized.
+pub(super) fn finish_replay_boundary(
+    observed: Option<(StorageRevision, String)>,
+    cut: Option<u64>,
+) -> Option<(StorageRevision, String)> {
+    observed.or_else(|| {
+        (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
+    })
+}
+
 /// Issue a new read handle for the caller's already chosen journal prefix.
 pub(super) fn fresh_snapshot(
     session: SessionLocator,
@@ -134,9 +144,7 @@ impl State {
                 };
             let (source, (state, boundary)) =
                 kind.replay_with_boundary(dir, session_id, cut, apply)?;
-            previous_boundary = boundary.or_else(|| {
-                (cut == Some(0)).then(|| (StorageRevision::default(), crate::io::sha256_hex(b"")))
-            });
+            previous_boundary = finish_replay_boundary(boundary, cut);
             let revision = state.revision();
             // The canonical reader is already pinned. Only the bounded preview
             // and count are needed while rechecking and publishing its catalog.

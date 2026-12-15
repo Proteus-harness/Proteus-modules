@@ -3,6 +3,7 @@ import { runAgentLoop, buildSystemPrompt, createToolDefinition, SETTINGS_DEFAULT
 import { convertToLlm, estimateContextTokens, resolveModel } from "./sdk-sampling.mjs";
 import { piPromptMarker } from "../../components/pi-runtime-js/prompt-chunk.mjs";
 import { executionCall } from "./tool-arguments.mjs";
+import * as workflowEvents from "../../components/module-runtime-js/workflow-events.mjs";
 import { appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
 import { assistant, finishedStream, piContent, piMessage, piMessages } from "../../components/pi-runtime-js/messages.mjs";
 import { codingPackage, codingToolNames } from "../../components/pi-runtime-js/coding-profile.mjs";
@@ -44,7 +45,6 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
     let messages = [...history];
     const pending = new Map();
     const results = new Map();
-    const emit = (event) => hostCall("host.events.emit", { event });
     async function checkpoint(bindings, target) {
         const ack = await hostCall("host.history.checkpoint", checkpointInput(progress, bindings, target));
         if (ack.revision !== null) {
@@ -55,11 +55,9 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
     try {
         if (runtime.intent) throw new Error("Unsupported Pi workflow intent " + runtime.intent);
         const model = resolveModel(runtime.model_ref, catalogProvider);
-        await emit({ TaskReceived: { task } });
+        await workflowEvents.taskReceived(hostCall, task);
         const context = await hostCall("host.context.build", { task });
-        await emit({
-            ContextBuilt: { chunks: context.chunks.length, token_estimate: context.token_estimate },
-        });
+        await workflowEvents.contextBuilt(hostCall, context);
         const { output: selection } = await hostCall("host.tools.select", beforeModelTools(task, "pi"));
         const specs = selection.tools.toSorted((a, b) => codingToolNames.indexOf(a.name) - codingToolNames.indexOf(b.name));
         let systemChunk;
@@ -139,7 +137,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             }
             request.messages = messages;
             const reply = await receiveModelResponse(request, { hostCall, signal }, piRetryDelay);
-            await emit({ ModelResponseReceived: { finish_reason: reply.finish_reason } });
+            await workflowEvents.modelResponseReceived(hostCall, reply.finish_reason);
             const answer = assistant(reply, model);
             if (answer.stopReason === "error")
                 throw new Error("Pi model stopped with " + reply.finish_reason);
@@ -195,7 +193,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             streamFn,
         );
         const output = { text: finalText, metadata: { workflow: "pi_loop" } };
-        await emit({ TurnFinished: { output } });
+        await workflowEvents.turnFinished(hostCall, output);
         return { status: "success", result: { output, ...progress } };
     } catch (error) {
         return failedRun(error, progress);

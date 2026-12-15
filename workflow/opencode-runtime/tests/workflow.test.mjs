@@ -6,6 +6,7 @@ import { Schema } from "effect";
 import { Input as NativeReadInput } from "@opencode/core/tool/plugin/read";
 import { readSelection } from "./read-selection-fixture.mjs";
 import { workflow, createWorkflowExport } from "../workflow.mjs";
+import { checkpointedRead } from "../../../tests/fixtures/workflow-bound-read.mjs";
 const request = {
     model: { provider: "openai_codex", model: "gpt-6.1-sol" },
     reasoning: { effort: "high", summary: true },
@@ -22,8 +23,8 @@ test("upstream loop dispatches the model call once through the bound registry an
     const selectRead = readSelection("Read a file");
     assert.throws(() => Schema.decodeUnknownSync(NativeReadInput)(call.args));
     let steps = 0,
-        tracked = [],
         sampled;
+    const read = checkpointedRead();
     const result = await workflow(
         {
             task: { cwd: "/work", text: "read the file" },
@@ -71,27 +72,15 @@ test("upstream loop dispatches the model call once through the bound registry an
                 if (method === "host.model.stream.next") {
                     return { type: "response", response: sampled };
                 }
-                if (method === "host.history.checkpoint") {
-                    tracked = p.tool_results;
+                if (method === "host.history.checkpoint") return read.checkpoint(p, tracked => {
                     if (tracked.length) {
                         assert.deepEqual(tracked[0].execution_call.args, { path: "note", offset: 2 });
                         assert.deepEqual(JSON.parse(tracked[0].execution_call.raw_arguments), { path: "note", offset: 2 });
                         Schema.decodeUnknownSync(NativeReadInput)(tracked[0].execution_call.args);
                     }
-                    return { revision: null };
-                }
-                if (method === "host.tools.execute") {
-                    assert.equal(tracked[0].execution_call.id, p.call.id);
-                    assert.deepEqual(p.call.args, { path: "note", offset: 2 });
-                    return {
-                        call_id: p.call.id,
-                        ok: true,
-                        output: "test result",
-                        error: null,
-                        content: [],
-                        metadata: null,
-                    };
-                }
+                });
+                if (method === "host.tools.execute")
+                    return read.execute(p, call => assert.deepEqual(call.args, { path: "note", offset: 2 }));
                 if (method === "host.events.emit") return {};
                 throw Error(method);
             },

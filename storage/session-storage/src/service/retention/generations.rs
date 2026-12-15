@@ -1,6 +1,8 @@
 //! A second activation archives the previous Conversation alongside the
 //! managed root. Keep its media and reject partially staged or unknown owners.
 use super::*;
+#[cfg(all(unix, feature = "private-conversation"))]
+use proteus_contracts::record_store::conversation::Launch;
 
 pub(super) struct Generation {
     pub root: PathBuf,
@@ -34,12 +36,8 @@ impl Generation {
             let dir = self.root.parent().context("missing session directory")?;
             let artifact = prepared::load_prepared(&self.root)?;
             let launch = &artifact.prepared.launch;
-            let journal = record_store::sqlite_conversation::canonical_path(
-                &self.root,
-                &prepared::carrier(launch),
-            )?;
-            let slot = journal.parent().context("invalid Conversation slot")?;
-            self.guard.check_named(&ownership_path(slot)?)?;
+            let slot = generation_slot(&self.root, launch)?;
+            self.guard.check_named(&ownership_path(&slot)?)?;
             ensure!(
                 artifact.root == self.root && launch.binding.session_id == id,
                 "Conversation generation changed"
@@ -128,6 +126,14 @@ pub(super) fn acquire(
 }
 
 #[cfg(all(unix, feature = "private-conversation"))]
+fn generation_slot(root: &Path, launch: &Launch) -> Result<PathBuf> {
+    let mut slot =
+        record_store::sqlite_conversation::canonical_path(root, &prepared::carrier(launch))?;
+    ensure!(slot.pop(), "invalid Conversation slot");
+    Ok(slot)
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
 fn open(root: PathBuf, id: SessionId) -> Result<Generation> {
     ensure!(
         std::fs::symlink_metadata(&root)?.is_dir() && root.canonicalize()? == root,
@@ -148,13 +154,11 @@ fn open(root: PathBuf, id: SessionId) -> Result<Generation> {
             || name == format!(".conversation-retired-{}", launch.binding.incarnation),
         "unrecognized Conversation generation"
     );
-    let journal =
-        record_store::sqlite_conversation::canonical_path(&root, &prepared::carrier(launch))?;
-    let slot = journal.parent().context("invalid Conversation slot")?;
-    let guard = ExistingSlotLock::take(slot, false)?;
+    let slot = generation_slot(&root, launch)?;
+    let guard = ExistingSlotLock::take(&slot, false)?;
     Ok(Generation {
         root,
-        lock_path: ownership_path(slot)?,
+        lock_path: ownership_path(&slot)?,
         guard,
     })
 }

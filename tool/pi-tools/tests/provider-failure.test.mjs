@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { scriptedPiStream } from "./fixtures/pi-native-stream.mjs";
 import assert from "node:assert/strict";
 import { modelFailure } from "../../../model/pi-provider/adapter.mjs";
 import { streamSimple } from "../node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js";
@@ -109,15 +110,10 @@ test("failed native partial text and tools cannot become accepted messages or ef
     await withModelStream(
         () => {
             produced++;
-            return {
-                async *[Symbol.asyncIterator]() {
-                    yield { type: "start" };
-                    yield { type: "text_delta", delta: "unfinished" };
-                },
-                async result() {
-                    return partial;
-                },
-            };
+            return scriptedPiStream(async function* () {
+                yield { type: "start" };
+                yield { type: "text_delta", delta: "unfinished" };
+            }, () => partial);
         },
         async (adapter) => {
             const result = await adapter.invoke(
@@ -190,15 +186,10 @@ test("a caller reconnect allocates a fresh assistant identity and preserves acce
                       timestamp: 0,
                       content: [{ type: "text", text: "done" }],
                   };
-            return {
-                async *[Symbol.asyncIterator]() {
-                    yield { type: "start" };
-                    yield { type: "text_delta", delta: error ? "unaccepted" : "done" };
-                },
-                async result() {
-                    return message;
-                },
-            };
+            return scriptedPiStream(async function* () {
+                yield { type: "start" };
+                yield { type: "text_delta", delta: error ? "unaccepted" : "done" };
+            }, () => message);
         },
         async (adapter) => {
             const invoke = () =>
