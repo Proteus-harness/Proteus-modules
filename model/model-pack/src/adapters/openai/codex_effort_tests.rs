@@ -377,3 +377,33 @@ async fn ultra_prompts_only_with_available_delegation_and_preserves_regular_effo
     assert!(body(&sent[5]).get("reasoning").is_none());
     assert_eq!(body(&sent[5])["input"][0]["type"], "reasoning");
 }
+
+#[test]
+fn gateway_modes_require_explicit_opt_in() {
+    for enabled in [true, false] {
+        let client = OpenAiResponsesClient::from_provider_config(json!({
+            "implementation":"openai_compatible", "base_url":"https://gateway.invalid/v1",
+            "codex_gateway":enabled,"capabilities":{"supports_reasoning_config":true}
+        }))
+        .unwrap();
+        let encode = |level| {
+            client
+                .request_body(&request("gpt-6.3-astra", level), true)
+                .unwrap()
+        };
+        assert_eq!(encode("high")["reasoning"]["effort"], "high");
+        let persistent = encode("persistent");
+        if enabled {
+            assert_eq!(
+                persistent["reasoning"]["experimental"]["persistent"]["deadline"],
+                "24h"
+            );
+            assert!(persistent["reasoning"].get("effort").is_none());
+            assert_eq!(persistent["tools"][0]["type"], "clock");
+            assert_eq!(encode("ultra")["reasoning"]["effort"], "max");
+        } else {
+            assert_eq!(persistent["reasoning"]["effort"], "persistent");
+            assert_eq!(encode("ultra")["reasoning"]["effort"], "ultra");
+        }
+    }
+}

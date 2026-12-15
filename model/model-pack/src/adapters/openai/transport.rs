@@ -187,7 +187,7 @@ impl OpenAiResponsesClient {
             mode == ResponseMode::StreamWithFallback,
         )?;
         let codex = matches!(self.endpoint, Endpoint::Codex(_));
-        if codex || self.model_profile.public_api {
+        if codex || self.model_profile.public_api || self.model_profile.codex_gateway {
             super::reasoning::apply_mode(&mut body, codex)?;
         }
         if let Endpoint::Go(go) = &self.endpoint {

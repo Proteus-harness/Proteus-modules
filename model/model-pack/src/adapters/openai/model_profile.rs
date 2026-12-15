@@ -11,6 +11,7 @@ use super::hosted_tools::{OpenAiHostedToolsProfile, parse_supported_kinds};
 pub(super) struct OpenAiModelProfile {
     pub capabilities: ModelCapabilities,
     pub public_api: bool,
+    pub codex_gateway: bool,
     pub verbosity: Option<&'static str>,
     pub service_tier: Option<String>,
     pub client_metadata: BTreeMap<String, String>,
@@ -66,6 +67,9 @@ impl OpenAiModelProfile {
         Ok(Self {
             capabilities,
             public_api: super::is_public_api(base_url),
+            codex_gateway: config["implementation"] == "openai_compatible"
+                && !super::is_public_api(base_url)
+                && optional_bool(config, "codex_gateway")?.unwrap_or(false),
             verbosity: verbosity.or(default_verbosity),
             service_tier: optional_non_empty_string(config, "service_tier")?.map(str::to_owned),
             client_metadata: take_string_map(config, "client_metadata")?,

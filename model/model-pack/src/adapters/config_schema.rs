@@ -466,6 +466,15 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
     ));
     fields.push(network(
         Field::new(
+            "codex_gateway",
+            "Шлюз Codex (Sub2API)",
+            "Дополнить список моделей уровнями из /models?format=codex и использовать формат OpenAI Responses для ultra и persistent.",
+            Kind::Boolean {},
+        )
+        .with_default(false),
+    ));
+    fields.push(network(
+        Field::new(
             "http1_only",
             "Только HTTP/1.1",
             "Ограничить протокол соединения с сервером.",

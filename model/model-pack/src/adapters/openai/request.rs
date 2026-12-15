@@ -81,7 +81,8 @@ pub(super) fn encode_request(
         &mut request.messages,
         profile.capabilities.supports_image_input,
         profile.capabilities.supports_compaction,
-        profile.public_api && super::reasoning::supports_persistent(&request.model.model),
+        (profile.public_api || profile.codex_gateway)
+            && super::reasoning::supports_persistent(&request.model.model),
         keep_history,
     )?);
 
