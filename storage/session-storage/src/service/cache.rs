@@ -30,6 +30,84 @@ fn path(dir: &Path, key: &str) -> PathBuf {
     name.push_str(SUFFIX);
     dir.join(name)
 }
+
+// Display publication writes many small objects for one verified Conversation.
+// Keep only the last source, never its fold, a read transaction or the caller's
+// handle. This shortcut is private to disposable cache writes.
+#[cfg(all(unix, feature = "private-conversation"))]
+pub(super) struct CheckedSource {
+    source: StorageSnapshot,
+    owner: control::ConversationOwner,
+    files: SourceFiles,
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[derive(PartialEq, Eq)]
+pub(super) struct SourceFiles {
+    rows: catalog::SourceStamp,
+    receipt: catalog::FileStamp,
+    manifest: catalog::FileStamp,
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+impl SourceFiles {
+    pub(super) fn observe(owner: &control::ConversationOwner) -> Option<Self> {
+        let root = &owner.root;
+        let journal = record_store::sqlite_conversation::canonical_path(
+            root,
+            &prepared::carrier(&owner.launch),
+        )
+        .ok()?;
+        let stage = prepared::stage_path(root);
+        record_store::sqlite_stage::stage_metadata(&stage).ok()?;
+        let stamp = |name: &str| {
+            let meta = std::fs::symlink_metadata(root.join(name)).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            catalog::file_stamp(&meta).ok()
+        };
+        let rows = catalog::conversation_stamps(root, &journal).ok()?;
+        rows[0].as_ref()?;
+        rows[1].as_ref()?;
+        Some(Self {
+            rows,
+            receipt: stamp(prepared::PREPARED_RECEIPT)?,
+            manifest: stamp(prepared::SOURCE_MANIFEST)?,
+        })
+    }
+
+    // Observe both sides of a strict replay. If anything moved, the pin is
+    // still valid for its reader but cannot establish a current cache source.
+    pub(super) fn verified(
+        self,
+        source: &StorageSnapshot,
+        owner: &control::ConversationOwner,
+    ) -> Option<Box<CheckedSource>> {
+        (self == Self::observe(owner)?).then(|| {
+            Box::new(CheckedSource {
+                source: source.clone(),
+                owner: owner.clone(),
+                files: self,
+            })
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+impl CheckedSource {
+    fn matches(&self, dir: &Path, source: &StorageSnapshot) -> bool {
+        snapshot_prefix_identity(&self.source) == snapshot_prefix_identity(source)
+            && conversation::owner(dir).is_ok_and(|owner| owner.as_ref() == Some(&self.owner))
+            && SourceFiles::observe(&self.owner).as_ref() == Some(&self.files)
+            && conversation::open_tail(&self.owner).is_ok_and(|tail| {
+                let head = tail.head();
+                head.session_seq == source.revision.session_seq
+                    && head.history_revision == source.revision.history_revision
+            })
+    }
+}
+
 pub(super) fn read_cache(
     session: &SessionLocator,
     key: &str,
@@ -73,6 +151,26 @@ pub(super) fn read_cache(
 }
 
 impl State {
+    fn cache_source_matches(
+        &mut self,
+        input: locator::Input,
+        source: &StorageSnapshot,
+        _dir: &Path,
+    ) -> Result<bool> {
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if let Some(checked) = &self.cache_source
+            && !self.writers.contains_key(input.session())
+            && checked.matches(_dir, source)
+        {
+            input.checked()?;
+            return Ok(true);
+        }
+        Ok(
+            snapshot_prefix_identity(&self.prepare_snapshot(input)?.identity)
+                == snapshot_prefix_identity(source),
+        )
+    }
+
     pub(super) fn write_cache(
         &mut self,
         session: SessionLocator,
@@ -97,8 +195,7 @@ impl State {
             return Ok(SessionStorageResponse::CacheWritten { etag: None });
         };
         let session_id = input.session().session_id;
-        let current = self.prepare_snapshot(input)?.identity;
-        if snapshot_prefix_identity(&current) != snapshot_prefix_identity(&source) {
+        if !self.cache_source_matches(input, &source, &dir)? {
             return Ok(SessionStorageResponse::CacheWritten { etag: None });
         }
         let etag = storage_value_etag(&value)?;

@@ -258,6 +258,7 @@ impl StorageService {
     ) -> Result<SessionStorageResponse> {
         let id = session.session_id;
         let mut display = DisplayWriter::new(budget);
+        let observed = cache::SourceFiles::observe(owner);
         let (mut source, fold) =
             conversation::replay(owner, id, cancelled, |fold, record, head| {
                 fold.apply_display_read(id, record.into(), |record| {
@@ -286,6 +287,7 @@ impl StorageService {
             return service.publish_display(None);
         };
         let identity = views::fresh_snapshot(session, revision, source.fingerprint());
+        service.cache_source = observed.and_then(|files| files.verified(&identity, owner));
         let snapshot = SnapshotState::new(identity, Box::new(source), true, None)?;
         service.publish_display(Some(snapshot.project(state, display)))
     }

@@ -30,7 +30,7 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
         Err(error) => Err(error.into()),
     }
 }
-fn file_stamp(meta: &Metadata) -> Result<FileStamp> {
+pub(super) fn file_stamp(meta: &Metadata) -> Result<FileStamp> {
     let identity = crate::io::file_identity(meta).unwrap_or_default();
     Ok(FileStamp {
         len: meta.len(),
@@ -46,6 +46,15 @@ fn file_stamp(meta: &Metadata) -> Result<FileStamp> {
 }
 // An observation covers the journal, its backend WAL (if any) and session.json.
 pub(super) type SourceStamp = [Option<FileStamp>; 3];
+
+#[cfg(all(unix, feature = "private-conversation"))]
+pub(super) fn conversation_stamps(root: &Path, journal: &Path) -> Result<SourceStamp> {
+    Ok([
+        stamp(&prepared::stage_path(root))?,
+        stamp(journal)?,
+        stamp(&conversation::wal_path(journal))?.filter(|stamp| stamp.len != 0),
+    ])
+}
 
 // Ignores WAL and journal content stamps. Each caller still checks whether
 // its own prefix or post-close checkpoint can be reused.
@@ -429,13 +438,7 @@ impl StorageService {
                 .record_location
                 .as_deref()
                 .context("Conversation has no journal location")?;
-            let current_stamps = || -> Result<SourceStamp> {
-                Ok([
-                    stamp(&prepared::stage_path(&owner.root))?,
-                    stamp(journal)?,
-                    stamp(&conversation::wal_path(journal))?.filter(|stamp| stamp.len != 0),
-                ])
-            };
+            let current_stamps = || conversation_stamps(&owner.root, journal);
             let stamps = current_stamps()?;
             if !audit
                 && let Some(cached) = state.catalog.get(&descriptor.session)

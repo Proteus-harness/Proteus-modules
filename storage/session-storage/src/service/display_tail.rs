@@ -126,14 +126,28 @@ fn conversation_tail(
     {
         check_cancelled(cancelled)?;
         let seq = previous + 1;
-        let Some(record) = tail.read_bounded(seq, remaining, |row| {
-            remaining -= row.body.len();
-            conversation::decode(&owner.root, id, seq, row.receipt.record_id, row.body)
+        // A single batch can hold hundreds of short messages. Let the newest
+        // batch fill one wire page so that its last messages can be shown
+        // immediately. A large single message and older rows keep the usual cap.
+        let newest = seq == tail.head().session_seq;
+        let limit = if newest { wire } else { remaining };
+        let Some((record, bytes)) = tail.read_bounded(seq, limit, |row| {
+            let record =
+                conversation::decode(&owner.root, id, seq, row.receipt.record_id, row.body)?;
+            Ok((record, row.body.len()))
         })?
         else {
             // The omitted row might have replaced all earlier history.
             break;
         };
+        if bytes > remaining
+            && !matches!(&record.entry,
+                JournalEntry::HistoryMutated(change) if change.messages.len() > 1
+            )
+        {
+            break;
+        }
+        remaining = remaining.saturating_sub(bytes);
         if !record.entry.kind().is_display_record() {
             continue;
         }
@@ -143,7 +157,7 @@ fn conversation_tail(
         wire = left;
         let baseline = crate::display::tail_history_is_baseline(&record.entry).unwrap_or(false);
         records.push(record);
-        if baseline {
+        if baseline || remaining == 0 {
             break;
         }
     }

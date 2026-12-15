@@ -214,7 +214,42 @@ fn ordinary_conversation_preview_stops_at_resets_and_oversized_rows() {
         }
     );
     let big = CanonicalMessage::text(MessageRole::User, "x".repeat(512 * 1024));
-    commit(&mut client, append(lease, latest.revision, big));
+    let large = commit(&mut client, append(lease.clone(), latest.revision, big));
+    assert_eq!(
+        reader.execute(request.clone()),
+        SessionStorageResponse::DisplayTail {
+            records: vec![],
+            source_matches: false,
+        }
+    );
+    let batch = |revision, count| {
+        let mut commit = append(
+            lease.clone(),
+            revision,
+            CanonicalMessage::text(MessageRole::User, "start"),
+        );
+        let JournalEntry::HistoryMutated(change) = &mut commit.entry else {
+            unreachable!()
+        };
+        change.messages.extend((0..count).map(|i| {
+            CanonicalMessage::text(MessageRole::User, format!("row {i} {}", "b".repeat(8192)))
+        }));
+        commit
+    };
+    // A batch exceeding the normal 512 KiB window can still supply the
+    // provisional tail. It must never pull in its oversize predecessor.
+    let rows = commit(&mut client, batch(large.revision, 80));
+    let preview = reader.execute(request.clone());
+    request.validate_response(&preview).unwrap();
+    assert_eq!(
+        preview,
+        SessionStorageResponse::DisplayTail {
+            records: vec![rows.record],
+            source_matches: false,
+        }
+    );
+    // The hard wire budget applies to the entire batch.
+    commit(&mut client, batch(rows.revision, 513));
     assert_eq!(
         reader.execute(request),
         SessionStorageResponse::DisplayTail {

@@ -190,13 +190,9 @@ impl PinnedStage {
     }
 }
 
-fn open_stage(
-    path: &Path,
-    id: &StageIdentity<'_>,
-    expected_seal_sha256: &str,
-    mut visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
-) -> Result<PinnedStage> {
-    let mut scan = Seal::new(id)?;
+/// Check the physical stage before reading its metadata for cache invalidation.
+/// Only opening and verifying the sealed rows authenticates their contents.
+pub fn stage_metadata(path: &Path) -> Result<fs::Metadata> {
     private_parent(path)?;
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
@@ -204,6 +200,17 @@ fn open_stage(
         "SQLite stage is not a regular single-linked file"
     );
     refuse_sidecars(path)?;
+    Ok(metadata)
+}
+
+fn open_stage(
+    path: &Path,
+    id: &StageIdentity<'_>,
+    expected_seal_sha256: &str,
+    mut visit: impl FnMut(u64, &str, &[u8]) -> Result<()>,
+) -> Result<PinnedStage> {
+    let mut scan = Seal::new(id)?;
+    stage_metadata(path)?;
     ensure!(
         crate::digest_hex::is_lower_sha256(expected_seal_sha256),
         "invalid expected stage seal"

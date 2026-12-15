@@ -51,17 +51,22 @@ impl State {
         #[cfg(all(unix, feature = "private-conversation"))]
         if let Some(owner) = conversation::owner(dir)? {
             let id = session.session_id;
-            let (source, revision) = if let Some(writer) = self.writers.get_mut(session)
+            let mut observed = None;
+            let (source, revision, large) = if let Some(writer) = self.writers.get_mut(session)
                 && let Some(fold) = &writer.fold
             {
-                (writer.backend.snapshot(dir, id)?, fold.revision())
+                (writer.backend.snapshot(dir, id)?, fold.revision(), false)
             } else {
+                observed = cache::SourceFiles::observe(&owner);
                 conversation::validated_snapshot(&owner, id)?
             };
             let issue = reserve_snapshot(revision, source.fingerprint());
             input.checked()?;
             let identity = issue(input.into_session());
-            return SnapshotState::new(identity, source, true, None);
+            self.cache_source = observed.and_then(|files| files.verified(&identity, &owner));
+            let mut snapshot = SnapshotState::new(identity, source, true, None)?;
+            snapshot.large_capture = large;
+            return Ok(snapshot);
         }
         let stamps = catalog::source_stamp(dir, self.kind)?;
         let cached = self

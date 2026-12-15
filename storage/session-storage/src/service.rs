@@ -79,6 +79,8 @@ struct State {
     snapshots: Snapshots,
     catalog: catalog::CatalogCache<catalog::CachedSummary>,
     prefixes: catalog::CatalogCache<catalog::PrefixCache>,
+    #[cfg(all(unix, feature = "private-conversation"))]
+    cache_source: Option<Box<cache::CheckedSource>>,
 }
 struct Writer {
     // State::writers owns the full locator. No single handle owns this writer.
@@ -135,6 +137,8 @@ impl StorageService {
                 snapshots: Snapshots::default(),
                 catalog: catalog::CatalogCache::default(),
                 prefixes: catalog::CatalogCache::default(),
+                #[cfg(all(unix, feature = "private-conversation"))]
+                cache_source: None,
             }),
         }
     }
@@ -235,9 +239,8 @@ impl StorageService {
                         .released_large_payload();
                 state.snapshots.remove(snapshot.snapshot_id.as_str());
                 drop(state);
-                // Large snapshot replies have left the wire by the time their
-                // reader releases its handle. Return their free glibc pages once,
-                // outside the service lock, rather than trimming each record page.
+                // At release, both the temporary validation history and any
+                // large page replies have gone away. Trim once outside the lock.
                 if released_large_payload {
                     release_allocator_pages();
                 }

@@ -1,6 +1,105 @@
 use super::*;
 use proteus_contracts::contracts::StorageMetadataDocument;
 
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn conversation_pages_share_validation_only_for_the_exact_unchanged_source() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    f.append(vec![text("sealed base")]);
+    let path = f.descriptor.local_path.clone().unwrap();
+    f.service
+        .execute(ReleaseWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    crate::activate_conversation(&path, f.descriptor.session.session_id).unwrap();
+    let Session { descriptor } = f.service.execute(Open { path: path.clone() }).unwrap() else {
+        panic!("expected the migrated session");
+    };
+    f.descriptor = descriptor;
+    let session = f.descriptor.session.clone();
+    let source = f.snapshot();
+    f.service
+        .execute(ReleaseSnapshot {
+            snapshot: source.clone(),
+        })
+        .unwrap();
+    let write = |source: &StorageSnapshot, page| WriteCache {
+        session: session.clone(),
+        key: format!("transcript-{page}"),
+        source: source.clone(),
+        value: serde_json::json!([page]),
+    };
+    crate::diagnostics::reset();
+    for page in 0..32 {
+        assert!(matches!(
+            f.service.execute(write(&source, page)).unwrap(),
+            CacheWritten { etag: Some(_) }
+        ));
+    }
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    // A disposable cache hit must never authorize a canonical read.
+    let checked = f.snapshot();
+    assert_eq!(crate::diagnostics::get().decoded, 1);
+    f.service
+        .execute(ReleaseSnapshot { snapshot: checked })
+        .unwrap();
+    let mut wrong = source.clone();
+    wrong.content_sha256 = "e".repeat(64);
+    assert_eq!(
+        f.service.execute(write(&wrong, 32)).unwrap(),
+        CacheWritten { etag: None }
+    );
+
+    // A writer in another service may advance the WAL without checkpointing.
+    let reader = std::mem::replace(&mut f.service, StorageService::new(BackendKind::Jsonl));
+    let Writer { lease, .. } = f
+        .service
+        .execute(AcquireWriter {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("missing receiver writer");
+    };
+    f.lease = lease;
+    f.append(vec![text("new tail")]);
+    assert_eq!(
+        reader.execute(write(&source, 33)).unwrap(),
+        CacheWritten { etag: None }
+    );
+    let current = f.snapshot();
+    assert!(matches!(
+        reader.execute(write(&current, 34)).unwrap(),
+        CacheWritten { etag: Some(_) }
+    ));
+    f.service
+        .execute(ReleaseSnapshot {
+            snapshot: current.clone(),
+        })
+        .unwrap();
+    f.service
+        .execute(ReleaseWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    assert!(matches!(
+        reader.execute(write(&current, 35)).unwrap(),
+        CacheWritten { etag: Some(_) }
+    ));
+
+    // Even an unchanged sequence cannot hide a broken seal or birth receipt.
+    let stage = path.join(".conversation/legacy-history.sqlite-wal");
+    std::fs::write(&stage, b"unexpected sidecar").unwrap();
+    assert!(reader.execute(write(&current, 36)).is_err());
+    std::fs::remove_file(stage).unwrap();
+    let manifest = path.join(".conversation/legacy-source.json");
+    std::fs::write(&manifest, b"{}").unwrap();
+    assert!(reader.execute(write(&current, 37)).is_err());
+}
+
 #[test]
 fn cache_file_bytes_and_failed_replacement_are_stable() {
     for kind in backends() {

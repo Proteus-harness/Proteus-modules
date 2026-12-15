@@ -67,11 +67,15 @@ pub(super) fn decode(
 pub(super) fn validated_snapshot(
     owner: &ConversationOwner,
     id: SessionId,
-) -> Result<(Box<dyn RecordSnapshot>, StorageRevision)> {
+) -> Result<(Box<dyn RecordSnapshot>, StorageRevision, bool)> {
     let (source, fold) = replay(owner, id, &|| false, |fold, record, _| {
         fold.apply_validated_owned(id, record)
     })?;
-    Ok((Box::new(source), fold.revision()))
+    let large = crate::fold::history_text_at_least(
+        fold.validation.history(),
+        SESSION_STORAGE_PAGE_BYTE_BUDGET,
+    );
+    Ok((Box::new(source), fold.revision(), large))
 }
 
 // Catalog and commit lookup consume the validated fold, not a readable
