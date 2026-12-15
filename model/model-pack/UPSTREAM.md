@@ -23,6 +23,13 @@ ID. Для подписи используется `display_name`, затем `n
 Список не меняет возможности профиля и не ограничивает ручной выбор
 модели. Ответы HTTP 204, 404, 405 и 501 означают, что каталога нет.
 
+При `supports_reasoning_config = true` селектор читает уровни из
+`supported_reasoning_levels`, `reasoning_efforts` или `supported_reasoning_efforts`.
+Элемент списка может быть строкой или объектом с полем `effort`.
+Значение `default_reasoning_level` или `default_reasoning_effort` должно входить
+в список. Если шлюз отдаёт только ID, задайте `reasoning_efforts` в
+`[models.<имя>]` для нужной пары провайдера и модели.
+
 ## Уровни и режимы рассуждения OpenAI
 
 В профиле и истории сохраняется выбор пользователя. `ultra` и `persistent`

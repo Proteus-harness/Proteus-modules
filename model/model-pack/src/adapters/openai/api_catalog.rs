@@ -21,6 +21,47 @@ struct Row<'a> {
     display_name: Option<String>,
     name: Option<String>,
     description: Option<String>,
+    supported_reasoning_levels: Option<serde_json::Value>,
+    reasoning_efforts: Option<serde_json::Value>,
+    supported_reasoning_efforts: Option<serde_json::Value>,
+    default_reasoning_level: Option<serde_json::Value>,
+    default_reasoning_effort: Option<serde_json::Value>,
+}
+
+impl Row<'_> {
+    fn efforts(&self) -> (Vec<String>, Option<String>) {
+        let Some(values) = [
+            &self.supported_reasoning_levels,
+            &self.reasoning_efforts,
+            &self.supported_reasoning_efforts,
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|v| v.as_array()) else {
+            return Default::default();
+        };
+        let mut levels = Vec::new();
+        let mut seen = HashSet::new();
+        for value in values {
+            let Some(level) = value.as_str().or_else(|| value.get("effort")?.as_str()) else {
+                continue;
+            };
+            let level = level.trim();
+            if !level.is_empty() && !level.chars().any(char::is_control) && seen.insert(level) {
+                levels.push(level.to_owned());
+            }
+        }
+        let default = [
+            &self.default_reasoning_level,
+            &self.default_reasoning_effort,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .find_map(|v| levels.iter().find(|level| *level == v.trim()))
+        .cloned();
+        (levels, default)
+    }
 }
 
 impl OpenAiResponsesClient {
@@ -63,16 +104,24 @@ impl OpenAiResponsesClient {
         drop(seen);
         let models = rows
             .into_iter()
-            .map(|row| ModelCatalogEntry {
-                display_name: catalog_display_name(
-                    row.display_name.into_iter().chain(row.name),
-                    &row.id,
-                ),
-                id: row.id.into_owned(),
-                description: row.description,
-                hidden: false,
-                reasoning_efforts: vec![],
-                default_reasoning_effort: None,
+            .map(|row| {
+                let (reasoning_efforts, default_reasoning_effort) =
+                    if self.model_profile.capabilities.supports_reasoning_config {
+                        row.efforts()
+                    } else {
+                        Default::default()
+                    };
+                ModelCatalogEntry {
+                    display_name: catalog_display_name(
+                        row.display_name.into_iter().chain(row.name),
+                        &row.id,
+                    ),
+                    id: row.id.into_owned(),
+                    description: row.description,
+                    hidden: false,
+                    reasoning_efforts,
+                    default_reasoning_effort,
+                }
             })
             .collect();
         let catalog = ModelCatalog { models };
@@ -86,6 +135,33 @@ mod tests {
     use super::*;
     use crate::{adapters::test_http, contracts::Model};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn compatible_catalog_reads_per_model_efforts_without_guessing_gateway_support() {
+        let body = json!({"data":[
+            {"id":"a","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],"default_reasoning_level":"high"},
+            {"id":"b","reasoning_efforts":[" max ","max",null,{},42,""],"default_reasoning_effort":"high"},
+            {"id":"c","supported_reasoning_efforts":["minimal","medium"],"default_reasoning_effort":"minimal"},
+            {"id":"gpt-6.3-astra"},
+            {"id":"d","reasoning_efforts":false}
+        ]});
+        let (url, server) =
+            test_http::server(vec![(200, "application/json", body.to_string())]).await;
+        let client = OpenAiResponsesClient::from_provider_config(json!({
+            "implementation":"openai_compatible","base_url":url,
+            "capabilities":{"supports_reasoning_config":true}
+        }))
+        .unwrap();
+        let rows = client.catalog().await.unwrap().unwrap().models;
+        assert_eq!(rows[0].reasoning_efforts, ["low", "high"]);
+        assert_eq!(rows[0].default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(rows[1].reasoning_efforts, ["max"]);
+        assert_eq!(rows[1].default_reasoning_effort, None);
+        assert_eq!(rows[2].reasoning_efforts, ["minimal", "medium"]);
+        assert_eq!(rows[2].default_reasoning_effort.as_deref(), Some("minimal"));
+        assert!(rows[3..].iter().all(|row| row.reasoning_efforts.is_empty()));
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn compatible_catalog_preserves_prefix_and_uses_api_identity_without_session_or_oauth() {
