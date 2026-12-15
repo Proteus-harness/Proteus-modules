@@ -149,6 +149,25 @@ fn merge_request_context(
 ) -> Vec<CanonicalMessage> {
     use crate::history::is_request_only;
 
+    // Keep accepted rows in place when request-only context already sits
+    // at the right anchors. Trailing context must follow any new suffix.
+    let mut accepted = canonical.iter();
+    if model
+        .iter()
+        .filter(|row| !is_request_only(row))
+        .all(|row| accepted.next() == Some(row))
+        && (accepted.len() == 0 || !model.last().is_some_and(is_request_only))
+        // The normal merge groups repeated anchors at their first occurrence.
+        && {
+            let mut ids=std::collections::HashSet::with_capacity(canonical.len());
+            canonical.iter().all(|row| ids.insert(row.id))
+        }
+    {
+        let mut merged = model;
+        merged.extend_from_slice(accepted.as_slice());
+        return merged;
+    }
+
     let Some(first_context) = model.iter().position(is_request_only) else {
         drop(model);
         return canonical.to_vec();

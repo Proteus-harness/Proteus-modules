@@ -35,7 +35,7 @@ const fn gear() -> [u64; 256] {
 const GEAR: [u64; 256] = gear();
 
 // Unlike fixed offsets, boundaries realign after a changing record header.
-fn boundary(input: &[u8]) -> usize {
+pub(super) fn boundary(input: &[u8]) -> usize {
     let end = input.len().min(MAX_BLOCK);
     let mut hash = 0u64;
     for (i, &byte) in input[..end].iter().enumerate().skip(MIN_BLOCK - 64) {
@@ -47,7 +47,39 @@ fn boundary(input: &[u8]) -> usize {
     end
 }
 
-pub(super) fn store(tx: &Transaction<'_>, mut body: &[u8]) -> Result<[u8; ROOT]> {
+// Per active writer. A short prefix only locates a candidate. Reuse
+// requires exact bytes through a previously observed natural boundary.
+// Never reuse a last block, whose length can depend on end-of-record.
+#[derive(Default)]
+pub(super) struct WrittenBlocks {
+    blocks: std::collections::HashMap<[u8; 64], (Box<[u8]>, [u8; KEY])>,
+    bytes: usize,
+}
+
+impl WrittenBlocks {
+    fn matched(&self, input: &[u8]) -> Option<(usize, [u8; KEY])> {
+        let key: &[u8; 64] = input.get(..64)?.try_into().ok()?;
+        let (block, digest) = self.blocks.get(key)?;
+        input.starts_with(block).then_some((block.len(), *digest))
+    }
+
+    fn remember(&mut self, block: &[u8], digest: &[u8]) {
+        if self.bytes + block.len() > 8 * 1024 * 1024 {
+            return;
+        }
+        let prefix = block[..64].try_into().unwrap();
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.blocks.entry(prefix) {
+            slot.insert((block.into(), digest.try_into().unwrap()));
+            self.bytes += block.len();
+        }
+    }
+}
+
+pub(super) fn store(
+    tx: &Transaction<'_>,
+    mut body: &[u8],
+    cache: &mut WrittenBlocks,
+) -> Result<[u8; ROOT]> {
     if !tx
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='conversation_chunks')",
@@ -75,8 +107,16 @@ pub(super) fn store(tx: &Transaction<'_>, mut body: &[u8]) -> Result<[u8; ROOT]>
     root[..4].copy_from_slice(&u32::try_from(body.len())?.to_be_bytes());
     let mut keys = Vec::new();
     while !body.is_empty() {
+        if let Some((size, digest)) = cache.matched(body) {
+            keys.extend_from_slice(&digest);
+            body = &body[size..];
+            continue;
+        }
         let (block, rest) = body.split_at(boundary(body));
         put(block, &mut keys)?;
+        if !rest.is_empty() {
+            cache.remember(block, &keys[keys.len() - KEY..]);
+        }
         body = rest;
     }
     while keys.len() > KEY {

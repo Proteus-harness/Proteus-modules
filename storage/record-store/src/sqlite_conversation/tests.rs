@@ -885,3 +885,44 @@ fn canonical_body_corruption_blocks_read_prefix_and_cold_writer_admission() {
     assert!(CanonicalWriter::open_reusing(root.path(), &binding, base, Some(&proof)).is_err());
     assert!(CanonicalWriter::open(root.path(), &binding, base).is_err());
 }
+
+#[test]
+fn active_chunk_reuse_rechecks_external_changes_and_equal_prefixes() {
+    let root = private_root();
+    let binding = binding();
+    drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
+    let mut writer = reserve_canonical_genesis(root.path(), &binding, 0).unwrap();
+    let bytes = deterministic_bytes(384 * 1024);
+    let mut edited = bytes.clone();
+    edited[128] ^= 1;
+    let append = |writer: &mut CanonicalWriter, n, body: &[u8]| {
+        writer.append(CanonicalAppend {
+            record_id: Uuid::new_v4(),
+            previous: canonical_revision(n, 4),
+            current: canonical_revision(n + 1, 4),
+            body,
+        })
+    };
+    append(&mut writer, 0, &bytes).unwrap();
+    append(&mut writer, 1, &edited).unwrap();
+    let snapshot = CanonicalSnapshot::open(root.path(), &binding, 0).unwrap();
+    snapshot
+        .read(2, |r| {
+            assert_eq!(r.body, edited);
+            Ok(())
+        })
+        .unwrap();
+    drop(snapshot);
+    let db = Connection::open(canonical_path(root.path(), &binding).unwrap()).unwrap();
+    let key = ring::digest::digest(&SHA256, &bytes[..chunks::boundary(&bytes)]);
+    assert_eq!(
+        db.execute(
+            "UPDATE conversation_chunks SET body=zeroblob(length(body)) WHERE key=?1",
+            [key.as_ref()]
+        )
+        .unwrap(),
+        1
+    );
+    assert!(append(&mut writer, 2, &bytes).is_err());
+    assert_eq!(writer.head().unwrap().session_seq, 2);
+}

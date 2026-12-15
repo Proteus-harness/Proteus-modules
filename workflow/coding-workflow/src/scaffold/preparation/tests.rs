@@ -223,3 +223,24 @@ fn request_parts_keep_their_original_storage_across_ack() {
     let merged = merge_request_context(vec![request_context, anchor.clone()], &[anchor]);
     assert_eq!(merged[0].parts.as_ptr(), original_parts);
 }
+
+#[test]
+fn unchanged_ack_preserves_anchored_messages_and_extends_only_the_suffix() {
+    let a = message("first");
+    let b = message("second");
+    let next = message("tool result");
+    let extra = context("request only");
+    let mut model = Vec::with_capacity(5);
+    model.extend([a.clone(), extra.clone(), b.clone()]);
+    let storage = model.as_ptr();
+    let merged = merge_request_context(model, &[a.clone(), b.clone(), next.clone()]);
+    assert_eq!(storage, merged.as_ptr());
+    assert_eq!(merged, [a.clone(), extra.clone(), b.clone(), next.clone()]);
+    assert_eq!(
+        merge_request_context(
+            vec![a.clone(), b.clone(), extra.clone()],
+            &[a.clone(), b.clone(), next.clone()]
+        ),
+        [a, b, next, extra]
+    );
+}

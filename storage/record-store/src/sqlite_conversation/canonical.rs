@@ -41,6 +41,7 @@ pub struct CanonicalRecord<'a> {
 pub struct CanonicalWriter {
     inner: SqliteConversationWriter,
     data_version: i64,
+    blocks: chunks::WrittenBlocks,
     base_session_seq: u64,
 }
 
@@ -77,6 +78,7 @@ pub fn reserve_canonical_genesis(
     tx.commit()?;
     Ok(CanonicalWriter {
         data_version: data_version(&inner.db)?,
+        blocks: Default::default(),
         inner,
         base_session_seq,
     })
@@ -184,6 +186,7 @@ impl CanonicalWriter {
         Ok((
             Self {
                 data_version: data_version(&inner.db)?,
+                blocks: Default::default(),
                 inner,
                 base_session_seq,
             },
@@ -198,6 +201,7 @@ impl CanonicalWriter {
 
     /// Shed idle caches without closing the writer or releasing its lease.
     pub fn release_idle_memory(&mut self) {
+        self.blocks = Default::default();
         self.inner.db.flush_prepared_statement_cache();
         // Reclaiming clean pages is best effort, not part of a commit.
         let _ = self.inner.db.release_memory();
@@ -245,8 +249,14 @@ impl CanonicalWriter {
         let ordinal = append.current.session_seq - base;
         let previous = append.previous.history_revision;
         let current = append.current.history_revision;
+        // BEGIN IMMEDIATE excludes external writers until commit. Take the
+        // cache out so a rollback cannot leave references to unwritten data.
+        let mut blocks = std::mem::take(&mut self.blocks);
+        if append.body.len() >= chunks::MIN_BODY && data_version(&tx)? != self.data_version {
+            blocks = Default::default();
+        }
         let root = (append.body.len() >= chunks::MIN_BODY)
-            .then(|| chunks::store(&tx, append.body))
+            .then(|| chunks::store(&tx, append.body, &mut blocks))
             .transpose()?;
         let stored = root.as_ref().map_or(append.body, |r| r.as_slice());
         ensure!(
@@ -263,6 +273,7 @@ impl CanonicalWriter {
             "canonical Conversation head moved during append"
         );
         tx.commit()?;
+        self.blocks = blocks;
         Ok(append.into_receipt(binding, hash))
     }
 }

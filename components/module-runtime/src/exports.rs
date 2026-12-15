@@ -30,6 +30,7 @@ use serde_json::Value;
 use crate::registry::CollectedModules;
 
 mod tools;
+mod workflow_tail;
 use tools::ToolCatalog;
 
 #[cfg(all(test, unix))]
@@ -126,7 +127,8 @@ impl ModuleExport {
                 .host_features
                 .iter()
                 .filter(|feature| {
-                    (self.binding.slot == "hook"
+                    (self.binding.slot == "workflow" && feature.as_str() == workflow_tail::FEATURE)
+                        || (self.binding.slot == "hook"
                         && matches!(
                             feature.as_str(),
                             HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE
@@ -489,8 +491,25 @@ impl ModuleExport {
             config: self.binding.module_config.clone(),
             runtime: input.runtime,
         };
-        let mut host = WorkflowHostBridge(bridge.clone());
-        let output = match workflow.run(module_input, &mut host) {
+        let host = WorkflowHostBridge(bridge.clone());
+        let result = if module_input.history.len() >= 32
+            && module_input.runtime.continuation.is_none()
+            && self
+                .binding
+                .host_features
+                .iter()
+                .any(|f| f == workflow_tail::FEATURE)
+        {
+            let mut host = workflow_tail::TailHost {
+                bridge: host,
+                initial: module_input.history.clone(),
+            };
+            workflow.run(module_input, &mut host)
+        } else {
+            let mut host = host;
+            workflow.run(module_input, &mut host)
+        };
+        let output = match result {
             Ok(output) => output,
             Err(failure) => return encode(ProcessWorkflowResponse::failed(failure)),
         };
