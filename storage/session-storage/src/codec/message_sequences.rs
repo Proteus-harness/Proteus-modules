@@ -64,22 +64,15 @@ struct NodeStamp(u64, u64, u64, i64, i64);
 
 impl NodeStamp {
     fn of(metadata: &Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Some(Self(
-                metadata.dev(),
-                metadata.ino(),
-                metadata.len(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-            ))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = metadata;
-            None
-        }
+        let identity = crate::io::file_identity(metadata)?;
+        let (seconds, nanos) = identity.changed;
+        Some(Self(
+            identity.device,
+            identity.inode,
+            metadata.len(),
+            seconds,
+            nanos,
+        ))
     }
 }
 

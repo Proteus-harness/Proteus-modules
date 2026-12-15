@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use ::record_store::jsonl_frames::with_bounded_lf_frame;
@@ -41,15 +41,6 @@ enum Payload {
         bytes: u64,
         relative_path: PathBuf,
     },
-}
-
-fn archive_blob_path_matches(path: &Path, hash: &str) -> bool {
-    let mut parts = path.components();
-    matches!(
-        (parts.next(), parts.next(), parts.next()),
-        (Some(Component::Normal(dir)), Some(Component::Normal(file)), None)
-            if dir == "blobs" && file.as_encoded_bytes().strip_suffix(b".json") == Some(hash.as_bytes())
-    )
 }
 
 fn read_envelope(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<Envelope>> {
@@ -90,7 +81,7 @@ pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
                 "invalid archive payload hash"
             );
             ensure!(
-                archive_blob_path_matches(&relative_path, &sha256),
+                crate::io::journal_blob_stem(&relative_path) == Some(sha256.as_bytes()),
                 "archive payload path differs from its hash"
             );
             ensure!(

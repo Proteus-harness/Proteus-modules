@@ -1,5 +1,6 @@
 import { fixedManifest } from "./manifest.mjs";
 import { projectInstructions } from "./instructions.mjs";
+import { nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
 import { nativeSystemPrompt } from "./system-prompt.mjs";
 
 export { nativeSystemPrompt };
@@ -19,7 +20,7 @@ export function createPromptExport(binding) {
             const text = await nativeSystemPrompt(request.model, request.tools.map(tool => tool.name), binding.module_config.agent_system);
             signal.throwIfAborted();
             return { result: { action: "model_context", messages: projectInstructions(request.messages, request.model),
-                instructions: [...request.instructions, { kind: "System", text, priority: 100 }] } };
+                instructions: [...request.instructions, nativeSystemInstruction(text)] } };
         },
     };
 }

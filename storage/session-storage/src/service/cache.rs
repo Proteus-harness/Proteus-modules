@@ -1,5 +1,6 @@
 //! Disposable read caches are not canonical storage and never acquire a writer.
 use super::*;
+use crate::backend::snapshot_prefix_identity;
 use serde::{Deserialize, Serialize};
 use std::io::{BufWriter, Write};
 
@@ -29,9 +30,6 @@ fn path(dir: &Path, key: &str) -> PathBuf {
     name.push_str(SUFFIX);
     dir.join(name)
 }
-fn same_prefix(a: &StorageSnapshot, b: &StorageSnapshot) -> bool {
-    a.session == b.session && a.revision == b.revision && a.content_sha256 == b.content_sha256
-}
 pub(super) fn read_cache(
     session: &SessionLocator,
     key: &str,
@@ -49,7 +47,9 @@ pub(super) fn read_cache(
         .ok()?;
         let cached: Cache = serde_json::from_slice(&bytes).ok()?;
         if &cached.source.session != session
-            || source.is_some_and(|s| !same_prefix(&s, &cached.source))
+            || source.is_some_and(|s| {
+                snapshot_prefix_identity(&s) != snapshot_prefix_identity(&cached.source)
+            })
         {
             return None;
         }
@@ -98,7 +98,7 @@ impl State {
         };
         let session_id = input.session().session_id;
         let current = self.prepare_snapshot(input)?.identity;
-        if !same_prefix(&current, &source) {
+        if snapshot_prefix_identity(&current) != snapshot_prefix_identity(&source) {
             return Ok(SessionStorageResponse::CacheWritten { etag: None });
         }
         let etag = storage_value_etag(&value)?;

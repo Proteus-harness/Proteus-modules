@@ -190,9 +190,8 @@ impl Sqlite {
             return Ok((Vec::new(), false));
         };
         if cached.is_some_and(|cached| {
-            &cached.session == session
-                && cached.revision == index.head.revision
-                && cached.content_sha256 == index.fingerprint
+            snapshot_prefix_identity(cached)
+                == (session, index.head.revision, index.fingerprint.as_str())
         }) {
             return Ok((Vec::new(), true));
         }

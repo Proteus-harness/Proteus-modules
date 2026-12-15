@@ -97,13 +97,9 @@ impl PinnedFrames {
 }
 
 fn version_from_metadata(metadata: &std::fs::Metadata) -> Result<SourceVersion> {
-    #[cfg(unix)]
-    let changed = {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.ctime(), metadata.ctime_nsec())
-    };
-    #[cfg(not(unix))]
-    let changed = (0, 0);
+    let changed = crate::io::file_identity(metadata)
+        .unwrap_or_default()
+        .changed;
     Ok(SourceVersion {
         bytes: metadata.len(),
         modified: metadata.modified()?,

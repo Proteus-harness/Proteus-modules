@@ -1,7 +1,7 @@
 import { LanguageModel } from "@opencode/ai";
 import { nativeModelRef } from "./native-identity.mjs";
 import { nativeSystemPrompt } from "./system-prompt.mjs";
-import { inlineFilePart } from "../../components/model-runtime-js/opencode/inline-attachment.mjs";
+import { compactionToolContent } from "../../components/model-runtime-js/opencode/tool-result-content.mjs";
 import { nativeToolDefinition } from "../../components/model-runtime-js/opencode/tool-definition.mjs";
 
 export function textParts(message) {
@@ -18,21 +18,6 @@ export function textParts(message) {
             throw new Error(`Unsupported OpenCode compaction part ${Object.keys(payload).join(",")}`);
     });
     return fragments.join("\n");
-}
-
-function nativeResultContent(result) {
-    const content = [{ type: "text", text: result.output }];
-    (result.content ?? []).forEach(item => {
-        if (item.type === "text") {
-            content.push({ type: "text", text: item.text });
-        } else if (item.type === "image" && typeof item.mime_type === "string" && /^image\//i.test(item.mime_type)
-            && typeof item.data === "string") {
-            content.push(inlineFilePart(item));
-        } else {
-            throw new Error("Unsupported canonical OpenCode tool-result content; only text and inline images are bridged");
-        }
-    });
-    return content;
 }
 
 /** Canonical -> native durable message shapes. No private database or HTTP. */
@@ -84,7 +69,7 @@ export async function nativeContext(input, messages, config = {}) {
                 if (payload.Opaque) return;
                 if (!payload.ToolCall) throw new Error("Unsupported assistant part in OpenCode compaction");
                 const call = payload.ToolCall.call, result = results.get(call.id);
-                const toolContent = result ? nativeResultContent(result) : [];
+                const toolContent = result ? compactionToolContent(result) : [];
                 content.push({ type: "tool", id: call.id, name: call.name,
                     state: result ? result.ok ? { status: "completed", input: call.args, content: toolContent } :
                         { status: "error", input: call.args, content: toolContent, error: { message: result.error ?? result.output } } :

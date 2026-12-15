@@ -1,4 +1,4 @@
-import { canonical } from "../../components/module-runtime-js/canonical.mjs";
+import { canonical, NATIVE_SYSTEM_PRIORITY } from "../../components/module-runtime-js/canonical.mjs";
 import { piHistoryProjector, piMessages, assistant, finishedStream } from "../../components/pi-runtime-js/messages.mjs";
 import {
     prepareCompaction,
@@ -65,7 +65,7 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
         for (const m of ctx.messages) {
             const text =
                 typeof m.content === "string" ? m.content : (m.content?.map((c) => c.text).join("\n") ?? "");
-            if (m.role === "system") instructions.push({ kind: "System", priority: 100, text });
+            if (m.role === "system") instructions.push({ kind: "System", priority: NATIVE_SYSTEM_PRIORITY, text });
             else history.push(canonical("User", { Text: { text } }, "user"));
         }
         const reply = await hostCall("host.model.complete", {

@@ -4,7 +4,7 @@ import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
 import { message, reply, toolReply } from "../../../tests/fixtures/workflow-model.mjs";
 import { Schema } from "effect";
 import { Input as NativeReadInput } from "@opencode/core/tool/plugin/read";
-import { definition } from "@opencode/core/tool/runtime";
+import { readSelection } from "./read-selection-fixture.mjs";
 import { workflow, createWorkflowExport } from "../workflow.mjs";
 const request = {
     model: { provider: "openai_codex", model: "gpt-6.1-sol" },
@@ -19,11 +19,7 @@ test("upstream loop dispatches the model call once through the bound registry an
     const history = [{ ...message("User", "read the file"), id: "user2" }],
         trace = [];
     const call = { id: "r1", name: "read", args: { path: "note", offset: "2", limit: null }, surface: "function", raw_arguments: null };
-    const tool = {
-        name: "read",
-        description: "Read a file",
-        input_schema: definition({ name: "read", input: NativeReadInput }).inputSchema,
-    };
+    const selectRead = readSelection("Read a file");
     assert.throws(() => Schema.decodeUnknownSync(NativeReadInput)(call.args));
     let steps = 0,
         tracked = [],
@@ -53,7 +49,7 @@ test("upstream loop dispatches the model call once through the bound registry an
                             },
                         ],
                     };
-                if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
+                if (method === "host.tools.select") return selectRead();
                 if (method === "host.context.prepare")
                     return { output: { messages: p.input.messages, changed: false }, target: null };
                 if (method === "host.model.stream.start") {
@@ -109,7 +105,7 @@ test("upstream loop dispatches the model call once through the bound registry an
 
 test("native step fan-out respects serial specs and pre-effect checkpoint identities", async () => {
     const calls = [1,2,3].map(i => ({id:`serial-${i}`,name:"read",args:{path:`note-${i}`},surface:"function",raw_arguments:null}));
-    const tool = {name:"read",description:"native read",input_schema:definition({name:"read",input:NativeReadInput}).inputSchema,supports_parallel_tool_calls:false};
+    const selectRead = readSelection("native read", { supports_parallel_tool_calls: false });
     let sampled, steps=0, active=0, peak=0;
     const bindings=new Map(), trace=[], completed=[];
     const output=await workflow({task:{cwd:"/work",text:"read three files"},history:[message("User","read")],runtime:{instructions:[],max_input_tokens:128000,model_ref:request.model,reasoning:request.reasoning}}, {
@@ -117,7 +113,7 @@ test("native step fan-out respects serial specs and pre-effect checkpoint identi
         async hostCall(method,p) {
             if(method==="host.events.emit") return {};
             if(method==="host.context.build") return {chunks:[],token_estimate:null};
-            if(method==="host.tools.select") return {output:{tools:[tool],metadata:null},candidates:[{name:tool.name,safety:"ReadOnly"}]};
+            if(method==="host.tools.select") return selectRead();
             if(method==="host.context.prepare") return {output:{messages:p.input.messages,changed:false},target:null};
             if(method==="host.model.stream.start") {
                 sampled=++steps===1 ? {...reply(""),messages:[{...message("Assistant",""),parts:calls.map(call=>({part_id:call.id,provenance:"model",scope:"conversation",payload:{ToolCall:{call}}}))}],tool_calls:calls,finish_reason:"ToolCalls"} : reply("done");
@@ -163,11 +159,7 @@ test("reconnecting after a confirmed action retains its result and never dispatc
         raw_arguments: null,
     };
     const abandoned = { ...call, id: "incomplete-append", args: { path: "must-not-execute" } };
-    const tool = {
-        name: "read",
-        description: "controlled action",
-        input_schema: definition({ name: "read", input: NativeReadInput }).inputSchema,
-    };
+    const selectRead = readSelection("controlled action");
     const failure = { kind: "stream_disconnected", message: "closed", completed_messages: [] };
     const frames = [
         [
@@ -207,7 +199,7 @@ test("reconnecting after a confirmed action retains its result and never dispatc
             async hostCall(method, p) {
                 if (method === "host.events.emit") return {};
                 if (method === "host.context.build") return { chunks: [], token_estimate: null };
-                if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
+                if (method === "host.tools.select") return selectRead();
                 if (method === "host.context.prepare")
                     return { output: { messages: p.input.messages, changed: false }, target: null };
                 if (method === "host.model.stream.start") {
@@ -263,14 +255,14 @@ for (const compactor of ["absent", "auto:false"]) {
     test(`PNG tool result reaches the next sampling with compactor ${compactor}`, async () => {
         const { createCompactionExport } = await import("../compaction.mjs");
         const call = { id: "png-read", name: "read", args: { path: "image.png" }, surface: "function", raw_arguments: null };
-        const tool = { name: "read", description: "Read image", input_schema: definition({ name: "read", input: NativeReadInput }).inputSchema };
+        const selectRead = readSelection("Read image");
         const image = { type: "image", mime_type: "image/png",
             data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC" };
         const toolResult = { call_id: call.id, ok: true, output: "Image read successfully", content: [image], error: null, metadata: null };
         let steps = 0, executions = 0, sampled;
         const invocation = { signal: new AbortController().signal, async hostCall(method, params) {
             if (method === "host.context.build") return { chunks: [], token_estimate: null };
-            if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
+            if (method === "host.tools.select") return selectRead();
             if (method === "host.context.prepare") {
                 const output = { messages: params.input.messages, changed: false };
                 if (compactor === "auto:false") {

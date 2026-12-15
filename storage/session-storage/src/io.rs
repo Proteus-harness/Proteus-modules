@@ -8,6 +8,44 @@ pub(crate) use record_store::object_io::{
 pub(crate) use record_store::{create_dir_all_durable, sync_directory};
 use std::borrow::{Borrow, Cow};
 
+/// Name inside the journal blob directory, without normalizing hash spelling.
+pub(crate) fn journal_blob_stem(path: &std::path::Path) -> Option<&[u8]> {
+    use std::path::Component::Normal;
+
+    let mut parts = path.components();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Normal(dir)), Some(Normal(file)), None) if dir == "blobs" => {
+            file.as_encoded_bytes().strip_suffix(b".json")
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FileIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub changed: (i64, i64),
+}
+
+/// Extract the Unix identity of an already observed file, without restatting it.
+pub(crate) fn file_identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 /// Shape only: legacy on-disk references allow either hex case. Each caller
 /// still owns path spelling and content verification.
 pub(crate) fn is_sha256_hex(text: &str) -> bool {

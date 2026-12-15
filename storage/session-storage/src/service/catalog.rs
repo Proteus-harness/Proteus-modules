@@ -31,13 +31,7 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
     }
 }
 fn file_stamp(meta: &Metadata) -> Result<FileStamp> {
-    #[cfg(unix)]
-    let (device, inode, changed) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino(), (meta.ctime(), meta.ctime_nsec()))
-    };
-    #[cfg(not(unix))]
-    let (device, inode, changed) = (0, 0, (0, 0));
+    let identity = crate::io::file_identity(meta).unwrap_or_default();
     Ok(FileStamp {
         len: meta.len(),
         modified: meta
@@ -45,9 +39,9 @@ fn file_stamp(meta: &Metadata) -> Result<FileStamp> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos(),
-        device,
-        inode,
-        changed,
+        device: identity.device,
+        inode: identity.inode,
+        changed: identity.changed,
     })
 }
 // An observation covers the journal, its backend WAL (if any) and session.json.

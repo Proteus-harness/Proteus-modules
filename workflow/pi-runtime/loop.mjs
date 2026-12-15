@@ -3,7 +3,7 @@ import { runAgentLoop, buildSystemPrompt, createToolDefinition, SETTINGS_DEFAULT
 import { convertToLlm, estimateContextTokens, resolveModel } from "./sdk-sampling.mjs";
 import { piPromptMarker } from "../../components/pi-runtime-js/prompt-chunk.mjs";
 import { executionCall } from "./tool-arguments.mjs";
-import { appendToolResult, beforeModelTools, preparedHistory, reserveToolResult } from "../../components/module-runtime-js/canonical.mjs";
+import { appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
 import { assistant, finishedStream, piContent, piMessage, piMessages } from "../../components/pi-runtime-js/messages.mjs";
 import { codingPackage, codingToolNames } from "../../components/pi-runtime-js/coding-profile.mjs";
 
@@ -123,7 +123,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             signal.throwIfAborted();
             const input = samplingInput(runtime, messages, specs, {
                 model: runtime.model_ref,
-                instructions: [...runtime.instructions, { kind: "System", text: prompt, priority: 100 }],
+                instructions: [...runtime.instructions, nativeSystemInstruction(prompt)],
                 toolCount: tools.length,
                 limits: { max_input_tokens: model.contextWindow, max_output_tokens: model.maxTokens },
                 reason: "pi_before_sampling",

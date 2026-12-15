@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { createCredentialFixture } from "../../../tests/fixtures/opencode-credential-db.mjs";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,9 +10,7 @@ const signal = () => new AbortController().signal;
 async function fixture(fn) {
     const root = await mkdtemp(join(tmpdir(), "proteus-opencode-credentials-"));
     const path = join(root, "native.db");
-    const db = new DatabaseSync(path);
-    db.exec("CREATE TABLE credential(id TEXT PRIMARY KEY,integration_id TEXT,value TEXT,active INTEGER,time_created INTEGER)");
-    const insert = (id, provider, value, active, created) => db.prepare("INSERT INTO credential VALUES(?,?,?,?,?)").run(id, provider, JSON.stringify(value), active, created);
+    const { db, insert } = createCredentialFixture(path);
     try { await fn({ root, path, db, insert }); }
     finally { db.close(); await rm(root, { recursive: true, force: true }); }
 }

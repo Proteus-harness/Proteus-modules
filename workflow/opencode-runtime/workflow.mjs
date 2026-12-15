@@ -35,7 +35,7 @@ function withContext(messages, chunks) {
     return messages.toSpliced(anchor, 0, msg);
 }
 
-function nativeEvents(reply) {
+function nativeEvents(reply, fragments) {
     const events = [{ type: "step-start" }];
     const finish = stepFinish[reply.finish_reason];
     if (!finish) throw new Error("Model stopped with " + reply.finish_reason);
@@ -45,11 +45,13 @@ function nativeEvents(reply) {
             if (p.Text || p.Reasoning || p.ReasoningSummary) {
                 const kind = p.Text ? "text" : "reasoning";
                 const id = part.part_id;
+                let delta;
                 events.push(
                     { type: kind + "-start", id },
-                    { type: kind + "-delta", id, text: (p.Text ?? p.Reasoning ?? p.ReasoningSummary).text },
+                    delta = { type: kind + "-delta", id, text: (p.Text ?? p.Reasoning ?? p.ReasoningSummary).text },
                     { type: kind + "-end", id },
                 );
+                if (fragments && kind === "text") fragments.push(delta.text);
             }
         }
     for (const { id, name, args } of reply.tool_calls)
@@ -82,10 +84,11 @@ function replyText(reply) {
     return fragments.join("\n");
 }
 
-const BROKER_HISTORY = Symbol();
+const JSON_BROKER = Symbol();
 
 export async function workflow({ task, history, runtime }, { hostCall, signal }, ownership = undefined) {
-    let borrowed = ownership === BROKER_HISTORY && Array.isArray(history);
+    const jsonBroker = ownership === JSON_BROKER;
+    let borrowed = jsonBroker && Array.isArray(history);
     let messages = borrowed ? history : [...history];
     let progress = initialProgress(runtime);
     const emit = (event) => hostCall("host.events.emit", { event });
@@ -170,7 +173,10 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
             request.messages = messages;
             recoverOverflow = true;
             await emit({ ModelResponseReceived: { finish_reason: reply.finish_reason } });
-            const events = nativeEvents(reply);
+            // The JSON broker's callback response is independent of the host's
+            // later checkpoint ACK. Collect its text while projecting the events.
+            const fragments = jsonBroker ? [] : undefined;
+            const events = nativeEvents(reply, fragments);
             const bindings = new Map(
                 await Promise.all(reply.tool_calls.map(async (call) => [
                     call.id,
@@ -185,7 +191,8 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
             messages.push(...reply.messages);
             progress.new_messages.push(...reply.messages);
             await checkpoint([...bindings.values()]);
-            text = replyText(reply);
+            // In-process callers can mutate the reply during the checkpoint.
+            text = fragments ? fragments.join("\n") : replyText(reply);
             lastUsage = reply.usage ? reply.usage.input_tokens + reply.usage.output_tokens : null;
             const results = new Map();
             const dispatch = toolBarrier(selection.tools, signal);
@@ -260,9 +267,9 @@ export function createWorkflowExport(binding) {
     return createExport(binding);
 }
 
-// Only the installed component broker supplies freshly decoded JSON.
+// Only the installed component broker decodes both inputs and callback replies.
 export function createBrokerWorkflowExport(binding) {
-    return createExport(binding, BROKER_HISTORY);
+    return createExport(binding, JSON_BROKER);
 }
 
 function createExport(binding, ownership) {

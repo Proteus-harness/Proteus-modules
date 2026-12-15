@@ -22,6 +22,12 @@ export const conversationPart = (part_id, provenance, payload) =>
 export const requestContextPart = (part_id, payload) =>
     part(part_id, "context_builder", "request", payload);
 
+// Instructions synthesized from a native system prompt share one canonical rank.
+export const NATIVE_SYSTEM_PRIORITY = 100;
+export function nativeSystemInstruction(text) {
+    return { kind: "System", text, priority: NATIVE_SYSTEM_PRIORITY };
+}
+
 export function canonical(role, payload, provenance, binding) {
     return {
         id: binding?.message_id ?? randomUUID(),

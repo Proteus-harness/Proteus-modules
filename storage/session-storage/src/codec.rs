@@ -2,14 +2,14 @@
 use crate::io::{
     MAX_PAYLOAD_BYTES, atomic_write, bounded_read, bounded_read_with_size_hint, compact_json_len,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use proteus_contracts::domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId};
 use proteus_contracts::storage::journal::{
     HistoryDecodeCache, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalKind, JournalReadRecord,
     JournalRecord, JournalRecordHeader,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 mod message_sequences;
 mod payload;
@@ -354,22 +354,15 @@ fn read_blob(session: &Path, sha256: &str, bytes: u64, path: &Path) -> Result<Ve
 
 fn validate_blob(hash: &str, path: &Path) -> Result<()> {
     ensure!(crate::io::is_sha256_hex(hash), "invalid blob sha256");
-    let mut parts = path.components();
-    if let (Some(Component::Normal(dir)), Some(Component::Normal(file)), None) =
-        (parts.next(), parts.next(), parts.next())
-        && dir == "blobs"
-        && file
-            .as_encoded_bytes()
-            .strip_suffix(b".json")
-            .is_some_and(|name| {
-                name.iter()
-                    .copied()
-                    .eq(hash.bytes().map(|byte| byte.to_ascii_lowercase()))
-            })
-    {
-        return Ok(());
-    }
-    bail!("journal blob path must be blobs/<sha256>.json")
+    ensure!(
+        crate::io::journal_blob_stem(path).is_some_and(|name| {
+            name.iter()
+                .copied()
+                .eq(hash.bytes().map(|byte| byte.to_ascii_lowercase()))
+        }),
+        "journal blob path must be blobs/<sha256>.json"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

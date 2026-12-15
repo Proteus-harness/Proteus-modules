@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { definition } from "@opencode/core/tool/runtime";
-import { Input as NativeReadInput } from "@opencode/core/tool/plugin/read";
+import { readSelection } from "./read-selection-fixture.mjs";
 import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
 import { message as text, reply, toolReply } from "../../../tests/fixtures/workflow-model.mjs";
 import { createCompactionExport } from "../compaction.mjs";
@@ -10,7 +9,7 @@ import { workflow } from "../workflow.mjs";
 const ref = { provider: "opencode-go", model: "deepseek-v4.1-flash" };
 const overflow = { kind: "context_window_exceeded", message: "provider context overflow", completed_messages: [] };
 const summary = "## Objective\nFinish current work.\n\n## Work State\n### Completed\nEarlier inspection.\n\n## Next Move\nContinue the current task.";
-const tool = { name: "read", description: "Read", input_schema: definition({ name: "read", input: NativeReadInput }).inputSchema };
+const selectRead = readSelection("Read");
 const call = { id: "committed-once", name: "read", args: { path: "counter" }, surface: "function", raw_arguments: null };
 
 async function run(mode = "success") {
@@ -24,7 +23,7 @@ async function run(mode = "success") {
     const invocation = { signal: controller.signal, async hostCall(method, params) {
         if (method === "host.events.emit") return {};
         if (method === "host.context.build") return { chunks: [], token_estimate: null };
-        if (method === "host.tools.select") return { output: { tools: [tool], metadata: null }, candidates: [{ name: tool.name, safety: "ReadOnly" }] };
+        if (method === "host.tools.select") return selectRead();
         if (method === "host.context.prepare") {
             assert.deepEqual(params.input.request.messages, params.input.messages,
                 "preparation must receive canonical history, not request-only context projection");

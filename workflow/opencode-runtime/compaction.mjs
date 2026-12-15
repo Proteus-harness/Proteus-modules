@@ -12,7 +12,7 @@ import { Plugin as CompactionConfig } from "@opencode/core/config/plugin/compact
 import { summaryFinish } from "../../components/model-runtime-js/opencode/finish.mjs";
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message";
 import { inlineFileMatch } from "../../components/model-runtime-js/opencode/inline-attachment.mjs";
-import { canonical, conversationPart } from "../../components/module-runtime-js/canonical.mjs";
+import { canonical, conversationPart, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
 import { nativeContext, textParts } from "./context-projection.mjs";
 import { checkpointInstructions } from "./instructions.mjs";
 import { configSchema, validateConfig } from "./compaction-config.mjs";
@@ -87,7 +87,7 @@ export async function runNativeCompaction(context, template, config, { hostCall,
         stream: request => Stream.unwrap(Effect.tryPromise({ try: async () => {
             signal.throwIfAborted();
             const response = await hostCall("host.model.complete", { request: {
-                ...template, instructions: request.system.map(part => ({ kind: "System", text: part.text, priority: 100 })),
+                ...template, instructions: request.system.map(part => nativeSystemInstruction(part.text)),
                 operation: "Complete",
                 messages: request.messages.map(canonicalPrompt), tools: [], tool_choice: "None", response_format: "Text",
                 metadata: { ...(template.metadata ?? {}), suppress_stream_deltas: true },

@@ -2,7 +2,7 @@
 // authentication and provider variants belong to their own slots.
 import { historyFields } from './part-fields.mjs';
 import { readFile } from 'node:fs/promises';
-import { inlineFilePart } from '../../components/model-runtime-js/opencode/inline-attachment.mjs';
+import { modelToolContent } from '../../components/model-runtime-js/opencode/tool-result-content.mjs';
 import { contextText } from '../../components/model-runtime-js/context.mjs';
 import { LLM, Media } from '../../workflow/opencode-runtime/node_modules/@opencode/ai/dist/index.js';
 import { nativeToolDefinition } from '../../components/model-runtime-js/opencode/tool-definition.mjs';
@@ -35,13 +35,7 @@ async function imagePart(image, signal) {
 }
 
 function toolResult(result) {
-    const content = [{ type: 'text', text: result.output }];
-    for (const block of result.content ?? []) {
-        if (block.type === 'text') content.push({ type: 'text', text: block.text });
-        else if (block.type === 'json') content.push({ type: 'text', text: JSON.stringify(block.value) });
-        else if (block.type === 'image') content.push(inlineFilePart(block));
-        else unsupported('Unsupported model tool-result content: ' + block.type);
-    }
+    const content = modelToolContent(result, unsupported);
     if (!result.ok) return { type: 'error', value: {
         error: { message: result.error ?? 'Tool failed' }, content,
     } };

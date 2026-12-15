@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
-import { DatabaseSync } from 'node:sqlite';
+import { createCredentialFixture } from '../../../tests/fixtures/opencode-credential-db.mjs';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 
@@ -32,9 +32,8 @@ export async function fixture() {
     const workspace = join(dir, 'workspace');
     await mkdir(workspace);
     const database = join(dir, 'opencode.db'), catalog = join(dir, 'models.json');
-    const db = new DatabaseSync(database);
-    db.exec('CREATE TABLE credential(id TEXT PRIMARY KEY,integration_id TEXT,value TEXT,active INTEGER,time_created INTEGER)');
-    db.prepare('INSERT INTO credential VALUES(?,?,?,?,?)').run('go', 'opencode-go', JSON.stringify({ type: 'key', key: 'synthetic-local-only' }), 1, 1);
+    const { db, insert } = createCredentialFixture(database);
+    insert('go', 'opencode-go', { type: 'key', key: 'synthetic-local-only' }, 1, 1);
     db.close();
     await writeFile(catalog, JSON.stringify(nativeCatalog()));
     const config = { provider: 'opencode-go', database_path: database, models_file: catalog };

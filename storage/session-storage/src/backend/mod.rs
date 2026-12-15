@@ -156,6 +156,21 @@ impl BackendKind {
     }
 }
 
+/// Cache identity for a prefix, deliberately independent from a live handle ID.
+pub(crate) fn snapshot_prefix_identity(
+    snapshot: &proteus_contracts::contracts::StorageSnapshot,
+) -> (
+    &proteus_contracts::contracts::SessionLocator,
+    proteus_contracts::contracts::StorageRevision,
+    &str,
+) {
+    (
+        &snapshot.session,
+        snapshot.revision,
+        &snapshot.content_sha256,
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct PrefixHint {
     pub extent: u64,
