@@ -4,6 +4,9 @@ use crate::backend::snapshot_prefix_identity;
 use serde::{Deserialize, Serialize};
 use std::io::{BufWriter, Write};
 
+#[cfg(all(target_os = "linux", feature = "private-conversation"))]
+mod quota;
+
 const CACHE_ENVELOPE_ALLOWANCE: usize = 1024 * 1024;
 const MAX_CACHE_FILE_BYTES: usize = SESSION_STORAGE_MAX_CACHE_BYTES + CACHE_ENVELOPE_ALLOWANCE;
 // Size the input once for ordinary pages plus their envelope. Larger files
@@ -39,6 +42,8 @@ pub(super) struct CheckedSource {
     source: StorageSnapshot,
     owner: control::ConversationOwner,
     files: SourceFiles,
+    #[cfg(target_os = "linux")]
+    quota: quota::ColdWrites,
 }
 
 #[cfg(all(unix, feature = "private-conversation"))]
@@ -89,6 +94,8 @@ impl SourceFiles {
                 source: source.clone(),
                 owner: owner.clone(),
                 files: self,
+                #[cfg(target_os = "linux")]
+                quota: quota::ColdWrites::default(),
             })
         })
     }
@@ -238,7 +245,19 @@ impl State {
         }) else {
             return Ok(SessionStorageResponse::CacheWritten { etag: None });
         };
-        evict(&dir, &destination)?;
+        #[cfg(all(target_os = "linux", feature = "private-conversation"))]
+        let accounted = self.cache_source.as_mut().is_some_and(|source| {
+            // Only consecutive content-addressed objects form a burst.
+            // The first index or mutable head releases all watches.
+            source
+                .quota
+                .account(&dir, &temp, &destination, key.ends_with(&etag))
+        });
+        #[cfg(not(all(target_os = "linux", feature = "private-conversation")))]
+        let accounted = false;
+        if !accounted {
+            evict(&dir, &destination)?;
+        }
         Ok(SessionStorageResponse::CacheWritten { etag: Some(etag) })
     }
 }
