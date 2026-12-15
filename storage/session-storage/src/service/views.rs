@@ -70,7 +70,11 @@ impl State {
             let (source, revision, large) = if let Some(writer) = self.writers.get_mut(session)
                 && let Some(fold) = &writer.fold
             {
-                (writer.backend.snapshot(dir, id)?, fold.revision(), false)
+                let pinned = writer.backend.snapshot(dir, id)?;
+                if writer.backend.verified_conversation_files() {
+                    observed = cache::SourceFiles::observe(&owner);
+                }
+                (pinned, fold.revision(), false)
             } else {
                 observed = cache::SourceFiles::observe(&owner);
                 conversation::validated_snapshot(&owner, id)?
@@ -193,6 +197,18 @@ impl State {
         // state. A writer can be newer than an older pinned snapshot.
         let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
         let verified = source.is_verified_unchanged()?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if verified
+            && let Some(fold) = self
+                .writers
+                .get(&snapshot.session)
+                .and_then(|writer| writer.conversation_fold(&snapshot))
+        {
+            return fold
+                .model_context
+                .before_turn(turn_id)
+                .context("model context requested outside the latest admitted turn");
+        }
         if verified
             && let Some(writer) = self.writers.get(&snapshot.session)
             && let Some((fold, _)) = writer.fold_at(snapshot.revision, &snapshot.content_sha256)
@@ -216,6 +232,18 @@ impl State {
         }
         let source_unchanged = source.source_is_unchanged()?;
         let id = snapshot.session.session_id;
+        // A usage poll holds the service lock. Replaying every checkpoint
+        // here prevents streaming commits from reaching the writer.
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if source.is_verified_unchanged()?
+            && let Some(fold) = self
+                .writers
+                .get(&snapshot.session)
+                .and_then(|writer| writer.conversation_fold(&snapshot))
+        {
+            ensure!(!cancelled(), "storage read canceled");
+            return Ok(fold.usage.snapshot(id));
+        }
         if source_unchanged
             && matches!(self.kind, BackendKind::Jsonl)
             && let Some(writer) = self.writers.get(&snapshot.session)
@@ -236,6 +264,13 @@ impl State {
 }
 
 impl Writer {
+    #[cfg(all(unix, feature = "private-conversation"))]
+    fn conversation_fold(&self, snapshot: &StorageSnapshot) -> Option<&Fold> {
+        let fold = self.fold.as_ref()?;
+        (fold.revision() == snapshot.revision && self.backend.matches_conversation_tip(snapshot))
+            .then_some(fold)
+    }
+
     // A matching prefix does not by itself establish that the source or its blobs are current.
     fn fold_at(
         &self,

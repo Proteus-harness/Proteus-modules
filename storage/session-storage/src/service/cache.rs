@@ -209,7 +209,10 @@ impl State {
     ) -> Result<bool> {
         #[cfg(all(unix, feature = "private-conversation"))]
         if let Some(checked) = &self.cache_source
-            && !self.writers.contains_key(input.session())
+            && self
+                .writers
+                .get(input.session())
+                .is_none_or(|writer| writer.fold.is_none())
             && checked.matches(_dir, source)
         {
             input.checked()?;

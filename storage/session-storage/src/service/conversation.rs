@@ -396,6 +396,8 @@ pub(super) struct WriterBackend {
     writer: CanonicalWriter,
     activity: std::sync::OnceLock<Option<std::fs::File>>,
     verified: Option<(Arc<VerifiedPrefix>, StorageRevision, HashContext)>,
+    files: Option<cache::SourceFiles>,
+    idle_tip: Option<(StorageRevision, HashContext)>,
 }
 
 impl WriterBackend {
@@ -408,6 +410,8 @@ impl WriterBackend {
             writer,
             activity: Default::default(),
             verified: None,
+            files: None,
+            idle_tip: None,
         }))
     }
 }
@@ -415,6 +419,18 @@ impl WriterBackend {
 impl JournalBackend for WriterBackend {
     fn conversation_root(&self) -> Option<&Path> {
         Some(&self.owner.root)
+    }
+
+    fn verified_conversation_files(&self) -> bool {
+        self.files.is_some() && self.files == cache::SourceFiles::observe(&self.owner)
+    }
+
+    fn matches_conversation_tip(&self, source: &StorageSnapshot) -> bool {
+        self.verified.as_ref().is_some_and(|(_, revision, hash)| {
+            source.session.session_id == self.owner.launch.binding.session_id
+                && source.revision == *revision
+                && source.content_sha256 == crate::io::digest_hex(hash.clone().finish())
+        })
     }
 
     fn snapshot(&mut self, _: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
@@ -440,17 +456,55 @@ impl JournalBackend for WriterBackend {
     }
 
     fn discard_fold_projection(&mut self) {
-        // restore_fold validates the complete source on wake. Outstanding read
-        // handles retain their own Arc to the original, verified stage.
-        self.verified = None;
+        // Keep the digest, never the pinned stage or decoded messages.
+        if let Some((_, revision, hash)) = self.verified.take() {
+            self.idle_tip = Some((revision, hash));
+        }
         self.writer.release_idle_memory();
     }
 
+    fn restore_suspended_fold(&mut self, fold: &Fold) -> bool {
+        let Some((saved, hash)) = self.idle_tip.take() else {
+            return false;
+        };
+        if saved != fold.revision()
+            || !self.verified_conversation_files()
+            || self.writer.head().map(revision).ok() != Some(saved)
+        {
+            return false;
+        }
+        let Ok(artifact) = prepared::load_prepared(&self.owner.root) else {
+            return false;
+        };
+        if artifact.prepared.launch != self.owner.launch
+            || artifact.prepared.source_revision != self.owner.source_revision
+        {
+            return false;
+        }
+        let Ok(stage) = artifact.open_stage(|_, _, _| Ok(())) else {
+            return false;
+        };
+        if !self.verified_conversation_files() {
+            return false;
+        }
+        let prefix = Arc::new(VerifiedPrefix {
+            stage: StageMutex::new(stage),
+            root: Box::from(self.owner.root.as_path()),
+            rows: self.owner.source_revision.session_seq,
+        });
+        self.verified = Some((prefix, saved, hash));
+        true
+    }
+
     fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
+        self.idle_tip = None;
+        let observed = cache::SourceFiles::observe(&self.owner);
         let (prefix, _tail, hash, fold) =
             replay_pinned(&self.owner, id, &|| false, |fold, record, _| {
                 fold.apply_replayed(id, record.into(), |_| {})
             })?;
+        self.files = observed
+            .filter(|files| Some(files) == cache::SourceFiles::observe(&self.owner).as_ref());
         self.verified = Some((prefix, fold.revision(), hash));
         Ok(Some(fold))
     }
@@ -469,6 +523,8 @@ impl JournalBackend for WriterBackend {
             .verified
             .take()
             .context("Conversation writer was not validated")?;
+        // Only carry a verified display witness over this writer's own commits.
+        let unchanged = self.verified_conversation_files();
         self.writer.append(CanonicalAppend {
             record_id: record.record_id,
             previous: position(checked),
@@ -483,6 +539,11 @@ impl JournalBackend for WriterBackend {
         {
             let _ = handle.set_modified(std::time::SystemTime::now());
         }
+        self.files = if unchanged {
+            cache::SourceFiles::observe(&self.owner)
+        } else {
+            None
+        };
         hash.update(&bytes);
         self.verified = Some((prefix, fold.revision(), hash));
         Ok(Append {
@@ -599,6 +660,8 @@ fn suspending_a_writer_releases_only_its_own_verified_stage() {
     let writer =
         CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq).unwrap();
     let mut backend = WriterBackend {
+        files: None,
+        idle_tip: None,
         activity: Default::default(),
         owner,
         writer,

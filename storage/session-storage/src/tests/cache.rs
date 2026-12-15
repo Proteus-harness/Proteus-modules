@@ -284,3 +284,69 @@ fn conversation_display_survives_restart_without_replaying_and_expires_on_append
         }
     ));
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn hibernated_conversation_publishes_pages_without_replaying_each_one() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("one")]);
+    let source = f.snapshot();
+    f.service
+        .execute(ReleaseSnapshot {
+            snapshot: source.clone(),
+        })
+        .unwrap();
+    f.service
+        .execute(HibernateWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    crate::diagnostics::reset();
+    for page in 0..5 {
+        assert!(matches!(
+            f.service
+                .execute(WriteCache {
+                    session: f.descriptor.session.clone(),
+                    key: format!("page-{page}"),
+                    source: source.clone(),
+                    value: serde_json::json!(page)
+                })
+                .unwrap(),
+            CacheWritten { etag: Some(_) }
+        ));
+    }
+    f.append(vec![text("second turn")]);
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    let next = f.snapshot();
+    let cold = StorageService::conversation()
+        .execute(OpenSnapshot {
+            session: f.descriptor.session.clone(),
+        })
+        .unwrap();
+    let Snapshot { snapshot } = cold else {
+        panic!()
+    };
+    assert_eq!(next.content_sha256, snapshot.content_sha256);
+    assert_eq!(next.revision, snapshot.revision);
+    f.service
+        .execute(HibernateWriter {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    let manifest = f
+        .descriptor
+        .local_path
+        .as_ref()
+        .unwrap()
+        .join(".conversation/legacy-source.json");
+    std::fs::write(&manifest, b"{}").unwrap();
+    assert!(
+        f.service
+            .execute(Resume {
+                lease: f.lease.clone()
+            })
+            .is_err()
+    );
+}

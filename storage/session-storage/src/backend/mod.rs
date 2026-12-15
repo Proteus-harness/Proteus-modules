@@ -274,9 +274,27 @@ pub(crate) trait JournalBackend: Send {
         None
     }
 
+    /// Active Conversation writers maintain their own rolling digest.
+    #[cfg(all(unix, feature = "private-conversation"))]
+    fn matches_conversation_tip(
+        &self,
+        _source: &proteus_contracts::contracts::StorageSnapshot,
+    ) -> bool {
+        false
+    }
+
+    #[cfg(all(unix, feature = "private-conversation"))]
+    fn verified_conversation_files(&self) -> bool {
+        false
+    }
+
     fn snapshot(&mut self, dir: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>>;
     /// Caller holds the persistent writer lease. Only recovery may repair a torn tail.
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()>;
+    #[cfg(all(unix, feature = "private-conversation"))]
+    fn restore_suspended_fold(&mut self, _fold: &Fold) -> bool {
+        false
+    }
     /// Drop only read projections tied to the suspended fold, never its writer lease.
     fn discard_fold_projection(&mut self) {}
     fn restore_fold(&mut self, _id: SessionId) -> Result<Option<Fold>> {

@@ -493,3 +493,27 @@ fn earlier_revision_stops_at_its_own_append_and_keeps_its_model_context() {
         assert_eq!(f.conversation(f.snapshot(), point), prior);
     }
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn live_conversation_usage_does_not_replay_or_substitute_a_newer_turn() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("first")]);
+    add_turn(&mut f, false);
+    let old = f.snapshot();
+    crate::diagnostics::reset();
+    let first = read(&f, &old);
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    add_turn(&mut f, true);
+    let new = f.snapshot();
+    crate::diagnostics::reset();
+    for _ in 0..5 {
+        let SessionStorageResponse::Usage { usage } = read(&f, &new) else {
+            panic!()
+        };
+        assert_eq!(usage.requests.len(), 2);
+    }
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    assert_eq!(read(&f, &old), first);
+    assert!(crate::diagnostics::get().decoded > 0);
+}

@@ -10,7 +10,8 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct SuspendedWriter {
     session: SessionLocator,
-    head: catalog::WriterHead,
+    // None is the private state of a still-leased Conversation writer.
+    head: Option<catalog::WriterHead>,
     file: File,
 }
 
@@ -23,28 +24,38 @@ impl SuspendedWriter {
         self,
         dir: &Path,
         kind: BackendKind,
-    ) -> Option<(catalog::WriterHead, Fold)> {
+        backend: &mut dyn JournalBackend,
+    ) -> Option<(Option<catalog::WriterHead>, Fold)> {
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if self.head.is_none() {
+            let fold = serde_json::from_reader(BufReader::new(self.file)).ok()?;
+            return backend
+                .restore_suspended_fold(&fold)
+                .then_some((None, fold));
+        }
+        #[cfg(not(all(unix, feature = "private-conversation")))]
+        let _ = backend;
+        let head = self.head?;
         let unchanged = match catalog::source_stamp(dir, kind) {
-            Ok(observed) if &observed == self.head.stamps.as_ref() => true,
+            Ok(observed) if &observed == head.stamps.as_ref() => true,
             // The current file cannot extend this worker-owned fold. Don't
             // deserialize it just to throw it away; the caller does a cold read.
-            Ok(observed) if !can_extend(kind, &self.head.stamps, &observed) => return None,
+            Ok(observed) if !can_extend(kind, &head.stamps, &observed) => return None,
             _ => false,
         };
         let fold = serde_json::from_reader(BufReader::new(self.file)).ok()?;
         if unchanged
-            && catalog::durable::matches_blob_stamps(dir, &self.head.blobs) == Some(true)
-            && self.head.matches_source(dir, kind)
+            && catalog::durable::matches_blob_stamps(dir, &head.blobs) == Some(true)
+            && head.matches_source(dir, kind)
         {
-            return Some((self.head, fold));
+            return Some((Some(head), fold));
         }
         let stamps = catalog::source_stamp(dir, kind).ok()?;
-        if !can_extend(kind, &self.head.stamps, &stamps) {
+        if !can_extend(kind, &head.stamps, &stamps) {
             return None;
         }
         let blobs = catalog::durable::blob_stamps(dir)?;
-        if !self
-            .head
+        if !head
             .blobs
             .iter()
             .all(|(path, stamp)| blobs.get(path) == Some(stamp))
@@ -53,21 +64,21 @@ impl SuspendedWriter {
         }
         // The new inventory covers the entire saved prefix. Only it is
         // needed for the post-replay check and the restored writer head.
-        drop(self.head.blobs);
+        drop(head.blobs);
         let id = self.session.session_id;
         let (frames, fold) =
-            Jsonl::replay_after_prefix(dir, id, self.head.extent, self.head.hash, fold).ok()?;
+            Jsonl::replay_after_prefix(dir, id, head.extent, head.hash, fold).ok()?;
         if !matches_source_and_blobs(dir, kind, &stamps, &blobs).ok()? {
             return None;
         }
         let (extent, hash) = frames.writer_head();
         Some((
-            catalog::WriterHead {
+            Some(catalog::WriterHead {
                 stamps: Box::new(stamps),
                 blobs,
                 extent,
                 hash,
-            },
+            }),
             fold,
         ))
     }
@@ -122,7 +133,7 @@ impl StagedFold {
     ) -> SuspendedWriter {
         SuspendedWriter {
             session,
-            head,
+            head: Some(head),
             file: self.0,
         }
     }
@@ -148,6 +159,18 @@ impl State {
         let fold = writer.fold.take();
         let head = writer.head.take();
         let had_fold = fold.is_some();
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if let Some(fold) = fold.as_ref()
+            && writer.backend.verified_conversation_files()
+            && let Ok(dir) = checked_path(&lease.session)
+            && let Some(staged) = StagedFold::capture(&dir, fold)
+        {
+            self.suspended = Some(SuspendedWriter {
+                session: lease.session.clone(),
+                head: None,
+                file: staged.0,
+            });
+        }
         writer.backend.discard_fold_projection();
         if matches!(self.kind, BackendKind::Jsonl)
             && let (Some(fold), Some(head)) = (fold, head)

@@ -592,10 +592,12 @@ impl Writer {
                 .is_some_and(|saved| saved.session() == session)
         {
             self.backend.recover(dir, id)?;
-            if let Some((head, fold)) = suspended.take().and_then(|saved| saved.restore(dir, kind))
+            if let Some((head, fold)) = suspended
+                .take()
+                .and_then(|saved| saved.restore(dir, kind, self.backend.as_mut()))
             {
                 self.fold = Some(fold);
-                self.head = Some(head);
+                self.head = head;
             }
         }
         if self.fold.is_none() {
