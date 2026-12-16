@@ -388,7 +388,7 @@ fn history_string(value: &mut String, keep_history: bool) -> String {
     String::from(history_field(value, keep_history).into_boxed_str())
 }
 
-fn to_openai_input(
+pub(super) fn to_openai_input(
     messages: &mut [CanonicalMessage],
     supports_image_input: bool,
     supports_compaction: bool,

@@ -475,6 +475,15 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
     ));
     fields.push(network(
         Field::new(
+            "responses_websocket",
+            "WebSocket Responses",
+            "Передавать только продолжение на совместимых серверах. При отказе подключения используется HTTP.",
+            Kind::Boolean {},
+        )
+        .with_default(false),
+    ));
+    fields.push(network(
+        Field::new(
             "http1_only",
             "Только HTTP/1.1",
             "Ограничить протокол соединения с сервером.",

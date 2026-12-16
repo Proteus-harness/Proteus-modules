@@ -17,6 +17,10 @@ impl SseIdleTimeout {
         Ok(Self(Duration::from_millis(milliseconds)))
     }
 
+    pub(super) fn duration(self) -> Duration {
+        self.0
+    }
+
     pub(super) async fn next<S, E>(
         &self,
         stream: &mut S,

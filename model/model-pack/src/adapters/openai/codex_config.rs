@@ -32,6 +32,7 @@ pub(super) fn prepare(config: &mut Value) -> Result<&str> {
                 "stream",
                 "stream_error_fallback",
                 "http1_only",
+                "responses_websocket",
                 "max_input_tokens",
                 "capabilities",
                 "verbosity",

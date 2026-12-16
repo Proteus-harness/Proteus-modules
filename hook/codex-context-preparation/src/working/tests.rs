@@ -315,3 +315,23 @@ fn a_large_index_stays_on_disk_and_only_counters_and_notes_reach_the_request() {
         0
     );
 }
+
+#[test]
+fn tool_results_keep_the_turn_prefix_but_update_the_live_meter() {
+    let session = Session::new();
+    let history = conversation();
+    let initial = session.send(&history[..1]);
+    let first = session.json("meter.json");
+    let next = session.send(&history[..3]);
+    assert_eq!(initial[0].parts[0].payload, next[0].parts[0].payload);
+    assert_eq!(&next[1..], &history[..3]);
+    assert!(
+        session.json("meter.json")["estimatedInputTokens"]
+            .as_u64()
+            .unwrap()
+            > first["estimatedInputTokens"].as_u64().unwrap()
+    );
+    session.edit(|m| m["notes"] = json!("new evidence"));
+    let changed = session.send(&history[..3]);
+    assert_ne!(initial[0].parts[0].payload, changed[0].parts[0].payload);
+}

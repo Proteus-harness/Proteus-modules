@@ -83,6 +83,11 @@ pub(super) async fn metadata_bytes(
     Ok(raw)
 }
 
+pub(super) enum Transport {
+    Http(reqwest::Response, Option<Box<CanonicalModelRequest>>),
+    Events(crate::contracts::ModelEventStream),
+}
+
 impl OpenAiResponsesClient {
     pub(super) fn api_key(&self) -> Result<String> {
         read_secret_from_config(&self.secret_config, "OPENAI_API_KEY", "openai_api_key")
@@ -253,11 +258,15 @@ impl OpenAiResponsesClient {
         &self,
         mut input: CanonicalModelRequest,
         mode: ResponseMode,
-    ) -> Result<(reqwest::Response, Option<CanonicalModelRequest>)> {
+    ) -> Result<Transport> {
         let mut body = self.encode_body(&mut input, mode)?;
         let identity_headers = &self.request_identity_headers(&input.client_metadata)?;
         // Retain canonical inputs across network waits only for diagnostic replay.
-        let fallback = (mode == ResponseMode::StreamWithFallback).then_some(input);
+        let scope = (mode == ResponseMode::Stream
+            && input.operation == crate::model_standard::ModelOperation::Complete)
+            .then(|| super::websocket::Scope::new(&input.client_metadata))
+            .flatten();
+        let fallback = (mode == ResponseMode::StreamWithFallback).then(|| Box::new(input));
         let url = format!("{}/responses", self.base_url);
         let bearer_headers = |key: String| -> Result<HeaderMap> {
             let mut bearer = HeaderValue::from_str(&format!("Bearer {key}"))?;
@@ -281,6 +290,11 @@ impl OpenAiResponsesClient {
                 (access.headers, Some((auth, access.token)))
             }
         };
+        if let (Some(pool), Some(scope)) = (&self.websocket, scope)
+            && let Some(socket) = pool.acquire(self, scope, &headers, identity_headers).await
+        {
+            return Ok(Transport::Events(socket.start(self, body).await?));
+        }
         let mut request = self
             .http
             .post(url)
@@ -315,7 +329,7 @@ impl OpenAiResponsesClient {
         // Neither retries nor credential refresh can reuse the upload now.
         // A slow error body must not keep the encoded request alive.
         drop(request);
-        Ok((ensure_success(response).await?, fallback))
+        Ok(Transport::Http(ensure_success(response).await?, fallback))
     }
 
     pub(super) async fn collect_codex_response(

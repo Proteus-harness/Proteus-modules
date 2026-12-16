@@ -63,6 +63,8 @@ mod stream_state;
 #[cfg(test)]
 mod tests;
 mod transport;
+mod websocket;
+use transport::Transport;
 
 pub(super) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -169,6 +171,7 @@ enum Endpoint {
 #[derive(Debug, Clone)]
 pub struct OpenAiResponsesClient {
     http: reqwest::Client,
+    websocket: Option<Arc<websocket::Pool>>,
     api_identity: api_identity::ApiIdentity,
     secret_config: Value,
     endpoint: Endpoint,
@@ -240,8 +243,15 @@ impl OpenAiResponsesClient {
             http = http.http1_only();
         }
 
+        let websocket = model_profile::optional_bool(&config, "responses_websocket")?
+            .unwrap_or_else(|| match endpoint {
+                Endpoint::Codex(_) => base_url == super::codex_auth::CODEX_BASE_URL,
+                Endpoint::Api => base_url == OPENAI_BASE_URL,
+                Endpoint::Go(_) => false,
+            });
         Ok(Self {
             http: http.build()?,
+            websocket: websocket.then(|| Arc::new(websocket::Pool::default())),
             api_identity: api_identity::ApiIdentity::from_config(&config)?,
             secret_config: config,
             endpoint,
@@ -354,7 +364,11 @@ impl OpenAiResponsesClient {
         &self,
         request: CanonicalModelRequest,
     ) -> Result<CanonicalModelResponse> {
-        let (response, _) = self.send_response(request, ResponseMode::Complete).await?;
+        let Transport::Http(response, _) =
+            self.send_response(request, ResponseMode::Complete).await?
+        else {
+            unreachable!("complete is always HTTP")
+        };
         let response: Value = response.json().await?;
 
         from_openai_response(response, None)
@@ -367,14 +381,17 @@ impl OpenAiResponsesClient {
         } else {
             ResponseMode::Stream
         };
-        let (response, fallback_request) = self.send_response(request, mode).await?;
+        let (response, fallback_request) = match self.send_response(request, mode).await? {
+            Transport::Events(stream) => return Ok(stream),
+            Transport::Http(response, fallback) => (response, fallback),
+        };
 
         // reqwest bytes_stream → eventsource-stream Event → наши ModelStreamEvent.
         // State-parser хранит накопленные text parts / tool_calls / usage и
         // выплёвывает финальный `Response` на event `response.completed`.
         let idle_timeout = self.stream_idle_timeout;
         // Don't reserve space for the diagnostic client and request in ordinary streams.
-        let fallback = fallback_request.map(|request| Box::new((self.clone(), request)));
+        let fallback = fallback_request.map(|request| Box::new((self.clone(), *request)));
         let mut sse = super::sse::events(response);
         let events = async_stream::stream! {
             let mut state = OpenAiStreamState::for_http_stream(compact);

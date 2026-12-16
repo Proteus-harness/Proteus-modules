@@ -182,11 +182,36 @@ fn project(
         "revision":store.memory.revision, "editRejected":store.rejected
     });
     store.publish(&blocks, &meter).map_err(error)?;
-    let mut notice = format!(
-        "Working context: ~{approx}/{} tokens, {} indexed, {hidden} excluded.",
-        window.map_or_else(|| "?".into(), |n| n.to_string()),
-        blocks.len()
-    );
+    // A live counter at the end of each tool result invalidates the previous
+    // Responses prefix. Anchor a snapshot before the latest real user message.
+    // Changes to notes, exclusions or budget pressure still reach the next call.
+    let end = request.messages.len();
+    let anchor = request.messages.iter().rposition(|message| {
+        message.role == MessageRole::User
+            && message.parts.iter().any(|part| {
+                part.provenance == proteus_contracts::model_standard::PartProvenance::User
+                    && part.scope == proteus_contracts::model_standard::PartScope::Conversation
+            })
+    });
+    let window_text = window.map_or_else(|| "?".into(), |n| n.to_string());
+    let mut notice = if let Some(at) = anchor {
+        let start = if at + 1 == end {
+            approx
+        } else {
+            approx.saturating_sub(estimate(&request.messages[at + 1..]))
+        };
+        format!(
+            "Working context: ~{start}/{window_text} tokens at turn start, {hidden} excluded. Live usage and block count: $PROTEUS_CONTEXT/meter.json."
+        )
+    } else {
+        format!(
+            "Working context: ~{approx}/{window_text} tokens, {} indexed, {hidden} excluded.",
+            blocks.len()
+        )
+    };
+    if window.is_some_and(|n| approx >= n.saturating_sub(n / 5)) {
+        notice.push_str(" Context at least 80% full. Check live usage.");
+    }
     if store.rejected {
         notice.push_str(" Invalid or stale memory.json edit rejected. Re-read the current file.");
     }
@@ -202,14 +227,7 @@ fn project(
             chunk: ContextChunk::new("Proteus", notice),
         }],
     );
-    let end = request.messages.len();
-    let last_is_user = request
-        .messages
-        .last()
-        .is_some_and(|m| m.role == MessageRole::User);
-    request
-        .messages
-        .insert(end - usize::from(last_is_user), marker);
+    request.messages.insert(anchor.unwrap_or(end), marker);
     Ok(HookResponse::ModelContext {
         messages: request.messages,
         instructions: request.instructions,

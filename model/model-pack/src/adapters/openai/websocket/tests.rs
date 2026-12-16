@@ -1,0 +1,192 @@
+use super::*;
+use crate::{
+    contracts::Model,
+    domain::ModelRef,
+    model_standard::{CanonicalMessage, CanonicalModelRequest, MessageRole},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use tokio_tungstenite::accept_async;
+
+fn request() -> CanonicalModelRequest {
+    CanonicalModelRequest::new(
+        ModelRef::new("test", "fixture"),
+        vec![CanonicalMessage::text(
+            MessageRole::User,
+            "x".repeat(128 * 1024),
+        )],
+    )
+    .with_client_metadata(BTreeMap::from([
+        ("session_id".into(), "s".into()),
+        ("thread_id".into(), "t".into()),
+        ("turn_id".into(), "u".into()),
+    ]))
+}
+fn client(listener: &TcpListener) -> OpenAiResponsesClient {
+    OpenAiResponsesClient::from_provider_config(json!({"implementation":"openai_compatible","base_url":format!("http://{}",listener.local_addr().unwrap()),"api_key":"dummy","stream":true,"responses_websocket":true,"stream_idle_timeout_ms":3000})).unwrap()
+}
+type Peer = WebSocketStream<TcpStream>;
+async fn next(socket: &mut Peer) -> Value {
+    let frame = socket.next().await.unwrap().unwrap();
+    let v: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(v["type"], "response.create");
+    assert!(v.get("stream").is_none());
+    assert_eq!(v["store"], false);
+    v
+}
+async fn finish(socket: &mut Peer, id: &str) {
+    let data = json!({"type":"response.completed","response":{"status":"completed","id":id,"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"brief"}],"encrypted_content":"encrypted-fixture"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}});
+    socket
+        .send(Message::Text(data.to_string().into()))
+        .await
+        .unwrap()
+}
+async fn advance(c: &OpenAiResponsesClient, r: &mut CanonicalModelRequest) {
+    let mut stream = c.stream(r.clone()).await.unwrap();
+    let ModelStreamEvent::Response { response } = stream.next().await.unwrap().unwrap() else {
+        panic!("not completed")
+    };
+    r.messages.extend(response.messages);
+    r.messages
+        .push(CanonicalMessage::text(MessageRole::User, "next"));
+}
+
+#[tokio::test]
+async fn sends_only_new_items_and_resets_on_edit_or_lost_reference() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = client(&listener);
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let first = next(&mut socket).await;
+        assert_eq!(first["input"].as_array().unwrap().len(), 1);
+        assert!(first.get("previous_response_id").is_none());
+        finish(&mut socket, "r1").await;
+        let second = next(&mut socket).await;
+        assert_eq!(second["previous_response_id"], "r1");
+        assert_eq!(second["input"].as_array().unwrap().len(), 1);
+        assert!(second.to_string().len() < 1024);
+        finish(&mut socket, "r2").await;
+        let third = next(&mut socket).await;
+        assert_eq!(third["previous_response_id"], "r2");
+        assert_eq!(third["input"], second["input"]);
+        socket
+            .send(Message::Text(
+                json!({"type":"error","status":400,"error":{"code":"previous_response_not_found"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let retry = next(&mut socket).await;
+        assert!(retry.get("previous_response_id").is_none());
+        assert_eq!(retry["input"].as_array().unwrap().len(), 7);
+        assert_eq!(retry["input"][1]["encrypted_content"], "encrypted-fixture");
+        finish(&mut socket, "r3").await;
+        let changed = next(&mut socket).await;
+        assert!(changed.get("previous_response_id").is_none());
+        assert_eq!(changed["input"][0]["content"][0]["text"], "edited");
+        finish(&mut socket, "r4").await;
+    });
+    let mut req = request();
+    for _ in 0..3 {
+        advance(&c, &mut req).await;
+    }
+    req.messages[0] = CanonicalMessage::text(MessageRole::User, "edited");
+    advance(&c, &mut req).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn never_reuses_a_different_session_or_replays_after_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = client(&listener);
+    let server = tokio::spawn(async move {
+        let mut s = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        next(&mut s).await;
+        finish(&mut s, "one").await;
+        let mut fresh = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        assert!(next(&mut fresh).await.get("previous_response_id").is_none());
+        finish(&mut fresh, "two").await;
+        assert_eq!(next(&mut fresh).await["previous_response_id"], "two");
+        for frame in [
+            json!({"type":"response.output_text.delta","delta":"received"}),
+            json!({"type":"error","status":400,"error":{"code":"previous_response_not_found","message":"gone"}}),
+        ] {
+            fresh
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        assert!(!matches!(fresh.next().await, Some(Ok(Message::Text(_)))));
+    });
+    let mut req = request();
+    advance(&c, &mut req).await;
+    req.client_metadata
+        .insert("session_id".into(), "another".into());
+    advance(&c, &mut req).await;
+    let mut stream = c.stream(req).await.unwrap();
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(ModelStreamEvent::TextDelta { .. }))
+    ));
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(ModelStreamEvent::Error { .. }))
+    ));
+    drop(stream);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn upgrade_refused_posts_full_input_once_and_uses_cooldown() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = client(&listener);
+    let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        let n = tcp.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"GET /responses "));
+        tcp.write_all(
+            b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        drop(tcp);
+        for _ in 0..2 {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            loop {
+                let n = tcp.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&buf[..n]);
+                if let Some(i) = received.windows(4).position(|w| w == b"\r\n\r\n")
+                    && let Ok(body) = serde_json::from_slice::<Value>(&received[i + 4..])
+                {
+                    assert!(received.starts_with(b"POST /responses "));
+                    assert_eq!(
+                        body["input"][0]["content"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .len(),
+                        128 * 1024
+                    );
+                    assert!(body.get("previous_response_id").is_none());
+                    break;
+                }
+            }
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n").await.unwrap();
+        }
+    });
+    for _ in 0..2 {
+        advance(&c, &mut request()).await;
+    }
+    server.await.unwrap();
+}
