@@ -1,5 +1,5 @@
 //! A writer can resume its bounded projection across worker restarts.
-//! Every missing, stale or malformed checkpoint falls back to strict replay.
+//! No usable authenticated boundary means strict replay.
 use super::*;
 use ring::hmac;
 use sha2::digest::common::hazmat::SerializableState;
@@ -7,6 +7,8 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 
 const FILE: &str = ".storage-writer-v1";
+const RECOVERY: &str = ".storage-recovery-v1";
+const REFRESH_ROWS: u64 = 512;
 const TAG: usize = 32;
 const LIMIT: usize = suspended::CONVERSATION_BYTES + 512;
 
@@ -283,13 +285,89 @@ pub(super) fn working_bytes(
     Ok((key(true)?, body))
 }
 
+// Read only a scheduling hint on the ordinary path. The signature, owner,
+// revision, anchor and suffix are always checked when the copy is consumed.
+fn open_recovery(path: &Path) -> Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let file = std::fs::File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= LIMIT as u64,
+        "invalid recovery file"
+    );
+    Ok(file)
+}
+
+fn recovery_sequence(path: &Path) -> Result<u64> {
+    let mut bytes = [0; 8];
+    open_recovery(path)?.read_exact(&mut bytes)?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
+// The writer alone refreshes one independent copy. It is outside the SQLite
+// slot, so a lost working table is recoverable without a schema migration.
+pub(super) fn backup(backend: &WriterBackend, replace: bool) -> Result<()> {
+    let Some(at) = backend.working_at else {
+        return Ok(());
+    };
+    if at.session_seq < 128 {
+        return Ok(());
+    }
+    let dir = backend
+        .owner
+        .root
+        .parent()
+        .context("missing session directory")?;
+    let path = dir.join(RECOVERY);
+    if !replace
+        && let Ok(saved) = recovery_sequence(&path)
+        && at
+            .session_seq
+            .checked_sub(saved)
+            .is_some_and(|age| age < REFRESH_ROWS)
+    {
+        return Ok(());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    backend.writer.copy_working_state(LIMIT, &mut temp)?;
+    ensure!(
+        backend.verified_conversation_files(),
+        "changed recovery source"
+    );
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    crate::io::sync_directory(dir)
+}
+
 pub(super) fn working(owner: &ConversationOwner) -> Result<(ConversationSnapshot, Box<Admission>)> {
+    restore(owner, None).or_else(|_| {
+        let dir = owner.root.parent().context("missing session directory")?;
+        let mut file = open_recovery(&dir.join(RECOVERY))?;
+        let size = usize::try_from(file.metadata()?.len())?;
+        ensure!(size <= LIMIT, "oversized recovery file");
+        let mut bytes = vec![0; size];
+        file.read_exact(&mut bytes)?;
+        ensure!(file.read(&mut [0])? == 0, "recovery file grew");
+        restore(owner, Some(bytes))
+    })
+}
+
+fn restore(
+    owner: &ConversationOwner,
+    backup: Option<Vec<u8>>,
+) -> Result<(ConversationSnapshot, Box<Admission>)> {
     let files = cache::SourceFiles::observe(owner).context("missing working source")?;
     let tail = open_tail(owner)?;
     let id = owner.launch.binding.session_id;
-    let ((fold, hash), proof) = tail.working_state(
+    let detached = backup.is_some();
+    let ((fold, hash, at), proof) = tail.restore_working_state(
         &key(false)?,
         LIMIT,
+        backup,
         |at, body| {
             let (identity_bytes, rest) = body
                 .split_at_checked(32)
@@ -308,9 +386,9 @@ pub(super) fn working(owner: &ConversationOwner) -> Result<(ConversationSnapshot
                 position(fold.revision()) == at,
                 "working state revision mismatch"
             );
-            Ok((fold, hash))
+            Ok((fold, hash, revision(at)))
         },
-        |(fold, hash), row| {
+        |(fold, hash, _), row| {
             let record = decode(
                 &owner.root,
                 id,
@@ -339,7 +417,7 @@ pub(super) fn working(owner: &ConversationOwner) -> Result<(ConversationSnapshot
             owner: owner.clone(),
             hash,
             proof,
-            fold: SavedFold::Working(Box::new(fold), files),
+            fold: SavedFold::Working(Box::new(fold), files, (!detached).then_some(at)),
         }),
     ))
 }

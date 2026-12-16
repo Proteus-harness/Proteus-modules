@@ -1061,3 +1061,81 @@ fn materialization_is_atomic_and_never_advances_the_journal() {
         )
         .unwrap();
 }
+
+#[test]
+fn detached_state_checks_the_anchor_and_every_suffix_record_under_the_lease() {
+    let root = private_root();
+    let binding = binding();
+    let base = 12;
+    drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
+    let mut writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"fixture");
+    let state = vec![4; 150_000];
+    let row = |i| CanonicalAppend {
+        record_id: Uuid::new_v4(),
+        previous: canonical_revision(base + i - 1, 4),
+        current: canonical_revision(base + i, 4),
+        body: b"event",
+    };
+    writer.append(row(1)).unwrap();
+    writer
+        .append_with_state(row(2), Some((&key, &state)))
+        .unwrap();
+    writer.append(row(3)).unwrap();
+    writer.append(row(4)).unwrap();
+    let mut copy = Vec::new();
+    writer.copy_working_state(160_000, &mut copy).unwrap();
+    assert!(writer.copy_working_state(100_000, std::io::sink()).is_err());
+    drop(writer);
+    let db = Connection::open(canonical_path(root.path(), &binding).unwrap()).unwrap();
+    db.execute("DROP TABLE conversation_working", []).unwrap();
+    let load = |snapshot: &CanonicalSnapshot, key, copy: &[u8]| {
+        snapshot.restore_working_state(
+            key,
+            state.len(),
+            Some(copy.to_vec()),
+            |at, bytes| {
+                assert_eq!(at, canonical_revision(base + 2, 4));
+                assert_eq!(bytes, state);
+                Ok(Vec::new())
+            },
+            |seen, row| {
+                seen.push(row.receipt.current.session_seq);
+                Ok(())
+            },
+        )
+    };
+    let open = || CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    let snapshot = open();
+    let (seen, proof) = load(&snapshot, &key, &copy).unwrap();
+    assert_eq!(seen, [base + 3, base + 4]);
+    assert!(snapshot.verified_tail().is_err());
+    let wrong = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"other");
+    assert!(load(&snapshot, &wrong, &copy).is_err());
+    assert!(load(&snapshot, &key, &copy[1..]).is_err());
+    let admit = || CanonicalWriter::open_reusing(root.path(), &binding, base, Some(&proof));
+    assert!(admit().unwrap().1);
+
+    // Mutate a non-terminal suffix row after admission was staged. The head
+    // and signed boundary alone cannot detect this change.
+    let corrupt = |seq| {
+        db.execute(
+            "UPDATE journal SET payload=zeroblob(length(payload)) WHERE sequence=?1",
+            [seq],
+        )
+        .unwrap()
+    };
+    let original: Vec<u8> = db
+        .query_row("SELECT payload FROM journal WHERE sequence=3", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    corrupt(3);
+    assert!(admit().is_err());
+    assert!(load(&open(), &key, &copy).is_err());
+    db.execute("UPDATE journal SET payload=?1 WHERE sequence=3", [original])
+        .unwrap();
+    assert!(load(&open(), &key, &copy).is_ok());
+    corrupt(2);
+    assert!(load(&open(), &key, &copy).is_err());
+}

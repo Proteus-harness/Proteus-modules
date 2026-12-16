@@ -520,7 +520,8 @@ fn activity_handle(root: &Path) -> std::io::Result<std::fs::File> {
 enum SavedFold {
     Replayed(Box<Fold>),
     Anonymous(suspended::StagedFold),
-    Working(Box<Fold>, cache::SourceFiles),
+    // A detached copy has no SQLite boundary until the writer repairs it.
+    Working(Box<Fold>, cache::SourceFiles, Option<StorageRevision>),
 }
 
 pub(super) struct Admission {
@@ -533,7 +534,7 @@ pub(super) struct Admission {
 impl Admission {
     pub(super) fn matching_fold(&self, snapshot: &StorageSnapshot) -> Option<&Fold> {
         let fold = match &self.fold {
-            SavedFold::Replayed(fold) | SavedFold::Working(fold, _) => fold,
+            SavedFold::Replayed(fold) | SavedFold::Working(fold, ..) => fold,
             SavedFold::Anonymous(_) => return None,
         };
         (self.owner.launch.binding.session_id == snapshot.session.session_id
@@ -569,7 +570,7 @@ impl ConversationSnapshot {
 pub(super) fn working_catalog(owner: &ConversationOwner) -> Option<catalog::SessionListFacts> {
     let (_, saved) = load_checkpoint(owner)?;
     let fold = match saved.fold {
-        SavedFold::Replayed(fold) | SavedFold::Working(fold, _) => fold,
+        SavedFold::Replayed(fold) | SavedFold::Working(fold, ..) => fold,
         SavedFold::Anonymous(_) => return None,
     };
     Some(catalog::SessionListFacts::from_history(
@@ -639,7 +640,7 @@ impl WriterBackend {
         let candidate = slot
             .take_if(|saved| saved.owner == owner)
             .filter(|saved| match &saved.fold {
-                SavedFold::Working(_, files) => {
+                SavedFold::Working(_, files, _) => {
                     cache::SourceFiles::observe(&owner).as_ref() == Some(files)
                 }
                 _ => true,
@@ -665,16 +666,19 @@ impl WriterBackend {
             working_at: None,
         };
         let fold = candidate.filter(|_| reused).and_then(|saved| {
+            // A detached recovery already authenticated this copy. Replace
+            // only after a miss (legacy/full replay) or the normal interval.
+            let replace_backup = !matches!(saved.fold, SavedFold::Working(..));
             let fold = match saved.fold {
                 SavedFold::Replayed(fold) => *fold,
-                SavedFold::Working(fold, files) => {
+                SavedFold::Working(fold, files, at) => {
                     if cache::SourceFiles::observe(&backend.owner).as_ref() != Some(&files) {
                         return None;
                     }
                     // Move an existing cache-only signing key into durable state
                     // even if the resumed turn is immediately cancelled.
                     let _ = checkpoint::key(true);
-                    backend.working_at = Some(fold.revision());
+                    backend.working_at = at;
                     *fold
                 }
                 SavedFold::Anonymous(file) => file.decode()?,
@@ -686,13 +690,12 @@ impl WriterBackend {
             }
             // A cancelled first turn may never append. Keep the recovered
             // boundary without writing a turn or modifying the journal.
-            if backend.working_at.is_none()
-                && fold.revision().session_seq >= 128
-                && backend.materialize(&fold).is_err()
-            {
+            let repair = backend.working_at.is_none();
+            if repair && fold.revision().session_seq >= 128 && backend.materialize(&fold).is_err() {
                 // A sealed base without a receiver row has no SQLite anchor yet.
                 let _ = checkpoint::save_recovered(&backend, &fold);
             }
+            let _ = checkpoint::backup(&backend, replace_backup);
             Some(fold)
         });
         Ok((Box::new(backend), fold))
@@ -791,11 +794,11 @@ impl JournalBackend for WriterBackend {
     fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
         self.idle_tip = None;
         if let Ok((snapshot, saved)) = checkpoint::working(&self.owner)
-            && let SavedFold::Working(fold, files) = saved.fold
+            && let SavedFold::Working(fold, files, at) = saved.fold
             && position(fold.revision()) == self.writer.head()?
         {
             self.files = Some(files);
-            self.working_at = Some(fold.revision());
+            self.working_at = at;
             self.verified = Some((snapshot.prefix, fold.revision(), saved.hash));
             return Ok(Some(*fold));
         }
@@ -861,6 +864,7 @@ impl JournalBackend for WriterBackend {
             None
         };
         self.verified = Some((prefix, fold.revision(), hash));
+        let _ = checkpoint::backup(self, false);
         Ok(Append {
             extent: current.session_seq,
             bytes,

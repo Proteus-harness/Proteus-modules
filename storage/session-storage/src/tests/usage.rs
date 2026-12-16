@@ -604,7 +604,15 @@ fn plain_snapshot_seeds_the_writer_with_full_usage_after_a_cold_miss() {
         &mut f.service,
         StorageService::conversation(),
     ));
-    // Force the cold fallback even though settlement materialized the state.
+    // Force a complete cold miss, including the detached recovery copy.
+    std::fs::remove_file(
+        f.descriptor
+            .local_path
+            .as_ref()
+            .unwrap()
+            .join(".storage-recovery-v1"),
+    )
+    .unwrap();
     let Session { descriptor } = f
         .service
         .execute(Describe {
@@ -640,6 +648,121 @@ fn plain_snapshot_seeds_the_writer_with_full_usage_after_a_cold_miss() {
     assert_eq!(
         crate::diagnostics::get().decoded,
         source.revision.session_seq
+    );
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn recovery_copy_is_seeded_once_and_repairs_a_lost_working_table_from_the_suffix() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    use std::fs;
+
+    let mut f = Fixture::with_service(StorageService::conversation());
+    for i in 0..128 {
+        f.append_owned(vec![text(&format!("row {i}"))]);
+    }
+    add_turn(&mut f, false);
+    let session = f.descriptor.session.clone();
+    let dir = f.descriptor.local_path.clone().unwrap();
+    let backup = dir.join(".storage-recovery-v1");
+    let Session { descriptor } = f
+        .service
+        .execute(Describe {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    let path = descriptor.record_location.unwrap();
+    let restart = |f: &mut Fixture, decoded| {
+        f.service = StorageService::conversation();
+        crate::diagnostics::reset();
+        let Writer { lease, revision } = f
+            .service
+            .execute(AcquireWriter {
+                session: session.clone(),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(revision, f.revision);
+        assert_eq!(crate::diagnostics::get().decoded, decoded);
+        f.lease = lease;
+    };
+
+    // Simulate an older SQLite working state without either sidecar.
+    fs::remove_file(&backup).unwrap();
+    assert!(!dir.join(".storage-writer-v1").exists());
+    restart(&mut f, 0);
+    let first = fs::read(&backup).unwrap();
+    let anchor = f.revision.session_seq;
+    add_turn(&mut f, true);
+    f.append_owned(vec![text("after settlement")]);
+    assert_eq!(fs::read(&backup).unwrap(), first);
+    let expected = f
+        .service
+        .execute(Resume {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    let hash = f.snapshot().content_sha256;
+    f.service = StorageService::conversation();
+    let execute = |sql| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    execute("DROP TABLE conversation_working");
+    let suffix = f.revision.session_seq - anchor;
+    restart(&mut f, suffix);
+    assert_eq!(
+        f.service
+            .execute(Resume {
+                lease: f.lease.clone()
+            })
+            .unwrap(),
+        expected
+    );
+    assert_eq!(f.snapshot().content_sha256, hash);
+    assert!(!dir.join(".storage-writer-v1").exists());
+
+    // The next open has a repaired SQLite boundary and no suffix.
+    let mut damaged = fs::read(&backup).unwrap();
+    assert_eq!(damaged, first, "repair must not rewrite a recent backup");
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&backup, damaged).unwrap();
+    restart(&mut f, 0);
+    f.service = StorageService::conversation();
+    execute("UPDATE conversation_working SET body=zeroblob(length(body)) WHERE page=1");
+    let full = f.revision.session_seq;
+    restart(&mut f, full);
+    assert_eq!(f.snapshot().content_sha256, hash);
+    assert_eq!(
+        f.service
+            .execute(Resume {
+                lease: f.lease.clone()
+            })
+            .unwrap(),
+        expected
+    );
+    restart(&mut f, 0);
+
+    let fresh = fs::read(&backup).unwrap();
+    assert_ne!(fresh, first, "strict replay must replace the rejected copy");
+    for _ in 0..508 {
+        f.append_owned(vec![text("more")]);
+    }
+    assert_eq!(fs::read(&backup).unwrap(), fresh);
+    add_turn(&mut f, false);
+    assert_eq!(f.revision.session_seq, full + 512);
+    let rotated = fs::read(&backup).unwrap();
+    assert_eq!(
+        u64::from_be_bytes(rotated[..8].try_into().unwrap()),
+        f.revision.session_seq
     );
 }
 

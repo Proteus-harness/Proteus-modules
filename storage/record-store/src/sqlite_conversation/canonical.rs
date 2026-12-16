@@ -180,8 +180,9 @@ impl CanonicalWriter {
         Ok(Self::open_reusing(root, binding, base_session_seq, None)?.0)
     }
 
-    /// Only an identical physical journal under the receiver lease can reuse
-    /// a prior full visit. Any change falls back to normal authentication.
+    /// Recheck the evidence under the receiver lease. A complete visit pins all
+    /// physical bytes. A working projection pins its own boundary and head.
+    /// An external recovery point also rechecks each intervening record.
     pub fn open_reusing(
         root: &Path,
         binding: &ConversationBinding,
@@ -195,10 +196,14 @@ impl CanonicalWriter {
                 && proof.binding == *binding
                 && proof.base == base_session_seq
                 && proof.head == head
-                && (if proof.working {
-                    working::witness(db, base_session_seq, head)?
-                } else {
-                    physical_digest(db)?
+                && (match proof.source {
+                    TailSource::Full => physical_digest(db)?,
+                    TailSource::Working => working::witness(db, base_session_seq, head)?,
+                    TailSource::Recovery(at) => {
+                        working::recovery_witness(db, binding, base_session_seq, at, head, |_| {
+                            Ok(())
+                        })?
+                    }
                 })
                 .as_ref()
                     == proof.digest.as_ref()
@@ -478,7 +483,7 @@ impl CanonicalSnapshot {
             binding: self.binding.clone(),
             base: self.base_session_seq,
             head: self.head,
-            working: false,
+            source: TailSource::Full,
             digest,
         })
     }
@@ -489,7 +494,7 @@ impl CanonicalSnapshot {
             binding: self.binding.clone(),
             base: self.base_session_seq,
             head: self.head,
-            working: false,
+            source: TailSource::Full,
             digest: physical_digest(&self.db)?,
         })
     }
@@ -501,7 +506,13 @@ pub struct VerifiedTail {
     base: u64,
     head: CanonicalRevision,
     digest: digest::Digest,
-    working: bool,
+    source: TailSource,
+}
+
+enum TailSource {
+    Full,
+    Working,
+    Recovery(CanonicalRevision),
 }
 
 // Match every input to decode_record, including shared blocks. Length

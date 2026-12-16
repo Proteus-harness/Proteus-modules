@@ -3,6 +3,7 @@
 //! committed together. A reader verifies the state and consumes only the suffix.
 use super::*;
 use ring::hmac;
+use std::io::Write;
 
 pub(in crate::sqlite_conversation) const SCHEMA: &str = "CREATE TABLE conversation_working (
     page INTEGER PRIMARY KEY CHECK(page>=0), body BLOB NOT NULL
@@ -97,7 +98,72 @@ pub(super) fn witness(
     Ok(hash.finish())
 }
 
+// Copy only the signed working pages. No archive rows are loaded and no
+// additional full-sized buffer is required when exporting to a file.
+fn copy_body(db: &Connection, limit: usize, mut out: impl Write) -> Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT page,CASE WHEN length(body) BETWEEN 1 AND ?1 THEN body END
+         FROM conversation_working WHERE page>0 ORDER BY page",
+    )?;
+    let mut rows = stmt.query([PAGE as i64])?;
+    let mut len = 0;
+    while let Some(row) = rows.next()? {
+        let page = sqlite_rows::payload_bytes(row, 1)?;
+        ensure!(
+            len % PAGE == 0
+                && row.get::<_, i64>(0)? == i64::try_from(len / PAGE + 1)?
+                && len + page.len() <= limit.min(MAX_BODY),
+            "invalid working state pages"
+        );
+        out.write_all(page)?;
+        len += page.len();
+    }
+    ensure!(len > 0, "missing working state pages");
+    Ok(())
+}
+
+// The external file is disposable once authenticated. Pin the actual anchor
+// and every subsequent logical receipt instead of depending on SQLite page 0.
+pub(super) fn recovery_witness(
+    db: &Connection,
+    binding: &ConversationBinding,
+    base: u64,
+    at: CanonicalRevision,
+    head: CanonicalRevision,
+    mut apply: impl FnMut(CanonicalRecord<'_>) -> Result<()>,
+) -> Result<digest::Digest> {
+    let mut hash = digest::Context::new(&SHA256);
+    let ordinal = i64::try_from(at.session_seq - base)?;
+    read_one(db, binding, base, head, Lookup::Sequence(ordinal), |row| {
+        ensure!(row.receipt.current == at, "changed recovery boundary");
+        hash.update(row.receipt.record_sha256.as_bytes());
+        Ok(())
+    })?
+    .context("missing recovery boundary")?;
+    visit_rows(db, binding, base, at, head, |row| {
+        hash.update(row.receipt.record_sha256.as_bytes());
+        apply(row)
+    })?;
+    Ok(hash.finish())
+}
+
 impl CanonicalWriter {
+    /// Stream the existing signed boundary to a private temporary file.
+    /// The first eight bytes are a big-endian sequence hint only. A consumer
+    /// must authenticate the entire file before trusting any of its contents.
+    pub fn copy_working_state(&self, limit: usize, mut out: impl Write) -> Result<()> {
+        let tx = self.inner.db.unchecked_transaction()?;
+        ensure!(
+            data_version(&tx)? == self.data_version,
+            "changed working source"
+        );
+        let budget = limit
+            .checked_sub(META)
+            .context("recovery limit below header")?;
+        out.write_all(&meta(&tx)?)?;
+        copy_body(&tx, budget, out)
+    }
+
     /// Install a previously verified projection without appending a synthetic
     /// event. The writer lease and the transaction must still see its exact tip.
     pub fn materialize_working_state(
@@ -150,41 +216,52 @@ impl CanonicalSnapshot {
         key: &hmac::Key,
         limit: usize,
         decode: impl FnOnce(CanonicalRevision, &[u8]) -> Result<T>,
+        apply: impl FnMut(&mut T, CanonicalRecord<'_>) -> Result<()>,
+    ) -> Result<(T, VerifiedTail)> {
+        self.restore_working_state(key, limit, None, decode, apply)
+    }
+
+    /// Accept a detached copy only with the same signature, binding, anchor
+    /// and typed suffix checks as the SQLite working projection.
+    pub fn restore_working_state<T>(
+        &self,
+        key: &hmac::Key,
+        limit: usize,
+        backup: Option<Vec<u8>>,
+        decode: impl FnOnce(CanonicalRevision, &[u8]) -> Result<T>,
         mut apply: impl FnMut(&mut T, CanonicalRecord<'_>) -> Result<()>,
     ) -> Result<(T, VerifiedTail)> {
-        let header = meta(&self.db)?;
-        let at = CanonicalRevision {
-            session_seq: u64::from_be_bytes(header[..8].try_into()?),
-            history_revision: u64::from_be_bytes(header[8..16].try_into()?),
-        };
-        self.ordinal(at.session_seq)?;
-        ensure!(
-            at.history_revision <= self.head.history_revision,
-            "future working state"
-        );
-        let mut state = {
-            let mut bytes = Vec::new();
-            let mut stmt = self.db.prepare(
-                "SELECT page,CASE WHEN length(body) BETWEEN 1 AND ?1 THEN body END
-                 FROM conversation_working WHERE page>0 ORDER BY page",
-            )?;
-            let mut rows = stmt.query([PAGE as i64])?;
-            while let Some(row) = rows.next()? {
-                let page = sqlite_rows::payload_bytes(row, 1)?;
-                ensure!(
-                    bytes.len() % PAGE == 0
-                        && row.get::<_, i64>(0)? == i64::try_from(bytes.len() / PAGE + 1)?
-                        && bytes.len() + page.len() <= limit.min(MAX_BODY),
-                    "invalid working state pages"
-                );
-                bytes.extend_from_slice(page);
-            }
+        let detached = backup.is_some();
+        let (at, mut state) = {
+            let stored_header;
+            let mut stored_body = Vec::new();
+            let (header, bytes) = if let Some(copy) = backup.as_deref() {
+                copy.split_at_checked(META)
+                    .context("missing recovery header")?
+            } else {
+                stored_header = meta(&self.db)?;
+                copy_body(&self.db, limit, &mut stored_body)?;
+                (stored_header.as_slice(), stored_body.as_slice())
+            };
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= limit.min(MAX_BODY),
+                "invalid working size"
+            );
+            let at = CanonicalRevision {
+                session_seq: u64::from_be_bytes(header[..8].try_into()?),
+                history_revision: u64::from_be_bytes(header[8..16].try_into()?),
+            };
+            self.ordinal(at.session_seq)?;
+            ensure!(
+                at.history_revision <= self.head.history_revision,
+                "future working state"
+            );
             let hash = signed(
                 &self.binding,
                 self.base_session_seq,
                 at,
                 &header[16..48],
-                &bytes,
+                bytes,
             );
             hmac::verify(key, hash.as_ref(), &header[48..])
                 .map_err(|_| anyhow::anyhow!("invalid working state signature"))?;
@@ -199,22 +276,24 @@ impl CanonicalSnapshot {
                 );
                 Ok(())
             })?;
-            decode(at, &bytes)?
+            (at, decode(at, bytes)?)
         };
-        visit_rows(
-            &self.db,
-            &self.binding,
-            self.base_session_seq,
-            at,
-            self.head,
-            |row| apply(&mut state, row),
-        )?;
+        drop(backup);
+        let visit = |row: CanonicalRecord<'_>| apply(&mut state, row);
+        let base = self.base_session_seq;
+        let (source, digest) = if detached {
+            let digest = recovery_witness(&self.db, &self.binding, base, at, self.head, visit)?;
+            (TailSource::Recovery(at), digest)
+        } else {
+            visit_rows(&self.db, &self.binding, base, at, self.head, visit)?;
+            (TailSource::Working, witness(&self.db, base, self.head)?)
+        };
         let proof = VerifiedTail {
             binding: self.binding.clone(),
             base: self.base_session_seq,
             head: self.head,
-            digest: witness(&self.db, self.base_session_seq, self.head)?,
-            working: true,
+            digest,
+            source,
         };
         Ok((state, proof))
     }
