@@ -751,8 +751,7 @@ fn context_worker_uses_only_its_slot_callback_authority() {
         Some(Arc::new(ContextDispatcher)),
     );
     let response: ProcessContextResponse = decode_success(PROCESS_CONTEXT_BUILD_METHOD, terminal);
-    assert_eq!(response.result.chunks.len(), 1);
-    assert_eq!(response.result.chunks[0].source, "task");
+    assert!(response.result.chunks.is_empty());
 
     std::fs::write(workspace.path().join("AGENTS.md"), "project rules").unwrap();
     for module in ["repo_aware", "codex_context"] {
@@ -1049,7 +1048,7 @@ async fn same_component_callback_can_reenter_another_export() {
         panic!("reentrant context returned {terminal:?}");
     };
     let response: ProcessContextResponse = serde_json::from_value(value).expect("context response");
-    assert_eq!(response.result.chunks[0].source, "task");
+    assert!(response.result.chunks.is_empty());
     assert_eq!(broker.snapshot().expect("snapshot").generation, 1);
 }
 

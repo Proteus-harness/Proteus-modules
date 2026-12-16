@@ -40,7 +40,7 @@ impl Scope {
 
 #[derive(Default)]
 pub(super) struct Pool {
-    idle: Mutex<Option<Socket>>,
+    idle: Mutex<Option<Parked>>,
     retry_after: Mutex<Option<Instant>>,
 }
 impl std::fmt::Debug for Pool {
@@ -55,6 +55,66 @@ pub(super) struct Socket {
     wire: Wire,
     prefix: Option<Prefix>,
     touched: Instant,
+}
+
+// Service WebSocket control frames while the user reads an answer. Dropping
+// the sender (including when the provider or pool is replaced) ends the task.
+struct Parked {
+    wake: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Option<Socket>>,
+}
+
+impl Parked {
+    fn new(mut socket: Socket) -> Self {
+        let (wake, mut request) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let expiry = tokio::time::sleep(Duration::from_secs(300));
+            tokio::pin!(expiry);
+            loop {
+                tokio::select! {
+                    _ = &mut expiry => return None,
+                    result = &mut request => return result.ok().map(|_| socket),
+                    frame = socket.wire.next() => match frame {
+                        // Tungstenite automatically answers ping on the next poll.
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
+                        _ => return None,
+                    },
+                }
+            }
+        });
+        Self { wake, task }
+    }
+
+    async fn take(self) -> Option<Socket> {
+        self.wake.send(()).ok()?;
+        self.task.await.ok()?
+    }
+}
+
+impl Socket {
+    // A silent network drop needn't produce a close frame. Probe only after
+    // a pause, before sending any user data, so reconnecting is safe.
+    async fn ready(&mut self) -> bool {
+        if self.touched.elapsed() < Duration::from_secs(15) {
+            return self.wire.next().now_or_never().is_none();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let cookie = b"proteus";
+            self.wire
+                .send(Message::Ping(cookie.as_slice().into()))
+                .await
+                .ok()?;
+            loop {
+                match self.wire.next().await?.ok()? {
+                    Message::Pong(data) if data.as_ref() == cookie => return Some(()),
+                    Message::Ping(_) | Message::Pong(_) => (),
+                    _ => return None,
+                }
+            }
+        })
+        .await
+        .is_ok_and(|pong| pong.is_some())
+    }
 }
 
 impl Pool {
@@ -74,11 +134,11 @@ impl Pool {
             );
         }
         let idle = self.idle.lock().unwrap().take();
-        if let Some(mut socket) = idle
+        if let Some(parked) = idle
+            && let Some(mut socket) = parked.take().await
             && socket.scope == scope
             && socket.headers == headers
-            && socket.touched.elapsed() < Duration::from_secs(60)
-            && socket.wire.next().now_or_never().is_none()
+            && socket.ready().await
         {
             return Some(socket);
         }
@@ -199,7 +259,7 @@ impl Socket {
                ModelStreamEvent::Response{response}=>{
                  self.prefix=prefix.completed(response);
                  self.touched=Instant::now();
-                 *pool.idle.lock().unwrap()=Some(self);
+                 *pool.idle.lock().unwrap()=Some(Parked::new(self));
                  yield Ok(event);
                  break;
                }

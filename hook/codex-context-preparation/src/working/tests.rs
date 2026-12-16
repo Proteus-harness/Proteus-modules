@@ -129,12 +129,12 @@ fn projection_restores_whole_blocks_and_never_edits_the_journal() {
     });
     let result = s.send(&original);
     assert_eq!(result.len(), 4);
-    assert_eq!(result[0], original[0]);
-    assert_eq!(result[1], original[3]);
+    assert_eq!(result[1], original[0]);
+    assert_eq!(result[2], original[3]);
     assert_eq!(result[3], original[4]);
-    assert_eq!(result[2].parts[0].scope, PartScope::Request);
+    assert_eq!(result[0].parts[0].scope, PartScope::Request);
     assert!(
-        serde_json::to_string(&result[2])
+        serde_json::to_string(&result[0])
             .unwrap()
             .contains("tests passed")
     );
@@ -158,7 +158,7 @@ fn projection_restores_whole_blocks_and_never_edits_the_journal() {
     );
     s.edit(|m| m["exclude"] = json!([]));
     let restored = s.send(&original);
-    assert_eq!(&restored[..4], &original[..4]);
+    assert_eq!(&restored[1..], &original);
     assert_eq!(s.json("work/memory.json")["baseRevision"], 2);
     assert_eq!(s.first()["excluded"], false);
     assert_eq!(s.json("last-good.json")["notes"], "tests passed");
@@ -331,6 +331,9 @@ fn tool_results_keep_the_turn_prefix_but_update_the_live_meter() {
             .unwrap()
             > first["estimatedInputTokens"].as_u64().unwrap()
     );
+    let new_turn = session.send(&history);
+    assert_eq!(initial[0].parts[0].payload, new_turn[0].parts[0].payload);
+    assert_eq!(&new_turn[1..], &history);
     session.edit(|m| m["notes"] = json!("new evidence"));
     let changed = session.send(&history[..3]);
     assert_ne!(initial[0].parts[0].payload, changed[0].parts[0].payload);

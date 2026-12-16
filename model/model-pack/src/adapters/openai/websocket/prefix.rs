@@ -35,7 +35,15 @@ impl Prefix {
             if key != "input" {
                 hash.0.update(key.as_bytes());
                 hash.0.update(&[0]);
-                hash.push(v)?;
+                // The turn ID is correlation metadata, not conversation identity.
+                // Always send its new value. Every other field stays in the proof.
+                if key == "client_metadata" && v.get("turn_id").is_some() {
+                    let mut metadata = v.clone();
+                    metadata.as_object_mut().unwrap().remove("turn_id");
+                    hash.push(&metadata)?;
+                } else {
+                    hash.push(v)?;
+                }
             }
         }
         let mut delta = None;

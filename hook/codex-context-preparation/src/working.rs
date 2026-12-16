@@ -182,11 +182,12 @@ fn project(
         "revision":store.memory.revision, "editRejected":store.rejected
     });
     store.publish(&blocks, &meter).map_err(error)?;
-    // A live counter at the end of each tool result invalidates the previous
-    // Responses prefix. Anchor a snapshot before the latest real user message.
-    // Changes to notes, exclusions or budget pressure still reach the next call.
+    // Keep this request-only marker at the start of the conversation, after
+    // project context. Moving it with each user message changes the entire
+    // Responses prefix. The live meter remains exact and pressure is signalled
+    // even if the model hasn't read the file since the last tool result.
     let end = request.messages.len();
-    let anchor = request.messages.iter().rposition(|message| {
+    let anchor = request.messages.iter().position(|message| {
         message.role == MessageRole::User
             && message.parts.iter().any(|part| {
                 part.provenance == proteus_contracts::model_standard::PartProvenance::User
@@ -194,21 +195,9 @@ fn project(
             })
     });
     let window_text = window.map_or_else(|| "?".into(), |n| n.to_string());
-    let mut notice = if let Some(at) = anchor {
-        let start = if at + 1 == end {
-            approx
-        } else {
-            approx.saturating_sub(estimate(&request.messages[at + 1..]))
-        };
-        format!(
-            "Working context: ~{start}/{window_text} tokens at turn start, {hidden} excluded. Live usage and block count: $PROTEUS_CONTEXT/meter.json."
-        )
-    } else {
-        format!(
-            "Working context: ~{approx}/{window_text} tokens, {} indexed, {hidden} excluded.",
-            blocks.len()
-        )
-    };
+    let mut notice = format!(
+        "Working context: {window_text} token window, {hidden} excluded. Live token usage and block count: $PROTEUS_CONTEXT/meter.json."
+    );
     if window.is_some_and(|n| approx >= n.saturating_sub(n / 5)) {
         notice.push_str(" Context at least 80% full. Check live usage.");
     }

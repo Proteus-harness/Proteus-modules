@@ -4,7 +4,7 @@ use proteus_contracts::domain::SearchQuery;
 use std::process::Command;
 
 #[test]
-fn first_task_chunk_reuses_the_input_allocation() {
+fn task_is_available_to_providers_but_not_duplicated_in_context() {
     use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
 
     let text = "Ж🦀".repeat(32_768);
@@ -30,14 +30,11 @@ fn first_task_chunk_reuses_the_input_allocation() {
     }
     let mut host = FixtureHost(std::sync::atomic::AtomicUsize::new(0));
     let simple = input();
-    let pointer = simple.text.as_ptr();
     let bundle =
         build_simple_context(simple, &mut host, config_or_default(Value::Null).unwrap()).unwrap();
-    assert_eq!(bundle.chunks[0].content.as_ptr(), pointer);
-    assert_eq!(bundle.chunks[0].content, text);
+    assert!(bundle.chunks.is_empty());
 
     let repo = input();
-    let pointer = repo.text.as_ptr();
     let bundle = build_repo_aware_context(
         repo,
         &mut host,
@@ -50,8 +47,7 @@ fn first_task_chunk_reuses_the_input_allocation() {
     .unwrap();
     assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(bundle.chunks.len(), 1);
-    assert_eq!(bundle.chunks[0].source, "repo_aware:task");
-    assert_eq!(bundle.chunks[0].content.as_ptr(), pointer);
+    assert_eq!(bundle.chunks[0].source, "tied-fixture");
     assert_eq!(bundle.chunks[0].content, text);
     assert_eq!(bundle.token_estimate, Some(token_estimate(&bundle.chunks)));
 }
@@ -166,7 +162,7 @@ fn zero_search_limit_skips_host_search_in_all_builders() {
         },
     )
     .unwrap();
-    assert_eq!(simple.chunks.len(), 1);
+    assert!(simple.chunks.is_empty());
     let repo = build_repo_aware_context(
         input.clone(),
         &mut host,
@@ -178,7 +174,7 @@ fn zero_search_limit_skips_host_search_in_all_builders() {
         },
     )
     .unwrap();
-    assert_eq!(repo.chunks.len(), 1);
+    assert!(repo.chunks.is_empty());
     let codex = build_codex_context(
         input,
         &mut host,
@@ -225,21 +221,19 @@ fn both_profiles_honor_manifest_and_tree_limits() {
         }),
     })
     .unwrap();
-    for (builder, profile, task_chunks) in [
+    for (builder, profile) in [
         (
             &RepoAwareContextBuilderModule as &dyn ContextBuilderModule,
             "repo_aware",
-            1,
         ),
         (
             &CodexContextBuilderModule as &dyn ContextBuilderModule,
             "codex_context",
-            0,
         ),
     ] {
         let bundle: ContextBundle =
             serde_json::from_str(&builder.build_json(input.clone(), &mut NoHost).unwrap()).unwrap();
-        let collectors = &bundle.chunks[task_chunks..];
+        let collectors = &bundle.chunks;
         assert_eq!(collectors.len(), 2);
         assert_eq!(collectors[0].source, format!("{profile}:manifest"));
         assert_eq!(collectors[0].content, "abcd");
@@ -607,11 +601,11 @@ fn provider_enrichment_preserves_metadata_precedence_and_non_object_handling() {
     );
     assert_eq!(codex.chunks[4].source, "codex_context:other");
     assert_eq!(codex.chunks[4].metadata, expected);
-    assert_eq!(repo.chunks.len(), 6);
-    assert_eq!(repo.chunks[1].metadata["context_profile"], "original");
-    assert_eq!(repo.chunks[3].metadata["query"], "needle");
-    assert_eq!(repo.chunks[4].metadata, "text");
-    assert_eq!(repo.chunks[5].metadata["context_profile"], "original");
+    assert_eq!(repo.chunks.len(), 5);
+    assert_eq!(repo.chunks[0].metadata["context_profile"], "original");
+    assert_eq!(repo.chunks[2].metadata["query"], "needle");
+    assert_eq!(repo.chunks[3].metadata, "text");
+    assert_eq!(repo.chunks[4].metadata["context_profile"], "original");
 }
 
 #[test]

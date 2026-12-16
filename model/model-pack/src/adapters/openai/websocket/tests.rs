@@ -67,6 +67,7 @@ async fn sends_only_new_items_and_resets_on_edit_or_lost_reference() {
         finish(&mut socket, "r1").await;
         let second = next(&mut socket).await;
         assert_eq!(second["previous_response_id"], "r1");
+        assert_eq!(second["client_metadata"]["turn_id"], "turn-1");
         assert_eq!(second["input"].as_array().unwrap().len(), 1);
         assert!(second.to_string().len() < 1024);
         finish(&mut socket, "r2").await;
@@ -92,7 +93,9 @@ async fn sends_only_new_items_and_resets_on_edit_or_lost_reference() {
         finish(&mut socket, "r4").await;
     });
     let mut req = request();
-    for _ in 0..3 {
+    for i in 0..3 {
+        req.client_metadata
+            .insert("turn_id".into(), format!("turn-{i}"));
         advance(&c, &mut req).await;
     }
     req.messages[0] = CanonicalMessage::text(MessageRole::User, "edited");
@@ -188,5 +191,51 @@ async fn upgrade_refused_posts_full_input_once_and_uses_cooldown() {
     for _ in 0..2 {
         advance(&c, &mut request()).await;
     }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn between_turns_answers_ping_and_probes_before_reusing_an_old_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = client(&listener);
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        next(&mut socket).await;
+        finish(&mut socket, "one").await;
+        socket
+            .send(Message::Ping(b"server".as_slice().into()))
+            .await
+            .unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Message::Pong(v))) if v.as_ref()==b"server"));
+        ready.send(()).unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Message::Ping(_)))));
+        socket.flush().await.unwrap();
+        let second = next(&mut socket).await;
+        assert_eq!(second["previous_response_id"], "one");
+        assert_eq!(second["client_metadata"]["turn_id"], "two");
+        finish(&mut socket, "two").await;
+        let third = next(&mut socket).await;
+        assert!(third.get("previous_response_id").is_none());
+        finish(&mut socket, "three").await;
+    });
+    let mut req = request();
+    advance(&c, &mut req).await;
+    tokio::time::timeout(Duration::from_secs(3), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let pool = c.websocket.as_ref().unwrap();
+    let parked = pool.idle.lock().unwrap().take().unwrap();
+    let mut socket = parked.take().await.unwrap();
+    socket.touched = Instant::now() - Duration::from_secs(90);
+    *pool.idle.lock().unwrap() = Some(Parked::new(socket));
+    req.client_metadata.insert("turn_id".into(), "two".into());
+    advance(&c, &mut req).await;
+    req.client_metadata
+        .insert("context_revision".into(), "changed".into());
+    advance(&c, &mut req).await;
     server.await.unwrap();
 }

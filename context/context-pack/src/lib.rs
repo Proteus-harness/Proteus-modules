@@ -82,12 +82,9 @@ fn build_simple_context(
     host: &mut ContextBuilderModuleHostMut<'_>,
     config: SimpleContextConfig,
 ) -> anyhow::Result<ContextBundle> {
-    let mut chunks = vec![
-        ContextChunk::new("task", String::new())
-            .with_score(1.0)
-            .with_metadata(json!({})),
-    ];
-
+    // The workflow already supplies the user message. Keep the task available
+    // for provider queries without echoing it into the request-only prefix.
+    let mut chunks = Vec::new();
     chunks.extend(recall_memory(
         &task,
         host,
@@ -110,7 +107,6 @@ fn build_simple_context(
         )?);
     }
 
-    chunks[0].content = task.text;
     let token_estimate = token_estimate(&chunks);
     Ok(ContextBundle::new(chunks).with_token_estimate(token_estimate))
 }
@@ -155,18 +151,6 @@ fn build_ordered_context(
     }
 
     let mut chunks = Vec::new();
-    if let Repo(_) = profile {
-        // Reserve the first tie-break position, but keep the task intact for providers.
-        chunks.push(chunk(
-            "repo_aware:task",
-            None,
-            String::new(),
-            1.0,
-            "task",
-            "current user task",
-        ));
-    }
-
     let providers = setting!(providers);
     let cwd = &task.cwd;
     for provider in providers {
@@ -220,10 +204,7 @@ fn build_ordered_context(
     }
 
     let id = match profile {
-        Repo(_) => {
-            chunks[0].content = task.text;
-            REPO_AWARE_MODULE_ID
-        }
+        Repo(_) => REPO_AWARE_MODULE_ID,
         Codex(_) => CODEX_CONTEXT_MODULE_ID,
     };
     let chunks = apply_byte_budget(chunks, *setting!(max_context_bytes))?;
