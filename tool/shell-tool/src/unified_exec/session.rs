@@ -32,6 +32,9 @@ pub(super) struct SessionOutput {
 pub(super) struct ExecSession {
     /// Serializes input, output collection and terminal removal for this handle.
     pub(super) interaction: Mutex<()>,
+    // Session numbers restart with the worker. Use an independent opaque
+    // identifier, never the live terminal capability, for journal correlation.
+    pub(super) generation: ExecutionId,
     pub(super) output: Mutex<SessionOutput>,
     pub(super) output_cond: Condvar,
     pub(super) control: Box<dyn ProcessControl>,
@@ -115,6 +118,7 @@ impl ExecSession {
     ) -> Self {
         Self {
             interaction: Mutex::new(()),
+            generation: proteus_contracts::domain::new_execution_id(),
             output: Mutex::new(SessionOutput {
                 buffer: BoundedOutput::default(),
                 readers: ReaderCompletions::new(tty),

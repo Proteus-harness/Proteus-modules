@@ -184,6 +184,9 @@ fn execute_command(
         "escalated": escalated,
         "tty": tty,
     });
+    if !collected.exited {
+        metadata["exec_generation"] = json!(session.generation);
+    }
     if let Some(receipt) = capture.and_then(|store| store.metadata(session.capture.as_ref())) {
         metadata["source_capture"] = receipt;
     }
@@ -276,6 +279,7 @@ fn write_stdin_impl(
     let mut metadata = json!({
         "yield_time_ms": yield_time_ms,
         "stdin_bytes": chars.len(),
+        "exec_generation": session.generation,
         "tty": session.tty,
         "sandbox": session.sandbox.as_ref().map(SandboxKind::label),
     });

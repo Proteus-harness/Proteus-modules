@@ -128,13 +128,13 @@ fn projection_restores_whole_blocks_and_never_edits_the_journal() {
         m["exclude"] = json!([id]);
     });
     let result = s.send(&original);
-    assert_eq!(result.len(), 4);
+    assert_eq!(result.len(), 5);
     assert_eq!(result[1], original[0]);
     assert_eq!(result[2], original[3]);
-    assert_eq!(result[3], original[4]);
+    assert_eq!(result[4], original[4]);
     assert_eq!(result[0].parts[0].scope, PartScope::Request);
     assert!(
-        serde_json::to_string(&result[0])
+        serde_json::to_string(&result[3])
             .unwrap()
             .contains("tests passed")
     );
@@ -153,12 +153,13 @@ fn projection_restores_whole_blocks_and_never_edits_the_journal() {
     );
     assert_eq!(
         s.send(&conversation()).len(),
-        4,
+        5,
         "transport IDs may change on resume"
     );
     s.edit(|m| m["exclude"] = json!([]));
     let restored = s.send(&original);
-    assert_eq!(&restored[1..], &original);
+    assert_eq!(&restored[1..5], &original[..4]);
+    assert_eq!(restored[6], original[4]);
     assert_eq!(s.json("work/memory.json")["baseRevision"], 2);
     assert_eq!(s.first()["excluded"], false);
     assert_eq!(s.json("last-good.json")["notes"], "tests passed");
@@ -186,13 +187,21 @@ fn malformed_foreign_oversize_and_stale_edits_keep_the_last_good_view() {
         ("exclude", json!([id, id])),
     ] {
         s.edit(|m| m[field] = value);
-        assert_eq!(s.send(&history).len(), 4);
+        assert_eq!(s.send(&history).len(), 6);
         assert_eq!(s.json("meter.json")["editRejected"], true);
         assert_eq!(s.json("work/memory.json"), accepted);
     }
     for bytes in [vec![b'{'], vec![b'x'; 512 * 1024 + 1]] {
         fs::write(s.path("work/memory.json"), bytes).unwrap();
-        assert_eq!(s.send(&history).len(), 4);
+        let rejected = s.send(&history);
+        assert_eq!(rejected.len(), 6);
+        assert_eq!(&rejected[4], history.last().unwrap());
+        assert!(
+            serde_json::to_string(&rejected[5])
+                .unwrap()
+                .contains("edit rejected")
+        );
+        assert_eq!(s.json("meter.json")["editRejected"], true);
         assert_eq!(s.json("work/memory.json"), accepted);
     }
     let draft = s.path("work/memory.json");
@@ -222,7 +231,7 @@ fn edited_exclusion_wins_before_safety_compaction_but_manual_compact_archives_th
         HookResponse::ContextPreparationDiagnostics { .. }
     ));
     assert_eq!(host.0.load(Ordering::Relaxed), 0);
-    assert_eq!(s.send(&history).len(), 4);
+    assert_eq!(s.send(&history).len(), 5);
     let HookResponse::ContextPreparation { output } = s.prepare(&history, true, 64000, &mut host)
     else {
         panic!("manual compaction should create a checkpoint");
@@ -298,13 +307,19 @@ fn a_large_index_stays_on_disk_and_only_counters_and_notes_reach_the_request() {
     };
     let meter = session.json("meter.json");
     assert_eq!(meter["blocks"], 5500);
+    assert_eq!(meter["atLeast80Percent"], true);
+    assert!(
+        serde_json::to_string(messages.last().unwrap())
+            .unwrap()
+            .contains("80% full")
+    );
     assert_eq!(meter["previousUsage"]["cachedInputTokens"], 300);
     let index = fs::read_to_string(session.path("index.jsonl")).unwrap();
     assert_eq!(index.lines().count(), 5500);
     let first = session.first();
     assert!(first["preview"].as_str().unwrap().len() <= 120);
-    assert_eq!(messages.last(), history.last());
-    let marker = &messages[messages.len() - 2];
+    assert_eq!(messages.get(messages.len() - 2), history.last());
+    let marker = &messages[messages.len() - 3];
     let encoded = serde_json::to_string(marker).unwrap();
     assert!(!encoded.contains(first["id"].as_str().unwrap()));
     assert!(encoded.len() < 1000);
@@ -336,7 +351,7 @@ fn tool_results_keep_the_turn_prefix_but_update_the_live_meter() {
     assert_eq!(&new_turn[1..], &history);
     session.edit(|m| m["notes"] = json!("new evidence"));
     let changed = session.send(&history[..3]);
-    assert_ne!(initial[0].parts[0].payload, changed[0].parts[0].payload);
+    assert_eq!(initial[0].parts[0].payload, changed[0].parts[0].payload);
 }
 
 #[test]
@@ -363,4 +378,82 @@ fn only_clean_unfiltered_preparation_can_skip_block_indexing() {
     assert!(needs_scan());
     s.send(&messages);
     assert!(needs_scan(), "accepted exclusions still filter the input");
+}
+
+#[test]
+fn notes_pin_to_a_safe_boundary_and_late_pruning_keeps_the_earlier_prefix() {
+    let session = Session::new();
+    let mut history = conversation();
+    history.push(CanonicalMessage::text(
+        MessageRole::Assistant,
+        "remove this",
+    ));
+    history.push(CanonicalMessage::text(MessageRole::User, "keep this"));
+    let before = session.send(&history);
+    let index = fs::read_to_string(session.path("index.jsonl")).unwrap();
+    let late: Value = serde_json::from_str(index.lines().last().unwrap()).unwrap();
+    session.edit(|m| {
+        m["notes"] = json!("first revision");
+        m["exclude"] = json!([late["id"]]);
+    });
+    let edited = session.send(&history);
+    assert_eq!(before[0].parts[0].payload, edited[0].parts[0].payload);
+    assert_eq!(&before[1..6], &edited[1..6]);
+    assert_eq!(edited.last(), history.last());
+    assert!(
+        serde_json::to_string(&edited[6])
+            .unwrap()
+            .contains("first revision")
+    );
+    assert_eq!(edited[6].parts[0].scope, PartScope::Request);
+    history.push(CanonicalMessage::text(
+        MessageRole::Assistant,
+        "next answer",
+    ));
+    history.push(CanonicalMessage::text(MessageRole::User, "again"));
+    let continued = session.send(&history);
+    for (a, b) in continued.iter().zip(&edited) {
+        assert_eq!(a.parts[0].payload, b.parts[0].payload);
+    }
+    session.edit(|m| m["notes"] = json!("second revision"));
+    let next = session.send(&history);
+    assert_eq!(next.last(), history.last());
+    assert!(
+        serde_json::to_string(&next[8])
+            .unwrap()
+            .contains("second revision")
+    );
+    assert!(
+        next.iter()
+            .all(|m| !serde_json::to_string(m).unwrap().contains("first revision"))
+    );
+}
+
+#[test]
+fn exclusions_alone_do_not_move_notes_and_bad_hints_cannot_change_the_text() {
+    let session = Session::new();
+    let mut history = conversation();
+    session.send(&history);
+    session.edit(|m| m["notes"] = json!("pin here"));
+    let before = session.send(&history);
+    history.push(CanonicalMessage::text(MessageRole::Assistant, "new result"));
+    history.push(CanonicalMessage::text(MessageRole::User, "next"));
+    session.send(&history);
+    let index = fs::read_to_string(session.path("index.jsonl")).unwrap();
+    let late: Value = serde_json::from_str(index.lines().last().unwrap()).unwrap();
+    session.edit(|m| m["exclude"] = json!([late["id"]]));
+    let after = session.send(&history);
+    assert_eq!(after.len(), before.len() + 1);
+    for (a, b) in before.iter().zip(&after) {
+        assert_eq!(a.parts[0].payload, b.parts[0].payload);
+    }
+    fs::write(session.path("notes-position"), [0xff]).unwrap();
+    let restored = session.send(&history);
+    assert!(
+        serde_json::to_string(&restored)
+            .unwrap()
+            .contains("pin here")
+    );
+    assert_eq!(restored.last(), history.last());
+    assert_eq!(session.json("meter.json")["excluded"], 1);
 }

@@ -1,5 +1,7 @@
 //! Read-only projection of the unfiltered request. Only complete, unambiguous
 //! conversation segments may be excluded. No journal or message is modified.
+mod completed;
+
 use std::{collections::HashMap, ops::Range};
 
 use proteus_contracts::{
@@ -13,6 +15,7 @@ use sha2::{Digest, Sha256};
 pub(super) struct Block {
     pub id: String,
     pub range: Range<usize>,
+    completed: bool,
     pub label: String,
     pub preview: String,
     pub bytes: usize,
@@ -67,6 +70,7 @@ fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
         *counts.entry(id).or_default() += 1;
     }
 
+    let completed = completed::completed(&messages[..boundary], &counts);
     let mut blocks = Vec::new();
     let mut occurrences = HashMap::<[u8; 32], u64>::new();
     let mut cursor = 0;
@@ -99,9 +103,20 @@ fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
         // Message, part and call IDs are transport identities. Hash framed
         // visible fields instead, without cloning long transcripts per scan.
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let retired = completed.contains(&start) && group.len() == 2;
+        if retired {
+            // Late eligibility must not renumber any previously indexed
+            // block with the same visible output (including reused handles).
+            hash.update(b"retired-v1");
+            if let ContentPart::ToolResult { result } = &group[1].parts[0].payload
+                && let Some(generation) = result.metadata["exec_generation"].as_str()
+            {
+                hash.update(generation.as_bytes());
+            }
+        }
         let mut bytes = 0;
         let mut preview = String::new();
-        let Some(label) = project(group, |field| {
+        let Some(label) = project(group, retired, |field| {
             if preview.is_empty() && !field.starts_with('[') {
                 let line = field.lines().next().unwrap_or("").trim();
                 preview.push_str(&line[..line.floor_char_boundary(120.min(line.len()))]);
@@ -123,6 +138,7 @@ fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
         blocks.push(Block {
             id,
             range,
+            completed: retired,
             label,
             preview,
             bytes,
@@ -136,7 +152,7 @@ pub(super) fn archive(block: &Block, messages: &[CanonicalMessage]) -> String {
         return String::new();
     };
     let mut text = String::with_capacity(block.bytes);
-    if project(group, |field| {
+    if project(group, block.completed, |field| {
         text.push_str(field);
         text.push('\n');
     })
@@ -147,7 +163,11 @@ pub(super) fn archive(block: &Block, messages: &[CanonicalMessage]) -> String {
     text
 }
 
-fn project(group: &[CanonicalMessage], mut emit: impl FnMut(&str)) -> Option<String> {
+fn project(
+    group: &[CanonicalMessage],
+    completed: bool,
+    mut emit: impl FnMut(&str),
+) -> Option<String> {
     let mut pending = HashMap::new();
     let mut tools = 0;
     let mut label = "assistant";
@@ -175,7 +195,13 @@ fn project(group: &[CanonicalMessage], mut emit: impl FnMut(&str)) -> Option<Str
                     }
                 }
                 (true, PartProvenance::Model, ContentPart::ToolCall { call }) => {
-                    let (name, subject) = tool(call)?;
+                    let (name, subject) = match call.name.as_str() {
+                        "spawn_agent" if completed => {
+                            ("spawn_agent", call.args["task_name"].as_str())
+                        }
+                        "wait_agent" if completed => ("wait_agent", None),
+                        _ => tool(call)?,
+                    };
                     tools += 1;
                     if call.id.is_empty()
                         || pending.insert(call.id.as_str(), (tools, name)).is_some()
@@ -194,15 +220,14 @@ fn project(group: &[CanonicalMessage], mut emit: impl FnMut(&str)) -> Option<Str
                         .tool_call_id
                         .as_ref()
                         .is_some_and(|id| id != &result.call_id)
-                        || protected(&result.metadata)
-                        || !result.metadata["session_id"].is_null()
-                        || (name == "write_stdin" && result.metadata["exited"] != true)
-                        || (name == "shell"
-                            && result
-                                .output
-                                .lines()
-                                .take(2)
-                                .any(|line| line.starts_with("Process running with session ID ")))
+                        || (!completed
+                            && (protected(&result.metadata)
+                                || !result.metadata["session_id"].is_null()
+                                || (name == "write_stdin" && result.metadata["exited"] != true)
+                                || (name == "shell"
+                                    && result.output.lines().take(2).any(|line| {
+                                        line.starts_with("Process running with session ID ")
+                                    }))))
                     {
                         return None;
                     }
@@ -246,10 +271,13 @@ fn project(group: &[CanonicalMessage], mut emit: impl FnMut(&str)) -> Option<Str
 }
 
 fn protected(value: &Value) -> bool {
+    value["exited"] == false || protected_flags(value)
+}
+
+fn protected_flags(value: &Value) -> bool {
     ["secret", "is_secret", "background", "running", "pending"]
         .iter()
         .any(|key| value[*key] == true)
-        || value["exited"] == false
         || matches!(
             value["status"].as_str(),
             Some("running" | "pending" | "in_progress" | "queued")

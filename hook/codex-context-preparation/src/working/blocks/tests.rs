@@ -320,3 +320,139 @@ fn only_terminal_polls_can_archive_output_and_never_stdin() {
     ];
     assert!(scan_for_archive(&live).is_empty());
 }
+
+fn pair(id: &str, name: &str, args: Value, output: &str, meta: Value) -> [CanonicalMessage; 2] {
+    let result = ToolResult::ok(id.into(), output).with_metadata(meta);
+    [
+        CanonicalMessage::new(MessageRole::Assistant, vec![call(id, name, args)]),
+        CanonicalMessage::new(MessageRole::Tool, vec![ContentPart::ToolResult { result }])
+            .with_tool_call_id(id.into()),
+    ]
+}
+
+#[test]
+fn a_closed_process_retires_its_launch_and_polls_but_not_stdin_or_an_unrelated_handle() {
+    let generation = proteus_contracts::domain::new_execution_id();
+    let live = json!({"session_id":42,"exited":false,"exec_generation":generation});
+    let launch = pair(
+        "start",
+        "exec_command",
+        json!({"cmd":"cargo test"}),
+        "Wall time: 0.1 seconds\nProcess running with session ID 42",
+        live.clone(),
+    );
+    let poll = pair(
+        "poll",
+        "write_stdin",
+        json!({"session_id":42,"chars":"private"}),
+        "partial",
+        live.clone(),
+    );
+    let mut messages = Vec::from(launch);
+    messages.extend(poll);
+    assert!(scan_for_archive(&messages).is_empty());
+    let done = json!({"session_id":null,"exited":true,"exec_generation":generation});
+    for wrong in [
+        json!({"exited":true}),
+        json!({"exec_generation":proteus_contracts::domain::new_execution_id(),"exited":true}),
+        json!({"exec_generation":generation,"exited":true,"secret":true}),
+        json!({"exec_generation":generation,"exited":true,"pending":true}),
+    ] {
+        let mut history = messages.clone();
+        history.extend(pair(
+            "end",
+            "write_stdin",
+            json!({"session_id":42}),
+            "ok",
+            wrong,
+        ));
+        assert!(
+            scan_for_archive(&history)
+                .iter()
+                .all(|block| block.range.start >= 4)
+        );
+    }
+    let mut wrong = messages.clone();
+    wrong.extend(pair(
+        "end",
+        "write_stdin",
+        json!({"session_id":43}),
+        "ok",
+        done.clone(),
+    ));
+    assert!(scan_for_archive(&wrong).iter().all(|b| b.range.start >= 4));
+    messages.extend(pair(
+        "end",
+        "write_stdin",
+        json!({"session_id":42}),
+        "ok",
+        done,
+    ));
+    assert!(
+        scan(&messages).is_empty(),
+        "protect the fresh terminal exchange"
+    );
+    messages.push(text("next"));
+    let blocks = scan(&messages);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(
+        blocks.iter().map(|b| b.range.clone()).collect::<Vec<_>>(),
+        [0..2, 2..4, 4..6]
+    );
+    let body = blocks
+        .iter()
+        .map(|b| archive(b, &messages))
+        .collect::<String>();
+    assert!(body.contains("cargo test") && body.contains("partial"));
+    assert!(!body.contains("private") && !body.contains(&generation.to_string()));
+    messages.extend(pair(
+        "duplicate",
+        "exec_command",
+        json!({"cmd":"echo"}),
+        "running",
+        live,
+    ));
+    assert!(
+        scan_for_archive(&messages)
+            .iter()
+            .all(|b| b.range.start >= 4 && b.range.start < 7)
+    );
+}
+
+#[test]
+fn completion_is_specific_to_a_child_and_generation_and_does_not_consume_the_report() {
+    let launch = pair(
+        "launch",
+        "spawn_agent",
+        json!({"agent_type":"explore","task_name":"child","message":"private"}),
+        r#"{"schema_version":1,"path":"/root/child","task_name":"child","agent_type":"explore","generation":1,"status":"running"}"#,
+        json!({"tool":"spawn_agent","path":"/root/child"}),
+    );
+    for (generation, status, timed_out, expected) in [
+        (1, "running", false, 0),
+        (1, "completed", true, 0),
+        (2, "completed", false, 1),
+        (1, "completed", false, 2),
+    ] {
+        let mut history = launch.to_vec();
+        let report = json!({"timed_out":timed_out,"agents":[{"path":"/root/child","task_name":"child","agent_type":"explore","generation":generation,"status":status,"summary":"done"}]});
+        history.extend(pair(
+            "wait",
+            "wait_agent",
+            json!({}),
+            &report.to_string(),
+            json!({"tool":"wait_agent"}),
+        ));
+        history.push(text("tail"));
+        let blocks = scan(&history);
+        assert_eq!(blocks.len(), expected);
+        if expected > 0 {
+            let last = blocks.last().unwrap();
+            assert_eq!(last.range, 2..4);
+            assert!(archive(last, &history).contains("done"));
+        }
+        if expected == 2 {
+            assert!(!archive(&blocks[0], &history).contains("private"));
+        }
+    }
+}

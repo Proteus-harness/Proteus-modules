@@ -153,6 +153,16 @@ fn exec_command_keeps_session_and_write_stdin_interacts() {
     );
     assert_eq!(finished["metadata"]["exited"], true, "{finished}");
     assert_eq!(finished["metadata"]["exit_code"], 0);
+    let generation = &started["metadata"]["exec_generation"];
+    assert!(generation.is_string());
+    assert_eq!(&echoed["metadata"]["exec_generation"], generation);
+    assert_eq!(&finished["metadata"]["exec_generation"], generation);
+    assert!(
+        !finished["output"]
+            .as_str()
+            .unwrap()
+            .contains(generation.as_str().unwrap())
+    );
 
     let error = write_stdin_result(&context, json!({ "session_id": session_id, "chars": "x" }))
         .expect_err("session must be gone");

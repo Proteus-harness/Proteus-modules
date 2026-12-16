@@ -237,6 +237,38 @@ impl Store {
         replace(&path, text.as_bytes())
     }
 
+    // A placement hint, never a source of text or a permission to remove data.
+    // Pin the note to a complete group, not a mutable array offset. A stale
+    // hint after restoring a checkpoint may only choose a new safe boundary.
+    pub fn note_boundary(&self, blocks: &[Block]) -> io::Result<usize> {
+        let path = self.path.join("notes-position");
+        // A change to exclusions alone must not move unchanged notes. The
+        // hint is disposable: a partial or stale file cannot poison a turn.
+        let key = hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            self.memory.notes.as_bytes(),
+        ));
+        let mut previous = Vec::new();
+        if let Ok(file) = regular(&path, false) {
+            file.take(96).read_to_end(&mut previous)?;
+        }
+        if let Ok(previous) = std::str::from_utf8(&previous)
+            && let Some(id) = previous.strip_prefix(&key)
+        {
+            if id.is_empty() {
+                return Ok(0);
+            }
+            if let Some(block) = blocks.iter().find(|b| b.id == id) {
+                return Ok(block.range.end);
+            }
+        }
+        let (id, after) = blocks
+            .last()
+            .map_or(("", 0), |b| (b.id.as_str(), b.range.end));
+        replace(&path, format!("{key}{id}").as_bytes())?;
+        Ok(after)
+    }
+
     pub fn publish(&self, blocks: &[Block], meter: &serde_json::Value) -> io::Result<()> {
         let excluded = self.memory.exclude.iter().collect::<HashSet<_>>();
         let mut index = Vec::new();
