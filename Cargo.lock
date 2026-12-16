@@ -2659,6 +2659,7 @@ name = "record-store"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "hashlink",
  "memchr",
  "ring",
  "rusqlite",

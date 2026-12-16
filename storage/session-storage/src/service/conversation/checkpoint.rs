@@ -96,14 +96,27 @@ pub(super) fn save(backend: &WriterBackend, file: &std::fs::File) -> Result<()> 
         return Ok(());
     }
     let body = encode(&backend.owner, hash, file)?;
-    let tag = backend
-        .writer
-        .seal_checkpoint(&key(true)?, position(*head), &body)?;
+    save_body(backend, &key(true)?, *head, &body)
+}
+
+pub(super) fn save_recovered(backend: &WriterBackend, fold: &Fold) -> Result<()> {
+    let (_, head, hash) = backend.verified.as_ref().context("unverified cold state")?;
+    let (key, body) = working_bytes(&backend.owner, hash, fold)?;
+    save_body(backend, &key, *head, &body)
+}
+
+fn save_body(
+    backend: &WriterBackend,
+    key: &hmac::Key,
+    head: StorageRevision,
+    body: &[u8],
+) -> Result<()> {
+    let tag = backend.writer.seal_checkpoint(key, position(head), body)?;
     ensure!(
         backend.verified_conversation_files(),
         "source changed during checkpoint"
     );
-    publish(&backend.owner, &tag, &body, true)
+    publish(&backend.owner, &tag, body, true)
 }
 
 // Only seed a missing checkpoint after strict replay. A concurrent writer

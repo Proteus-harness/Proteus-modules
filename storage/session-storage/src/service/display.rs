@@ -277,14 +277,14 @@ impl StorageService {
                 })
             })?;
         let revision = fold.revision();
-        // Prepare privately. A rejected stage must not retain its validated history
-        // or pinned sources while another session owns the publication lock.
+        // A display can exceed its staging budget while the verified working
+        // state still fits. Preserve admission independently of display paging.
+        let admission = prepare_writer
+            .then(|| source.stage_writer(owner, &fold))
+            .flatten();
         let prepared = display
             .and_then(|writer| writer.finish_projection(revision))
             .and_then(move |display| {
-                let admission = prepare_writer
-                    .then(|| source.stage_writer(owner, &fold))
-                    .flatten();
                 let state = fold.into_resume(id);
                 if !state_fits(&state) {
                     return None;
@@ -293,12 +293,12 @@ impl StorageService {
                 if display.bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64 {
                     source.release_exclusive_stage_cache();
                 }
-                Some((source, state, display, admission))
+                Some((source, state, display))
             });
         // Only the completed replay has a verified tail. The provisional
         // page cannot create a writer checkpoint. Keep disk I/O outside the lock.
         if revision.session_seq >= 128
-            && let Some((_, _, _, Some(saved))) = &prepared
+            && let Some(saved) = &admission
             && observed.is_some()
             && observed == cache::SourceFiles::observe(owner)
         {
@@ -308,15 +308,15 @@ impl StorageService {
         }
         let mut service = lock_for_read(&self.state, cancelled)?;
         checked_path(&session)?;
-        let Some((source, state, display, admission)) = prepared else {
+        if admission.is_some() {
+            service.admission = admission;
+        }
+        let Some((source, state, display)) = prepared else {
             return service.publish_display(None);
         };
         let identity = views::fresh_snapshot(session, revision, source.fingerprint());
         service.cache_source = observed.and_then(|files| files.verified(&identity, owner));
         let snapshot = SnapshotState::new(identity, Box::new(source), true, None)?;
-        if admission.is_some() {
-            service.admission = admission;
-        }
         service.publish_display(Some(snapshot.project(state, display)))
     }
 }

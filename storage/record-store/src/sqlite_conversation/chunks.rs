@@ -156,7 +156,7 @@ pub(super) fn length(root: &[u8]) -> Result<usize> {
 #[derive(Default)]
 pub(super) struct Reader {
     body: Vec<u8>,
-    blocks: std::collections::HashMap<[u8; KEY], Box<[u8]>>,
+    blocks: hashlink::LinkedHashMap<[u8; KEY], Box<[u8]>>,
     used: usize,
     cache: bool,
 }
@@ -180,8 +180,8 @@ impl Reader {
         )?;
         while let Some((depth, key)) = pending.pop() {
             let mut rows;
-            let block = if let Some(block) = self.blocks.get(&key) {
-                block.as_ref()
+            let block = if let Some(block) = self.blocks.to_back(&key) {
+                &block[..]
             } else {
                 rows = read.query(params![key.as_slice(), MAX_BLOCK as i64])?;
                 let row = rows.next()?.context("missing Conversation chunk")?;
@@ -191,9 +191,11 @@ impl Reader {
                     "Conversation chunk digest mismatch"
                 );
                 if self.cache {
-                    if self.used + block.len() > 12 * 1024 * 1024 || self.blocks.len() >= 8192 {
-                        self.blocks.clear();
-                        self.used = 0;
+                    // A checkpoint can exceed the budget by itself. Evict only
+                    // the coldest blocks rather than flushing the shared prefix.
+                    while self.used + block.len() > 24 * 1024 * 1024 || self.blocks.len() >= 8192 {
+                        let (_, evicted) = self.blocks.pop_front().expect("nonempty block cache");
+                        self.used -= evicted.len();
                     }
                     self.used += block.len();
                     self.blocks.insert(key, Box::from(block));

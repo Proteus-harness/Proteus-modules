@@ -445,6 +445,7 @@ fn activity_handle(root: &Path) -> std::io::Result<std::fs::File> {
 // A display replay can hand off one bounded, anonymous fold. The writer
 // rechecks the sealed base and the complete physical tail under its lease.
 enum SavedFold {
+    Replayed(Box<Fold>),
     Anonymous(suspended::StagedFold),
     Authenticated(Vec<u8>),
     Working(Box<Fold>, cache::SourceFiles),
@@ -510,6 +511,25 @@ pub(super) struct WriterBackend {
 }
 
 impl WriterBackend {
+    // A cold writer used to unpack the entire tail to check its receipts,
+    // then unpack it again to rebuild the typed state. Collect both in one
+    // pinned visit. The lease still verifies the physical rows and chunks.
+    fn cold_admission(owner: &ConversationOwner) -> Result<Option<Box<Admission>>> {
+        if open_tail(owner)?.head().session_seq < 128 {
+            return Ok(None);
+        }
+        let id = owner.launch.binding.session_id;
+        let (_, tail, hash, fold) = replay_pinned(owner, id, &|| false, |fold, record, _| {
+            fold.apply_replayed(id, record.into(), |_| {})
+        })?;
+        Ok(Some(Box::new(Admission {
+            owner: owner.clone(),
+            fold: SavedFold::Replayed(Box::new(fold)),
+            proof: tail.verified_tail()?,
+            hash,
+        })))
+    }
+
     pub(super) fn open(
         owner: ConversationOwner,
         slot: &mut Option<Box<Admission>>,
@@ -524,6 +544,10 @@ impl WriterBackend {
                 _ => true,
             })
             .or_else(|| load_checkpoint(&owner).map(|(_, saved)| saved));
+        let candidate = match candidate {
+            Some(saved) => Some(saved),
+            None => Self::cold_admission(&owner)?,
+        };
         let (writer, reused) = CanonicalWriter::open_reusing(
             &owner.root,
             &binding,
@@ -540,7 +564,9 @@ impl WriterBackend {
             working_at: None,
         };
         let fold = candidate.filter(|_| reused).and_then(|saved| {
+            let cold = matches!(saved.fold, SavedFold::Replayed(_));
             let fold = match saved.fold {
+                SavedFold::Replayed(fold) => *fold,
                 SavedFold::Working(fold, files) => {
                     if cache::SourceFiles::observe(&backend.owner).as_ref() != Some(&files) {
                         return None;
@@ -553,7 +579,15 @@ impl WriterBackend {
             };
             backend.files = cache::SourceFiles::observe(&backend.owner);
             backend.idle_tip = Some((fold.revision(), saved.hash));
-            backend.restore_suspended_fold(&fold).then_some(fold)
+            if !backend.restore_suspended_fold(&fold) {
+                return None;
+            }
+            // A cancelled first turn may never append. Keep the recovered
+            // boundary without writing a turn or modifying the journal.
+            if cold {
+                let _ = checkpoint::save_recovered(&backend, &fold);
+            }
+            Some(fold)
         });
         Ok((Box::new(backend), fold))
     }

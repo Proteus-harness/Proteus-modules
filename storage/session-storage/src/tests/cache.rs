@@ -550,3 +550,49 @@ fn authenticated_writer_checkpoint_survives_restart_and_rejects_edits_and_stale_
     assert_eq!(restart(&mut f), 129);
     assert_eq!(f.snapshot().content_sha256, advanced.content_sha256);
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn cold_writer_preserves_recovery_without_a_first_turn_commit() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    for i in 0..130 {
+        f.append_owned(vec![text(&format!("row {i}"))]);
+    }
+    let session = f.descriptor.session.clone();
+    let expected = f
+        .service
+        .execute(Resume {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    let hash = f.snapshot().content_sha256;
+    drop(f.service);
+
+    // No display pass, hibernation, or TurnSettled between the two opens.
+    for decoded in [130, 0] {
+        let service = StorageService::conversation();
+        crate::diagnostics::reset();
+        let Writer { revision, lease } = service
+            .execute(AcquireWriter {
+                session: session.clone(),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(revision, f.revision);
+        assert_eq!(service.execute(Resume { lease }).unwrap(), expected);
+        assert_eq!(crate::diagnostics::get().decoded, decoded);
+        let Snapshot { snapshot } = service
+            .execute(OpenSnapshot {
+                session: session.clone(),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(snapshot.content_sha256, hash);
+    }
+}
