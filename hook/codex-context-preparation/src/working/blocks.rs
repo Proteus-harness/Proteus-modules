@@ -98,7 +98,7 @@ fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
         }
         // Message, part and call IDs are transport identities. Hash framed
         // visible fields instead, without cloning long transcripts per scan.
-        let mut hash = Sha256::new();
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         let mut bytes = 0;
         let mut preview = String::new();
         let Some(label) = project(group, |field| {
@@ -106,13 +106,13 @@ fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
                 let line = field.lines().next().unwrap_or("").trim();
                 preview.push_str(&line[..line.floor_char_boundary(120.min(line.len()))]);
             }
-            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(&(field.len() as u64).to_be_bytes());
             hash.update(field.as_bytes());
             bytes += field.len() + 1;
         }) else {
             continue;
         };
-        let key: [u8; 32] = hash.finalize().into();
+        let key: [u8; 32] = hash.finish().as_ref().try_into().expect("SHA256");
         let ordinal = occurrences.entry(key).or_default();
         let digest = Sha256::new()
             .chain_update(key)

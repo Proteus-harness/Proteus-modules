@@ -39,7 +39,7 @@ impl HookModule for WorkingContext {
         };
         let session = agent.session_id.to_string();
         let path = proteus_working_context::session_dir(&input.cwd, &session).map_err(error)?;
-        invoke(input.event.clone(), path, &session, host)
+        invoke(&input.event, path, &session, host)
     }
 
     fn invoke_json(
@@ -66,7 +66,7 @@ fn relevant(event: &HookEvent) -> bool {
 }
 
 fn invoke(
-    event: HookEvent,
+    event: &HookEvent,
     path: PathBuf,
     session: &str,
     host: &mut dyn HookModuleHost,
@@ -77,23 +77,36 @@ fn invoke(
             request,
         } if request.operation == ModelOperation::Complete => {
             let mut store = Store::open(path, session).map_err(error)?;
-            project(request, &mut store)
+            project(request.clone(), &mut store)
         }
         HookEvent::BeforeContext {
-            mut input,
-            mut output,
+            input,
+            output,
             model_capabilities,
             ..
         } => {
-            input.messages = std::mem::take(&mut output.messages);
+            // Only the accepted output is visible to this handler. Do not
+            // clone a second full history just to overwrite it.
+            let mut prepared_input = proteus_contracts::contracts::ContextPreparationInput::new(
+                output.messages.clone(),
+                input.request.clone(),
+            )
+            .with_token_estimate(input.token_estimate)
+            .with_window_tokens(input.window_tokens);
+            prepared_input.reason = input.reason.clone();
+            let mut input = prepared_input;
             let mut store = Store::open(path, session).map_err(error)?;
             // The pre-turn view omits the new user message. Use the complete
             // settled tail, but validate new edits against the *published* index.
-            let blocks = blocks::scan_for_archive(&input.messages);
-            store
-                .update(&blocks, &input.messages, false)
-                .map_err(error)?;
-            let hidden = remove(&mut input.messages, &blocks, &store.memory.exclude);
+            let hidden = if store.requires_projection() {
+                let blocks = blocks::scan_for_archive(&input.messages);
+                store
+                    .update(&blocks, &input.messages, false)
+                    .map_err(error)?;
+                remove(&mut input.messages, &blocks, &store.memory.exclude)
+            } else {
+                0
+            };
             if hidden > 0 || output.changed {
                 // The host hint may describe the unfiltered journal or an
                 // earlier projection. Never subtract exclusions twice.
@@ -108,7 +121,9 @@ fn invoke(
                 trigger_tokens: manual.then_some(1),
                 stream_max_retries: config::DEFAULT_STREAM_MAX_RETRIES,
             };
-            let remote = model_capabilities.is_some_and(|c| c.supports_compaction);
+            let remote = model_capabilities
+                .as_ref()
+                .is_some_and(|c| c.supports_compaction);
             let prepared =
                 compaction::compact_with_archive(input, &config, remote, host, move |messages| {
                     for block in blocks::scan_for_archive(messages) {

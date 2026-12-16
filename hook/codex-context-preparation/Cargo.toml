@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 proteus-working-context = { path = "../../support/working-context" }
 sha2 = "0.11"
+ring = "0.17"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"

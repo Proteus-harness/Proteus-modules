@@ -125,6 +125,15 @@ impl Store {
         })
     }
 
+    // No block IDs are needed for a clean, unfiltered preflight. Invalid
+    // drafts must still pass through update() for rejection and repair.
+    pub fn requires_projection(&self) -> bool {
+        !self.memory.exclude.is_empty()
+            || !matches!(
+                read_memory(&self.path.join(DRAFT)), Ok(Some(m)) if m == self.memory
+            )
+    }
+
     fn permitted(&self, next: &Memory, blocks: &[Block]) -> io::Result<bool> {
         if !next.valid(&self.memory.session) || self.memory.revision != next.revision {
             return Ok(false);

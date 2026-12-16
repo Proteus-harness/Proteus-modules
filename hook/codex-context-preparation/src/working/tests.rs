@@ -58,7 +58,7 @@ impl Session {
             .with_token_estimate(Some(crate::remote_history::estimate_messages(messages)));
         let output = ContextPreparationOutput::unchanged(input.messages.clone());
         invoke(
-            HookEvent::BeforeContext {
+            &HookEvent::BeforeContext {
                 input,
                 output,
                 model_capabilities: None,
@@ -337,4 +337,30 @@ fn tool_results_keep_the_turn_prefix_but_update_the_live_meter() {
     session.edit(|m| m["notes"] = json!("new evidence"));
     let changed = session.send(&history[..3]);
     assert_ne!(initial[0].parts[0].payload, changed[0].parts[0].payload);
+}
+
+#[test]
+fn only_clean_unfiltered_preparation_can_skip_block_indexing() {
+    let s = Session::new();
+    let messages = conversation();
+    s.send(&messages);
+    let needs_scan = || {
+        Store::open(s.path(""), "abc")
+            .unwrap()
+            .requires_projection()
+    };
+    assert!(!needs_scan());
+    s.edit(|m| m["notes"] = json!("remember"));
+    assert!(needs_scan());
+    s.send(&messages);
+    assert!(!needs_scan());
+    fs::write(s.path("work/memory.json"), b"{").unwrap();
+    assert!(needs_scan());
+    s.send(&messages);
+    assert!(!needs_scan());
+    let id = s.first()["id"].clone();
+    s.edit(|m| m["exclude"] = json!([id]));
+    assert!(needs_scan());
+    s.send(&messages);
+    assert!(needs_scan(), "accepted exclusions still filter the input");
 }
