@@ -5,7 +5,9 @@ use super::{control::ConversationOwner, prepared, *};
 use crate::backend::{Append, PageCursor, RecordSnapshot};
 use record_store::object_io::lower_hex;
 use record_store::{
-    sqlite_conversation::{CanonicalAppend, CanonicalRevision, CanonicalSnapshot, CanonicalWriter},
+    sqlite_conversation::{
+        CanonicalAppend, CanonicalRecord, CanonicalRevision, CanonicalSnapshot, CanonicalWriter,
+    },
     sqlite_stage::PinnedStage,
 };
 use sha2::{Digest, Sha256 as HashContext};
@@ -135,7 +137,7 @@ pub(super) fn replay_fold(
             apply(&mut fold, record)?;
             Ok(fold.revision())
         },
-        |_| {},
+        None,
     )?;
     Ok(fold)
 }
@@ -172,7 +174,7 @@ fn capture(
     apply: impl FnMut(JournalRecord, StorageRevision) -> Result<StorageRevision>,
 ) -> Result<(Arc<VerifiedPrefix>, CanonicalSnapshot, HashContext)> {
     let mut hash = HashContext::new();
-    let (stage, tail) = replay_rows(owner, id, cancelled, apply, |body| hash.update(body))?;
+    let (stage, tail) = replay_rows(owner, id, cancelled, apply, Some(&mut hash))?;
     let prefix = Arc::new(VerifiedPrefix {
         stage: StageMutex::new(stage),
         root: Box::from(owner.root.as_path()),
@@ -186,7 +188,7 @@ fn replay_rows(
     id: SessionId,
     cancelled: &dyn Fn() -> bool,
     mut apply: impl FnMut(JournalRecord, StorageRevision) -> Result<StorageRevision>,
-    mut observe: impl FnMut(&[u8]) + Send,
+    mut fingerprint: Option<&mut HashContext>,
 ) -> Result<(PinnedStage, CanonicalSnapshot)> {
     ensure!(
         owner.launch.binding.session_id == id,
@@ -208,7 +210,9 @@ fn replay_rows(
             decode(&owner.root, id, sequence, Uuid::parse_str(key)?, body)?,
             head,
         )?;
-        observe(body);
+        if let Some(hash) = &mut fingerprint {
+            hash.update(body);
+        }
         Ok(())
     })?;
     ensure!(
@@ -241,7 +245,9 @@ fn replay_rows(
                 row.body,
             )?;
             consume(row.receipt, record)?;
-            observe(row.body);
+            if let Some(hash) = &mut fingerprint {
+                hash.update(row.body);
+            }
             Ok(())
         })?;
         tail
@@ -250,7 +256,7 @@ fn replay_rows(
             let (tx, rx) = std::sync::mpsc::sync_channel(0);
             let reader =
                 std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                    tail.visit_after(base.session_seq, |row| {
+                    visit_tail(&tail, base.session_seq, fingerprint, |row| {
                         let record = decode(
                             &owner.root,
                             id,
@@ -258,7 +264,6 @@ fn replay_rows(
                             row.receipt.record_id,
                             row.body,
                         )?;
-                        observe(row.body);
                         tx.send((row.receipt, record))
                             .map_err(|_| anyhow::anyhow!("Conversation read canceled"))
                     })?;
@@ -278,6 +283,56 @@ fn replay_rows(
         "Conversation head changed or read was canceled"
     );
     Ok((stage, tail))
+}
+
+// The digest covers the exact logical byte stream, including repeated data in
+// older checkpoints. Hash it in order alongside authenticated reads and JSON
+// decoding. A fixed pool bounds the extra payload even for multi-MiB records.
+fn visit_tail(
+    tail: &CanonicalSnapshot,
+    after: u64,
+    fingerprint: Option<&mut HashContext>,
+    mut visit: impl FnMut(CanonicalRecord<'_>) -> Result<()>,
+) -> Result<()> {
+    use std::sync::mpsc::sync_channel;
+    const BLOCK: usize = 512 * 1024;
+    const BLOCKS: usize = 24;
+    let Some(hash) = fingerprint else {
+        return tail.visit_after(after, visit);
+    };
+
+    std::thread::scope(|scope| {
+        let (submit, jobs) = sync_channel::<Vec<u8>>(BLOCKS);
+        let (recycle, pool) = sync_channel(BLOCKS);
+        for _ in 0..BLOCKS {
+            recycle.send(Vec::new()).expect("local buffer pool");
+        }
+        let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+            for mut bytes in jobs {
+                hash.update(&bytes);
+                bytes.clear();
+                if recycle.send(bytes).is_err() {
+                    break;
+                }
+            }
+        })?;
+        let result = tail.visit_after(after, |row| {
+            for part in row.body.chunks(BLOCK) {
+                let mut buf = pool.recv().context("Conversation fingerprint stopped")?;
+                buf.reserve_exact(part.len());
+                buf.extend_from_slice(part);
+                submit
+                    .send(buf)
+                    .map_err(|_| anyhow::anyhow!("Conversation fingerprint stopped"))?;
+            }
+            visit(row)
+        });
+        drop(submit);
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("Conversation fingerprint panicked"))?;
+        result
+    })
 }
 
 // The sealed stage, its image root and its row boundary travel together.

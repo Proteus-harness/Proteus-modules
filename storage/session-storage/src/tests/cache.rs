@@ -395,9 +395,14 @@ fn long_conversation_validates_parallel_decodes_in_record_order() {
     use SessionStorageResponse::*;
     let mut f = Fixture::with_service(StorageService::conversation());
     for i in 0..135 {
-        let size = if i % 5 == 0 { 70_000 } else { 5 };
+        let size = match i {
+            2 | 134 => 600_000, // Span fingerprint blocks before cancellation and at EOF.
+            _ if i % 5 == 0 => 70_000,
+            _ => 5,
+        };
         f.append_owned(vec![text(&format!("{i} {}", "x".repeat(size)))]);
     }
+    let expected = f.snapshot().content_sha256;
     let session = f.descriptor.session.clone();
     let reader = StorageService::conversation();
     let checks = std::cell::Cell::new(0);
@@ -417,8 +422,8 @@ fn long_conversation_validates_parallel_decodes_in_record_order() {
     assert!(matches!(
         reader.execute(open()).unwrap(),
         DisplaySnapshot {
-            projection: Some(_)
-        }
+            projection: Some(projection)
+        } if projection.snapshot.content_sha256 == expected
     ));
     assert_eq!(crate::diagnostics::get().decoded, 135);
     let Writer { revision, .. } = reader.execute(AcquireWriter { session }).unwrap() else {
