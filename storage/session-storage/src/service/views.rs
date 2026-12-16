@@ -4,7 +4,9 @@ use super::catalog::{
 };
 use super::*;
 use crate::display::DisplayRecords;
-use proteus_contracts::contracts::session_storage::StorageResumeState;
+use proteus_contracts::contracts::session_storage::{
+    StorageConversation, StorageHistoryPoint, StorageResumeState,
+};
 
 pub(super) type PreparedDisplay = (SnapshotState, StorageResumeState);
 
@@ -16,6 +18,23 @@ impl SnapshotState {
     ) -> PreparedDisplay {
         self.display = Some(rows);
         (self, state)
+    }
+
+    #[cfg(all(unix, feature = "private-conversation"))]
+    fn resident_conversation_fold<'a>(
+        &self,
+        writers: &'a HashMap<SessionLocator, Writer>,
+        admission: Option<&'a conversation::Admission>,
+    ) -> Result<Option<&'a Fold>> {
+        let snapshot = &self.identity;
+        let fold = writers
+            .get(&snapshot.session)
+            .and_then(|writer| writer.conversation_fold(snapshot))
+            .or_else(|| admission.and_then(|saved| saved.matching_fold(snapshot)));
+        if fold.is_some() && self.is_verified_unchanged()? {
+            return Ok(fold);
+        }
+        Ok(None)
     }
 }
 
@@ -199,6 +218,23 @@ impl State {
         }
         snapshot
     }
+
+    pub(super) fn read_conversation(
+        &mut self,
+        snapshot: StorageSnapshot,
+        point: StorageHistoryPoint,
+    ) -> Result<StorageConversation> {
+        let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if point == StorageHistoryPoint::Current
+            && let Some(fold) =
+                source.resident_conversation_fold(&self.writers, self.admission.as_deref())?
+        {
+            return Ok(fold.conversation());
+        }
+        source.conversation_at(point)
+    }
+
     pub(super) fn read_model_context_before_turn(
         &mut self,
         snapshot: StorageSnapshot,
@@ -207,20 +243,16 @@ impl State {
         // Validate the caller's exact live handle before considering resident
         // state. A writer can be newer than an older pinned snapshot.
         let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
-        let verified = source.is_verified_unchanged()?;
         #[cfg(all(unix, feature = "private-conversation"))]
-        if verified
-            && let Some(fold) = self
-                .writers
-                .get(&snapshot.session)
-                .and_then(|writer| writer.conversation_fold(&snapshot))
+        if let Some(fold) =
+            source.resident_conversation_fold(&self.writers, self.admission.as_deref())?
         {
             return fold
                 .model_context
                 .before_turn(turn_id)
                 .context("model context requested outside the latest admitted turn");
         }
-        if verified
+        if source.is_verified_unchanged()?
             && let Some(writer) = self.writers.get(&snapshot.session)
             && let Some((fold, _)) = writer.fold_at(snapshot.revision, &snapshot.content_sha256)
         {
@@ -241,21 +273,17 @@ impl State {
             ensure!(!cancelled(), "storage read canceled");
             return Ok(usage);
         }
-        let source_unchanged = source.source_is_unchanged()?;
         let id = snapshot.session.session_id;
         // A usage poll holds the service lock. Replaying every checkpoint
         // here prevents streaming commits from reaching the writer.
         #[cfg(all(unix, feature = "private-conversation"))]
-        if source.is_verified_unchanged()?
-            && let Some(fold) = self
-                .writers
-                .get(&snapshot.session)
-                .and_then(|writer| writer.conversation_fold(&snapshot))
+        if let Some(fold) =
+            source.resident_conversation_fold(&self.writers, self.admission.as_deref())?
         {
             ensure!(!cancelled(), "storage read canceled");
             return Ok(fold.usage.snapshot(id));
         }
-        if source_unchanged
+        if source.source_is_unchanged()?
             && matches!(self.kind, BackendKind::Jsonl)
             && let Some(writer) = self.writers.get(&snapshot.session)
             && let Some((fold, head)) = writer.fold_at(snapshot.revision, &snapshot.content_sha256)

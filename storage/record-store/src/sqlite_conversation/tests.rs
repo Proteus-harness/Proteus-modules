@@ -1006,3 +1006,58 @@ fn materialized_state_commits_with_its_anchor_and_replays_only_the_suffix() {
     corrupt.visit_after(base, |_| Ok(())).unwrap();
     assert!(corrupt.verified_tail().is_ok());
 }
+
+#[test]
+fn materialization_is_atomic_and_never_advances_the_journal() {
+    let root = private_root();
+    let binding = binding();
+    let base = 12;
+    drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
+    let mut writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"fixture");
+    let first = canonical_revision(base, 4);
+    let tip = canonical_revision(base + 1, 5);
+    assert!(
+        writer
+            .materialize_working_state(first, &key, b"no anchor")
+            .is_err()
+    );
+    let receipt = writer
+        .append(CanonicalAppend {
+            record_id: Uuid::new_v4(),
+            previous: first,
+            current: tip,
+            body: b"only row",
+        })
+        .unwrap();
+    let open = || CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    let before = open();
+    writer
+        .materialize_working_state(tip, &key, b"verified")
+        .unwrap();
+    assert!(!before.has_working_state());
+    assert!(writer.materialize_working_state(tip, &key, b"").is_err());
+    assert!(
+        writer
+            .materialize_working_state(canonical_revision(base + 1, 6), &key, b"stale")
+            .is_err()
+    );
+    let after = open();
+    assert_eq!(after.head(), tip);
+    assert_eq!(
+        after.read(tip.session_seq, |r| Ok(r.receipt)).unwrap(),
+        receipt
+    );
+    after
+        .working_state(
+            &key,
+            1024,
+            |at, bytes| {
+                assert_eq!(at, tip);
+                assert_eq!(bytes, b"verified");
+                Ok(())
+            },
+            |_, _| panic!("unexpected tail"),
+        )
+        .unwrap();
+}

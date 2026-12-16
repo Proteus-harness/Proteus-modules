@@ -11,13 +11,13 @@ const TAG: usize = 32;
 const LIMIT: usize = suspended::CONVERSATION_BYTES + 512;
 
 #[cfg(not(test))]
-fn key(create: bool) -> Result<hmac::Key> {
+pub(super) fn key(create: bool) -> Result<hmac::Key> {
     let home = std::env::home_dir().context("no account home")?;
     key_in(&home, create)
 }
 
 #[cfg(test)]
-fn key(_: bool) -> Result<hmac::Key> {
+pub(super) fn key(_: bool) -> Result<hmac::Key> {
     static KEY: std::sync::OnceLock<hmac::Key> = std::sync::OnceLock::new();
     Ok(KEY
         .get_or_init(|| {
@@ -26,11 +26,59 @@ fn key(_: bool) -> Result<hmac::Key> {
         .clone())
 }
 
+const KEY_DIR: &str = ".local/state/proteus-session";
+const LEGACY_KEY_DIR: &str = ".cache/proteus-session";
+
 fn key_in(home: &Path, create: bool) -> Result<hmac::Key> {
     use ring::rand::SecureRandom;
     let uid = home.metadata()?.uid();
-    let dir = home.join(".cache/proteus-session");
-    for path in [home, dir.parent().unwrap(), &dir] {
+    let dir = home.join(KEY_DIR);
+    let path = dir.join("writer.key");
+    if !path.try_exists()? {
+        let legacy = home.join(LEGACY_KEY_DIR);
+        let old = if legacy.join("writer.key").try_exists()? {
+            check_key_dir(home, &legacy, uid, false)?;
+            Some(read_key(&legacy.join("writer.key"), uid)?)
+        } else {
+            None
+        };
+        if !create {
+            return Ok(hmac::Key::new(
+                hmac::HMAC_SHA256,
+                &old.context("no checkpoint key")?,
+            ));
+        }
+        check_key_dir(home, &dir, uid, true)?;
+        let raw = match old {
+            Some(raw) => raw,
+            None => {
+                let mut raw = [0; 32];
+                ring::rand::SystemRandom::new()
+                    .fill(&mut raw)
+                    .map_err(|_| anyhow::anyhow!("checkpoint randomness unavailable"))?;
+                raw
+            }
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        temp.write_all(&raw)?;
+        temp.as_file().sync_all()?;
+        match temp.persist_noclobber(&path) {
+            Ok(_) => std::fs::File::open(&dir)?.sync_all()?,
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.error.into()),
+        }
+    }
+    check_key_dir(home, &dir, uid, false)?;
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, &read_key(&path, uid)?))
+}
+
+fn check_key_dir(home: &Path, dir: &Path, uid: u32, create: bool) -> Result<()> {
+    let paths: Vec<_> = dir
+        .ancestors()
+        .take_while(|p| p.starts_with(home))
+        .collect();
+    ensure!(paths.last() == Some(&home), "invalid checkpoint root");
+    for path in paths.into_iter().rev() {
         if create && path != home {
             match std::fs::DirBuilder::new().mode(0o700).create(path) {
                 Ok(()) => {}
@@ -46,21 +94,10 @@ fn key_in(home: &Path, create: bool) -> Result<hmac::Key> {
             "untrusted checkpoint directory"
         );
     }
-    let path = dir.join("writer.key");
-    if create && !path.try_exists()? {
-        let mut raw = [0; 32];
-        ring::rand::SystemRandom::new()
-            .fill(&mut raw)
-            .map_err(|_| anyhow::anyhow!("checkpoint randomness unavailable"))?;
-        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-        temp.write_all(&raw)?;
-        temp.as_file().sync_all()?;
-        if let Err(err) = temp.persist_noclobber(&path)
-            && err.error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(err.error.into());
-        }
-    }
+    Ok(())
+}
+
+fn read_key(path: &Path, uid: u32) -> Result<[u8; 32]> {
     use rustix::fs::{Mode, OFlags, open};
     let mut file = std::fs::File::from(open(
         path,
@@ -78,7 +115,7 @@ fn key_in(home: &Path, create: bool) -> Result<hmac::Key> {
     );
     let mut raw = [0; 32];
     file.read_exact(&mut raw)?;
-    Ok(hmac::Key::new(hmac::HMAC_SHA256, &raw))
+    Ok(raw)
 }
 
 fn identity(owner: &ConversationOwner) -> Result<ring::digest::Digest> {
@@ -171,7 +208,7 @@ pub(super) fn load(owner: &ConversationOwner) -> Result<(ConversationSnapshot, B
         .parent()
         .context("missing session directory")?
         .join(FILE);
-    let mut bytes = prepared::read_regular(&path, LIMIT)?;
+    let bytes = prepared::read_regular(&path, LIMIT)?;
     let (tag, body) = bytes
         .split_at_checked(TAG)
         .context("missing checkpoint tag")?;
@@ -189,18 +226,21 @@ pub(super) fn load(owner: &ConversationOwner) -> Result<(ConversationSnapshot, B
         .context("missing digest")?;
     let hash = HashContext::deserialize(&state.try_into()?)
         .map_err(|_| anyhow::anyhow!("invalid digest"))?;
-    let offset = bytes.len() - data.len();
+    let fold: Fold = serde_json::from_slice(data)?;
+    ensure!(
+        position(fold.revision()) == tail.head(),
+        "stale checkpoint revision"
+    );
     let prefix = verified_base(owner)?;
     let snapshot =
         ConversationSnapshot::new(prefix, tail, owner.launch.binding.session_id, hash.clone());
-    bytes.drain(..offset);
     Ok((
         snapshot,
         Box::new(Admission {
             owner: owner.clone(),
             hash,
             proof,
-            fold: SavedFold::Authenticated(bytes),
+            fold: SavedFold::Replayed(Box::new(fold)),
         }),
     ))
 }
@@ -313,9 +353,35 @@ fn checkpoint_key_is_private_stable_and_not_followed_through_links() {
     assert!(key_in(dir.path(), false).is_err());
     let tag = hmac::sign(&key_in(dir.path(), true).unwrap(), b"bound");
     hmac::verify(&key_in(dir.path(), false).unwrap(), b"bound", tag.as_ref()).unwrap();
-    let key = dir.path().join(".cache/proteus-session/writer.key");
+    let key = dir.path().join(KEY_DIR).join("writer.key");
     let other = dir.path().join("other");
     std::fs::rename(&key, &other).unwrap();
     symlink(&other, &key).unwrap();
     assert!(key_in(dir.path(), true).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn old_signatures_survive_cache_removal() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let old = home.path().join(LEGACY_KEY_DIR);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&old)
+        .unwrap();
+    let path = old.join("writer.key");
+    std::fs::write(&path, [42; 32]).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let signature = hmac::sign(&key_in(home.path(), false).unwrap(), b"before");
+    assert!(!home.path().join(KEY_DIR).exists());
+    key_in(home.path(), true).unwrap();
+    std::fs::remove_file(path).unwrap();
+    hmac::verify(
+        &key_in(home.path(), false).unwrap(),
+        b"before",
+        signature.as_ref(),
+    )
+    .unwrap();
 }

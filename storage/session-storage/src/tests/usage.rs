@@ -2,8 +2,8 @@ use super::*;
 use proteus_contracts::{
     contracts::{ModelCallOrigin, OperationOwner},
     domain::{
-        AgentOutput, AgentTask, ModelRef, ModelUsageStatus, new_exchange_id, new_execution_id,
-        new_turn_id,
+        AgentOutput, AgentTask, ModelRef, ModelUsageStatus, TurnId, new_exchange_id,
+        new_execution_id, new_turn_id,
     },
     model_standard::{
         CanonicalModelRequest, CanonicalModelResponse, FinishReason, ModelFailure,
@@ -31,7 +31,7 @@ fn commit(f: &mut Fixture, attribution: StorageRecordAttribution, entry: Journal
     f.revision = ack.revision;
 }
 
-fn add_turn(f: &mut Fixture, failed: bool) {
+fn add_turn(f: &mut Fixture, failed: bool) -> TurnId {
     let turn = new_turn_id();
     let owner = || StorageRecordAttribution {
         execution_id: Some(new_execution_id()),
@@ -104,6 +104,7 @@ fn add_turn(f: &mut Fixture, failed: bool) {
             error: failed.then(|| "fixture model unavailable".into()),
         }),
     );
+    turn
 }
 
 fn read(f: &Fixture, snapshot: &StorageSnapshot) -> SessionStorageResponse {
@@ -496,15 +497,19 @@ fn earlier_revision_stops_at_its_own_append_and_keeps_its_model_context() {
 
 #[cfg(all(unix, feature = "private-conversation"))]
 #[test]
-fn live_conversation_usage_does_not_replay_or_substitute_a_newer_turn() {
+fn live_conversation_reads_reuse_only_the_exact_writer_revision() {
     let mut f = Fixture::with_service(StorageService::conversation());
     f.append(vec![text("first")]);
     add_turn(&mut f, false);
     let old = f.snapshot();
     crate::diagnostics::reset();
     let first = read(&f, &old);
+    let prior = f.conversation(old.clone(), StorageHistoryPoint::Current);
     assert_eq!(crate::diagnostics::get().decoded, 0);
-    add_turn(&mut f, true);
+
+    let later_message = text("second");
+    f.append(vec![later_message.clone()]);
+    add_turn(&mut f, false);
     let new = f.snapshot();
     crate::diagnostics::reset();
     for _ in 0..5 {
@@ -513,9 +518,70 @@ fn live_conversation_usage_does_not_replay_or_substitute_a_newer_turn() {
         };
         assert_eq!(usage.requests.len(), 2);
     }
+    let current = f.conversation(new.clone(), StorageHistoryPoint::Current);
+    assert_eq!(current.revision, new.revision);
+    assert_eq!(current.messages.last(), Some(&later_message));
+    assert_ne!(current.model_context, prior.model_context);
     assert_eq!(crate::diagnostics::get().decoded, 0);
+
     assert_eq!(read(&f, &old), first);
     assert!(crate::diagnostics::get().decoded > 0);
+    crate::diagnostics::reset();
+    assert_eq!(f.conversation(old, StorageHistoryPoint::Current), prior);
+    assert!(crate::diagnostics::get().decoded > 0);
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn cold_conversation_reads_reuse_the_verified_working_state() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("settled working state")]);
+    let first_turn = add_turn(&mut f, false);
+    let latest_turn = add_turn(&mut f, true);
+    let SessionStorageResponse::Resumed { state } = f
+        .service
+        .execute(SessionStorageRequest::Resume {
+            lease: f.lease.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected resumed state");
+    };
+    let expected_context = f
+        .service
+        .execute(SessionStorageRequest::ReadWriterModelContextBeforeTurn {
+            lease: f.lease.clone(),
+            turn_id: latest_turn,
+        })
+        .unwrap();
+    let writer_snapshot = f.snapshot();
+    f.service = StorageService::conversation();
+
+    crate::diagnostics::reset();
+    let cold = f.snapshot();
+    assert_eq!(cold.revision, writer_snapshot.revision);
+    assert_eq!(cold.content_sha256, writer_snapshot.content_sha256);
+    assert_eq!(
+        read(&f, &cold),
+        SessionStorageResponse::Usage { usage: state.usage }
+    );
+    assert_eq!(
+        f.conversation(cold.clone(), StorageHistoryPoint::Current),
+        state.conversation
+    );
+    let read_context = |turn_id| {
+        f.service
+            .execute(SessionStorageRequest::ReadModelContextBeforeTurn {
+                snapshot: cold.clone(),
+                turn_id,
+            })
+    };
+    assert_eq!(read_context(latest_turn).unwrap(), expected_context);
+    assert_eq!(
+        read_context(first_turn).unwrap_err().to_string(),
+        "model context requested outside the latest admitted turn"
+    );
+    assert_eq!(crate::diagnostics::get().decoded, 0);
 }
 
 #[cfg(all(unix, feature = "private-conversation"))]

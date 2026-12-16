@@ -203,6 +203,20 @@ impl StorageService {
                     self.conversation_only,
                     &config_root,
                     workspace_path.as_deref(),
+                    false,
+                    cancelled,
+                )?,
+            }),
+            CheckWorkspace {
+                config_root,
+                workspace_path,
+            } => Ok(SessionStorageResponse::Candidates {
+                sessions: sessions::candidates(
+                    self.kind,
+                    self.conversation_only,
+                    &config_root,
+                    Some(&workspace_path),
+                    true,
                     cancelled,
                 )?,
             }),
@@ -360,12 +374,9 @@ impl StorageService {
                     },
                 })
             }
-            ReadConversation { snapshot, point } => {
-                let mut state = self.lock_state()?;
-                let source = views::checked_snapshot(&mut state.snapshots, &snapshot)?;
-                let conversation = source.conversation_at(point)?;
-                Ok(SessionStorageResponse::Conversation { conversation })
-            }
+            ReadConversation { snapshot, point } => Ok(SessionStorageResponse::Conversation {
+                conversation: self.lock_state()?.read_conversation(snapshot, point)?,
+            }),
             Resume { lease } => {
                 let state = self
                     .lock_state()?

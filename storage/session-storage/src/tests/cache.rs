@@ -502,7 +502,7 @@ fn strict_display_replay_seeds_one_restart_and_repairs_the_display_hint() {
 
 #[cfg(all(unix, feature = "private-conversation"))]
 #[test]
-fn authenticated_writer_checkpoint_survives_restart_and_rejects_edits_and_stale_heads() {
+fn legacy_checkpoint_migrates_once_then_only_the_new_suffix_is_needed() {
     use SessionStorageRequest::*;
     use SessionStorageResponse::*;
     let mut f = Fixture::with_service(StorageService::conversation());
@@ -547,12 +547,13 @@ fn authenticated_writer_checkpoint_survives_restart_and_rejects_edits_and_stale_
     let mut corrupted = saved.clone();
     *corrupted.last_mut().unwrap() ^= 1;
     std::fs::write(&path, corrupted).unwrap();
-    assert_eq!(restart(&mut f), 128);
-    std::fs::write(&path, saved).unwrap();
+    // SQLite now owns the verified projection, independently of the old file.
+    assert_eq!(restart(&mut f), 0);
+    std::fs::remove_file(&path).unwrap();
     assert_eq!(restart(&mut f), 0);
     f.append_owned(vec![text("new message")]);
     let advanced = f.snapshot();
-    assert_eq!(restart(&mut f), 129);
+    assert_eq!(restart(&mut f), 1);
     assert_eq!(f.snapshot().content_sha256, advanced.content_sha256);
 }
 
@@ -599,5 +600,54 @@ fn cold_writer_preserves_recovery_without_a_first_turn_commit() {
             panic!()
         };
         assert_eq!(snapshot.content_sha256, hash);
+    }
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn migration_rejects_corrupt_or_stale_legacy_state_before_installing_anything() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    for stale in [false, true] {
+        let mut f = Fixture::with_service(StorageService::conversation());
+        for i in 0..128 {
+            f.append_owned(vec![text(&format!("row {i}"))]);
+        }
+        let session = f.descriptor.session.clone();
+        let path = f
+            .descriptor
+            .local_path
+            .as_ref()
+            .unwrap()
+            .join(".storage-writer-v1");
+        f.service
+            .execute(HibernateWriter {
+                lease: f.lease.clone(),
+            })
+            .unwrap();
+        if stale {
+            f.append_owned(vec![text("newer than checkpoint")]);
+        } else {
+            let mut bytes = std::fs::read(&path).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let expected = f.service.execute(Resume { lease: f.lease }).unwrap();
+        drop(f.service);
+        for decoded in [f.revision.session_seq, 0] {
+            crate::diagnostics::reset();
+            let service = StorageService::conversation();
+            let Writer { lease, revision } = service
+                .execute(AcquireWriter {
+                    session: session.clone(),
+                })
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(revision, f.revision);
+            assert_eq!(service.execute(Resume { lease }).unwrap(), expected);
+            assert_eq!(crate::diagnostics::get().decoded, decoded);
+        }
     }
 }

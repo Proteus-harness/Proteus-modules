@@ -97,6 +97,44 @@ pub(super) fn witness(
     Ok(hash.finish())
 }
 
+impl CanonicalWriter {
+    /// Install a previously verified projection without appending a synthetic
+    /// event. The writer lease and the transaction must still see its exact tip.
+    pub fn materialize_working_state(
+        &mut self,
+        at: CanonicalRevision,
+        key: &hmac::Key,
+        body: &[u8],
+    ) -> Result<()> {
+        let binding = &self.inner.binding;
+        let base = self.base_session_seq;
+        let tx = self
+            .inner
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            at.session_seq > base
+                && data_version(&tx)? == self.data_version
+                && read_state(&tx, binding, base)? == at,
+            "Conversation changed before materialization"
+        );
+        let ordinal = i64::try_from(at.session_seq - base)?;
+        let anchor = read_one(&tx, binding, base, at, Lookup::Sequence(ordinal), |row| {
+            let append = CanonicalAppend {
+                record_id: row.receipt.record_id,
+                previous: row.receipt.previous,
+                current: row.receipt.current,
+                body: row.body,
+            };
+            Ok(append.digest(binding, base))
+        })?
+        .context("missing working boundary")?;
+        store(&tx, binding, base, at, &anchor, key, body)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 impl CanonicalSnapshot {
     /// Scheduling hint only. Admission always authenticates the actual state.
     pub fn has_working_state(&self) -> bool {

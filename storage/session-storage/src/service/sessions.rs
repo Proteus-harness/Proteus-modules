@@ -6,15 +6,20 @@ pub(super) fn candidates(
     conversation_only: bool,
     root: &Path,
     workspace: Option<&Path>,
+    strict: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<StorageSessionDescriptor>> {
     catalog::check_cancelled(cancelled)?;
+    let mut paths = Vec::new();
+    visit_candidate_paths(root, workspace, strict, cancelled, |path| paths.push(path))?;
     let mut result = Vec::new();
-    visit_candidate_paths(root, workspace, false, cancelled, |path| {
-        if let Ok(descriptor) = descriptor::open_selected(kind, &path, conversation_only) {
+    for path in paths {
+        catalog::check_cancelled(cancelled)?;
+        let entry = descriptor::open_selected(kind, &path, conversation_only);
+        if let Some(descriptor) = catalog_item(entry, strict)? {
             result.push(descriptor);
         }
-    })?;
+    }
     catalog::check_cancelled(cancelled)?;
     result.sort_by(catalog_order);
     catalog::check_cancelled(cancelled)?;

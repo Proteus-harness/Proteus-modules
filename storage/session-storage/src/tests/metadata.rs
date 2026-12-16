@@ -985,3 +985,38 @@ fn empty_sqlite_wal_does_not_change_descriptor_recency() {
         assert_eq!(open(), 10_000);
     }
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn workspace_health_checks_metadata_without_loading_archive_rows() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("hello")]);
+    let request = SessionStorageRequest::CheckWorkspace {
+        config_root: f.root.path().to_owned(),
+        workspace_path: f.descriptor.workspace_path.clone(),
+    };
+    let service = StorageService::conversation();
+    crate::diagnostics::reset();
+    let result = service.execute(request.clone()).unwrap();
+    request.validate_response(&result).unwrap();
+    assert!(
+        matches!(result, SessionStorageResponse::Candidates { sessions }
+        if sessions.len() == 1 && sessions[0].session == f.descriptor.session)
+    );
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    assert_eq!(crate::diagnostics::get().fingerprint_bytes, 0);
+    assert!(
+        service
+            .execute_with_cancellation(request.clone(), &|| true)
+            .is_err()
+    );
+    let meta = f
+        .descriptor
+        .local_path
+        .as_ref()
+        .unwrap()
+        .join("session.json");
+    std::fs::write(meta, b"broken").unwrap();
+    assert!(service.execute(request).is_err());
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+}

@@ -502,7 +502,6 @@ fn activity_handle(root: &Path) -> std::io::Result<std::fs::File> {
 enum SavedFold {
     Replayed(Box<Fold>),
     Anonymous(suspended::StagedFold),
-    Authenticated(Vec<u8>),
     Working(Box<Fold>, cache::SourceFiles),
 }
 
@@ -514,6 +513,18 @@ pub(super) struct Admission {
 }
 
 impl Admission {
+    pub(super) fn matching_fold(&self, snapshot: &StorageSnapshot) -> Option<&Fold> {
+        let fold = match &self.fold {
+            SavedFold::Replayed(fold) | SavedFold::Working(fold, _) => fold,
+            SavedFold::Anonymous(_) => return None,
+        };
+        (self.owner.launch.binding.session_id == snapshot.session.session_id
+            && fold.revision() == snapshot.revision
+            && lower_hex(&self.hash.clone().finalize()) == snapshot.content_sha256
+            && owner(&checked_path(&snapshot.session).ok()?).ok()?.as_ref() == Some(&self.owner))
+        .then_some(fold)
+    }
+
     pub(super) fn seed_checkpoint(&self) {
         let _ = checkpoint::seed(self);
     }
@@ -538,9 +549,10 @@ impl ConversationSnapshot {
 }
 
 pub(super) fn working_catalog(owner: &ConversationOwner) -> Option<catalog::SessionListFacts> {
-    let (_, saved) = checkpoint::working(owner).ok()?;
-    let SavedFold::Working(fold, _) = saved.fold else {
-        return None;
+    let (_, saved) = load_checkpoint(owner)?;
+    let fold = match saved.fold {
+        SavedFold::Replayed(fold) | SavedFold::Working(fold, _) => fold,
+        SavedFold::Anonymous(_) => return None,
     };
     Some(catalog::SessionListFacts::from_history(
         fold.validation.history(),
@@ -585,6 +597,22 @@ impl WriterBackend {
         })))
     }
 
+    // Migrate only an authenticated, rechecked boundary. Old sessions can
+    // have a signed sidecar but no SQLite working state until their next turn.
+    fn materialize(&mut self, fold: &Fold) -> Result<()> {
+        let (_, revision, hash) = self.verified.as_ref().context("unverified Conversation")?;
+        ensure!(
+            *revision == fold.revision() && self.verified_conversation_files(),
+            "stale working projection"
+        );
+        let (key, body) = checkpoint::working_bytes(&self.owner, hash, fold)?;
+        self.writer
+            .materialize_working_state(position(*revision), &key, &body)?;
+        self.working_at = Some(*revision);
+        self.files = cache::SourceFiles::observe(&self.owner);
+        Ok(())
+    }
+
     pub(super) fn open(
         owner: ConversationOwner,
         slot: &mut Option<Box<Admission>>,
@@ -619,18 +647,19 @@ impl WriterBackend {
             working_at: None,
         };
         let fold = candidate.filter(|_| reused).and_then(|saved| {
-            let cold = matches!(saved.fold, SavedFold::Replayed(_));
             let fold = match saved.fold {
                 SavedFold::Replayed(fold) => *fold,
                 SavedFold::Working(fold, files) => {
                     if cache::SourceFiles::observe(&backend.owner).as_ref() != Some(&files) {
                         return None;
                     }
+                    // Move an existing cache-only signing key into durable state
+                    // even if the resumed turn is immediately cancelled.
+                    let _ = checkpoint::key(true);
                     backend.working_at = Some(fold.revision());
                     *fold
                 }
                 SavedFold::Anonymous(file) => file.decode()?,
-                SavedFold::Authenticated(bytes) => serde_json::from_slice(&bytes).ok()?,
             };
             backend.files = cache::SourceFiles::observe(&backend.owner);
             backend.idle_tip = Some((fold.revision(), saved.hash));
@@ -639,7 +668,11 @@ impl WriterBackend {
             }
             // A cancelled first turn may never append. Keep the recovered
             // boundary without writing a turn or modifying the journal.
-            if cold {
+            if backend.working_at.is_none()
+                && fold.revision().session_seq >= 128
+                && backend.materialize(&fold).is_err()
+            {
+                // A sealed base without a receiver row has no SQLite anchor yet.
                 let _ = checkpoint::save_recovered(&backend, &fold);
             }
             Some(fold)

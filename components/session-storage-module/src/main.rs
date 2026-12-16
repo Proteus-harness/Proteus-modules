@@ -28,6 +28,10 @@ mod record_store;
 #[derive(Clone)]
 struct Backend(Arc<StorageService>);
 impl SessionStorageModule for Backend {
+    fn supports_workspace_health(&self) -> bool {
+        true
+    }
+
     fn supports_model_request_summary(&self) -> bool {
         true
     }
