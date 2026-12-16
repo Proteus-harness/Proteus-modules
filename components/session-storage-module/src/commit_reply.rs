@@ -6,7 +6,6 @@ use proteus_module_sdk::contracts::{
 use record_store::object_io::sha256_hex;
 use serde_json::{Value, json};
 
-// The SDK is pinned to a Core revision predating this optional feature.
 pub(super) const FEATURE: &str = "compact_commit_ack";
 const MIN_COMPACT_ENTRY_BYTES: usize = 64 * 1024;
 
@@ -16,7 +15,9 @@ pub(super) fn request_digest(request: &SessionStorageRequest) -> Option<String> 
     };
     if !matches!(
         commit.entry,
-        JournalEntry::HistoryMutated(_) | JournalEntry::ModelRequestRecorded(_)
+        JournalEntry::HistoryMutated(_)
+            | JournalEntry::ModelRequestRecorded(_)
+            | JournalEntry::HookInvoked(_)
     ) {
         return None;
     }
