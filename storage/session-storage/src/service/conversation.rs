@@ -233,8 +233,7 @@ fn replay_rows(
             );
             Ok(())
         };
-    // A rendezvous allows at most one decoded row ahead of the ordered
-    // validator. Keep short scans inline, including empty writer admission.
+    // Keep short scans inline, including empty writer admission.
     let tail = if head.session_seq - base.session_seq < 128 {
         tail.visit_after(base.session_seq, |row| {
             let record = decode(
@@ -252,25 +251,44 @@ fn replay_rows(
         })?;
         tail
     } else {
+        // Keep the pinned reader authenticating the next checkpoint while this
+        // thread decodes and applies the previous one. Let short lifecycle rows
+        // pass through between them, but allow only one large body in flight.
+        use std::sync::mpsc::sync_channel;
+        const SMALL: usize = 64 * 1024;
         std::thread::scope(|scope| -> Result<_> {
-            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let (tx, rx) = sync_channel(16);
+            let (recycle, pool) = sync_channel(1);
+            recycle.send(Vec::new()).expect("local replay buffer");
             let reader =
                 std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
                     visit_tail(&tail, base.session_seq, fingerprint, |row| {
-                        let record = decode(
-                            &owner.root,
-                            id,
-                            row.receipt.current.session_seq,
-                            row.receipt.record_id,
-                            row.body,
-                        )?;
-                        tx.send((row.receipt, record))
+                        let body = if row.body.len() <= SMALL {
+                            row.body.to_vec()
+                        } else {
+                            let mut buf = pool.recv().context("Conversation read canceled")?;
+                            buf.clear();
+                            buf.try_reserve_exact(row.body.len())?;
+                            buf.extend_from_slice(row.body);
+                            buf
+                        };
+                        tx.send((row.receipt, body))
                             .map_err(|_| anyhow::anyhow!("Conversation read canceled"))
                     })?;
                     Ok(tail)
                 })?;
-            for (receipt, record) in rx {
-                crate::diagnostics::decoded();
+            for (receipt, body) in rx {
+                let record = decode(
+                    &owner.root,
+                    id,
+                    receipt.current.session_seq,
+                    receipt.record_id,
+                    &body,
+                )?;
+                if body.len() > SMALL {
+                    // The reader may already have finished the pinned suffix.
+                    let _ = recycle.send(body);
+                }
                 consume(receipt, record)?;
             }
             reader
@@ -849,6 +867,48 @@ impl JournalBackend for WriterBackend {
             blobs: Vec::new(),
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_large_record_stops_the_pinned_reader_even_with_another_waiting() {
+    use crate::tests::Fixture;
+
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    f.append(vec![crate::tests::text("base")]);
+    let path = f.descriptor.local_path.as_ref().unwrap();
+    let id = f.descriptor.session.session_id;
+    f.service
+        .execute(SessionStorageRequest::ReleaseWriter { lease: f.lease })
+        .unwrap();
+    activate_conversation(path, id).unwrap();
+    let owner = owner(path).unwrap().unwrap();
+    let binding = prepared::carrier(&owner.launch);
+    let mut previous = position(owner.source_revision);
+    let mut writer = CanonicalWriter::open(&owner.root, &binding, previous.session_seq).unwrap();
+    // Valid physical receipts, invalid journal JSON. The consumer exits
+    // without returning the first large buffer to the reader.
+    let invalid = vec![b' '; 128 * 1024];
+    for i in 0..128 {
+        let current = CanonicalRevision {
+            session_seq: previous.session_seq + 1,
+            ..previous
+        };
+        writer
+            .append(CanonicalAppend {
+                previous,
+                current,
+                record_id: Uuid::new_v4(),
+                body: if i < 2 { &invalid } else { b"{}" },
+            })
+            .unwrap();
+        previous = current;
+    }
+    drop(writer);
+    let Err(error) = WriterBackend::cold_admission(&owner) else {
+        panic!("malformed Conversation must not produce admission");
+    };
+    assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_eof());
 }
 
 #[cfg(test)]

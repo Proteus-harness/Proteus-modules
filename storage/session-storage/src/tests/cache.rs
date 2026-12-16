@@ -396,7 +396,10 @@ fn long_conversation_validates_parallel_decodes_in_record_order() {
     let mut f = Fixture::with_service(StorageService::conversation());
     for i in 0..135 {
         let size = match i {
-            2 | 134 => 600_000, // Span fingerprint blocks before cancellation and at EOF.
+            // Reuse the same buffer for consecutive, differently sized packed
+            // rows, including across a fingerprint block boundary and at EOF.
+            2 | 134 => 600_000,
+            3 | 133 => 130_000,
             _ if i % 5 == 0 => 70_000,
             _ => 5,
         };
