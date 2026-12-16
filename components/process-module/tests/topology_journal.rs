@@ -218,12 +218,15 @@ async fn one_component_profile_preserves_pid_authority_cancellation_and_cold_jou
         format!("{canceled_error:#}").contains("canceled"),
         "{canceled_error:#}"
     );
+    // Simple context no longer echoes the task as a context chunk. Seed a
+    // real recall match and verify that it survives the cold journal read.
+    let fact = "after cancellation: read_file probe.txt";
     let after_cancel = runtime
         .execute_tool(
             ToolCall::new(
                 new_call_id(),
                 "remember_fact",
-                json!({"kind":"fact", "content":"after cancellation"}),
+                json!({"kind":"fact", "content":fact}),
             ),
             CancellationToken::new(),
         )
@@ -364,7 +367,7 @@ async fn one_component_profile_preserves_pid_authority_cancellation_and_cold_jou
             message
                 .parts
                 .iter()
-                .any(|part| matches!(part.payload, ContentPart::Context { .. }))
+                .any(|part| matches!(&part.payload, ContentPart::Context { chunk } if chunk.source == "memory:fact" && chunk.content == fact))
         })
     }));
 
