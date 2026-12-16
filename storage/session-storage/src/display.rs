@@ -30,7 +30,9 @@ pub(crate) fn tail_history_is_baseline(entry: &JournalEntry) -> Option<bool> {
 pub(crate) const MAX_STAGING_BYTES: u64 = 512 * 1024 * 1024;
 // Keep at most one small scratch buffer per request, not per open snapshot.
 const MAX_REUSABLE_LINE_CAPACITY: usize = 8 * 1024;
-const MAX_CHECKPOINT_BASELINE_BYTES: u64 = 8 * 1024 * 1024;
+// Crossing the baseline limit would stage every subsequent full checkpoint
+// in this turn and quickly exhaust the entire display budget.
+const MAX_CHECKPOINT_BASELINE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct DisplayWriter {
     writer: Limited<BufWriter<File>>,
@@ -334,6 +336,53 @@ fn unchanged_checkpoint_can_stay_at_the_baseline_limit() {
     let baseline = writer.checkpoint.as_ref().unwrap();
     assert_eq!(baseline.staged_bytes, MAX_CHECKPOINT_BASELINE_BYTES);
     assert_eq!(baseline.messages, messages);
+}
+
+#[cfg(test)]
+#[test]
+fn large_checkpoints_stage_the_shared_history_only_once() {
+    use proteus_contracts::{
+        domain::*,
+        model_standard::MessageRole,
+        storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION},
+    };
+
+    let mut writer = DisplayWriter::new(10 * 1024 * 1024, None).unwrap();
+    let mut record = JournalRecord {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        session_id: new_session_id(),
+        record_id: new_record_id(),
+        session_seq: 1,
+        timestamp_ms: 1,
+        execution_id: Some(new_execution_id()),
+        thread_id: Some(new_thread_id()),
+        turn_id: Some(new_turn_id()),
+        entry: JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision: 0,
+            new_revision: 1,
+            mutation: HistoryMutationKind::Checkpoint,
+            messages: vec![CanonicalMessage::text(
+                MessageRole::User,
+                "x".repeat(9 * 1024 * 1024),
+            )],
+            compaction: None,
+            tool_results: vec![],
+        }),
+    };
+    writer.push(&record, false).unwrap();
+    record.session_seq = 2;
+    record.record_id = new_record_id();
+    let JournalEntry::HistoryMutated(change) = &mut record.entry else {
+        unreachable!()
+    };
+    change.previous_revision = 1;
+    change.new_revision = 2;
+    change
+        .messages
+        .push(CanonicalMessage::text(MessageRole::Assistant, "new"));
+    let before = writer.writer.remaining;
+    writer.push_owned(record, true).unwrap();
+    assert!((1..1024).contains(&(before - writer.writer.remaining)));
 }
 
 #[cfg(test)]

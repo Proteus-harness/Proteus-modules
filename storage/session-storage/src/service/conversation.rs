@@ -464,7 +464,10 @@ impl ConversationSnapshot {
     ) -> Option<Box<Admission>> {
         Some(Box::new(Admission {
             owner: owner.clone(),
-            fold: SavedFold::Anonymous(suspended::StagedFold::capture(&owner.root, fold)?),
+            fold: SavedFold::Anonymous(suspended::StagedFold::capture_conversation(
+                &owner.root,
+                fold,
+            )?),
             hash: self.hash.clone(),
             proof: self.tail.verified_tail().ok()?,
         }))

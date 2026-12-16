@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 
 const FILE: &str = ".storage-writer-v1";
 const TAG: usize = 32;
-const LIMIT: usize = suspended::MAX_BYTES + 512;
+const LIMIT: usize = suspended::CONVERSATION_BYTES + 512;
 
 #[cfg(not(test))]
 fn key(create: bool) -> Result<hmac::Key> {
@@ -96,7 +96,7 @@ pub(super) fn save(backend: &WriterBackend, file: &std::fs::File) -> Result<()> 
         return Ok(());
     }
     let len = usize::try_from(file.metadata()?.len())?;
-    ensure!(len <= suspended::MAX_BYTES, "fold too large");
+    ensure!(len <= suspended::CONVERSATION_BYTES, "fold too large");
     let mut body = Vec::with_capacity(len + 512);
     body.extend_from_slice(identity(&backend.owner)?.as_ref());
     body.extend_from_slice(&hash.serialize());

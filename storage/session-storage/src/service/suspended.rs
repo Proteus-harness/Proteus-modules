@@ -6,7 +6,9 @@ use std::{
     io::{BufReader, BufWriter, Seek, Write},
 };
 
-pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(all(unix, feature = "private-conversation"))]
+pub(super) const CONVERSATION_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct SuspendedWriter {
     session: SessionLocator,
@@ -104,34 +106,40 @@ impl StagedFold {
         use std::io::Read;
         let mut bytes = Vec::new();
         self.0
-            .take(MAX_BYTES as u64 + 1)
+            .take(CONVERSATION_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
     pub(super) fn capture(dir: &Path, fold: &Fold) -> Option<Self> {
+        Self::capture_bounded(dir, fold, MAX_BYTES)
+    }
+
+    #[cfg(all(unix, feature = "private-conversation"))]
+    pub(super) fn capture_conversation(dir: &Path, fold: &Fold) -> Option<Self> {
+        Self::capture_bounded(dir, fold, CONVERSATION_BYTES)
+    }
+
+    fn capture_bounded(dir: &Path, fold: &Fold, limit: usize) -> Option<Self> {
         // Raw text alone can rule out capture without serializing. For a
         // larger estimate that also counts JSON fields, confirm the refusal
         // with the actual bounded writer before skipping the temporary file.
-        if fold.history_json_exceeds_limit(MAX_BYTES)
-            && (crate::fold::history_text_at_least(fold.validation.history(), MAX_BYTES)
-                || Self::write_snapshot(std::io::sink(), fold).is_none())
+        if fold.history_json_exceeds_limit(limit)
+            && (crate::fold::history_text_at_least(fold.validation.history(), limit)
+                || Self::write_snapshot(std::io::sink(), fold, limit).is_none())
         {
             return None;
         }
         let mut file = tempfile::tempfile_in(dir).ok()?;
-        Self::write_snapshot(&mut file, fold)?;
+        Self::write_snapshot(&mut file, fold, limit)?;
         file.rewind().ok()?;
         Some(Self(file))
     }
 
-    fn write_snapshot(writer: impl Write, fold: &Fold) -> Option<()> {
-        let stream = crate::io::limited_writer(
-            writer,
-            MAX_BYTES,
-            "suspended writer exceeds its byte budget",
-        );
+    fn write_snapshot(writer: impl Write, fold: &Fold, limit: usize) -> Option<()> {
+        let stream =
+            crate::io::limited_writer(writer, limit, "suspended writer exceeds its byte budget");
         let mut stream = BufWriter::new(stream);
         serde_json::to_writer(&mut stream, fold).ok()?;
         stream.flush().ok()
@@ -174,7 +182,7 @@ impl State {
         if let Some(fold) = fold.as_ref()
             && writer.backend.verified_conversation_files()
             && let Ok(dir) = checked_path(&lease.session)
-            && let Some(staged) = StagedFold::capture(&dir, fold)
+            && let Some(staged) = StagedFold::capture_conversation(&dir, fold)
         {
             writer.backend.checkpoint_conversation(&staged.0);
             self.suspended = Some(SuspendedWriter {
