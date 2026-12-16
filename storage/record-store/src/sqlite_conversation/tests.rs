@@ -1,13 +1,6 @@
-use std::os::unix::fs::PermissionsExt;
+use crate::private_test_dir;
 
 use super::*;
-
-fn private_root() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap()
-}
 
 fn binding() -> ConversationBinding {
     ConversationBinding {
@@ -58,7 +51,7 @@ fn admit(writer: &mut SqliteConversationWriter, who: AttemptOwner, at: Boundary)
 
 #[test]
 fn exact_terminal_retry_and_cold_body_after_later_turn() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let first = owner();
     let second = owner();
@@ -127,7 +120,7 @@ fn exact_terminal_retry_and_cold_body_after_later_turn() {
 
 #[test]
 fn pending_open_is_not_absence_success_or_permission_to_admit_again() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let first = owner();
     let prev = boundary(0, 4);
@@ -215,7 +208,7 @@ fn pending_open_is_not_absence_success_or_permission_to_admit_again() {
 
 #[test]
 fn stable_slot_lease_excludes_competing_and_foreign_generations() {
-    let root = private_root();
+    let root = private_test_dir();
     let active = binding();
     let mut foreign = active.clone();
     foreign.generation = Uuid::new_v4();
@@ -246,7 +239,7 @@ fn stable_slot_lease_excludes_competing_and_foreign_generations() {
 
 #[test]
 fn invalid_terminal_revisions_do_not_move_the_head() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let first = owner();
     let prev = boundary(0, 4);
@@ -282,7 +275,7 @@ fn invalid_terminal_revisions_do_not_move_the_head() {
 
 #[test]
 fn malformed_owned_suffix_never_yields_an_earlier_terminal_receipt() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let first = owner();
     let second = owner();
@@ -323,7 +316,7 @@ fn extra_schema_object_blocks_reads_and_an_already_open_writer() {
         "CREATE TABLE unexpected (n INTEGER)",
         "CREATE TRIGGER unexpected AFTER INSERT ON journal BEGIN SELECT 1; END;",
     ] {
-        let root = private_root();
+        let root = private_test_dir();
         let first = owner();
         let binding = binding();
         let mut writer = SqliteConversationWriter::create(root.path(), &binding).unwrap();
@@ -376,7 +369,7 @@ fn tip<'a>(owner: AttemptOwner, receipt: &'a TurnReceipt) -> ExpectedTip<'a> {
 
 #[test]
 fn quiescent_reopen_requires_exact_tip_and_no_pending_owner() {
-    let root = private_root();
+    let root = private_test_dir();
     let bind = binding();
     let previous = boundary(0, bind.base_history_revision);
     let genesis = ExpectedTip {
@@ -463,7 +456,7 @@ fn quiescent_reopen_requires_exact_tip_and_no_pending_owner() {
 
 #[test]
 fn strict_genesis_reopen_never_prepares_a_missing_slot_or_fence() {
-    let root = private_root();
+    let root = private_test_dir();
     let bind = binding();
     let genesis = ExpectedTip {
         boundary: boundary(0, bind.base_history_revision),
@@ -484,7 +477,7 @@ fn strict_genesis_reopen_never_prepares_a_missing_slot_or_fence() {
 
 #[test]
 fn owned_status_does_not_confuse_missing_pending_foreign_or_earlier_commits() {
-    let root = private_root();
+    let root = private_test_dir();
     let bind = binding();
     let previous = boundary(0, bind.base_history_revision);
     let first = owner();
@@ -552,7 +545,7 @@ fn canonical_revision(session_seq: u64, history_revision: u64) -> CanonicalRevis
 
 #[test]
 fn canonical_reservation_fences_attempt_mode_and_requires_matching_empty_genesis() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let base = 18;
     assert!(reserve_canonical_genesis(root.path(), &binding, base).is_err());
@@ -570,7 +563,7 @@ fn canonical_reservation_fences_attempt_mode_and_requires_matching_empty_genesis
     assert!(reserve_canonical_genesis(root.path(), &binding, base + 1).is_err());
     assert!(reserve_canonical_genesis(root.path(), &binding, base).is_ok());
 
-    let occupied_root = private_root();
+    let occupied_root = private_test_dir();
     let mut attempt = SqliteConversationWriter::create(occupied_root.path(), &binding).unwrap();
     let owner = owner();
     admit(&mut attempt, owner, boundary(0, 4));
@@ -585,7 +578,7 @@ fn canonical_reservation_fences_attempt_mode_and_requires_matching_empty_genesis
 
 #[test]
 fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let base = 61_000;
     drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
@@ -717,7 +710,7 @@ fn deterministic_bytes(len: usize) -> Vec<u8> {
 
 #[test]
 fn growing_canonical_history_shares_bytes_across_shifted_revisions() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let base = 17;
     drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
@@ -815,7 +808,7 @@ fn growing_canonical_history_shares_bytes_across_shifted_revisions() {
 
 #[test]
 fn canonical_chunk_corruption_blocks_read_and_cold_writer_admission() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let base = 8;
     drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
@@ -869,7 +862,7 @@ fn canonical_chunk_corruption_blocks_read_and_cold_writer_admission() {
 
 #[test]
 fn canonical_body_corruption_blocks_read_prefix_and_cold_writer_admission() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let base = 8;
     drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
@@ -918,7 +911,7 @@ fn canonical_body_corruption_blocks_read_prefix_and_cold_writer_admission() {
 
 #[test]
 fn active_chunk_reuse_rechecks_external_changes_and_equal_prefixes() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
     let mut writer = reserve_canonical_genesis(root.path(), &binding, 0).unwrap();
@@ -959,7 +952,7 @@ fn active_chunk_reuse_rechecks_external_changes_and_equal_prefixes() {
 
 #[test]
 fn materialized_state_commits_with_its_anchor_and_replays_only_the_suffix() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let base = 500;
     drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
@@ -1035,7 +1028,7 @@ fn materialized_state_commits_with_its_anchor_and_replays_only_the_suffix() {
 
 #[test]
 fn materialization_is_atomic_and_never_advances_the_journal() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let base = 12;
     drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
@@ -1090,7 +1083,7 @@ fn materialization_is_atomic_and_never_advances_the_journal() {
 
 #[test]
 fn detached_state_checks_the_anchor_and_every_suffix_record_under_the_lease() {
-    let root = private_root();
+    let root = private_test_dir();
     let binding = binding();
     let base = 12;
     drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());

@@ -26,10 +26,31 @@ pub mod sqlite_stage;
 pub use lease::{ExistingSlotLock, check_same_lock, regular_unique};
 pub use lease::{SlotWriterLease, ownership_path};
 
+#[cfg(all(test, unix, feature = "object-io", feature = "sqlite-row-io"))]
+fn private_test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 pub fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)?
         .sync_all()
         .with_context(|| format!("sync directory {}", path.display()))
+}
+
+#[cfg(any(
+    feature = "sealed-jsonl",
+    all(unix, feature = "object-io", feature = "sqlite-row-io")
+))]
+fn reserve_private_file(path: &Path, read: bool) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(read).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 /// Persist each newly created directory entry before its children are committed.

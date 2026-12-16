@@ -2,7 +2,7 @@ import { savedPart } from './part-fields.mjs';
 import { randomUUID } from 'node:crypto';
 import { canonicalTokenUsage } from '../../components/model-runtime-js/token-usage.mjs';
 import { hasVisibleText, reasoningDelta, textDelta } from '../../components/model-runtime-js/visible-delta.mjs';
-import { assistantMessage, modelPart } from '../../components/model-runtime-js/response.mjs';
+import { assistantMessage, modelPart } from '../../components/module-runtime-js/canonical.mjs';
 
 // Native starts count before validation; other events must produce output first.
 const streamStarts = new Map([
@@ -144,44 +144,40 @@ export class NativeResponseCollector {
     }
 
     accept(event, stream) {
-        const type = event.type;
-        if (!this.started && streamStarts.has(type)) this.started = true;
-        const events = this.push(event, stream || !this.started);
-        if (events.length) this.started = true;
-        return events;
-    }
-
-    push(event, projectTextDeltas = true) {
+        const entered = event.type;
+        if (!this.started && streamStarts.has(entered)) this.started = true;
+        const projectTextDeltas = stream || !this.started;
         if (this.failure) throw this.failure;
         if (this.response) throw malformed('Native events continued after finish');
+        let events;
         try {
             const type = event.type;
             const start = streamStarts.get(type);
-            if (start === 'text' || type === 'text-end') return this.text(event, 'text', projectTextDeltas);
-            if (start === 'reasoning' || type === 'reasoning-end') return this.text(event, 'reasoning', projectTextDeltas);
-            if (type === 'provider-error' || type === 'error') {
+            if (start === 'text' || type === 'text-end') events = this.text(event, 'text', projectTextDeltas);
+            else if (start === 'reasoning' || type === 'reasoning-end') events = this.text(event, 'reasoning', projectTextDeltas);
+            else if (type === 'provider-error' || type === 'error') {
                 const error = malformed('Native model provider reported an error', 'OPENCODE_PROVIDER_ERROR');
                 error.classification = event.classification;
                 throw error;
-            }
-            if (type === 'tool-input-error') throw malformed('Native model tool input could not be decoded');
-            if (start === 'tool' || type === 'tool-input-delta' || type === 'tool-input-end') return this.tool(event);
-            if (type === 'step-start') return [];
-            if (type !== 'step-finish' && type !== 'finish')
-                throw malformed('Unsupported native model output: ' + type);
-            if (event.usage !== undefined) this.usage = event.usage;
-            if (event.providerMetadata !== undefined) this.providerMetadata = event.providerMetadata;
-            if (type === 'step-finish') return [];
-            this.response = this.buildResponse(event.reason);
-            // The response owns the final parts; no more events can use the builder.
-            this.blocks.clear();
-            this.#lastBlock = undefined;
-            const events = [];
-            if (this.response.usage) events.push({ Usage: { usage: this.response.usage } });
-            events.push({ MessageCompleted: { message: this.response.messages[0] } });
-            events.push({ Done: { finish_reason: this.response.finish_reason } });
-            return events;
+            } else if (type === 'tool-input-error') throw malformed('Native model tool input could not be decoded');
+            else if (start === 'tool' || type === 'tool-input-delta' || type === 'tool-input-end') events = this.tool(event);
+            else if (type === 'step-start') return [];
+            else if (type === 'step-finish' || type === 'finish') {
+                if (event.usage !== undefined) this.usage = event.usage;
+                if (event.providerMetadata !== undefined) this.providerMetadata = event.providerMetadata;
+                if (type === 'step-finish') return [];
+                this.response = this.buildResponse(event.reason);
+                // The response owns the final parts; no more events can use the builder.
+                this.blocks.clear();
+                this.#lastBlock = undefined;
+                events = [];
+                if (this.response.usage) events.push({ Usage: { usage: this.response.usage } });
+                events.push({ MessageCompleted: { message: this.response.messages[0] } });
+                events.push({ Done: { finish_reason: this.response.finish_reason } });
+            } else throw malformed('Unsupported native model output: ' + type);
         } catch (error) { this.failure = error; throw error; }
+        if (events.length) this.started = true;
+        return events;
     }
 
     buildResponse(reason) {

@@ -33,7 +33,7 @@ function canSkipInitialDiff(observed) {
     return true;
 }
 
-export async function nativeInitialContext(cwd, signal) {
+async function initialInstructionChunk(cwd, signal) {
     const globals = nativeGlobal(cwd);
     const location = await nativeLocation(cwd, signal);
     const layer = LayerNode.compile(LayerNode.group([Discovery.node, BuiltIns.node, FSUtil.node, Location.node, Global.node, Watcher.node]), { replacements: [
@@ -53,7 +53,9 @@ export async function nativeInitialContext(cwd, signal) {
         // Keep the native error and hashing path for blocked or unusual inputs.
         yield* (canSkipInitialDiff(observed) ? Effect.void : Instructions.diff(observed));
         const values = Object.fromEntries(observed.filter(entry => entry.value !== Instructions.removed && entry.value !== Instructions.unavailable).map(entry => [entry.key, entry.value]));
-        return { text: Instructions.renderInitial(sources, values), values, globals, location };
+        return { source: "opencode:instructions", path: null, content: Instructions.renderInitial(sources, values),
+            render_mode: "verbatim", score: null,
+            metadata: { "opencode/instruction_values": values, "opencode/project_root": location.project.directory } };
     }).pipe(Effect.provide(layer))), { signal });
 }
 
@@ -65,12 +67,8 @@ export function createContextExport(binding) {
         manifest,
         async invoke(method, params, { signal }) {
             if (method !== "build") throw new Error(`Unsupported OpenCode context method ${method}`);
-            const context = await nativeInitialContext(params.task.cwd, signal);
-            return { result: { summary: null, token_estimate: null, chunks: [{
-                source: "opencode:instructions", path: null, content: context.text,
-                render_mode: "verbatim", score: null,
-                metadata: { "opencode/instruction_values": context.values, "opencode/project_root": context.location.project.directory },
-            }] } };
+            return { result: { summary: null, token_estimate: null,
+                chunks: [await initialInstructionChunk(params.task.cwd, signal)] } };
         },
     };
 }

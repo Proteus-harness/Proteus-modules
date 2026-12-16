@@ -1,8 +1,7 @@
 import { LanguageModel } from "@opencode/ai";
 import { nativeModelRef } from "./native-identity.mjs";
 import { nativeSystemPrompt } from "./system-prompt.mjs";
-import { compactionToolContent } from "../../components/model-runtime-js/opencode/tool-result-content.mjs";
-import { nativeToolDefinition } from "../../components/model-runtime-js/opencode/tool-definition.mjs";
+import { compactionToolContent, nativeToolDefinition } from "../../components/model-runtime-js/opencode/tools.mjs";
 
 export function textParts(message) {
     const parts = message.parts;

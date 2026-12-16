@@ -27,6 +27,11 @@ pub struct AttemptOwner {
     pub terminal_operation_id: Uuid,
 }
 
+// Order is part of the durable owned-record digest.
+fn owner_ids(o: AttemptOwner) -> [Uuid; 3] {
+    [o.opened_id, o.execution_id, o.terminal_operation_id]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttemptReceipt {
     pub owner: AttemptOwner,
@@ -153,12 +158,10 @@ impl SqliteConversationWriter {
             "Conversation predecessor already has an unconfirmed attempt"
         );
         let [opened, execution, terminal] = &mut [Uuid::encode_buffer(); 3];
-        let opened: &str = owner.opened_id.hyphenated().encode_lower(opened);
-        let execution: &str = owner.execution_id.hyphenated().encode_lower(execution);
-        let terminal: &str = owner
-            .terminal_operation_id
-            .hyphenated()
-            .encode_lower(terminal);
+        let [open_id, execution_id, terminal_id] = owner_ids(owner);
+        let opened = &*open_id.hyphenated().encode_lower(opened);
+        let execution = &*execution_id.hyphenated().encode_lower(execution);
+        let terminal = &*terminal_id.hyphenated().encode_lower(terminal);
         for key in [opened, execution, terminal] {
             ensure!(
                 unused(&tx, key)?,
@@ -359,11 +362,7 @@ fn owned_terminal_status(
         |receipt, body| (receipt, body.to_vec()),
     )?;
     let Some(open) = opened else {
-        for id in [
-            owner.opened_id,
-            owner.execution_id,
-            owner.terminal_operation_id,
-        ] {
+        for id in owner_ids(owner) {
             if !unused(db, id.hyphenated().encode_lower(&mut Uuid::encode_buffer()))? {
                 return Err(ConversationVerificationError::ForeignOwner.into());
             }
@@ -723,11 +722,7 @@ fn owned_digest(
     let material = finish_row_digest(binding_digest(FORMAT, binding, id), &fields, body);
     let mut hash = digest::Context::new(&SHA256);
     hash.update(b"ConversationOwned/v1");
-    for value in [
-        owner.opened_id,
-        owner.execution_id,
-        owner.terminal_operation_id,
-    ] {
+    for value in owner_ids(owner) {
         hash.update(value.as_bytes());
     }
     hash.update(material.as_ref());

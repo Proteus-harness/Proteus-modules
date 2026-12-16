@@ -1,6 +1,6 @@
 //! Physical ordered SQLite rows. Adapters own identity and payload validation.
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OpenFlags, Rows, Transaction, params};
+use rusqlite::{Connection, OpenFlags, Rows, Transaction, params, params_from_iter};
 use std::path::Path;
 
 // Both creation paths must normalize to the exact schema recognized below.
@@ -79,13 +79,10 @@ pub fn visit_strict_prefix(
             "SELECT sequence,record_id,payload FROM journal ORDER BY sequence LIMIT ?1"
         }
     })?;
-    let rows = match projection {
-        PrefixRows::PayloadThroughHead | PrefixRows::ProbePayloadThroughHead => {
-            stmt.query([i64::try_from(head)?])?
-        }
-        PrefixRows::AllWithKey => stmt.query([])?,
-        PrefixRows::LimitedWithKey => stmt.query([i64::try_from(head)?])?,
-    };
+    let limit = (!matches!(projection, PrefixRows::AllWithKey))
+        .then(|| i64::try_from(head))
+        .transpose()?;
+    let rows = stmt.query(params_from_iter(limit))?;
     let probe = matches!(projection, PrefixRows::ProbePayloadThroughHead);
     visit_ordered(rows, head, probe, visit)
 }
@@ -146,16 +143,6 @@ pub fn configure_writer(conn: &Connection) -> Result<()> {
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
     )?;
     Ok(())
-}
-
-#[cfg(all(unix, feature = "object-io"))]
-pub(super) fn reserve_fresh(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
 }
 
 pub fn max_sequence(conn: &Connection) -> Result<u64> {

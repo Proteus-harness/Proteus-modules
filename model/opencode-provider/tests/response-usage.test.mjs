@@ -5,13 +5,13 @@ import { NativeResponseCollector } from '../response.mjs';
 test('native usage preserves zero and rejects malformed optional fields on partial usage', () => {
     const finish = usage => ({ type: 'finish', reason: { normalized: 'stop' }, usage });
     const collector = new NativeResponseCollector('synthetic');
-    const events = collector.push(finish({
+    const events = collector.accept(finish({
         inputTokens: 0,
         outputTokens: 0xffff_ffff,
         cacheReadInputTokens: 0,
         reasoningTokens: undefined,
         providerMetadata: { raw: 'retained' },
-    }));
+    }), true);
     const response = collector.finish();
     assert.deepEqual(response.usage, {
         input_tokens: 0, output_tokens: 0xffff_ffff, cached_input_tokens: 0,
@@ -23,7 +23,7 @@ test('native usage preserves zero and rejects malformed optional fields on parti
     const malformed = { code: 'OPENCODE_MALFORMED_OUTPUT', message: 'Invalid native model token count' };
     for (const value of [null, -1, 1.5, 0x1_0000_0000, '12']) {
         const partial = new NativeResponseCollector('synthetic');
-        assert.throws(() => partial.push(finish({ outputTokens: 0, reasoningTokens: value })), malformed);
+        assert.throws(() => partial.accept(finish({ outputTokens: 0, reasoningTokens: value }), true), malformed);
         assert.throws(() => partial.finish(), malformed);
     }
 });
@@ -33,7 +33,7 @@ test('finish reasons require exact native enum strings', () => {
     for (const normalized of [['stop'], ['length'], { kind: 'stop' }, 1, 'future']) {
         const collector = new NativeResponseCollector('synthetic');
         const event = { type: 'finish', reason: { normalized } };
-        assert.throws(() => collector.push(event), invalid);
+        assert.throws(() => collector.accept(event, true), invalid);
         assert.throws(() => collector.finish(), invalid);
     }
 });

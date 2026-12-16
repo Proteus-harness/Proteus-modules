@@ -23,7 +23,7 @@ const CACHE_MS = 300_000;
 const NATIVE_CATALOG_KEY = 'models-dev:catalog';
 // ModelsDev's native KV and event bus both acquire the complete session database.
 // A metadata lookup owns only transient catalog state and has no external subscribers.
-export function catalogStateReplacements(onNativeCatalogWrite) {
+function catalogStateReplacements(onNativeCatalogWrite) {
     const kv = Layer.sync(KV.Service, () => {
         const values = new Map();
         return KV.Service.of({
@@ -33,22 +33,9 @@ export function catalogStateReplacements(onNativeCatalogWrite) {
                 if (onNativeCatalogWrite && key === NATIVE_CATALOG_KEY) onNativeCatalogWrite();
             }),
             remove: key => Effect.sync(() => { values.delete(key); }),
-            scan: options => Effect.sync(() => {
-                const limit = Number.isNaN(options.limit) ? 100 : Math.min(Math.max(Math.floor(options.limit ?? 100), 1), 1000);
-                const rows = [];
-                let after;
-                const bytes = row => row.bytes ??= Buffer.from(row.key);
-                for (const [key, value] of values) {
-                    if (!key.startsWith(options.prefix)) continue;
-                    const row = { key, value, bytes: undefined };
-                    if (options.after !== undefined &&
-                        Buffer.compare(bytes(row), after ??= Buffer.from(options.after)) <= 0) continue;
-                    rows.push(row);
-                }
-                rows.sort((a, b) => Buffer.compare(bytes(a), bytes(b)));
-                const entries = rows.slice(0, limit).map(({ key, value }) => ({ key, value }));
-                return rows.length <= limit ? { entries } : { entries, next: entries.at(-1).key };
-            }),
+            // ModelsDev only reads, writes and removes its cache key. Reject any
+            // new dependency on database-style enumeration when the SDK changes.
+            scan: () => Effect.die(new Error('Unexpected KV scan in OpenCode catalog scope')),
         });
     });
     const bus = Layer.succeed(Bus.Service, Bus.Service.of({

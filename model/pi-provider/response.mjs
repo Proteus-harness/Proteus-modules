@@ -1,9 +1,8 @@
-import { nativeHeader, canonicalFinish } from "../../components/pi-runtime-js/assistant-header.mjs";
+import { nativeHeader, canonicalFinish, canonicalUsage } from "../../components/pi-runtime-js/assistant-header.mjs";
 import { randomUUID } from "node:crypto";
-import { assistantMessage, modelPart } from "../../components/model-runtime-js/response.mjs";
+import { assistantMessage, modelPart } from "../../components/module-runtime-js/canonical.mjs";
 
 import { decodedFunctionCall } from "../../components/model-runtime-js/tool-call.mjs";
-import { canonicalUsage } from "../../components/pi-runtime-js/usage.mjs";
 
 export function canonicalAnswer(message, id) {
     const calls = [],

@@ -1,7 +1,6 @@
-import { usage } from "./usage.mjs";
 import { contextText } from "../model-runtime-js/context.mjs";
 import { piResultFields } from "./tool-result.mjs";
-import { nativeHeader as legacyHeader, piStopReason } from "./assistant-header.mjs";
+import { nativeHeader as legacyHeader, piStopReason, usage } from "./assistant-header.mjs";
 
 export { usage };
 

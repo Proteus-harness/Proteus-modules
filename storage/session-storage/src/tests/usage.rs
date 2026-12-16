@@ -1018,7 +1018,7 @@ fn cold_conversation_usage_reuses_only_a_bounded_verified_projection() {
 
         // Force a cold validation rather than the independent fast path
         // for sessions with a verified working set or recovery sidecar.
-        let Session { descriptor } = f
+        let SessionStorageResponse::Session { descriptor } = f
             .service
             .execute(Describe {
                 session: f.descriptor.session.clone(),

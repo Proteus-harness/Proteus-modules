@@ -2,10 +2,9 @@
 // authentication and provider variants belong to their own slots.
 import { historyFields } from './part-fields.mjs';
 import { readFile } from 'node:fs/promises';
-import { modelToolContent } from '../../components/model-runtime-js/opencode/tool-result-content.mjs';
+import { modelToolContent, nativeToolDefinition } from '../../components/model-runtime-js/opencode/tools.mjs';
 import { contextText } from '../../components/model-runtime-js/context.mjs';
 import { LLM, Media } from '../../workflow/opencode-runtime/node_modules/@opencode/ai/dist/index.js';
-import { nativeToolDefinition } from '../../components/model-runtime-js/opencode/tool-definition.mjs';
 import { nativeRoles } from '../../components/model-runtime-js/opencode/roles.mjs';
 
 function unsupported(message) {

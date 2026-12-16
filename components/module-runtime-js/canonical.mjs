@@ -19,6 +19,8 @@ function part(part_id, provenance, scope, payload) {
 export const conversationPart = (part_id, provenance, payload) =>
     part(part_id, provenance, "conversation", payload);
 
+export const modelPart = (part_id, payload) => conversationPart(part_id, "model", payload);
+
 export const requestContextPart = (part_id, payload) =>
     part(part_id, "context_builder", "request", payload);
 
@@ -28,9 +30,13 @@ export function nativeSystemInstruction(text) {
     return { kind: "System", text, priority: NATIVE_SYSTEM_PRIORITY };
 }
 
+const message = (id, role, parts, tool_call_id, metadata) =>
+    ({ id, role, phase: null, parts, name: null, tool_call_id, metadata });
+
+export const assistantMessage = (id, parts, metadata) => message(id, "Assistant", parts, null, metadata);
+
 export function canonicalMessage(id, role, parts) {
-    return { id, role, phase: null, parts, name: null,
-        tool_call_id: parts[0]?.payload.ToolResult?.result.call_id ?? null, metadata: null };
+    return message(id, role, parts, parts[0]?.payload.ToolResult?.result.call_id ?? null, null);
 }
 
 export function canonical(role, payload, provenance, binding) {

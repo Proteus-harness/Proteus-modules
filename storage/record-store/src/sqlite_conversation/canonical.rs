@@ -46,14 +46,6 @@ pub struct CanonicalWriter {
     base_session_seq: u64,
 }
 
-/// Physical location for export and diagnostics only. This does not admit a
-/// session or provide a verified read transaction.
-pub fn canonical_path(root: &Path, binding: &ConversationBinding) -> Result<PathBuf> {
-    let (scope, slot) = paths(root, binding)?;
-    canonical_directory(&scope)?;
-    existing_database(&slot)
-}
-
 /// Reserve an empty prepared receiver for canonical rows and hold its exclusive
 /// lease until drop. The caller owns publication of the new session owner.
 /// Retrying an interrupted publication accepts only the same empty genesis.

@@ -255,14 +255,7 @@ impl RecordFile {
     // parent and excluded mixed formats. Never adopt or truncate on create.
     pub fn create(slot: &Path, id: &SealBinding) -> Result<Self> {
         let path = slot.join(id.layout.file_name());
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&path)?;
+        let mut file = crate::reserve_private_file(&path, true)?;
         stamp(&path, &file)?;
         let hash = digest::Context::new(&SHA256);
         let empty = digest_hex(hash.clone().finish());

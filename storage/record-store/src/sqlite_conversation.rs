@@ -32,7 +32,7 @@ pub use attempt::{
 };
 pub use canonical::{
     CanonicalAppend, CanonicalReceipt, CanonicalRecord, CanonicalRevision, CanonicalSnapshot,
-    CanonicalWriter, VerifiedTail, canonical_path, reserve_canonical_genesis,
+    CanonicalWriter, VerifiedTail, reserve_canonical_genesis,
 };
 const FILE_NAME: &str = "conversation.sqlite";
 const MAX_BODY: usize = 65 << 20;
@@ -55,6 +55,11 @@ pub struct ConversationBinding {
     pub generation: Uuid,
     pub base_history_revision: u64,
     pub base_seal_sha256: String,
+}
+
+// The first four UUID columns after format are also the digest prefix.
+fn binding_ids(b: &ConversationBinding) -> [Uuid; 4] {
+    [b.scope, b.log_id, b.session_id, b.generation]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,20 +154,21 @@ impl SqliteConversationWriter {
         fs::create_dir(&slot)?;
         sync_directory(&scope)?;
         let path = slot.join(FILE_NAME);
-        let file = sqlite_rows::reserve_fresh(&path)?;
+        let file = crate::reserve_private_file(&path, false)?;
         let mut db = open_writer(&path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(sqlite_rows::WRITER_JOURNAL_SCHEMA)?;
         tx.execute_batch(HEAD_SCHEMA)?;
         attempt::create_tables(&tx)?;
+        let [scope, log_id, session_id, generation] = binding_ids(binding);
         tx.execute(
             "INSERT INTO conversation_head VALUES (1,?1,?2,?3,?4,?5,?6,?7,0,?6)",
             params![
                 FORMAT,
-                binding.scope.to_string(),
-                binding.log_id.to_string(),
-                binding.session_id.to_string(),
-                binding.generation.to_string(),
+                scope.to_string(),
+                log_id.to_string(),
+                session_id.to_string(),
+                generation.to_string(),
                 i64::try_from(binding.base_history_revision)?,
                 binding.base_seal_sha256
             ],
@@ -336,7 +342,7 @@ fn read_selected<T>(
     root: &Path,
     binding: &ConversationBinding,
     operation_id: Uuid,
-    project: impl FnOnce(TurnReceipt, &[u8]) -> T,
+    project: impl Fn(TurnReceipt, &[u8]) -> T,
 ) -> Result<Option<T>> {
     ensure!(
         !operation_id.is_nil(),
@@ -416,10 +422,16 @@ fn verify_tip(
     Ok(())
 }
 
-fn open_read_transaction(root: &Path, binding: &ConversationBinding) -> Result<Connection> {
+/// Physical location for export and diagnostics only. This does not admit a
+/// session or provide a verified read transaction.
+pub fn canonical_path(root: &Path, binding: &ConversationBinding) -> Result<PathBuf> {
     let (scope, slot) = paths(root, binding)?;
     canonical_directory(&scope)?;
-    sqlite_rows::open_untrusted_pinned(&existing_database(&slot)?)
+    existing_database(&slot)
+}
+
+fn open_read_transaction(root: &Path, binding: &ConversationBinding) -> Result<Connection> {
+    sqlite_rows::open_untrusted_pinned(&canonical_path(root, binding)?)
 }
 
 fn open_writer(path: &Path) -> Result<Connection> {
@@ -433,7 +445,7 @@ fn verify_prefix<T>(
     db: &Connection,
     binding: &ConversationBinding,
     find: Option<Uuid>,
-    project: impl FnOnce(TurnReceipt, &[u8]) -> T,
+    project: impl Fn(TurnReceipt, &[u8]) -> T,
 ) -> Result<Option<T>> {
     let (head, _, _) = attempt::check_prefix_header(db, binding, None)?;
     verify_terminal_prefix(db, binding, head, find, project)
@@ -444,11 +456,10 @@ fn verify_terminal_prefix<T>(
     binding: &ConversationBinding,
     head: Boundary,
     find: Option<Uuid>,
-    project: impl FnOnce(TurnReceipt, &[u8]) -> T,
+    project: impl Fn(TurnReceipt, &[u8]) -> T,
 ) -> Result<Option<T>> {
     let mut rev = binding.base_history_revision;
     let mut found = None;
-    let mut project = Some(project);
     let outcome =
         sqlite_rows::visit_strict_prefix(db, head.sequence, PrefixRows::AllWithKey, |seq, row| {
             let key = uuid_key(row, 1, "invalid Conversation operation key")?;
@@ -460,12 +471,7 @@ fn verify_terminal_prefix<T>(
             rev = receipt.current.history_revision;
             if find == Some(key) {
                 ensure!(found.is_none(), "duplicate Conversation operation");
-                found = Some(project
-                    .take()
-                    .context("duplicate Conversation operation")?(
-                    receipt.into_receipt(),
-                    body,
-                ));
+                found = Some(project(receipt.into_receipt(), body));
             }
             Ok(())
         })?;
@@ -543,12 +549,12 @@ fn read_head(db: &Connection, binding: &ConversationBinding) -> Result<Boundary>
          FROM main.conversation_head WHERE singleton=1",
         [],
         |row| {
+            let mut matches = row.get_ref(0)?.as_str()? == FORMAT;
+            for (col, id) in (1..).zip(binding_ids(binding)) {
+                matches = matches && matches_uuid_text(row.get_ref(col)?.as_str()?, id);
+            }
             Ok((
-                row.get_ref(0)?.as_str()? == FORMAT
-                    && matches_uuid_text(row.get_ref(1)?.as_str()?, binding.scope)
-                    && matches_uuid_text(row.get_ref(2)?.as_str()?, binding.log_id)
-                    && matches_uuid_text(row.get_ref(3)?.as_str()?, binding.session_id)
-                    && matches_uuid_text(row.get_ref(4)?.as_str()?, binding.generation)
+                matches
                     && row.get::<_, i64>(5)? == base_revision
                     && row.get_ref(6)?.as_str()? == binding.base_seal_sha256,
                 row.get::<_, i64>(7)?,
@@ -675,15 +681,10 @@ fn finish_row_digest(mut hash: digest::Context, fields: &[u64], body: &[u8]) -> 
 fn binding_digest(format: &str, identity: &ConversationBinding, key: Uuid) -> digest::Context {
     let mut hash = digest::Context::new(&SHA256);
     hash.update(format.as_bytes());
-    for value in [
-        identity.scope,
-        identity.log_id,
-        identity.session_id,
-        identity.generation,
-        key,
-    ] {
+    for value in binding_ids(identity) {
         hash.update(value.as_bytes());
     }
+    hash.update(key.as_bytes());
     hash.update(&identity.base_history_revision.to_be_bytes());
     hash.update(identity.base_seal_sha256.as_bytes());
     hash
@@ -691,14 +692,7 @@ fn binding_digest(format: &str, identity: &ConversationBinding, key: Uuid) -> di
 
 fn paths(root: &Path, binding: &ConversationBinding) -> Result<(PathBuf, PathBuf)> {
     ensure!(
-        [
-            binding.scope,
-            binding.log_id,
-            binding.session_id,
-            binding.generation
-        ]
-        .into_iter()
-        .all(|id| !id.is_nil())
+        binding_ids(binding).into_iter().all(|id| !id.is_nil())
             && binding.base_history_revision <= i64::MAX as u64
             && crate::digest_hex::is_lower_sha256(&binding.base_seal_sha256),
         "invalid Conversation binding"

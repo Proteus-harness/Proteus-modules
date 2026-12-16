@@ -33,17 +33,12 @@ struct LockedSlotFile {
 }
 
 impl LockedSlotFile {
-    fn try_exclusive(file: File) -> std::result::Result<Self, TryLockError> {
-        file.try_lock()?;
-        Ok(Self {
-            file,
-            owner_pid: std::process::id(),
-        })
-    }
-
-    #[cfg(feature = "sealed-jsonl")]
-    fn try_shared(file: File) -> std::result::Result<Self, TryLockError> {
-        file.try_lock_shared()?;
+    fn try_acquire(file: File, exclusive: bool) -> std::result::Result<Self, TryLockError> {
+        if exclusive {
+            file.try_lock()?;
+        } else {
+            file.try_lock_shared()?;
+        }
         Ok(Self {
             file,
             owner_pid: std::process::id(),
@@ -80,7 +75,7 @@ impl SlotWriterLease {
             .truncate(false)
             .open(&path)
             .with_context(|| format!("failed to open session writer lock {}", path.display()))?;
-        let ownership = match LockedSlotFile::try_exclusive(file) {
+        let ownership = match LockedSlotFile::try_acquire(file, true) {
             Ok(ownership) => ownership,
             Err(TryLockError::WouldBlock) => {
                 let owner = active_owner_description(&path);
@@ -192,11 +187,7 @@ mod existing {
                 .write(exclusive)
                 .open(&path)?;
             check_same_lock(&path, &file)?;
-            let lock = Self(if exclusive {
-                LockedSlotFile::try_exclusive(file)?
-            } else {
-                LockedSlotFile::try_shared(file)?
-            });
+            let lock = Self(LockedSlotFile::try_acquire(file, exclusive)?);
             lock.check_named(&path)?;
             Ok(lock)
         }

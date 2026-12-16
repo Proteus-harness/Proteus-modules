@@ -2,32 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { Effect } from '../../../workflow/opencode-runtime/node_modules/effect/dist/index.js';
-import { LayerNode } from '../../../workflow/opencode-runtime/node_modules/@opencode/util/dist/effect/layer-node.js';
-import * as KV from '../../../workflow/opencode-runtime/node_modules/@opencode/core/dist/kv.js';
-import { catalogStateReplacements, createNativeRuntime } from '../runtime.mjs';
+import { createNativeRuntime } from '../runtime.mjs';
 import { nativeCatalog, flash, second } from '../../../workflow/opencode-runtime/tests/model-fixture.mjs';
 import { bundledSnapshots, startLoopback } from './provider-fixture.mjs';
 
-const snapshots = await bundledSnapshots({ replacements: catalogStateReplacements() });
+const snapshots = await bundledSnapshots();
 const signal = () => new AbortController().signal;
-
-test('catalog KV replacement preserves scans and owns its map per acquired scope', async () => {
-    const layer = LayerNode.compile(KV.node, { replacements: catalogStateReplacements() });
-    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-        const kv = yield* KV.Service;
-        yield* kv.set('catalog:b', { version: 2 }); yield* kv.set('other:a', 3); yield* kv.set('catalog:a', 1);
-        assert.deepEqual(yield* kv.get('catalog:b'), { version: 2 });
-        assert.deepEqual(yield* kv.scan({ prefix: 'catalog:', limit: 1 }),
-            { entries: [{ key: 'catalog:a', value: 1 }], next: 'catalog:a' });
-        assert.deepEqual(yield* kv.scan({ prefix: 'catalog:', after: 'catalog:a', limit: NaN }),
-            { entries: [{ key: 'catalog:b', value: { version: 2 } }] });
-        yield* kv.remove('catalog:a'); assert.equal(yield* kv.get('catalog:a'), undefined);
-    }).pipe(Effect.provide(layer))));
-    assert.equal(await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-        return yield* (yield* KV.Service).get('catalog:b');
-    }).pipe(Effect.provide(layer)))), undefined);
-});
 
 test('real pinned OpenCode metadata exposes Go without config aliases or credentials', async () => {
     const runtime = createNativeRuntime({ provider: 'opencode-go' }, { loadSnapshots: async () => snapshots });
@@ -153,10 +133,13 @@ test('actual configured ModelsDev refreshes HTTP metadata after the owned TTL an
     assert.deepEqual(first[0].models[0].reasoning_efforts, ['low', 'high']);
     assert.equal(calls, 1);
     version = 2;
-    assert.equal((await runtime.catalog(signal())).models.length, 1); assert.equal(calls, 1);
+    const sibling = createNativeRuntime({ provider: 'opencode-go', models_url }, { now: () => clock, cacheMs: 10 });
+    assert.deepEqual((await sibling.catalog(signal())).models.map(model => model.id), [flash, second]);
+    assert.equal(calls, 2);
+    assert.deepEqual(await runtime.catalog(signal()), first[0]); assert.equal(calls, 2);
     clock = 11;
     assert.deepEqual((await runtime.catalog(signal())).models.map(model => model.id), [flash, second]);
-    assert.equal(calls, 2);
+    assert.equal(calls, 3);
 });
 
 test('fresh native HTTP catalog process acquires no session database or migration bootstrap', async t => {

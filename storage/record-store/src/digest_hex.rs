@@ -20,9 +20,7 @@ pub fn lower_hex_matches(bytes: &[u8], expected: &str) -> bool {
         && bytes
             .iter()
             .zip(expected.chunks_exact(2))
-            .all(|(&byte, hex)| {
-                hex[0] == HEX[(byte >> 4) as usize] && hex[1] == HEX[(byte & 0x0f) as usize]
-            })
+            .all(|(&byte, hex)| hex == hex_pair(byte))
 }
 
 pub fn digest_hex(digest: ring::digest::Digest) -> String {
@@ -40,9 +38,14 @@ pub fn append_digest_hex(encoded: &mut String, digest: ring::digest::Digest) {
     append_lower_hex(encoded, digest.as_ref());
 }
 
+fn hex_pair(byte: u8) -> [u8; 2] {
+    [HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]]
+}
+
 fn append_lower_hex(encoded: &mut String, bytes: &[u8]) {
     for &byte in bytes {
-        encoded.push(char::from(HEX[(byte >> 4) as usize]));
-        encoded.push(char::from(HEX[(byte & 0x0f) as usize]));
+        let [hi, lo] = hex_pair(byte);
+        encoded.push(char::from(hi));
+        encoded.push(char::from(lo));
     }
 }

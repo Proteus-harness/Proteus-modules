@@ -126,8 +126,8 @@ test('function history with original raw JSON replays decoded canonical argument
     assert.notDeepEqual(replayedCall.input, JSON.parse(canonicalCall.raw_arguments));
     assert.equal(history.parts[0].payload.ToolCall.call.raw_arguments, canonicalCall.raw_arguments);
     const collector = new NativeResponseCollector(randomUUID());
-    collector.push(LLMEvent.toolCall({ id: replayedCall.id, name: replayedCall.name, input: replayedCall.input }));
-    collector.push(finish('tool-calls'));
+    collector.accept(LLMEvent.toolCall({ id: replayedCall.id, name: replayedCall.name, input: replayedCall.input }), true);
+    collector.accept(finish('tool-calls'), true);
     assert.deepEqual(collector.finish().tool_calls[0], { ...canonicalCall, raw_arguments: null });
     // A previously repaired call must not be parsed again even if its original
     // raw provider payload was incomplete.
@@ -174,7 +174,7 @@ test('native text and reasoning deltas share one message identity and complete b
         LLMEvent.textStart({ id: 'a' }), LLMEvent.textDelta({ id: 'a', text: 'ans' }),
         LLMEvent.textEnd({ id: 'a', text: 'answer' }),
         LLMEvent.textStart({ id: 'b' }), LLMEvent.textEnd({ id: 'b', text: 'second block' }), finish(),
-    ]) { assert.ok(Schema.is(LLMEvent)(event)); emitted.push(...collector.push(event)); }
+    ]) { assert.ok(Schema.is(LLMEvent)(event)); emitted.push(...collector.accept(event, true)); }
     assert.deepEqual(emitted.filter(item => item.TextDelta).map(item => item.TextDelta.text), ['ans', 'wer', '\nsecond block']);
     assert.deepEqual(emitted.filter(item => item.ReasoningDelta).map(item => item.ReasoningDelta.text), ['think']);
     assert.ok(emitted.filter(item => item.TextDelta || item.ReasoningDelta).every(item => (item.TextDelta ?? item.ReasoningDelta).message_id === id));
@@ -190,41 +190,41 @@ test('native text and reasoning deltas share one message identity and complete b
 
 test('authoritative native end corrections are retained in the completed item', () => {
     const collector = new NativeResponseCollector(randomUUID());
-    collector.push(LLMEvent.textDelta({ id: 'text', text: 'draft' }));
-    assert.deepEqual(collector.push(LLMEvent.textEnd({ id: 'text', text: 'corrected' })), []);
-    collector.push(finish());
+    collector.accept(LLMEvent.textDelta({ id: 'text', text: 'draft' }), true);
+    assert.deepEqual(collector.accept(LLMEvent.textEnd({ id: 'text', text: 'corrected' }), true), []);
+    collector.accept(finish(), true);
     assert.equal(collector.finish().messages[0].parts[0].payload.Text.text, 'corrected');
 });
 
 test('inclusive usage and native billing metadata are never double-counted', () => {
     const collector = new NativeResponseCollector(randomUUID());
-    collector.push(LLMEvent.stepFinish({ index: 0, reason: { normalized: 'stop' }, usage: {
+    collector.accept(LLMEvent.stepFinish({ index: 0, reason: { normalized: 'stop' }, usage: {
         inputTokens: 100, outputTokens: 40, cacheReadInputTokens: 70, cacheWriteInputTokens: 10,
         nonCachedInputTokens: 20, reasoningTokens: 25, providerMetadata: { synthetic: { billing: 'raw' } },
-    } }));
-    const events = collector.push(finish('stop', { providerMetadata: { synthetic: { response_id: 'id' } } }));
+    } }), true);
+    const events = collector.accept(finish('stop', { providerMetadata: { synthetic: { response_id: 'id' } } }), true);
     assert.deepEqual(collector.finish().usage, { input_tokens: 100, output_tokens: 40,
         cached_input_tokens: 70, cache_creation_input_tokens: 10, reasoning_output_tokens: 25 });
     assert.deepEqual(events[0], { Usage: { usage: collector.finish().usage } });
     assert.deepEqual(collector.finish().provider_metadata.usage, { synthetic: { billing: 'raw' } });
     const partial = new NativeResponseCollector(randomUUID());
-    partial.push(finish('stop', { usage: { inputTokens: 10 } }));
+    partial.accept(finish('stop', { usage: { inputTokens: 10 } }), true);
     assert.equal(partial.finish().usage, null);
 });
 
 test('parallel tool inputs retain original encounter order and exact final IDs/arguments', () => {
     const collector = new NativeResponseCollector(randomUUID());
-    collector.push(LLMEvent.textDelta({ id: 'text', text: 'working' }));
-    collector.push(LLMEvent.toolInputStart({ id: 'first', name: 'edit' }));
-    collector.push(LLMEvent.toolInputStart({ id: 'second', name: 'edit' }));
-    collector.push(LLMEvent.toolInputDelta({ id: 'first', name: 'edit', text: '{"a":', input: {} }));
-    collector.push(LLMEvent.toolInputDelta({ id: 'first', name: 'edit', text: '1}' }));
-    collector.push(LLMEvent.toolInputEnd({ id: 'second', name: 'edit' }));
-    collector.push(LLMEvent.toolCall({ id: 'second', name: 'edit', input: { b: 2 } }));
-    collector.push(LLMEvent.toolInputEnd({ id: 'first', name: 'edit' }));
-    const finished = collector.push(LLMEvent.toolCall({ id: 'first', name: 'edit', input: { a: 1 }, providerMetadata: { opaque: { source: 'first' } } }));
+    collector.accept(LLMEvent.textDelta({ id: 'text', text: 'working' }), true);
+    collector.accept(LLMEvent.toolInputStart({ id: 'first', name: 'edit' }), true);
+    collector.accept(LLMEvent.toolInputStart({ id: 'second', name: 'edit' }), true);
+    collector.accept(LLMEvent.toolInputDelta({ id: 'first', name: 'edit', text: '{"a":', input: {} }), true);
+    collector.accept(LLMEvent.toolInputDelta({ id: 'first', name: 'edit', text: '1}' }), true);
+    collector.accept(LLMEvent.toolInputEnd({ id: 'second', name: 'edit' }), true);
+    collector.accept(LLMEvent.toolCall({ id: 'second', name: 'edit', input: { b: 2 } }), true);
+    collector.accept(LLMEvent.toolInputEnd({ id: 'first', name: 'edit' }), true);
+    const finished = collector.accept(LLMEvent.toolCall({ id: 'first', name: 'edit', input: { a: 1 }, providerMetadata: { opaque: { source: 'first' } } }), true);
     assert.deepEqual(finished, [{ ToolCallFinished: { call: call('first', { a: 1 }) } }]);
-    collector.push(finish('tool-calls'));
+    collector.accept(finish('tool-calls'), true);
     const output = collector.finish();
     assert.deepEqual(output.tool_calls, [call('first', { a: 1 }), call('second', { b: 2 })]);
     assert.deepEqual(output.messages[0].parts.map(item => Object.keys(item.payload)[0]), ['Text', 'ToolCall', 'ToolCall']);
@@ -234,11 +234,11 @@ test('parallel tool inputs retain original encounter order and exact final IDs/a
 test('signed and redacted native metadata survives JSON persistence and next request unchanged', async () => {
     const collector = new NativeResponseCollector(randomUUID());
     const providerMetadata = { opaque: { signature: 'signature+/=', redacted: { data: 'hidden-blob' } } };
-    collector.push(LLMEvent.reasoningStart({ id: 'r', providerMetadata }));
-    collector.push(LLMEvent.reasoningEnd({ id: 'r' }));
-    collector.push(LLMEvent.toolCall({ id: 'call', name: 'edit', input: { text: 'unique argument' },
-        namespace: 'workspace', providerExecuted: false, providerMetadata: { opaque: { item_id: 'native-call' } } }));
-    collector.push(finish('tool-calls'));
+    collector.accept(LLMEvent.reasoningStart({ id: 'r', providerMetadata }), true);
+    collector.accept(LLMEvent.reasoningEnd({ id: 'r' }), true);
+    collector.accept(LLMEvent.toolCall({ id: 'call', name: 'edit', input: { text: 'unique argument' },
+        namespace: 'workspace', providerExecuted: false, providerMetadata: { opaque: { item_id: 'native-call' } } }), true);
+    collector.accept(finish('tool-calls'), true);
     const persisted = JSON.parse(JSON.stringify(collector.finish()));
     const saved = persisted.messages[0].metadata.opencode_native.parts[1];
     assert.deepEqual(Object.keys(saved), ['type', 'providerMetadata', 'namespace', 'providerExecuted']);
@@ -283,7 +283,7 @@ test('native encrypted reasoning field is replayed without interpreting provider
 
 test('EOF, malformed tools, provider errors and unsupported native output never succeed', () => {
     const eof = new NativeResponseCollector(randomUUID());
-    eof.push(LLMEvent.textDelta({ id: 'x', text: 'partial' }));
+    eof.accept(LLMEvent.textDelta({ id: 'x', text: 'partial' }), true);
     assert.throws(() => eof.finish(), { code: 'OPENCODE_PREMATURE_EOF' });
     for (const event of [
         LLMEvent.toolInputError({ id: 'x', name: 'edit', raw: '{broken' }),
@@ -295,30 +295,30 @@ test('EOF, malformed tools, provider errors and unsupported native output never 
         { type: 'compaction', provider: 'synthetic', encrypted: 'opaque' },
     ]) {
         const collector = new NativeResponseCollector(randomUUID());
-        assert.throws(() => collector.push(event), { code: 'OPENCODE_MALFORMED_OUTPUT' });
+        assert.throws(() => collector.accept(event, true), { code: 'OPENCODE_MALFORMED_OUTPUT' });
         assert.throws(() => collector.finish(), { code: 'OPENCODE_MALFORMED_OUTPUT' });
     }
     const provider = new NativeResponseCollector(randomUUID());
-    assert.throws(() => provider.push(LLMEvent.providerError({ message: 'raw provider failure', classification: 'context-overflow' })),
+    assert.throws(() => provider.accept(LLMEvent.providerError({ message: 'raw provider failure', classification: 'context-overflow' }), true),
         { code: 'OPENCODE_PROVIDER_ERROR', classification: 'context-overflow' });
     const incomplete = new NativeResponseCollector(randomUUID());
-    incomplete.push(LLMEvent.toolInputStart({ id: 'x', name: 'edit' }));
-    assert.throws(() => incomplete.push(finish('tool-calls')), { code: 'OPENCODE_MALFORMED_OUTPUT' });
+    incomplete.accept(LLMEvent.toolInputStart({ id: 'x', name: 'edit' }), true);
+    assert.throws(() => incomplete.accept(finish('tool-calls'), true), { code: 'OPENCODE_MALFORMED_OUTPUT' });
 });
 
 test('terminal state rejects duplicate IDs, contradictory finish and invalid usage', () => {
     const duplicate = new NativeResponseCollector(randomUUID());
-    duplicate.push(LLMEvent.toolCall({ id: 'x', name: 'edit', input: {} }));
-    assert.throws(() => duplicate.push(LLMEvent.toolCall({ id: 'x', name: 'edit', input: {} })), { code: 'OPENCODE_MALFORMED_OUTPUT' });
+    duplicate.accept(LLMEvent.toolCall({ id: 'x', name: 'edit', input: {} }), true);
+    assert.throws(() => duplicate.accept(LLMEvent.toolCall({ id: 'x', name: 'edit', input: {} }), true), { code: 'OPENCODE_MALFORMED_OUTPUT' });
     for (const reason of ['stop', 'tool-calls']) {
         const collector = new NativeResponseCollector(randomUUID());
-        if (reason === 'stop') collector.push(LLMEvent.toolCall({ id: 'x', name: 'edit', input: {} }));
-        assert.throws(() => collector.push(finish(reason)), { code: 'OPENCODE_MALFORMED_OUTPUT' });
+        if (reason === 'stop') collector.accept(LLMEvent.toolCall({ id: 'x', name: 'edit', input: {} }), true);
+        assert.throws(() => collector.accept(finish(reason), true), { code: 'OPENCODE_MALFORMED_OUTPUT' });
     }
     const usage = new NativeResponseCollector(randomUUID());
-    assert.throws(() => usage.push(finish('stop', { usage: { inputTokens: -1, outputTokens: 2 } })), { code: 'OPENCODE_MALFORMED_OUTPUT' });
-    const final = new NativeResponseCollector(randomUUID()); final.push(finish());
-    assert.throws(() => final.push(finish()), { code: 'OPENCODE_MALFORMED_OUTPUT' });
+    assert.throws(() => usage.accept(finish('stop', { usage: { inputTokens: -1, outputTokens: 2 } }), true), { code: 'OPENCODE_MALFORMED_OUTPUT' });
+    const final = new NativeResponseCollector(randomUUID()); final.accept(finish(), true);
+    assert.throws(() => final.accept(finish(), true), { code: 'OPENCODE_MALFORMED_OUTPUT' });
 });
 
 test('OpenCode EOF depends on native starts and visible output, not the callback mode', async () => {

@@ -376,11 +376,9 @@ def main(argv=None, *, root=ROOT):
         print(json.dumps({identity: str(artifact.path) for identity, artifact in outputs.items()}))
         return
     artifacts = [(item, *outputs[item.identity]) for item in selected]
-    if args.bundle or args.install:
-        _publish_packages(artifacts, args.bundle or args.install, root)
-    else:
-        paths = _publish_packages(artifacts, args.output or root / "dist", root, archives=True)
-        for path in paths:
+    destination = args.bundle or args.install
+    for path in _publish_packages(artifacts, destination or args.output or root / "dist", root, archives=not destination):
+        if not destination:
             print(path)
 
 

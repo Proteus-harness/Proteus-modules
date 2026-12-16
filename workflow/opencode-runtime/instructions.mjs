@@ -6,16 +6,18 @@ import { requestContextPart } from "../../components/module-runtime-js/canonical
 const KEY = "opencode/synthetic";
 const PROJECTED = "opencode/instruction_projection";
 
-function collectInstructionEvents(message, events) {
-    if (message.metadata?.[PROJECTED]) {
+function collectInstructionEvents(message, events, durable = false) {
+    if (!durable && message.metadata?.[PROJECTED]) {
         events.push(message.metadata[PROJECTED]);
         return;
     }
-    for (const event of message.metadata?.[KEY] ?? []) events.push(event);
-    collectToolInstructions(message, events);
-}
-
-function collectToolInstructions(message, events) {
+    let originals;
+    if (durable) {
+        originals = message.metadata?.[KEY];
+        // Preserve durable spread semantics, including its malformed-input diagnostic.
+        if (originals != null && !Array.isArray(originals)) originals = [...(message.metadata?.[KEY] ?? [])];
+    }
+    for (const event of (durable ? originals : message.metadata?.[KEY]) ?? []) events.push(event);
     message.parts.forEach(part => {
         const records = part.payload.ToolResult?.result.metadata?.[KEY];
         // Match the one-level flatMap of ToolResult records, including sparse arrays.
@@ -29,15 +31,7 @@ function collectToolInstructions(message, events) {
 // Checkpoints retain original records, never the temporary request projection.
 export function checkpointInstructions(messages) {
     const events = [];
-    messages.forEach(message => {
-        const records = message.metadata?.[KEY];
-        if (records != null) {
-            // Keep the original spread diagnostic for non-array metadata.
-            const outer = Array.isArray(records) ? records : [...(message.metadata?.[KEY] ?? [])];
-            for (const event of outer) events.push(event);
-        }
-        collectToolInstructions(message, events);
-    });
+    messages.forEach(message => collectInstructionEvents(message, events, true));
     return events.length ? { [KEY]: events } : null;
 }
 

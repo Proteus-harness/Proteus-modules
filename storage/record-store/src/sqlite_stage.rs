@@ -75,7 +75,7 @@ pub fn write_stage_from(
     let mut scan = Seal::new(id)?;
     let parent = private_parent(path)?;
     refuse_sidecars(path)?;
-    let file = sqlite_rows::reserve_fresh(path).context("reserve new SQLite stage")?;
+    let file = crate::reserve_private_file(path, false).context("reserve new SQLite stage")?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     // The offline artifact is one independently readable file. Unlike the
     // legacy/live SQLite writer, its transient rollback journal cannot survive

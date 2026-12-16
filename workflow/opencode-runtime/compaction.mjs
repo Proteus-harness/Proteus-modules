@@ -4,6 +4,7 @@ import { Effect, Layer, Stream } from "effect";
 import { AIError, InvalidRequestError, LLMClient, LLMEvent, LLMRequest } from "@opencode/ai";
 import { Service as Compaction, layer as compactionLayer, estimatePrompt } from "@opencode/core/session/compaction";
 import { Service as Bus } from "@opencode/core/bus";
+import { SessionEvent } from "@opencode/core/session/event";
 import { Service as Database } from "@opencode/core/database/database";
 import { decodedFunctionCall } from "../../components/model-runtime-js/tool-call.mjs";
 import { Service as ModelRequest } from "@opencode/core/session/model-request";
@@ -78,8 +79,8 @@ function canonicalPrompt(message) {
 
 /** Run the pinned complete service, redirecting every external effect to Core. */
 export async function runNativeCompaction(context, template, config, { hostCall, signal }, reason = "auto") {
-    const events = [];
-    let hostFailure;
+    let completed, triggerTokens, hostFailure;
+    let prepared = false;
     const llm = {
         stream: request => Stream.unwrap(Effect.tryPromise({ try: async () => {
             signal.throwIfAborted();
@@ -105,14 +106,18 @@ export async function runNativeCompaction(context, template, config, { hostCall,
             message: "Native provider compaction is unavailable through hook/v1 host.model.complete" } }),
     };
     const services = Layer.mergeAll(
-        Layer.succeed(Bus, { publish: (event, data) => Effect.sync(() => events.push({ type: event.type, ...data })) }),
+        // The hook only consumes the finished summary, not the SDK's event history.
+        Layer.succeed(Bus, { publish: (event, data) => Effect.sync(() => {
+            if (event === SessionEvent.Compaction.Ended && typeof data.text === "string" && Object.hasOwn(data, "recent"))
+                completed = { text: data.text, recent: data.recent };
+        }) }),
         Layer.succeed(Database, { db: {} }), Layer.succeed(LLMClient.Service, llm),
         Layer.succeed(ModelRequest, { compaction: input => {
             if (context.model.compaction?.type === "native") return Effect.fail({ error: {
                 type: "provider.unsupported-operation",
                 message: "Native provider remote compaction is unsupported by hook/v1 host.model.complete; no local summary was substituted",
             } });
-            events.push({ type: "proteus.compaction.prepared", budget: input.inputTokens.measured });
+            if (!prepared) { prepared = true; triggerTokens = input.inputTokens.measured; }
             return Effect.succeed({ event: {}, options: {}, retry: () => Effect.void,
                 request: new LLMRequest({ model: context.model.model, system: input.system, messages: input.messages, tools: [] }) });
         } }),
@@ -135,7 +140,7 @@ export async function runNativeCompaction(context, template, config, { hostCall,
         if (hostFailure?.data) error.data = hostFailure.data;
         throw error;
     }
-    return { outcome, events };
+    return { outcome, completed, triggerTokens };
 }
 
 export function createCompactionExport(binding) {
@@ -154,9 +159,8 @@ export function createCompactionExport(binding) {
             const context = await nativeContext(input, input.messages, config);
             const promptEstimate = estimatePrompt(context);
             const reason = input.reason === "manual" ? "manual" : ["overflow", "context_window_exceeded"].includes(input.reason) ? "overflow" : "auto";
-            const { outcome, events } = await runNativeCompaction(context, input.request, config, invocation, reason);
+            const { outcome, completed, triggerTokens } = await runNativeCompaction(context, input.request, config, invocation, reason);
             if (outcome.status === "skipped") return { result: { action: "continue" } };
-            const completed = events.findLast(event => event.type.includes("compaction") && typeof event.text === "string" && "recent" in event);
             if (!completed || !completed.text.trim()) throw new Error("Native provider compaction requires a provider-context operation; no local summary was substituted");
             const native = { type: "compaction", status: "completed", summary: completed.text, recent: completed.recent };
             const serialized = toLLMMessages([{ ...native, id: "checkpoint" }], context.model.ref)[0].content[0].text;
@@ -166,7 +170,7 @@ export function createCompactionExport(binding) {
             return { result: { action: "context_preparation", output: { ...event.output, messages: [checkpoint], changed: true,
                 summary: completed.text, user_message_replacements: currentUser ? [{ source_message_id: currentUser.id, replacement_message_id: checkpoint.id }] : [],
                 original_token_estimate: promptEstimate.measured + promptEstimate.estimated, token_estimate: null,
-                trigger_tokens: reason === "auto" ? events.find(event => event.type === "proteus.compaction.prepared")?.budget ?? null : null,
+                trigger_tokens: reason === "auto" ? triggerTokens ?? null : null,
                 summary_source: "model", skipped_reason: null,
                 metadata: { upstream: "@opencode/core@2.0.22/session/compaction", native_service: true,
                     prompt_estimate: promptEstimate, provider_compaction: false } } } };
