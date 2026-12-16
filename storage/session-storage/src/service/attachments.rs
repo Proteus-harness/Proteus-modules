@@ -102,11 +102,15 @@ pub(super) fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBu
 /// before validating a sequence: the same part ID may occur again in a model
 /// request, a response, or a full checkpoint. Opaque payloads are untouched.
 #[cfg(all(unix, feature = "private-conversation"))]
-pub(super) fn bind_image_paths(root: &Path, entry: &mut JournalEntry) -> Result<()> {
+pub(super) fn bind_image_paths(root: &Path, entry: &mut JournalEntry) -> Result<bool> {
+    let mut changed = false;
     visit_image_paths(entry, |id, path| {
-        *path = object_path(root, id, 0)?;
+        let bound = object_path(root, id, 0)?;
+        changed |= path.as_os_str() != bound.as_os_str();
+        *path = bound;
         Ok(())
-    })
+    })?;
+    Ok(changed)
 }
 
 // A lost acknowledgement can be reconciled after another offline handback.

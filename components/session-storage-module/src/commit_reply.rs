@@ -25,13 +25,16 @@ pub(super) fn request_digest(request: &SessionStorageRequest) -> Option<String> 
     (bytes.len() >= MIN_COMPACT_ENTRY_BYTES).then(|| sha256_hex(&bytes))
 }
 
-pub(super) fn compact(response: &SessionStorageResponse, expected_digest: String) -> Option<Value> {
+pub(super) fn compact(
+    response: &SessionStorageResponse,
+    expected_digest: String,
+    unchanged: bool,
+) -> Option<Value> {
     let SessionStorageResponse::Committed { ack } = response else {
         return None;
     };
     let record = &ack.record;
-    let bytes = serde_json::to_vec(&record.entry).ok()?;
-    if sha256_hex(&bytes) != expected_digest {
+    if !unchanged && sha256_hex(&serde_json::to_vec(&record.entry).ok()?) != expected_digest {
         // Redaction and image-path rebinding must return the actual entry.
         return None;
     }

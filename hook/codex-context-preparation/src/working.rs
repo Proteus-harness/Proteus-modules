@@ -22,9 +22,26 @@ use store::Store;
 pub(crate) struct WorkingContext;
 
 impl HookModule for WorkingContext {
+    fn projects_model_context(&self) -> bool {
+        true
+    }
+
     fn needs_conversation(&self) -> bool {
         false
     }
+    fn invoke(
+        &self,
+        input: &HookInput,
+        host: &mut dyn HookModuleHost,
+    ) -> Result<HookResponse, ProcessModuleError> {
+        let Some(agent) = input.attribution.agent.filter(|_| relevant(&input.event)) else {
+            return Ok(HookResponse::Continue);
+        };
+        let session = agent.session_id.to_string();
+        let path = proteus_working_context::session_dir(&input.cwd, &session).map_err(error)?;
+        invoke(input.event.clone(), path, &session, host)
+    }
+
     fn invoke_json(
         &self,
         input_json: String,
@@ -32,15 +49,7 @@ impl HookModule for WorkingContext {
     ) -> Result<String, ProcessModuleError> {
         let input = serde_json::from_str::<HookInput>(&input_json).map_err(error)?;
         drop(input_json);
-        let response = match input.attribution.agent {
-            Some(agent) if relevant(&input.event) => {
-                let session = agent.session_id.to_string();
-                let path =
-                    proteus_working_context::session_dir(&input.cwd, &session).map_err(error)?;
-                invoke(input.event, path, &session, host)?
-            }
-            _ => HookResponse::Continue,
-        };
+        let response = self.invoke(&input, host)?;
         serde_json::to_string(&response).map_err(error)
     }
 }

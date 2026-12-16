@@ -117,15 +117,20 @@ impl Export for StorageExport {
                 .then(|| commit_reply::request_digest(&request))
                 .flatten()
         };
-        let response = match route {
-            Writer => service.execute(request)?,
-            Cancellable => service.execute_with_cancellation(request, &|| host.is_cancelled())?,
+        let response = if let Some(digest) = entry_digest {
+            let (response, unchanged) = service.commit_with_identity(request)?;
+            if let Some(reply) = commit_reply::compact(&response, digest, unchanged) {
+                return Ok(reply);
+            }
+            response
+        } else {
+            match route {
+                Writer => service.execute(request)?,
+                Cancellable => {
+                    service.execute_with_cancellation(request, &|| host.is_cancelled())?
+                }
+            }
         };
-        if let Some(digest) = entry_digest
-            && let Some(reply) = commit_reply::compact(&response, digest)
-        {
-            return Ok(reply);
-        }
         display_reply::into_value(response, route)
     }
 }

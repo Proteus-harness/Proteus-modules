@@ -297,7 +297,10 @@ impl StorageService {
                 }
                 Ok(SessionStorageResponse::Done)
             }
-            Commit { commit } => self.lock_state()?.commit(commit),
+            Commit { commit } => self
+                .lock_state()?
+                .commit(commit)
+                .map(|(response, _)| response),
             OpenSnapshot { session } => {
                 let mut state = self.lock_state()?;
                 let (prepared, released_history) =

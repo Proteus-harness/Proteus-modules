@@ -137,6 +137,8 @@ impl ModuleExport {
                         ))
                         || matches!(&self.selected, BoundExport::Hook(Some(hook))
                             if feature.as_str() == HOOK_NO_CONVERSATION_FEATURE && !hook.needs_conversation())
+                        || matches!(&self.selected, BoundExport::Hook(Some(hook))
+                            if feature.as_str() == proteus_contracts::contracts::HOOK_REQUEST_PROJECTION_FEATURE && hook.projects_model_context())
                         || matches!(&self.selected, BoundExport::Policy(Some(_))
                             if feature.as_str() == proteus_contracts::contracts::POLICY_VISIBILITY_BATCH_FEATURE)
                         || matches!(&self.selected, BoundExport::Tool { tools, .. }

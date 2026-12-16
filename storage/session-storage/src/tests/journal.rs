@@ -733,3 +733,30 @@ fn rejected_prospective_validation_reloads_canonical_state_before_next_commit() 
         assert_eq!(history.messages.len(), 2);
     }
 }
+
+#[test]
+fn compact_ack_can_reuse_only_a_fresh_unchanged_entry() {
+    for kind in backends() {
+        let f = Fixture::new(kind);
+        let request = SessionStorageRequest::Commit {
+            commit: f.append_record(vec![text("unchanged")]),
+        };
+        let (ack, exact) = f.service.commit_with_identity(request.clone()).unwrap();
+        assert!(exact);
+        let (retry, exact) = f.service.commit_with_identity(request).unwrap();
+        assert_eq!(ack, retry);
+        assert!(!exact);
+
+        let f = Fixture::new(kind);
+        let mut message = text("sensitive");
+        message.metadata = serde_json::json!({"api_key":"do not persist"});
+        let request = SessionStorageRequest::Commit {
+            commit: f.append_record(vec![message]),
+        };
+        let (ack, exact) = f.service.commit_with_identity(request).unwrap();
+        assert!(!exact);
+        let encoded = serde_json::to_string(&ack).unwrap();
+        assert!(encoded.contains("[REDACTED]"));
+        assert!(!encoded.contains("do not persist"));
+    }
+}

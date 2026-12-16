@@ -2,7 +2,7 @@ use super::*;
 use crate::io::{MAX_PAYLOAD_BYTES, compact_json_len};
 use proteus_contracts::domain::RecordId;
 
-fn canonicalize_entry(entry: JournalEntry) -> Result<JournalEntry> {
+fn canonicalize_entry(entry: JournalEntry) -> Result<(JournalEntry, bool)> {
     let kind = entry.kind();
     let mut payload = entry.payload_value()?;
     let changed = proteus_session_semantics::redact_sensitive_values(&mut payload);
@@ -10,10 +10,17 @@ fn canonicalize_entry(entry: JournalEntry) -> Result<JournalEntry> {
         compact_json_len(&payload)? <= MAX_PAYLOAD_BYTES,
         "journal payload exceeds maximum"
     );
-    if !changed && matches!(entry, JournalEntry::HistoryMutated(_)) {
-        return Ok(entry);
+    if !changed
+        && matches!(
+            entry,
+            JournalEntry::HistoryMutated(_)
+                | JournalEntry::ModelRequestRecorded(_)
+                | JournalEntry::HookInvoked(_)
+        )
+    {
+        return Ok((entry, true));
     }
-    JournalEntry::from_kind_and_payload(kind, payload).map_err(Into::into)
+    Ok((JournalEntry::from_kind_and_payload(kind, payload)?, false))
 }
 
 // Acknowledgements for fresh and replayed commits both name the accepted row.
@@ -25,8 +32,26 @@ fn commit_ack(revision: StorageRevision, record: JournalRecord) -> StorageCommit
     }
 }
 
+impl StorageService {
+    /// True only when the fresh durable row owns the submitted entry without
+    /// any transformation. A replay must compare its original bytes separately.
+    pub fn commit_with_identity(
+        &self,
+        request: SessionStorageRequest,
+    ) -> Result<(SessionStorageResponse, bool)> {
+        request.validate()?;
+        let SessionStorageRequest::Commit { commit } = request else {
+            bail!("expected a storage commit")
+        };
+        self.lock_state()?.commit(commit)
+    }
+}
+
 impl State {
-    pub(super) fn commit(&mut self, commit: StorageCommit) -> Result<SessionStorageResponse> {
+    pub(super) fn commit(
+        &mut self,
+        commit: StorageCommit,
+    ) -> Result<(SessionStorageResponse, bool)> {
         let mut record = JournalRecord {
             schema_version: JOURNAL_SCHEMA_VERSION,
             record_id: commit.operation_id,
@@ -45,15 +70,18 @@ impl State {
         if let JournalEntry::HookInvoked(trace) = &record.entry {
             proteus_session_semantics::journal::hooks::validate_raw_trace(&record, trace)?;
         }
-        record.entry = canonicalize_entry(record.entry)?;
+        let (entry, unchanged) = canonicalize_entry(record.entry)?;
+        record.entry = entry;
         // This call owns the State borrow through append. Validate the lease
         // once, but still recheck the on-disk locator after a possible recovery.
         let session = &commit.lease.session;
         let writer = leased_writer(&mut self.writers, &commit.lease)?;
         #[cfg(all(unix, feature = "private-conversation"))]
-        if let Some(root) = writer.backend.conversation_root() {
-            attachments::bind_image_paths(root, &mut record.entry)?;
-        }
+        let unchanged = if let Some(root) = writer.backend.conversation_root() {
+            !attachments::bind_image_paths(root, &mut record.entry)? && unchanged
+        } else {
+            unchanged
+        };
         let fold = writer.recovered_fold(session, self.kind, &mut self.suspended)?;
         let actual = fold.revision();
         if actual != commit.expected || fold.validation.contains_record_id(&record.record_id) {
@@ -78,7 +106,7 @@ impl State {
                         && ack.record.turn_id == commit.attribution.turn_id,
                     "storage operation id conflicts with earlier content"
                 );
-                return Ok(SessionStorageResponse::Committed { ack });
+                return Ok((SessionStorageResponse::Committed { ack }, false));
             }
             bail!(
                 "storage revision conflict: expected {:?}, actual {:?}",
@@ -108,9 +136,12 @@ impl State {
             head.advance(&dir, self.kind, append)?;
             Some(head)
         });
-        Ok(SessionStorageResponse::Committed {
-            ack: commit_ack(fold.revision(), record),
-        })
+        Ok((
+            SessionStorageResponse::Committed {
+                ack: commit_ack(fold.revision(), record),
+            },
+            unchanged,
+        ))
     }
     pub(super) fn inspect_commit(
         &self,
