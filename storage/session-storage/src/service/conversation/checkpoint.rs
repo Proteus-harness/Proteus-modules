@@ -177,6 +177,22 @@ pub(super) fn load(owner: &ConversationOwner) -> Result<(ConversationSnapshot, B
     let hash = HashContext::deserialize(&state.try_into()?)
         .map_err(|_| anyhow::anyhow!("invalid digest"))?;
     let offset = bytes.len() - data.len();
+    let prefix = verified_base(owner)?;
+    let snapshot =
+        ConversationSnapshot::new(prefix, tail, owner.launch.binding.session_id, hash.clone());
+    bytes.drain(..offset);
+    Ok((
+        snapshot,
+        Box::new(Admission {
+            owner: owner.clone(),
+            hash,
+            proof,
+            fold: SavedFold::Authenticated(bytes),
+        }),
+    ))
+}
+
+fn verified_base(owner: &ConversationOwner) -> Result<Arc<VerifiedPrefix>> {
     let artifact = prepared::load_prepared(&owner.root)?;
     ensure!(
         artifact.prepared.launch == owner.launch
@@ -188,21 +204,89 @@ pub(super) fn load(owner: &ConversationOwner) -> Result<(ConversationSnapshot, B
         stage.rows() == owner.source_revision.session_seq,
         "changed donor boundary"
     );
-    let prefix = Arc::new(VerifiedPrefix {
+    Ok(Arc::new(VerifiedPrefix {
         stage: StageMutex::new(stage),
         root: Box::from(owner.root.as_path()),
         rows: owner.source_revision.session_seq,
-    });
-    let snapshot =
-        ConversationSnapshot::new(prefix, tail, owner.launch.binding.session_id, hash.clone());
-    bytes.drain(..offset);
+    }))
+}
+
+// The working state and archive tip are committed in one SQLite transaction.
+// No display data or client-provided cache is accepted as executable state.
+pub(super) fn working_bytes(
+    owner: &ConversationOwner,
+    hash: &HashContext,
+    fold: &Fold,
+) -> Result<(hmac::Key, Vec<u8>)> {
+    let mut body = Vec::new();
+    body.extend_from_slice(identity(owner)?.as_ref());
+    body.extend_from_slice(&hash.serialize());
+    let mut writer = crate::io::limited_writer(
+        &mut body,
+        suspended::CONVERSATION_BYTES,
+        "working state exceeds its budget",
+    );
+    serde_json::to_writer(&mut writer, fold)?;
+    Ok((key(true)?, body))
+}
+
+pub(super) fn working(owner: &ConversationOwner) -> Result<(ConversationSnapshot, Box<Admission>)> {
+    let files = cache::SourceFiles::observe(owner).context("missing working source")?;
+    let tail = open_tail(owner)?;
+    let id = owner.launch.binding.session_id;
+    let ((fold, hash), proof) = tail.working_state(
+        &key(false)?,
+        LIMIT,
+        |at, body| {
+            let (identity_bytes, rest) = body
+                .split_at_checked(32)
+                .context("missing working identity")?;
+            ensure!(
+                identity_bytes == identity(owner)?.as_ref(),
+                "working session mismatch"
+            );
+            let (sha, bytes) = rest
+                .split_at_checked(HashContext::new().serialize().len())
+                .context("missing working digest")?;
+            let hash = HashContext::deserialize(&sha.try_into()?)
+                .map_err(|_| anyhow::anyhow!("invalid working digest"))?;
+            let fold: Fold = serde_json::from_slice(bytes)?;
+            ensure!(
+                position(fold.revision()) == at,
+                "working state revision mismatch"
+            );
+            Ok((fold, hash))
+        },
+        |(fold, hash), row| {
+            let record = decode(
+                &owner.root,
+                id,
+                row.receipt.current.session_seq,
+                row.receipt.record_id,
+                row.body,
+            )?;
+            fold.apply_replayed(id, record.into(), |_| {})?;
+            ensure!(
+                position(fold.revision()) == row.receipt.current,
+                "invalid working suffix"
+            );
+            hash.update(row.body);
+            Ok(())
+        },
+    )?;
+    let prefix = verified_base(owner)?;
+    ensure!(
+        cache::SourceFiles::observe(owner).as_ref() == Some(&files),
+        "working state changed during recovery"
+    );
+    let snapshot = ConversationSnapshot::new(prefix, tail, id, hash.clone());
     Ok((
         snapshot,
         Box::new(Admission {
             owner: owner.clone(),
             hash,
             proof,
-            fold: SavedFold::Authenticated(bytes),
+            fold: SavedFold::Working(Box::new(fold), files),
         }),
     ))
 }

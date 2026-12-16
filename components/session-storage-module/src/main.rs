@@ -1,15 +1,17 @@
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use display_reply::Route::{Cancellable, Writer};
 use proteus_module_sdk::{
     Export,
     contracts::contracts::{
         PROCESS_SESSION_STORAGE_EXECUTE_METHOD, ProcessComponentExportInitialize,
         ProcessComponentExportManifest, SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
-        SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+        SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE, SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
+        SESSION_STORAGE_DISPLAY_TAIL_FEATURE, SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
         SessionStorageRequest, SessionStorageResponse,
     },
+    contracts::storage::journal::{HistoryMutationKind, JournalEntry},
     hosts::HostBridge,
     session_storage::{SessionStorageExport, SessionStorageModule},
 };
@@ -26,6 +28,10 @@ mod record_store;
 #[derive(Clone)]
 struct Backend(Arc<StorageService>);
 impl SessionStorageModule for Backend {
+    fn supports_model_request_summary(&self) -> bool {
+        true
+    }
+
     fn supports_display_projection(&self) -> bool {
         true
     }
@@ -54,6 +60,8 @@ struct StorageExport {
     retention_negotiated: bool,
     compact_commit_ack: bool,
     commit_prefix: bool,
+    checkpoint_suffix: bool,
+    model_request_summary: bool,
 }
 
 impl Export for StorageExport {
@@ -65,6 +73,11 @@ impl Export for StorageExport {
         if self.commit_prefix {
             manifest.module_features.push(commit_reply::PREFIX.into());
         }
+        if self.checkpoint_suffix {
+            manifest
+                .module_features
+                .push(SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE.into());
+        }
         manifest
     }
 
@@ -75,6 +88,7 @@ impl Export for StorageExport {
         let route = match params.get("operation").and_then(Value::as_str) {
             Some(
                 "resume"
+                | "read_execution_state"
                 | "read_committed_turn"
                 | "commit"
                 | "compare_exchange_metadata"
@@ -104,6 +118,26 @@ impl Export for StorageExport {
             None
         };
         let mut request = serde_json::from_value(params)?;
+        if let SessionStorageRequest::Commit { commit } = &request
+            && matches!(commit.entry, JournalEntry::ModelRequestSummaryRecorded(_))
+        {
+            ensure!(
+                self.model_request_summary,
+                "model request summaries were not negotiated"
+            );
+        }
+        if let SessionStorageRequest::Commit { commit } = &request
+            && let JournalEntry::HistoryMutated(mutation) = &commit.entry
+            && matches!(
+                mutation.mutation,
+                HistoryMutationKind::CheckpointSuffix { .. }
+            )
+        {
+            ensure!(
+                self.checkpoint_suffix,
+                "checkpoint suffix was not negotiated"
+            );
+        }
         let service = &self.backend.0;
         let entry_digest = if let Some(prefix) = prefix {
             let Some(digest) =
@@ -117,7 +151,7 @@ impl Export for StorageExport {
                 .then(|| commit_reply::request_digest(&request))
                 .flatten()
         };
-        let response = if let Some(digest) = entry_digest {
+        let mut response = if let Some(digest) = entry_digest {
             let (response, unchanged) = service.commit_with_identity(request)?;
             if let Some(reply) = commit_reply::compact(&response, digest, unchanged) {
                 return Ok(reply);
@@ -131,6 +165,14 @@ impl Export for StorageExport {
                 }
             }
         };
+        if !self.checkpoint_suffix
+            && let SessionStorageResponse::ExecutionState {
+                explicit_history_prefix_len,
+                ..
+            } = &mut response
+        {
+            *explicit_history_prefix_len = None;
+        }
         display_reply::into_value(response, route)
     }
 }
@@ -164,6 +206,10 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
             .host_features
             .iter()
             .any(|f| f == commit_reply::PREFIX);
+    let checkpoint_suffix = binding
+        .host_features
+        .iter()
+        .any(|feature| feature == SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE);
     let standard = SessionStorageExport::new(binding, backend.clone())?;
     let features = standard.manifest().module_features;
     let projection_negotiated = features
@@ -179,6 +225,10 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         tail_negotiated,
         compact_commit_ack,
         commit_prefix,
+        checkpoint_suffix,
+        model_request_summary: features
+            .iter()
+            .any(|feature| feature == SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE),
         retention_negotiated: features
             .iter()
             .any(|feature| feature == SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE),

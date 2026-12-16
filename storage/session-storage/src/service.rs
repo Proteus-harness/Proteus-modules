@@ -379,6 +379,9 @@ impl StorageService {
                 Ok(SessionStorageResponse::ExecutionState {
                     revision: fold.revision(),
                     interrupted_turns: fold.validation.interrupted_turns(),
+                    explicit_history_prefix_len: self
+                        .conversation_only
+                        .then(|| fold.validation.explicit_history_prefix_len()),
                 })
             }
             ReadCommittedTurn {

@@ -185,6 +185,7 @@ impl State {
         let had_fold = fold.is_some();
         #[cfg(all(unix, feature = "private-conversation"))]
         if let Some(fold) = fold.as_ref()
+            && !writer.backend.has_working_state()
             && writer.backend.verified_conversation_files()
             && let Ok(dir) = checked_path(&lease.session)
             && let Some(staged) = StagedFold::capture_conversation(&dir, fold)

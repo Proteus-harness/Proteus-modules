@@ -538,6 +538,23 @@ fn plain_snapshot_seeds_the_writer_with_full_usage_after_a_cold_miss() {
         &mut f.service,
         StorageService::conversation(),
     ));
+    // Force the cold fallback even though settlement materialized the state.
+    let Session { descriptor } = f
+        .service
+        .execute(Describe {
+            session: f.descriptor.session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    rusqlite::Connection::open(descriptor.record_location.unwrap())
+        .unwrap()
+        .execute(
+            "UPDATE conversation_working SET body=zeroblob(length(body)) WHERE page=1",
+            [],
+        )
+        .unwrap();
     crate::diagnostics::reset();
     let source = f.snapshot();
     assert_eq!(
@@ -558,4 +575,132 @@ fn plain_snapshot_seeds_the_writer_with_full_usage_after_a_cold_miss() {
         crate::diagnostics::get().decoded,
         source.revision.session_seq
     );
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn working_state_restores_only_unsettled_suffix_after_restart() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    for i in 0..130 {
+        f.append_owned(vec![text(&format!("{i} {}", "a".repeat(512)))]);
+    }
+    add_turn(&mut f, false);
+    let session = f.descriptor.session.clone();
+    let lease = f.lease.clone();
+    let at_settlement = f.snapshot();
+    let before = read(&f, &at_settlement);
+    f.append_owned(vec![text("unsettled input")]);
+    let expected = f.service.execute(Resume { lease }).unwrap();
+    let expected_hash = f.snapshot().content_sha256;
+    drop(std::mem::replace(
+        &mut f.service,
+        StorageService::conversation(),
+    ));
+    crate::diagnostics::reset();
+    let Writer { lease, revision } = f
+        .service
+        .execute(AcquireWriter {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(revision, f.revision);
+    assert_eq!(
+        f.service
+            .execute(Resume {
+                lease: lease.clone()
+            })
+            .unwrap(),
+        expected
+    );
+    assert_eq!(crate::diagnostics::get().decoded, 1);
+    let current = f.snapshot();
+    assert_eq!(current.content_sha256, expected_hash);
+    let Usage { usage: previous } = before else {
+        panic!()
+    };
+    let Usage { usage: resumed } = read(&f, &current) else {
+        panic!()
+    };
+    assert_eq!(resumed.requests, previous.requests);
+    f.lease = lease;
+    f.append_owned(vec![text("still writable")]);
+    add_turn(&mut f, true);
+    drop(std::mem::replace(
+        &mut f.service,
+        StorageService::conversation(),
+    ));
+    crate::diagnostics::reset();
+    let Writer { revision, .. } = f.service.execute(AcquireWriter { session }).unwrap() else {
+        panic!()
+    };
+    assert_eq!(revision, f.revision);
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn ordinary_catalog_uses_working_state_but_audit_checks_the_archive() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("before")]);
+    add_turn(&mut f, false);
+    let list = |audit| SessionStorageRequest::List {
+        config_root: f.root.path().to_owned(),
+        workspace_path: None,
+        audit,
+    };
+    let service = StorageService::conversation();
+    crate::diagnostics::reset();
+    let summary = service.execute(list(false)).unwrap();
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    assert_eq!(service.execute(list(true)).unwrap(), summary);
+    assert_eq!(crate::diagnostics::get().decoded, f.revision.session_seq);
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn writer_runs_while_archive_display_is_paused() {
+    use SessionStorageRequest::*;
+    use std::{sync::mpsc, time::Duration};
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("before")]);
+    add_turn(&mut f, false);
+    let session = f.descriptor.session.clone();
+    drop(f.service);
+    let service = &StorageService::conversation();
+    let (ready, wait) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let requested = session.clone();
+        let reader = scope.spawn(move || {
+            crate::diagnostics::reset();
+            let entered = std::cell::Cell::new(false);
+            service.execute_with_cancellation(OpenDisplaySnapshot { session: requested }, &|| {
+                if crate::diagnostics::get().decoded > 0 && !entered.replace(true) {
+                    ready.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(8)).unwrap();
+                }
+                false
+            })
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || {
+            let writer = service.execute(AcquireWriter { session });
+            let _ = tx.send(writer);
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        resume.send(()).unwrap();
+        let SessionStorageResponse::Writer { revision, .. } =
+            result.expect("writer blocked on archive").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(revision, f.revision);
+        reader.join().unwrap().unwrap();
+    });
 }

@@ -24,7 +24,7 @@ pub(crate) fn tail_history_is_baseline(entry: &JournalEntry) -> Option<bool> {
     let JournalEntry::HistoryMutated(change) = entry else {
         return None;
     };
-    Some(change.mutation != HistoryMutationKind::Append)
+    Some(change.mutation.is_full_history())
 }
 
 pub(crate) const MAX_STAGING_BYTES: u64 = 512 * 1024 * 1024;

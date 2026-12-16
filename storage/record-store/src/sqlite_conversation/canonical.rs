@@ -2,6 +2,7 @@
 //! One SQLite transaction publishes one record and its logical revision.
 
 use super::*;
+pub(super) mod working;
 
 const CANONICAL_FORMAT: &str = "sqlite-conversation-canonical/v1";
 const CANONICAL_SCHEMA: &str = "CREATE TABLE conversation_canonical (
@@ -194,7 +195,13 @@ impl CanonicalWriter {
                 && proof.binding == *binding
                 && proof.base == base_session_seq
                 && proof.head == head
-                && physical_digest(db)?.as_ref() == proof.digest.as_ref()
+                && (if proof.working {
+                    working::witness(db, base_session_seq, head)?
+                } else {
+                    physical_digest(db)?
+                })
+                .as_ref()
+                    == proof.digest.as_ref()
             {
                 reused = true;
                 return Ok(());
@@ -229,6 +236,15 @@ impl CanonicalWriter {
     /// The UUID is the durable operation ID. An exact retry returns the
     /// original receipt even after later records have been appended.
     pub fn append(&mut self, append: CanonicalAppend<'_>) -> Result<CanonicalReceipt> {
+        self.append_with_state(append, None)
+    }
+
+    /// Commit the new materialized state and its boundary in the same transaction.
+    pub fn append_with_state(
+        &mut self,
+        append: CanonicalAppend<'_>,
+        state: Option<(&ring::hmac::Key, &[u8])>,
+    ) -> Result<CanonicalReceipt> {
         let binding = &self.inner.binding;
         let base = self.base_session_seq;
         ensure!(
@@ -291,6 +307,13 @@ impl CanonicalWriter {
             )? == 1,
             "canonical Conversation head moved during append"
         );
+        if let Some((key, body)) = state {
+            ensure!(
+                data_version(&tx)? == self.data_version,
+                "external change before working state"
+            );
+            working::store(&tx, binding, base, append.current, &hash, key, body)?;
+        }
         tx.commit()?;
         self.blocks = blocks;
         Ok(append.into_receipt(binding, hash))
@@ -455,6 +478,7 @@ impl CanonicalSnapshot {
             binding: self.binding.clone(),
             base: self.base_session_seq,
             head: self.head,
+            working: false,
             digest,
         })
     }
@@ -465,6 +489,7 @@ impl CanonicalSnapshot {
             binding: self.binding.clone(),
             base: self.base_session_seq,
             head: self.head,
+            working: false,
             digest: physical_digest(&self.db)?,
         })
     }
@@ -476,6 +501,7 @@ pub struct VerifiedTail {
     base: u64,
     head: CanonicalRevision,
     digest: digest::Digest,
+    working: bool,
 }
 
 // Match every input to decode_record, including shared blocks. Length

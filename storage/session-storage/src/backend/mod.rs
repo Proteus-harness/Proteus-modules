@@ -284,6 +284,11 @@ pub(crate) trait JournalBackend: Send {
     }
 
     #[cfg(all(unix, feature = "private-conversation"))]
+    fn has_working_state(&self) -> bool {
+        false
+    }
+
+    #[cfg(all(unix, feature = "private-conversation"))]
     fn checkpoint_conversation(&self, _file: &std::fs::File) {}
 
     #[cfg(all(unix, feature = "private-conversation"))]

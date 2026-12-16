@@ -69,6 +69,16 @@ impl StorageService {
                 .sum();
             let prepare_writer =
                 matches!(self.kind, BackendKind::Jsonl) && state.needs_suspended_writer(&session);
+            // A writer with its own SQLite recovery boundary does not need the
+            // display projection to reconstruct execution state.
+            #[cfg(all(unix, feature = "private-conversation"))]
+            let prepare_writer = prepare_writer
+                && !descriptor
+                    .local_path
+                    .as_deref()
+                    .and_then(|dir| conversation::owner(dir).ok().flatten())
+                    .and_then(|owner| conversation::open_tail(&owner).ok())
+                    .is_some_and(|tail| tail.has_working_state());
             if prepare_writer {
                 state.preparing_writer = Some(session.clone());
             }

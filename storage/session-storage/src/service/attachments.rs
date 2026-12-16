@@ -72,6 +72,7 @@ macro_rules! entry_messages {
                     Ok(())
                 }
                 JournalEntry::TurnOpened(_) | JournalEntry::ContextRequestRecorded(_)
+                | JournalEntry::ModelRequestSummaryRecorded(_)
                 | JournalEntry::ContextResponseRecorded(_) | JournalEntry::ToolCallRecorded(_)
                 | JournalEntry::ToolResultRecorded(_) | JournalEntry::ToolEffectRecorded(_)
                 | JournalEntry::SubagentSessionBoundRecorded(_) | JournalEntry::TurnSettled(_) => Ok(()),

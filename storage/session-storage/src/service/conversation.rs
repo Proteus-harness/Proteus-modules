@@ -447,6 +447,7 @@ fn activity_handle(root: &Path) -> std::io::Result<std::fs::File> {
 enum SavedFold {
     Anonymous(suspended::StagedFold),
     Authenticated(Vec<u8>),
+    Working(Box<Fold>, cache::SourceFiles),
 }
 
 pub(super) struct Admission {
@@ -480,10 +481,22 @@ impl ConversationSnapshot {
     }
 }
 
+pub(super) fn working_catalog(owner: &ConversationOwner) -> Option<catalog::SessionListFacts> {
+    let (_, saved) = checkpoint::working(owner).ok()?;
+    let SavedFold::Working(fold, _) = saved.fold else {
+        return None;
+    };
+    Some(catalog::SessionListFacts::from_history(
+        fold.validation.history(),
+    ))
+}
+
 pub(super) fn load_checkpoint(
     owner: &ConversationOwner,
 ) -> Option<(ConversationSnapshot, Box<Admission>)> {
-    checkpoint::load(owner).ok()
+    checkpoint::working(owner)
+        .or_else(|_| checkpoint::load(owner))
+        .ok()
 }
 
 pub(super) struct WriterBackend {
@@ -493,6 +506,7 @@ pub(super) struct WriterBackend {
     verified: Option<(Arc<VerifiedPrefix>, StorageRevision, HashContext)>,
     files: Option<cache::SourceFiles>,
     idle_tip: Option<(StorageRevision, HashContext)>,
+    working_at: Option<StorageRevision>,
 }
 
 impl WriterBackend {
@@ -503,6 +517,12 @@ impl WriterBackend {
         let binding = prepared::carrier(&owner.launch);
         let candidate = slot
             .take_if(|saved| saved.owner == owner)
+            .filter(|saved| match &saved.fold {
+                SavedFold::Working(_, files) => {
+                    cache::SourceFiles::observe(&owner).as_ref() == Some(files)
+                }
+                _ => true,
+            })
             .or_else(|| load_checkpoint(&owner).map(|(_, saved)| saved));
         let (writer, reused) = CanonicalWriter::open_reusing(
             &owner.root,
@@ -517,9 +537,17 @@ impl WriterBackend {
             verified: None,
             files: None,
             idle_tip: None,
+            working_at: None,
         };
         let fold = candidate.filter(|_| reused).and_then(|saved| {
             let fold = match saved.fold {
+                SavedFold::Working(fold, files) => {
+                    if cache::SourceFiles::observe(&backend.owner).as_ref() != Some(&files) {
+                        return None;
+                    }
+                    backend.working_at = Some(fold.revision());
+                    *fold
+                }
                 SavedFold::Anonymous(file) => file.decode()?,
                 SavedFold::Authenticated(bytes) => serde_json::from_slice(&bytes).ok()?,
             };
@@ -534,6 +562,11 @@ impl WriterBackend {
 impl JournalBackend for WriterBackend {
     fn conversation_root(&self) -> Option<&Path> {
         Some(&self.owner.root)
+    }
+
+    fn has_working_state(&self) -> bool {
+        self.working_at.is_some()
+            && self.working_at == self.verified.as_ref().map(|(_, head, _)| *head)
     }
 
     fn checkpoint_conversation(&self, file: &std::fs::File) {
@@ -617,6 +650,15 @@ impl JournalBackend for WriterBackend {
 
     fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
         self.idle_tip = None;
+        if let Ok((snapshot, saved)) = checkpoint::working(&self.owner)
+            && let SavedFold::Working(fold, files) = saved.fold
+            && position(fold.revision()) == self.writer.head()?
+        {
+            self.files = Some(files);
+            self.working_at = Some(fold.revision());
+            self.verified = Some((snapshot.prefix, fold.revision(), saved.hash));
+            return Ok(Some(*fold));
+        }
         let observed = cache::SourceFiles::observe(&self.owner);
         let (prefix, _tail, hash, fold) =
             replay_pinned(&self.owner, id, &|| false, |fold, record, _| {
@@ -644,12 +686,27 @@ impl JournalBackend for WriterBackend {
             .context("Conversation writer was not validated")?;
         // Only carry a verified display witness over this writer's own commits.
         let unchanged = self.verified_conversation_files();
-        self.writer.append(CanonicalAppend {
-            record_id: record.record_id,
-            previous: position(checked),
-            current,
-            body: &bytes,
-        })?;
+        hash.update(&bytes);
+        // A settled turn is the normal restart boundary. Also bound recovery
+        // for long tool loops which do not settle for hours.
+        let state = if unchanged
+            && (matches!(record.entry, JournalEntry::TurnSettled(_))
+                || (record.session_seq.is_multiple_of(128) && record.turn_id.is_some()))
+        {
+            checkpoint::working_bytes(&self.owner, &hash, fold).ok()
+        } else {
+            None
+        };
+        self.writer.append_with_state(
+            CanonicalAppend {
+                record_id: record.record_id,
+                previous: position(checked),
+                current,
+                body: &bytes,
+            },
+            state.as_ref().map(|(key, body)| (key, body.as_slice())),
+        )?;
+        self.working_at = state.map(|_| fold.revision());
         // Never change the outcome of an already durable commit on a failed
         // hint. Older sessions with no hint retain the DB/WAL fallback.
         if let Some(handle) = self
@@ -663,7 +720,6 @@ impl JournalBackend for WriterBackend {
         } else {
             None
         };
-        hash.update(&bytes);
         self.verified = Some((prefix, fold.revision(), hash));
         Ok(Append {
             extent: current.session_seq,
@@ -781,6 +837,7 @@ fn suspending_a_writer_releases_only_its_own_verified_stage() {
     let mut backend = WriterBackend {
         files: None,
         idle_tip: None,
+        working_at: None,
         activity: Default::default(),
         owner,
         writer,

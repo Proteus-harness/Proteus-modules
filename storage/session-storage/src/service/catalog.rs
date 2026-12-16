@@ -466,7 +466,9 @@ impl StorageService {
             }
             drop(state);
             let id = descriptor.session.session_id;
-            let facts = {
+            let facts = if !audit && let Some(facts) = conversation::working_catalog(&owner) {
+                facts
+            } else {
                 let fold = conversation::replay_fold(&owner, id, cancelled, |fold, record| {
                     fold.apply_validated_owned(id, record)
                 })?;

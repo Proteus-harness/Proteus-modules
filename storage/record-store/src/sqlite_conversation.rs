@@ -479,7 +479,8 @@ fn verify_terminal_prefix<T>(
 fn verify_schema_for(db: &Connection, canonical_schema: Option<&str>) -> Result<()> {
     // The exact journal DDL generates one implicit index for UNIQUE(record_id).
     // Do not permit extra schema objects to participate in a writer transaction.
-    let sql = "SELECT count(*)=?4 + count(CASE WHEN ?5 IS NOT NULL AND type='table' AND name='conversation_chunks' AND tbl_name=name AND rootpage>0 AND sql=?6 THEN 1 END) \
+    let sql = "SELECT count(*)=?4 + count(CASE WHEN ?5 IS NOT NULL AND type='table' AND name='conversation_working' AND tbl_name=name AND rootpage>0 AND sql=?7 THEN 1 END) \
+            + count(CASE WHEN ?5 IS NOT NULL AND type='table' AND name='conversation_chunks' AND tbl_name=name AND rootpage>0 AND sql=?6 THEN 1 END) \
             AND count(CASE WHEN type='table' AND name='conversation_head' \
                 AND tbl_name='conversation_head' AND rootpage>0 AND sql=?1 THEN 1 END)=1 \
             AND count(CASE WHEN type='index' AND name='sqlite_autoindex_journal_1' \
@@ -507,6 +508,7 @@ fn verify_schema_for(db: &Connection, canonical_schema: Option<&str>) -> Result<
         10 + i64::from(canonical_schema.is_some()),
         canonical_schema,
         chunks::SCHEMA,
+        canonical::working::SCHEMA,
     ];
     let valid = |row: &rusqlite::Row<'_>| row.get::<_, bool>(0);
     // Reuse only the compiled query on writers. A pinned reader checks its schema once.

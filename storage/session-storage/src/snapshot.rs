@@ -493,7 +493,7 @@ impl SnapshotState {
                 && let Some(prefix) = pending
                 && !prefix.take_final_history
                 && match &record.entry {
-                    JournalEntry::HistoryMutated(m) => m.mutation != HistoryMutationKind::Append,
+                    JournalEntry::HistoryMutated(m) => m.mutation.is_full_history(),
                     JournalEntry::TurnOpened(_) => {
                         prefix.opened_after_cut = true;
                         false
@@ -506,6 +506,7 @@ impl SnapshotState {
                     | JournalEntry::ContextRequestRecorded(_)
                     | JournalEntry::ContextResponseRecorded(_)
                     | JournalEntry::ModelRequestRecorded(_)
+                    | JournalEntry::ModelRequestSummaryRecorded(_)
                     | JournalEntry::ModelMessageRecorded(_)
                     | JournalEntry::ModelResponseRecorded(_)
                     | JournalEntry::ToolCallRecorded(_)

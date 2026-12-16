@@ -930,3 +930,79 @@ fn active_chunk_reuse_rechecks_external_changes_and_equal_prefixes() {
     assert!(append(&mut writer, 2, &bytes).is_err());
     assert_eq!(writer.head().unwrap().session_seq, 2);
 }
+
+#[test]
+fn materialized_state_commits_with_its_anchor_and_replays_only_the_suffix() {
+    let root = private_root();
+    let binding = binding();
+    let base = 500;
+    drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
+    let mut writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"local fixture");
+    let row = |i| CanonicalAppend {
+        record_id: Uuid::new_v4(),
+        previous: canonical_revision(base + i - 1, 4),
+        current: canonical_revision(base + i, 4),
+        body: b"event",
+    };
+    assert!(writer.append_with_state(row(1), Some((&key, &[]))).is_err());
+    assert_eq!(writer.head().unwrap(), canonical_revision(base, 4));
+    let state = vec![42; 140_000];
+    writer
+        .append_with_state(row(1), Some((&key, &state)))
+        .unwrap();
+    let pinned = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    writer.append(row(2)).unwrap();
+    let restored = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    let load = |s: &CanonicalSnapshot| {
+        s.working_state(
+            &key,
+            state.len(),
+            |at, bytes| {
+                assert_eq!(at, canonical_revision(base + 1, 4));
+                assert_eq!(bytes, state);
+                Ok(Vec::new())
+            },
+            |seen, row| {
+                seen.push(row.receipt.current.session_seq);
+                Ok(())
+            },
+        )
+    };
+    assert!(load(&pinned).unwrap().0.is_empty());
+    let (seen, proof) = load(&restored).unwrap();
+    assert_eq!(seen, [base + 2]);
+    assert!(
+        restored.verified_tail().is_err(),
+        "restoring a suffix must not certify a complete audit"
+    );
+    drop(writer);
+    let (mut writer, reused) =
+        CanonicalWriter::open_reusing(root.path(), &binding, base, Some(&proof)).unwrap();
+    assert!(reused);
+    writer
+        .append_with_state(row(3), Some((&key, b"smaller")))
+        .unwrap();
+    assert_eq!(load(&restored).unwrap().0, [base + 2]);
+    drop(writer);
+    let db = Connection::open(canonical_path(root.path(), &binding).unwrap()).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM conversation_working", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    db.execute(
+        "UPDATE conversation_working SET body=zeroblob(length(body)) WHERE page=1",
+        [],
+    )
+    .unwrap();
+    let corrupt = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    assert!(
+        corrupt
+            .working_state(&key, state.len(), |_, _| Ok(()), |_, _| Ok(()))
+            .is_err()
+    );
+    corrupt.visit_after(base, |_| Ok(())).unwrap();
+    assert!(corrupt.verified_tail().is_ok());
+}
