@@ -157,6 +157,23 @@ fn encode_callback<T: Serialize>(value: T) -> Result<Value, ProcessModuleRpcErro
 }
 
 #[test]
+fn standalone_shell_and_reference_tools_advertise_the_same_schema() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let expected = shell_tool::config_schema();
+    expected.validate().unwrap();
+    for (id, schema) in [
+        ("shell_tools", expected.clone()),
+        ("reference.tools", expected),
+        ("file_tools", Default::default()),
+    ] {
+        let session = connect(workspace.path(), "tool", id, json!({}));
+        let manifest = session.inner.manifest().expect("reference manifest");
+        assert_eq!(manifest.exports.len(), 1);
+        assert_eq!(manifest.exports[0].config_schema.as_ref(), Some(&schema));
+    }
+}
+
+#[test]
 fn all_reference_exports_share_a_component_and_route_over_one_broker() {
     let workspace = tempfile::tempdir().expect("workspace");
     let modules = [

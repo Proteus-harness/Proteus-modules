@@ -90,6 +90,7 @@ class OpenCodeCreationMetadata(unittest.TestCase):
     def test_packager_can_still_load_by_absolute_path_in_isolated_python(self):
         with tempfile.TemporaryDirectory(prefix="outside packager checkout ") as temporary:
             command = [sys.executable, "-I", "-B", "-c",
-                       LOAD_BY_PATH + "assert 'model-pack' in module.packages()",
+                       LOAD_BY_PATH + "name = 'model-pack'; "
+                       "assert module.load_package(name, module.package_index(module.ROOT)[name]).identity == name",
                        str(ROOT / "package.py"), str(LOADER)]
             subprocess.run(command, cwd=temporary, check=True, capture_output=True, text=True)

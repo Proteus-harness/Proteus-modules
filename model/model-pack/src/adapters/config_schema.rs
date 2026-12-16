@@ -1,5 +1,8 @@
 //! Provider configuration presentation stays with the HTTP implementations.
-use super::openai::{REQUEST_MAX_RETRIES, STREAM_IDLE_TIMEOUT_MS};
+use super::{
+    openai::{REQUEST_MAX_RETRIES, STREAM_IDLE_TIMEOUT_MS},
+    secrets::{API_KEY_SOURCE, BASE_URL_SOURCE},
+};
 use proteus_contracts::domain::{
     ConfigField as Field, ConfigValueSchema as Kind, ModuleConfigSchema,
 };
@@ -96,13 +99,6 @@ fn section(
     }
 }
 
-// Follow adapter precedence, without resolving files or environment variables.
-fn configured_source(config: &Value, keys: [&'static str; 3]) -> &'static str {
-    keys.into_iter()
-        .find(|key| config.get(*key).is_some_and(Value::is_string))
-        .unwrap_or(keys[0])
-}
-
 /// Only a user-defined Responses endpoint exposes transport, compatibility,
 /// credential sources and cache overrides. The adapter still reads all keys
 /// already present in a profile, including ones absent from this form.
@@ -117,10 +113,7 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
         "connection",
         "Подключение",
         "Адрес можно задать напрямую, через переменную окружения или файл.",
-        Some(configured_source(
-            config,
-            ["base_url", "base_url_file", "base_url_env"],
-        )),
+        Some(BASE_URL_SOURCE.displayed_key(config)),
     );
     fields.push(connection(identity));
     let base_url = Field::new(
@@ -148,10 +141,7 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
         "authentication",
         "Авторизация",
         "Ключ из профиля имеет приоритет перед файлом, затем используется переменная окружения.",
-        Some(configured_source(
-            config,
-            ["api_key", "api_key_file", "api_key_env"],
-        )),
+        Some(API_KEY_SOURCE.displayed_key(config)),
     );
     fields.push(auth(
         Field::new(

@@ -534,6 +534,7 @@ name = "coding-workflow"
 version = "0.2.0"
 dependencies = [
  "proteus-contracts",
+ "proteus-tool-lexical",
  "rand",
  "serde",
  "serde_json",
@@ -2559,6 +2560,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "proteus-tool-lexical"
+version = "0.2.0"
+dependencies = [
+ "proteus-contracts",
+ "serde_json",
+]
+
+[[package]]
 name = "proteus-tool-selection-hook-module"
 version = "0.2.0"
 dependencies = [
@@ -3747,6 +3756,7 @@ name = "tool-selection-hook"
 version = "0.2.0"
 dependencies = [
  "proteus-contracts",
+ "proteus-tool-lexical",
  "serde",
  "serde_json",
 ]

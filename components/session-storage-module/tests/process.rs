@@ -335,6 +335,23 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
         panic!()
     };
 
+    let cache_files = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with(".storage-cache-") && name.ends_with(".json")
+            })
+            .collect::<Vec<_>>()
+    };
+    // Snapshot verification publishes a separate source tag. Writing the
+    // requested page must add exactly one document without replacing the tag.
+    let [marker] = <[_; 1]>::try_from(cache_files()).unwrap();
+    let tag = std::fs::read(&marker).unwrap();
+    let digest: String = serde_json::from_slice(&tag).unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
     let key = "display-revision-test";
     let value = json!({
         "pages": ["é🦀\n\u{0000}", {"text": "Z".repeat(128 * 1024)}],
@@ -358,25 +375,16 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
         .unwrap()
     );
 
-    let files: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            let name = path.file_name().unwrap().to_string_lossy();
-            // The source witness is independent of the requested page.
-            let witness = record_store::object_io::sha256_hex(b"conversation-display-source-v1");
-            name.starts_with(".storage-cache-")
-                && name.ends_with(".json")
-                && name != format!(".storage-cache-{witness}.json")
-        })
-        .collect();
-    assert_eq!(files.len(), 1);
+    let files = cache_files();
+    assert_eq!(files.len(), 2);
+    let document = files.iter().find(|path| **path != marker).unwrap();
+    assert_eq!(std::fs::read(&marker).unwrap(), tag);
     let saved = format!(
         r#"{{"etag":"{etag}","source":{},"value":{}}}"#,
         serde_json::to_string(&snapshot).unwrap(),
         serde_json::to_string(&value).unwrap()
     );
-    assert_eq!(std::fs::read(&files[0]).unwrap(), saved.as_bytes());
+    assert_eq!(std::fs::read(document).unwrap(), saved.as_bytes());
 
     let mut wrong_session = snapshot.clone();
     wrong_session.session.session_id = new_session_id();
@@ -411,7 +419,7 @@ fn cache_writes_keep_wire_replies_and_admission_at_the_builtin_boundary() {
         client.execute(stale),
         SessionStorageResponse::CacheWritten { etag: None }
     );
-    assert_eq!(std::fs::read(&files[0]).unwrap(), saved.as_bytes());
+    assert_eq!(std::fs::read(document).unwrap(), saved.as_bytes());
     assert_eq!(
         client.execute(SessionStorageRequest::ReadCache {
             session,

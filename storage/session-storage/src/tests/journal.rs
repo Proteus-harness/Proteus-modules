@@ -10,8 +10,13 @@ fn idempotent_tool_result_and_settlement_use_the_revision_before_the_record() {
         storage::journal::{ToolCallRecordPhase, ToolCallRecorded, ToolResultRecorded},
     };
 
-    for kind in backends() {
-        let mut f = Fixture::new(kind);
+    let fixtures = backends().into_iter().map(|kind| (Fixture::new(kind), 2));
+    #[cfg(all(unix, feature = "private-conversation"))]
+    // The canonical receiver allows at most one history revision per row.
+    // Keep the legacy two-effect settlement case as its own coverage.
+    let fixtures = fixtures.chain([(Fixture::with_service(StorageService::conversation()), 1)]);
+
+    for (mut f, pending_results) in fixtures {
         let execution = new_execution_id();
         let turn = new_turn_id();
         let submit = |f: &mut Fixture, entry: JournalEntry| {
@@ -36,6 +41,7 @@ fn idempotent_tool_result_and_settlement_use_the_revision_before_the_record() {
         };
         let calls: Vec<_> = ["one", "two", "three"]
             .into_iter()
+            .take(1 + pending_results)
             .map(|name| ToolCall::new(name, "read_file", serde_json::json!({"path":"fixture"})))
             .collect();
         let workspace = f.descriptor.workspace_path.clone();
@@ -119,7 +125,10 @@ fn idempotent_tool_result_and_settlement_use_the_revision_before_the_record() {
                 error: None,
             }),
         );
-        assert_eq!(settled_revision.history_revision, 4);
+        assert_eq!(
+            settled_revision.history_revision,
+            2 + pending_results as u64
+        );
 
         // Captured results may be inserted inside the checkpoint. Later
         // delivery and settlement must not change either earlier revision.

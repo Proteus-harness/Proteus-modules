@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use proteus_contracts::contracts::{ModelCatalog, ModelCatalogEntry};
 use reqwest::StatusCode;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{OpenAiResponsesClient, catalog_display_name, transport::metadata_bytes};
 
@@ -25,24 +26,33 @@ struct Row<'a> {
     display_name: Option<String>,
     name: Option<String>,
     description: Option<String>,
-    supported_reasoning_levels: Option<serde_json::Value>,
-    reasoning_efforts: Option<serde_json::Value>,
-    supported_reasoning_efforts: Option<serde_json::Value>,
-    default_reasoning_level: Option<serde_json::Value>,
-    default_reasoning_effort: Option<serde_json::Value>,
+    supported_reasoning_levels: Option<Value>,
+    reasoning_efforts: Option<Value>,
+    supported_reasoning_efforts: Option<Value>,
+    default_reasoning_level: Option<Value>,
+    default_reasoning_effort: Option<Value>,
 }
 
-impl Row<'_> {
-    fn efforts(&self) -> (Vec<String>, Option<String>) {
-        let Some(values) = [
-            &self.supported_reasoning_levels,
-            &self.reasoning_efforts,
-            &self.supported_reasoning_efforts,
-        ]
-        .into_iter()
-        .flatten()
-        .find_map(|v| v.as_array()) else {
-            return Default::default();
+// Release the original JSON before optional I/O. Keep labels separate until
+// the result is final: an absent label must not duplicate a long ID in flight.
+struct ModelRow {
+    id: String,
+    labels: [Option<String>; 2],
+    description: Option<String>,
+    efforts: Efforts,
+}
+
+enum Efforts {
+    Ready(Vec<String>, Option<String>),
+    // Only an absent declaration can be filled from the gateway. Its default
+    // replaces default_reasoning_level, not the default_reasoning_effort alias.
+    Missing(Option<Value>),
+}
+
+impl Efforts {
+    fn read(sources: &[Option<Value>], defaults: [Option<Value>; 2]) -> Self {
+        let Some(values) = sources.iter().flatten().find_map(Value::as_array) else {
+            return Self::Ready(Vec::new(), None);
         };
         let mut levels = Vec::new();
         let mut seen = HashSet::new();
@@ -55,16 +65,13 @@ impl Row<'_> {
                 levels.push(level.to_owned());
             }
         }
-        let default = [
-            &self.default_reasoning_level,
-            &self.default_reasoning_effort,
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str())
-        .find_map(|v| levels.iter().find(|level| *level == v.trim()))
-        .cloned();
-        (levels, default)
+        let default = defaults
+            .iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(|v| levels.iter().find(|level| *level == v.trim()))
+            .cloned();
+        Self::Ready(levels, default)
     }
 }
 
@@ -92,7 +99,15 @@ impl OpenAiResponsesClient {
 
     // A Codex manifest may omit non-Codex models or include additional IDs.
     // Only enrich exact matches. Never import tools or instructions.
-    async fn gateway_efforts(&self, rows: &mut [Row<'_>]) -> Result<()> {
+    async fn gateway_efforts(&self, rows: &mut [ModelRow]) -> Result<()> {
+        let mut missing: HashMap<_, _> = rows
+            .iter_mut()
+            .filter(|row| matches!(row.efforts, Efforts::Missing(_)))
+            .map(|row| (row.id.as_str(), &mut row.efforts))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
         #[derive(Deserialize)]
         struct Manifest<'a> {
             #[serde(borrow)]
@@ -102,8 +117,8 @@ impl OpenAiResponsesClient {
         struct ManifestRow<'a> {
             #[serde(borrow)]
             slug: Cow<'a, str>,
-            supported_reasoning_levels: Option<serde_json::Value>,
-            default_reasoning_level: Option<serde_json::Value>,
+            supported_reasoning_levels: Option<Value>,
+            default_reasoning_level: Option<Value>,
         }
         let response = self
             .models_request()?
@@ -113,27 +128,61 @@ impl OpenAiResponsesClient {
             .await?;
         let bytes = metadata_bytes("Codex gateway catalog", response, 8 * 1024 * 1024).await?;
         let manifest: Manifest<'_> = serde_json::from_slice(&bytes)?;
-        let mut by_id: HashMap<_, _> = manifest
-            .models
-            .into_iter()
-            .map(|row| {
-                (
-                    row.slug,
-                    (row.supported_reasoning_levels, row.default_reasoning_level),
-                )
-            })
-            .collect();
-        for row in rows {
-            if let Some((levels, default)) = by_id.remove(row.id.as_ref())
-                && row.supported_reasoning_levels.is_none()
-                && row.reasoning_efforts.is_none()
-                && row.supported_reasoning_efforts.is_none()
+        // As before, the last duplicate in the manifest wins. A malformed
+        // manifest fails as a whole, before any base entries are modified.
+        for row in manifest.models.into_iter().rev() {
+            if let Some(slot) = missing.remove(row.slug.as_ref())
+                && let Efforts::Missing(fallback) = slot
             {
-                row.supported_reasoning_levels = levels;
-                row.default_reasoning_level = default;
+                *slot = Efforts::read(
+                    &[row.supported_reasoning_levels],
+                    [row.default_reasoning_level, fallback.take()],
+                );
+                if missing.is_empty() {
+                    break;
+                }
             }
         }
         Ok(())
+    }
+
+    fn base_catalog(&self, raw: &[u8]) -> Result<Vec<ModelRow>> {
+        let Models { mut data } = serde_json::from_slice(raw).map_err(|_| {
+            anyhow!("invalid OpenAI model catalog response: expected data with model IDs")
+        })?;
+        // The first occurrence owns both the label and the effort declaration.
+        let mut seen = HashSet::new();
+        data.retain(|row| !row.id.trim().is_empty() && seen.insert(row.id.clone()));
+        drop(seen);
+        let mut rows: Vec<_> = data
+            .into_iter()
+            .map(|row| {
+                let sources = [
+                    row.supported_reasoning_levels,
+                    row.reasoning_efforts,
+                    row.supported_reasoning_efforts,
+                ];
+                let efforts = if !self.model_profile.capabilities.supports_reasoning_config {
+                    Efforts::Ready(Vec::new(), None)
+                } else if self.model_profile.codex_gateway && sources.iter().all(Option::is_none) {
+                    Efforts::Missing(row.default_reasoning_effort.filter(Value::is_string))
+                } else {
+                    Efforts::read(
+                        &sources,
+                        [row.default_reasoning_level, row.default_reasoning_effort],
+                    )
+                };
+                ModelRow {
+                    id: row.id.into_owned(),
+                    labels: [row.display_name, row.name],
+                    description: row.description,
+                    efforts,
+                }
+            })
+            .collect();
+        // In-place collect can retain the larger input rows' full capacity.
+        rows.shrink_to_fit();
+        Ok(rows)
     }
 
     pub(super) async fn api_catalog(&self) -> Result<Option<ModelCatalog>> {
@@ -151,37 +200,23 @@ impl OpenAiResponsesClient {
         ) {
             return Ok(None);
         }
-        let raw = metadata_bytes("OpenAI model catalog", response, 8 * 1024 * 1024).await?;
-        let Models { data: mut rows } = serde_json::from_slice(&raw).map_err(|_| {
-            anyhow!("invalid OpenAI model catalog response: expected data with model IDs")
-        })?;
-        // Gateways can list the same ID via several upstreams. Keep the
-        // provider's first label and ordering without importing capabilities.
-        let mut seen = HashSet::new();
-        rows.retain(|row| !row.id.trim().is_empty() && seen.insert(row.id.clone()));
-        drop(seen);
-        if self.model_profile.codex_gateway
-            && self.model_profile.capabilities.supports_reasoning_config
-            && !rows.is_empty()
-        {
+        let mut rows = self.base_catalog(
+            &metadata_bytes("OpenAI model catalog", response, 8 * 1024 * 1024).await?,
+        )?;
+        if self.model_profile.codex_gateway {
             // The regular catalog remains usable if this optional endpoint fails.
             let _ = self.gateway_efforts(&mut rows).await;
         }
         let models = rows
             .into_iter()
             .map(|row| {
-                let (reasoning_efforts, default_reasoning_effort) =
-                    if self.model_profile.capabilities.supports_reasoning_config {
-                        row.efforts()
-                    } else {
-                        Default::default()
-                    };
+                let (reasoning_efforts, default_reasoning_effort) = match row.efforts {
+                    Efforts::Ready(levels, default) => (levels, default),
+                    Efforts::Missing(_) => Default::default(),
+                };
                 ModelCatalogEntry {
-                    display_name: catalog_display_name(
-                        row.display_name.into_iter().chain(row.name),
-                        &row.id,
-                    ),
-                    id: row.id.into_owned(),
+                    display_name: catalog_display_name(row.labels.into_iter().flatten(), &row.id),
+                    id: row.id,
                     description: row.description,
                     hidden: false,
                     reasoning_efforts,
@@ -202,15 +237,26 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn gateway_only_enriches_matching_ids_and_survives_manifest_failure() {
-        let base =
-            json!({"data":[{"id":"a"},{"id":"image"},{"id":"b","reasoning_efforts":["high"]}]});
+    async fn gateway_skips_complete_catalog_and_only_enriches_missing_rows_on_refresh() {
+        let complete = json!({"data":[
+            {"id":"a","reasoning_efforts":["high"]}, {"id":"a"}, {"id":"   "},
+            {"id":"b","supported_reasoning_efforts":[]},
+            {"id":"c","supported_reasoning_levels":false}
+        ]});
+        let base = json!({"data":[
+            {"id":"a","supported_reasoning_levels":null,"default_reasoning_effort":"max"},
+            {"id":"image"},{"id":"b","reasoning_efforts":["high"]},
+            {"id":"c","supported_reasoning_efforts":[]}
+        ]});
         let manifest = json!({"models":[
-            {"slug":"a","supported_reasoning_levels":[{"effort":"max"},{"effort":"persistent"}],"default_reasoning_level":"max","base_instructions":"ignore"},
+            {"slug":"a","supported_reasoning_levels":["low"]},
+            {"slug":"a","supported_reasoning_levels":[{"effort":"max"},{"effort":"persistent"}],"base_instructions":"ignore"},
+            {"slug":"c","supported_reasoning_levels":["low"]},
             {"slug":"b","supported_reasoning_levels":["low"]},
             {"slug":"other","supported_reasoning_levels":["low"]}
         ]});
         let (url, server) = test_http::server(vec![
+            (200, "application/json", complete.to_string()),
             (200, "application/json", base.to_string()),
             (200, "application/json", manifest.to_string()),
             (200, "application/json", base.to_string()),
@@ -222,19 +268,25 @@ mod tests {
             "codex_gateway":true,"capabilities":{"supports_reasoning_config":true}
         }))
         .unwrap();
+        let first = client.catalog().await.unwrap().unwrap().models;
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0].reasoning_efforts, ["high"]);
         let rows = client.catalog().await.unwrap().unwrap().models;
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].reasoning_efforts, ["max", "persistent"]);
         assert_eq!(rows[0].default_reasoning_effort.as_deref(), Some("max"));
         assert_eq!(rows[1].id, "image");
         assert!(rows[1].reasoning_efforts.is_empty());
         assert_eq!(rows[2].reasoning_efforts, ["high"]);
+        assert!(rows[3].reasoning_efforts.is_empty());
         let fallback = client.catalog().await.unwrap().unwrap().models;
-        assert_eq!(fallback.len(), 3);
+        assert_eq!(fallback.len(), 4);
         assert!(fallback[0].reasoning_efforts.is_empty());
         let requests = server.await.unwrap();
-        assert_eq!(requests[1].target, "GET /v1/models?format=codex HTTP/1.1");
-        assert_eq!(requests[1].headers["authorization"], "Bearer fixture");
+        assert_eq!(requests[0].target, "GET /v1/models HTTP/1.1");
+        assert_eq!(requests[1].target, "GET /v1/models HTTP/1.1");
+        assert_eq!(requests[2].target, "GET /v1/models?format=codex HTTP/1.1");
+        assert_eq!(requests[2].headers["authorization"], "Bearer fixture");
     }
 
     #[tokio::test]

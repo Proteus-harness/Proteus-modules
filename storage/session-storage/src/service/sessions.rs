@@ -223,21 +223,28 @@ impl State {
         // The durable generation is settled. Keep the ownership guard, not
         // the admission data and delete receipts, through history recovery.
         drop((control.deletes, descriptor, input));
+        let physical = || WriterSource::Journal {
+            journal: self.kind.backend(),
+            head: None,
+        };
         #[cfg(all(unix, feature = "private-conversation"))]
         let (backend, fold) = match control.conversation {
-            Some(owner) => conversation::WriterBackend::open(owner, &mut self.admission)?,
+            Some(owner) => {
+                let (backend, fold) =
+                    conversation::WriterBackend::open(owner, &mut self.admission)?;
+                (WriterSource::Conversation(backend), fold)
+            }
             None if self.conversation_only => bail!("missing Conversation owner"),
-            None => (self.kind.backend(), None),
+            None => (physical(), None),
         };
         #[cfg(not(all(unix, feature = "private-conversation")))]
-        let (backend, fold) = (self.kind.backend(), None);
+        let (backend, fold) = (physical(), None);
         let mut writer = Writer {
             generation: control.generation,
             tokens: HashSet::new(),
             _ownership: ownership,
             backend,
             fold,
-            head: None,
         };
         // Keep ownership through recovery, but never admit a failed writer.
         let key = session.clone();

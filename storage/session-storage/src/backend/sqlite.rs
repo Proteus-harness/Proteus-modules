@@ -319,27 +319,17 @@ fn replay_catalog_rows<T: Default>(
         if !ordinary_table {
             return Ok(None);
         }
-        let mut stmt = conn
-            .prepare("SELECT sequence,payload FROM journal WHERE sequence<=?1 ORDER BY sequence")?;
-        let mut rows = stmt.query([i64::try_from(end)?])?;
-        let mut seen = 0;
-        while let Some(row) = rows.next()? {
-            seen += 1;
-            // The legacy seek cursor visits positive, distinct sequences.
-            // Do not assume an arbitrary existing table enforces the writer DDL.
-            let sequence = match row.get::<_, i64>(0) {
-                Ok(sequence) if u64::try_from(sequence) == Ok(seen) => seen,
-                Ok(_) | Err(rusqlite::Error::InvalidColumnType(..)) => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
-            let bytes = payload_bytes(row, 1)?;
-            hash.update(bytes);
-            apply(
-                &mut folded,
-                record::decode_for_session(id, sequence, bytes)?,
-            )?;
-        }
-        if seen != end {
+        let status = encoded_rows::visit_strict_prefix(
+            conn,
+            end,
+            PrefixRows::ProbePayloadThroughHead,
+            |sequence, row| {
+                let bytes = payload_bytes(row, 1)?;
+                hash.update(bytes);
+                apply(&mut folded, record::decode_for_session(id, sequence, bytes)?)
+            },
+        )?;
+        if status != PrefixStatus::Complete {
             return Ok(None);
         }
     }

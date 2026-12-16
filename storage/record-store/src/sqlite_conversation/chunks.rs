@@ -158,14 +158,34 @@ pub(super) struct Reader {
     body: Vec<u8>,
     blocks: hashlink::LinkedHashMap<[u8; KEY], Box<[u8]>>,
     used: usize,
-    cache: bool,
+    cache_budget: usize,
+    retained_body_budget: Option<usize>,
 }
 
 impl Reader {
     pub(super) fn sequential() -> Self {
         Self {
-            cache: true,
+            cache_budget: 12 * 1024 * 1024,
             ..Default::default()
+        }
+    }
+
+    pub(super) fn owned_rows() -> Self {
+        // This pass builds the complete typed answer as it reads. Retain
+        // much less raw data than a scan which only validates row receipts.
+        Self {
+            cache_budget: 512 * 1024,
+            retained_body_budget: Some(64 * 1024),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn finish_projection(&mut self) {
+        if self
+            .retained_body_budget
+            .is_some_and(|limit| self.body.capacity() > limit)
+        {
+            self.body = Vec::new();
         }
     }
 
@@ -190,10 +210,10 @@ impl Reader {
                     digest::digest(&SHA256, block).as_ref() == key,
                     "Conversation chunk digest mismatch"
                 );
-                if self.cache {
+                if block.len() <= self.cache_budget {
                     // A checkpoint can exceed the budget by itself. Evict only
                     // the coldest blocks rather than flushing the shared prefix.
-                    while self.used + block.len() > 24 * 1024 * 1024 || self.blocks.len() >= 8192 {
+                    while self.used + block.len() > self.cache_budget || self.blocks.len() >= 8192 {
                         let (_, evicted) = self.blocks.pop_front().expect("nonempty block cache");
                         self.used -= evicted.len();
                     }

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
@@ -23,9 +24,14 @@ Package = _package_manifest.Package
 atomic_json = _package_manifest.atomic_json
 file_sha256 = _package_manifest.file_sha256
 model_connections = _package_manifest.model_connections
-packages = _package_manifest.packages
 package_index = _package_manifest.package_index
 load_package = _package_manifest.load_package
+
+
+class VerifiedArtifact(NamedTuple):
+    """Expected bytes of a path; publication still verifies its staged copy."""
+    path: Path
+    sha256: str
 
 
 def index_path(profile, root=ROOT):
@@ -106,7 +112,7 @@ def _collect_cargo_artifacts(stdout, selected, root, diagnostics):
     return outputs, finished, targets, invalid
 
 
-def build(selected, profile="release", target_dir=None, env=None, root=ROOT, *, digests=None):
+def _build_artifacts(selected, profile="release", target_dir=None, env=None, root=ROOT):
     command = ["cargo", "build", "--locked", "--profile", profile,
                "--message-format=json-render-diagnostics"]
     for package in selected:
@@ -124,32 +130,28 @@ def build(selected, profile="release", target_dir=None, env=None, root=ROOT, *, 
     del result
     if invalid or len(finished) != 1 or finished[0] is not True:
         raise SystemExit("Cargo did not report a successful module build")
-    resolved = {}
     for identity, paths in outputs.items():
         if len(paths) != 1 or not paths[0].is_file():
             raise SystemExit(f"{identity}: expected one existing Cargo executable, received {paths}")
-        resolved[identity] = paths[0]
     destination = index_path(profile, root)
     index = json.loads(destination.read_text()) if destination.exists() else {"packages": {}}
     index["last_build"] = {"selected": [package.identity for package in selected],
                            "artifact_targets": sorted(targets)}
-    records = {package.identity: artifact_record(package, resolved[package.identity])
+    records = {package.identity: artifact_record(package, outputs[package.identity][0])
                for package in selected}
     index["packages"].update(records)
     atomic_json(index, destination)
-    if digests is not None:
-        digests.update({identity: record["sha256"] for identity, record in records.items()})
-    return resolved
+    return {identity: VerifiedArtifact(outputs[identity][0], record["sha256"])
+            for identity, record in records.items()}
 
 
-def reuse(selected, profile="release", root=ROOT, *, digests=None):
+def _reuse_artifacts(selected, profile="release", root=ROOT):
     """Verify recorded bytes and metadata, without checking source freshness."""
     path = index_path(profile, root)
     if not path.is_file():
         raise SystemExit(f"No recorded {profile} module artifacts; run package.py without --no-build")
     index = json.loads(path.read_text())["packages"]
     outputs = {}
-    verified = {}
     for package in selected:
         record = index.get(package.identity, {})
         executable = Path(record.get("executable", ""))
@@ -166,10 +168,7 @@ def reuse(selected, profile="release", root=ROOT, *, digests=None):
         if file_sha256(executable) != digest:
             raise SystemExit(f"{package.identity}: recorded artifact bytes have changed; "
                              "rebuild that package without --no-build")
-        outputs[package.identity] = executable
-        verified[package.identity] = digest
-    if digests is not None:
-        digests.update(verified)
+        outputs[package.identity] = VerifiedArtifact(executable, digest)
     return outputs
 
 
@@ -234,8 +233,14 @@ def _stage_module(package, binary, destination, root, allocate, expected_sha256)
 
 
 def install(package, binary, destination, root=ROOT, *, expected_sha256=None):
-    """Stage one module, then publish with rollback on caught failures."""
-    destination = destination.resolve()
+    _publish_packages([(package, binary, expected_sha256)], destination, root)
+
+
+def _publish_packages(artifacts, destination, root, *, archives=False):
+    """All files or ZIPs in one request share the same publication boundary."""
+    stage = _stage_archive if archives else _stage_module
+    if not archives:
+        destination = destination.resolve()
     temporaries = []
     retained = set()
 
@@ -248,16 +253,33 @@ def install(package, binary, destination, root=ROOT, *, expected_sha256=None):
         return temporary
 
     try:
-        staged = _stage_module(
-            package, binary, destination, root,
-            lambda target: temporary_for(target, "stage"), expected_sha256,
-        )
+        staged = {}
+        for package, binary, expected_sha256 in artifacts:
+            files = stage(
+                package, binary, destination, root,
+                lambda target: temporary_for(target, "stage"), expected_sha256,
+            )
+            if conflict := staged.keys() & files.keys():
+                raise SystemExit(f"Overlapping module outputs: {sorted(map(str, conflict))}")
+            staged.update(files)
+
+        # A single ZIP already has a single rename; it needs no recovery copy.
+        if len(staged) == 1:
+            (target, temporary), = staged.items()
+            os.replace(temporary, target)
+            return (target,)
 
         # Complete every fallible copy/serialization before changing live files.
         backups = {}
         for target in staged:
-            backup = temporary_for(target, "rollback") if target.exists() else None
-            if backup is not None:
+            backup = None
+            if target.is_symlink():
+                # A ZIP can replace a link. Retain the link, never its referent.
+                backup = temporary_for(target, "rollback")
+                backup.unlink()
+                shutil.copy2(target, backup, follow_symlinks=False)
+            elif target.exists():
+                backup = temporary_for(target, "rollback")
                 shutil.copy2(target, backup)
             backups[target] = backup
         # Keep every recovery copy until all publication succeeds, including if
@@ -291,33 +313,42 @@ def install(package, binary, destination, root=ROOT, *, expected_sha256=None):
             raise
         else:
             retained.clear()
+            return tuple(staged)
     finally:
         for temporary in temporaries:
             if temporary not in retained:
                 try:
                     temporary.unlink(missing_ok=True)
                 except OSError as error:
-                    print(f"Could not remove install temporary {temporary}: {error}", file=sys.stderr)
+                    print(f"Could not remove package temporary {temporary}: {error}", file=sys.stderr)
 
 
 def archive(package, binary, output, root=ROOT, *, expected_sha256=None):
+    path, = _publish_packages([(package, binary, expected_sha256)], output, root, archives=True)
+    return path
+
+
+def _stage_archive(package, binary, output, root, allocate, expected_sha256):
     with tempfile.TemporaryDirectory(prefix="proteus-module-package-") as directory:
         stage = Path(directory).resolve()
 
-        def allocate(_target):
+        def payload_file(_target):
             with tempfile.NamedTemporaryFile(dir=stage, delete=False) as stream:
                 return Path(stream.name)
 
-        staged = _stage_module(package, binary, stage, root, allocate, expected_sha256)
+        staged = _stage_module(package, binary, stage, root, payload_file, expected_sha256)
         destination = output / f"{package.identity}.zip"
-        with (_package_manifest.atomic_output(output, destination, "w+b") as stream,
+        if destination.parent != output:
+            raise SystemExit(f"Expected a single ZIP filename for {package.identity}")
+        temporary = allocate(destination)
+        with (temporary.open("w+b") as stream,
               zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zipped):
             # ZIP stores local calendar time, not UTC. Normalize only disposable copies.
             stamp = time.mktime((2000, 1, 2, 12, 0, 0, 0, 0, -1))
             for target, path in sorted(staged.items()):
                 os.utime(path, (stamp, stamp))
                 zipped.write(path, target.relative_to(stage))
-        return destination
+        return {destination: temporary}
 
 
 def main(argv=None, *, root=ROOT):
@@ -339,19 +370,18 @@ def main(argv=None, *, root=ROOT):
     if args.install and (not args.package or len(requested) != 1):
         parser.error("--install requires exactly one --package")
     selected = [load_package(name, available[name]) for name in requested]
-    digests = {}
-    outputs = (reuse(selected, args.profile, root=root, digests=digests) if args.no_build else
-               build(selected, args.profile, args.target_dir, root=root, digests=digests))
+    outputs = (_reuse_artifacts(selected, args.profile, root=root) if args.no_build else
+               _build_artifacts(selected, args.profile, args.target_dir, root=root))
     if args.print_artifacts:
-        print(json.dumps({identity: str(path) for identity, path in outputs.items()}))
-    elif args.bundle or args.install:
-        for package in selected:
-            install(package, outputs[package.identity], args.bundle or args.install,
-                    root=root, expected_sha256=digests[package.identity])
+        print(json.dumps({identity: str(artifact.path) for identity, artifact in outputs.items()}))
+        return
+    artifacts = [(item, *outputs[item.identity]) for item in selected]
+    if args.bundle or args.install:
+        _publish_packages(artifacts, args.bundle or args.install, root)
     else:
-        for package in selected:
-            print(archive(package, outputs[package.identity], args.output or root / "dist",
-                          root=root, expected_sha256=digests[package.identity]))
+        paths = _publish_packages(artifacts, args.output or root / "dist", root, archives=True)
+        for path in paths:
+            print(path)
 
 
 if __name__ == "__main__":

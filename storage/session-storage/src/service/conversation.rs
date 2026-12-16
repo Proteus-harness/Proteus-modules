@@ -2,7 +2,9 @@
 //! A single projection consumes the sealed base followed by the pinned tail.
 
 use super::{control::ConversationOwner, prepared, *};
-use crate::backend::{Append, PageCursor, RecordSnapshot};
+use crate::backend::{PageCursor, RecordSnapshot};
+use proteus_contracts::domain::{ModelRequestUsage, SessionUsageSnapshot};
+use proteus_session_semantics::UsageProjection;
 use record_store::object_io::lower_hex;
 use record_store::{
     sqlite_conversation::{
@@ -68,6 +70,28 @@ pub(super) fn decode(
     Ok(record)
 }
 
+// Source pinning also validates the journal. Keep only a small detached usage
+// view when it fits; very large usage ledgers keep the original read path.
+const SNAPSHOT_USAGE_BYTES: usize = 16 * 1024;
+
+fn usage_cost(entry: &JournalEntry) -> usize {
+    let JournalEntry::ModelRequestRecorded(request) = entry else {
+        return 0;
+    };
+    // Response facts and statuses fit inside the row. Only these strings
+    // from the request outlive the scan; neither messages nor tool bodies do.
+    let model = &request.request.model;
+    std::mem::size_of::<ModelRequestUsage>()
+        + model.provider.len()
+        + model.model.len()
+        + request
+            .request
+            .reasoning
+            .effort
+            .as_ref()
+            .map_or(0, String::len)
+}
+
 // A stale display cache may ask for a plain snapshot immediately before
 // acquiring the writer. Preserve that full replay for large conversations.
 pub(super) fn validated_snapshot(
@@ -79,6 +103,8 @@ pub(super) fn validated_snapshot(
     let mut batches = None;
     let mut revision = StorageRevision::default();
     let mut remaining = SESSION_STORAGE_PAGE_BYTE_BUDGET;
+    let mut usage_budget = SNAPSHOT_USAGE_BYTES;
+    let mut usage = Some(UsageProjection::default());
     let (prefix, tail, hash) = capture(owner, id, &|| false, |record, head| {
         // Each record can advance the history at most once. A session with
         // one mutation per record has no turn opens or workflow checkpoints.
@@ -96,10 +122,20 @@ pub(super) fn validated_snapshot(
                 history_revision: validator.apply(record)?,
             };
         } else {
+            let observe = |record: &JournalRecord| {
+                if let Some(projection) = &mut usage {
+                    if let Some(remaining) = usage_budget.checked_sub(usage_cost(&record.entry)) {
+                        usage_budget = remaining;
+                        projection.apply(record);
+                    } else {
+                        usage = None;
+                    }
+                }
+            };
             if admission.is_some() && head.session_seq >= 128 {
-                full.apply_replayed(id, record.into(), |_| {})?;
+                full.apply_replayed(id, record.into(), observe)?;
             } else {
-                full.apply_validated_owned(id, record)?;
+                full.apply_owned_projected::<false, false>(id, record.into(), observe)?;
             }
             revision = full.revision();
         }
@@ -110,14 +146,17 @@ pub(super) fn validated_snapshot(
             full.validation.history(),
             SESSION_STORAGE_PAGE_BYTE_BUDGET,
         );
-    let source = ConversationSnapshot::new(prefix, tail, id, hash);
+    let mut snapshot = ConversationSnapshot::new(prefix, tail, id, hash);
+    // The pure history-batch path admits only history mutations, so its
+    // untouched UsageProjection is also the exact answer.
+    snapshot.usage = usage.map(|projection| Box::new(projection.into_snapshot(id)));
     if let Some(slot) = admission
         && batches.is_none()
         && revision.session_seq >= 128
     {
-        *slot = source.stage_writer(owner, &full);
+        *slot = snapshot.stage_writer(owner, &full);
     }
-    Ok((Box::new(source), revision, large))
+    Ok((Box::new(snapshot), revision, large))
 }
 
 // Catalog and commit lookup consume the validated fold, not a readable
@@ -176,12 +215,7 @@ fn capture(
 ) -> Result<(Arc<VerifiedPrefix>, CanonicalSnapshot, HashContext)> {
     let mut hash = HashContext::new();
     let (stage, tail) = replay_rows(owner, id, cancelled, apply, Some(&mut hash))?;
-    let prefix = Arc::new(VerifiedPrefix {
-        stage: StageMutex::new(stage),
-        root: Box::from(owner.root.as_path()),
-        rows: owner.source_revision.session_seq,
-    });
-    Ok((prefix, tail, hash))
+    Ok((VerifiedPrefix::pin(owner, stage), tail, hash))
 }
 
 fn replay_rows(
@@ -361,6 +395,16 @@ struct VerifiedPrefix {
     rows: u64,
 }
 
+impl VerifiedPrefix {
+    fn pin(owner: &ConversationOwner, stage: PinnedStage) -> Arc<Self> {
+        Arc::new(Self {
+            stage: StageMutex::new(stage),
+            root: Box::from(owner.root.as_path()),
+            rows: owner.source_revision.session_seq,
+        })
+    }
+}
+
 pub(super) struct ConversationSnapshot {
     prefix: Arc<VerifiedPrefix>,
     tail: CanonicalSnapshot,
@@ -368,6 +412,7 @@ pub(super) struct ConversationSnapshot {
     fingerprint: String,
     hash: HashContext,
     cursor: PageCursor,
+    usage: Option<Box<SessionUsageSnapshot>>,
 }
 
 impl ConversationSnapshot {
@@ -385,6 +430,7 @@ impl ConversationSnapshot {
             fingerprint,
             hash,
             cursor: PageCursor::fresh(0),
+            usage: None,
         }
     }
 
@@ -461,8 +507,49 @@ impl RecordSnapshot for ConversationSnapshot {
         Ok(Some(record))
     }
 
+    fn try_visit_rows(
+        &mut self,
+        cut: Option<u64>,
+        visit: &mut crate::backend::SequentialRowVisitor<'_>,
+    ) -> Result<bool> {
+        let base = self.prefix.rows;
+        if cut.is_some() || self.cursor.position != 0 || base == self.extent() {
+            return Ok(false);
+        }
+        // The sealed donor and the live tail remain independent sources.
+        // Read the donor exactly as for a point read, then give the whole
+        // pinned tail to the contiguous reader. It checks every receipt and
+        // shares verified chunks only within this one scan.
+        while self.cursor.position < base {
+            let record = self
+                .next()?
+                .context("incomplete sealed Conversation base")?;
+            visit(record, None)?;
+        }
+        let root = self.prefix.root.as_ref();
+        let id = self.id;
+        let cursor = &mut self.cursor;
+        self.tail.visit_owned_rows(
+            |row| {
+                let seq = row.receipt.current.session_seq;
+                let record = decode(root, id, seq, row.receipt.record_id, row.body)?;
+                cursor.hash.update(row.body);
+                cursor.position = seq;
+                Ok(record)
+            },
+            |record| visit(record, None),
+        )?;
+        Ok(true)
+    }
+
     fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    fn projected_usage(&self) -> Result<Option<SessionUsageSnapshot>> {
+        // Populated only by exhaustive validation of this immutable read
+        // transaction and sealed prefix, never by writer metadata alone.
+        Ok(self.usage.as_deref().cloned())
     }
 
     fn extent(&self) -> u64 {
@@ -591,10 +678,22 @@ pub(super) struct WriterBackend {
     owner: ConversationOwner,
     writer: CanonicalWriter,
     activity: std::sync::OnceLock<Option<std::fs::File>>,
-    verified: Option<(Arc<VerifiedPrefix>, StorageRevision, HashContext)>,
-    files: Option<cache::SourceFiles>,
-    idle_tip: Option<(StorageRevision, HashContext)>,
     working_at: Option<StorageRevision>,
+    verified: Option<(Arc<VerifiedPrefix>, Box<WriterTip>)>,
+}
+
+// The content digest and the optional file witness describe the same
+// revision. A suspended writer moves them into the bounded checkpoint.
+pub(super) struct WriterTip {
+    revision: StorageRevision,
+    hash: HashContext,
+    files: Option<cache::SourceFiles>,
+}
+
+impl WriterTip {
+    fn verified_files(&self, owner: &ConversationOwner) -> bool {
+        self.files.is_some() && self.files == cache::SourceFiles::observe(owner)
+    }
 }
 
 impl WriterBackend {
@@ -620,23 +719,23 @@ impl WriterBackend {
     // Migrate only an authenticated, rechecked boundary. Old sessions can
     // have a signed sidecar but no SQLite working state until their next turn.
     fn materialize(&mut self, fold: &Fold) -> Result<()> {
-        let (_, revision, hash) = self.verified.as_ref().context("unverified Conversation")?;
+        let (_, tip) = self.verified.as_ref().context("unverified Conversation")?;
         ensure!(
-            *revision == fold.revision() && self.verified_conversation_files(),
+            tip.revision == fold.revision() && self.verified_files(),
             "stale working projection"
         );
-        let (key, body) = checkpoint::working_bytes(&self.owner, hash, fold)?;
+        let (key, body) = checkpoint::working_bytes(&self.owner, &tip.hash, fold)?;
         self.writer
-            .materialize_working_state(position(*revision), &key, &body)?;
-        self.working_at = Some(*revision);
-        self.files = cache::SourceFiles::observe(&self.owner);
+            .materialize_working_state(position(tip.revision), &key, &body)?;
+        self.working_at = Some(tip.revision);
+        self.verified.as_mut().unwrap().1.files = cache::SourceFiles::observe(&self.owner);
         Ok(())
     }
 
     pub(super) fn open(
         owner: ConversationOwner,
         slot: &mut Option<Box<Admission>>,
-    ) -> Result<(Box<dyn JournalBackend>, Option<Fold>)> {
+    ) -> Result<(Box<Self>, Option<Fold>)> {
         let binding = prepared::carrier(&owner.launch);
         let candidate = slot
             .take_if(|saved| saved.owner == owner)
@@ -662,8 +761,6 @@ impl WriterBackend {
             writer,
             activity: Default::default(),
             verified: None,
-            files: None,
-            idle_tip: None,
             working_at: None,
         };
         let fold = candidate.filter(|_| reused).and_then(|saved| {
@@ -684,9 +781,12 @@ impl WriterBackend {
                 }
                 SavedFold::Anonymous(file) => file.decode()?,
             };
-            backend.files = cache::SourceFiles::observe(&backend.owner);
-            backend.idle_tip = Some((fold.revision(), saved.hash));
-            if !backend.restore_suspended_fold(&fold) {
+            let tip = Box::new(WriterTip {
+                revision: fold.revision(),
+                hash: saved.hash,
+                files: cache::SourceFiles::observe(&backend.owner),
+            });
+            if !backend.restore_checkpoint(tip, &fold) {
                 return None;
             }
             // A cancelled first turn may never append. Keep the recovered
@@ -701,71 +801,45 @@ impl WriterBackend {
         });
         Ok((Box::new(backend), fold))
     }
-}
 
-impl JournalBackend for WriterBackend {
-    fn conversation_root(&self) -> Option<&Path> {
-        Some(&self.owner.root)
+    pub(super) fn root(&self) -> &Path {
+        &self.owner.root
     }
 
-    fn has_working_state(&self) -> bool {
+    pub(super) fn has_working_state(&self) -> bool {
         self.working_at.is_some()
-            && self.working_at == self.verified.as_ref().map(|(_, head, _)| *head)
+            && self.working_at == self.verified.as_ref().map(|(_, tip)| tip.revision)
     }
 
-    fn checkpoint_conversation(&self, file: &std::fs::File) {
+    pub(super) fn checkpoint_conversation(&self, file: &std::fs::File) {
         let _ = checkpoint::save(self, file);
     }
 
-    fn verified_conversation_files(&self) -> bool {
-        self.files.is_some() && self.files == cache::SourceFiles::observe(&self.owner)
+    pub(super) fn verified_files(&self) -> bool {
+        self.verified
+            .as_ref()
+            .is_some_and(|(_, tip)| tip.verified_files(&self.owner))
     }
 
-    fn matches_conversation_tip(&self, source: &StorageSnapshot) -> bool {
-        self.verified.as_ref().is_some_and(|(_, revision, hash)| {
+    pub(super) fn matches_tip(&self, source: &StorageSnapshot) -> bool {
+        self.verified.as_ref().is_some_and(|(_, tip)| {
             source.session.session_id == self.owner.launch.binding.session_id
-                && source.revision == *revision
-                && source.content_sha256 == lower_hex(&hash.clone().finalize())
+                && source.revision == tip.revision
+                && source.content_sha256 == lower_hex(&tip.hash.clone().finalize())
         })
     }
 
-    fn snapshot(&mut self, _: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
-        if let Some((prefix, previous, hash)) = &self.verified {
-            let tail = open_tail(&self.owner)?;
-            ensure!(
-                revision(tail.head()) == *previous,
-                "Conversation head differs from the current writer"
-            );
-            return Ok(Box::new(ConversationSnapshot::new(
-                prefix.clone(),
-                tail,
-                id,
-                hash.clone(),
-            )));
-        }
-        Ok(validated_snapshot(&self.owner, id, None)?.0)
-    }
-
-    fn recover(&mut self, _: &Path, _: SessionId) -> Result<()> {
-        // SQLite reopens the atomic head and rows. Fold recovery runs below.
-        Ok(())
-    }
-
-    fn discard_fold_projection(&mut self) {
-        // Keep the digest, never the pinned stage or decoded messages.
-        if let Some((_, revision, hash)) = self.verified.take() {
-            self.idle_tip = Some((revision, hash));
-        }
+    pub(super) fn suspend(&mut self) -> Option<Box<WriterTip>> {
+        // Pinned snapshots can outlive the writer's own stage.
+        let tip = self.verified.take().map(|(_, tip)| tip);
         self.writer.release_idle_memory();
+        tip
     }
 
-    fn restore_suspended_fold(&mut self, fold: &Fold) -> bool {
-        let Some((saved, hash)) = self.idle_tip.take() else {
-            return false;
-        };
-        if saved != fold.revision()
-            || !self.verified_conversation_files()
-            || self.writer.head().map(revision).ok() != Some(saved)
+    pub(super) fn restore_checkpoint(&mut self, tip: Box<WriterTip>, fold: &Fold) -> bool {
+        if tip.revision != fold.revision()
+            || !tip.verified_files(&self.owner)
+            || self.writer.head().map(revision).ok() != Some(tip.revision)
         {
             return false;
         }
@@ -780,71 +854,93 @@ impl JournalBackend for WriterBackend {
         let Ok(stage) = artifact.open_stage(|_, _, _| Ok(())) else {
             return false;
         };
-        if !self.verified_conversation_files() {
+        if !tip.verified_files(&self.owner) {
             return false;
         }
-        let prefix = Arc::new(VerifiedPrefix {
-            stage: StageMutex::new(stage),
-            root: Box::from(self.owner.root.as_path()),
-            rows: self.owner.source_revision.session_seq,
-        });
-        self.verified = Some((prefix, saved, hash));
+        self.verified = Some((VerifiedPrefix::pin(&self.owner, stage), tip));
         true
     }
 
-    fn restore_fold(&mut self, id: SessionId) -> Result<Option<Fold>> {
-        self.idle_tip = None;
+    pub(super) fn snapshot(&mut self, id: SessionId) -> Result<Box<dyn RecordSnapshot>> {
+        if let Some((prefix, tip)) = &self.verified {
+            let tail = open_tail(&self.owner)?;
+            ensure!(
+                revision(tail.head()) == tip.revision,
+                "Conversation head differs from the current writer"
+            );
+            return Ok(Box::new(ConversationSnapshot::new(
+                prefix.clone(),
+                tail,
+                id,
+                tip.hash.clone(),
+            )));
+        }
+        Ok(validated_snapshot(&self.owner, id, None)?.0)
+    }
+
+    pub(super) fn restore_fold(&mut self, id: SessionId) -> Result<Fold> {
+        self.working_at = None;
         if let Ok((snapshot, saved)) = checkpoint::working(&self.owner)
             && let SavedFold::Working(fold, files, at) = saved.fold
             && position(fold.revision()) == self.writer.head()?
         {
-            self.files = Some(files);
             self.working_at = at;
-            self.verified = Some((snapshot.prefix, fold.revision(), saved.hash));
-            return Ok(Some(*fold));
+            self.verified = Some((
+                snapshot.prefix,
+                Box::new(WriterTip {
+                    revision: fold.revision(),
+                    hash: saved.hash,
+                    files: Some(files),
+                }),
+            ));
+            return Ok(*fold);
         }
         let observed = cache::SourceFiles::observe(&self.owner);
         let (prefix, _tail, hash, fold) =
             replay_pinned(&self.owner, id, &|| false, |fold, record, _| {
                 fold.apply_replayed(id, record.into(), |_| {})
             })?;
-        self.files = observed
+        let files = observed
             .filter(|files| Some(files) == cache::SourceFiles::observe(&self.owner).as_ref());
-        self.verified = Some((prefix, fold.revision(), hash));
-        Ok(Some(fold))
+        self.verified = Some((
+            prefix,
+            Box::new(WriterTip {
+                revision: fold.revision(),
+                hash,
+                files,
+            }),
+        ));
+        Ok(fold)
     }
 
-    fn append(&mut self, _: &Path, record: &JournalRecord, fold: Option<&Fold>) -> Result<Append> {
-        let Some(fold) = fold else {
-            bail!("Conversation append requires canonical validation")
-        };
+    pub(super) fn append(&mut self, record: &JournalRecord, fold: &Fold) -> Result<()> {
         let bytes = serde_json::to_vec(record)?;
         let current = position(fold.revision());
         ensure!(
             current.session_seq == record.session_seq,
             "Conversation append revision mismatch"
         );
-        let (prefix, checked, mut hash) = self
+        let (prefix, mut tip) = self
             .verified
             .take()
             .context("Conversation writer was not validated")?;
         // Only carry a verified display witness over this writer's own commits.
-        let unchanged = self.verified_conversation_files();
-        hash.update(&bytes);
+        let unchanged = tip.verified_files(&self.owner);
+        tip.hash.update(&bytes);
         // A settled turn is the normal restart boundary. Also bound recovery
         // for long tool loops which do not settle for hours.
         let state = if unchanged
             && (matches!(record.entry, JournalEntry::TurnSettled(_))
                 || (record.session_seq.is_multiple_of(128) && record.turn_id.is_some()))
         {
-            checkpoint::working_bytes(&self.owner, &hash, fold).ok()
+            checkpoint::working_bytes(&self.owner, &tip.hash, fold).ok()
         } else {
             None
         };
         self.writer.append_with_state(
             CanonicalAppend {
                 record_id: record.record_id,
-                previous: position(checked),
+                previous: position(tip.revision),
                 current,
                 body: &bytes,
             },
@@ -859,18 +955,15 @@ impl JournalBackend for WriterBackend {
         {
             let _ = handle.set_modified(std::time::SystemTime::now());
         }
-        self.files = if unchanged {
+        tip.files = if unchanged {
             cache::SourceFiles::observe(&self.owner)
         } else {
             None
         };
-        self.verified = Some((prefix, fold.revision(), hash));
+        tip.revision = fold.revision();
+        self.verified = Some((prefix, tip));
         let _ = checkpoint::backup(self, false);
-        Ok(Append {
-            extent: current.session_seq,
-            bytes,
-            blobs: Vec::new(),
-        })
+        Ok(())
     }
 }
 
@@ -1018,23 +1111,12 @@ fn suspending_a_writer_releases_only_its_own_verified_stage() {
         .unwrap();
     activate_conversation(path, id).unwrap();
     let owner = owner(path).unwrap().unwrap();
-    let binding = prepared::carrier(&owner.launch);
-    let writer =
-        CanonicalWriter::open(&owner.root, &binding, owner.source_revision.session_seq).unwrap();
-    let mut backend = WriterBackend {
-        files: None,
-        idle_tip: None,
-        working_at: None,
-        activity: Default::default(),
-        owner,
-        writer,
-        verified: None,
-    };
-    let revision = backend.restore_fold(id).unwrap().unwrap().revision();
+    let (mut backend, _) = WriterBackend::open(owner, &mut None).unwrap();
+    let revision = backend.restore_fold(id).unwrap().revision();
     let old_stage = Arc::downgrade(&backend.verified.as_ref().unwrap().0);
-    let pinned = backend.snapshot(path, id).unwrap();
+    let pinned = backend.snapshot(id).unwrap();
 
-    backend.discard_fold_projection();
+    drop(backend.suspend());
     assert!(
         old_stage.upgrade().is_some(),
         "the pinned snapshot still owns its original stage"
@@ -1045,9 +1127,6 @@ fn suspending_a_writer_releases_only_its_own_verified_stage() {
         old_stage.upgrade().is_none(),
         "an idle writer must not keep that stage alive"
     );
-    assert_eq!(
-        backend.restore_fold(id).unwrap().unwrap().revision(),
-        revision
-    );
-    assert_eq!(backend.snapshot(path, id).unwrap().fingerprint(), digest);
+    assert_eq!(backend.restore_fold(id).unwrap().revision(), revision);
+    assert_eq!(backend.snapshot(id).unwrap().fingerprint(), digest);
 }

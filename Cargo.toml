@@ -5,6 +5,7 @@ members = [
     "components/module-runtime",
     "support/child-exit-wake",
     "support/working-context",
+    "support/tool-lexical",
     "components/model-pack-module",
     "components/coding-workflow-module",
     "components/small-batches-module",
@@ -91,6 +92,7 @@ proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-co
 proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "21466fbdd837baf53ef2504c1cdfd0ec1150599a" }
 proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "21466fbdd837baf53ef2504c1cdfd0ec1150599a" }
 proteus-child-exit-wake = { path = "support/child-exit-wake" }
+proteus-tool-lexical = { path = "support/tool-lexical" }
 
 [profile.dev]
 debug = "line-tables-only"

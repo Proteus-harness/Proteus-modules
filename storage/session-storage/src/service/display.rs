@@ -251,7 +251,7 @@ impl StorageService {
                     extent: prefix.hint.extent,
                     hash,
                 };
-                state.offer_suspended_writer(fold.bind(session.clone(), verified));
+                state.offer_suspended_writer(fold.bind(session.clone(), Box::new(verified)));
             }
         }
         check_cancelled(cancelled)?;

@@ -211,7 +211,9 @@ fn warm_writer_reuses_stamp_storage_without_accepting_changed_metadata() {
         let dir = f.descriptor.local_path.clone().unwrap();
         let observe = |fixture: &Fixture| {
             let state = fixture.service.lock_state().unwrap();
-            let head = state.writers[&fixture.lease.session].head.as_ref().unwrap();
+            let head = state.writers[&fixture.lease.session]
+                .journal_head()
+                .unwrap();
             assert!(*head.stamps == source_stamp(&dir, kind).unwrap());
             (head.stamps.as_ptr(), head.extent)
         };
@@ -235,7 +237,7 @@ fn warm_writer_reuses_stamp_storage_without_accepting_changed_metadata() {
         drop(marker);
         f.append(vec![text("ordinary third record")]);
         let state = f.service.lock_state().unwrap();
-        assert!(state.writers[&f.lease.session].head.is_none());
+        assert!(state.writers[&f.lease.session].journal_head().is_none());
     }
 }
 

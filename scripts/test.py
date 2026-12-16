@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Test implementations against their pinned harness dependency."""
+from fnmatch import fnmatchcase
 from functools import cache
 import json
 import os
@@ -48,11 +49,36 @@ def selects_member(spec, member, env):
     return roots.strip() == b"member"
 
 
+def grouped_workers(selected, includes, excludes, env):
+    """A Cargo package group needs its Rust fixtures, not the full installer/JS gate."""
+    def includes_member(name):
+        return (any(fnmatchcase(name, pattern) for pattern in includes)
+                and not any(fnmatchcase(name, pattern) for pattern in excludes))
+
+    targets = {arg.partition("=")[0] for arg in selected} & {
+        "--lib", "--doc", "--bin", "--bins", "--test", "--tests", "--all-targets",
+        "--example", "--examples", "--bench", "--benches",
+    }
+    default_tests = not targets or bool(targets & {"--all-targets", "--tests"})
+    fixtures = [HARNESS]
+    if (default_tests or "--lib" in targets) and includes_member(MODEL_PACK) and not env.get(STORAGE):
+        fixtures.append(STORAGE)
+    # The reference integrations read the independent worker index; the
+    # reference binary itself owns its own physical journal fixture.
+    if includes_member(REFERENCE_MODULE) and not env.get(ARTIFACTS):
+        if default_tests or any(
+                fnmatchcase(test, arg.removeprefix("--test="))
+                for arg in selected if arg.startswith("--test=")
+                for test in ("context_profile_swap", "independent_modules")):
+            fixtures.append(ARTIFACTS)
+    return tuple(fixtures)
+
+
 def required_fixtures(args, env, *, full, workspace):
     """Select the fixture outputs once, without changing Cargo arguments."""
-    selectors = {"--workspace", "--all", "--exclude", "--manifest-path"}
     local = not any(arg.partition("=")[0] == "--manifest-path" for arg in args)
     packages = set()
+    includes, excludes = [], []
     broad = False
     selected = []
     tokens = iter(args)
@@ -60,22 +86,29 @@ def required_fixtures(args, env, *, full, workspace):
         if short := _SHORT_PACKAGE.match(arg):
             suffix = arg[short.end():]
             arg = "--package=" + suffix.removeprefix("=") if suffix else "--package"
-        if arg == "--package":
+        if arg in ("--package", "--exclude"):
             arg += "=" + next(tokens, "")
         option, _, value = arg.partition("=")
-        if option in selectors:
+        if option in ("--workspace", "--all", "--manifest-path"):
             broad = True
-        elif option == "--package":
+            if option != "--manifest-path":
+                includes.append("*")
+        elif option in ("--package", "--exclude"):
             if local and (spec := re.fullmatch(r"([\w-]+)[@:].+", value)):
                 name = spec[1]
                 _, members = workspace()
                 if name in members and selects_member(value, members[name], env):
                     value = name
-                    arg = "--package=" + name
-            if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", value):
+                    arg = option + "=" + name
+            if option == "--exclude":
+                excludes.append(value)
+                broad = True
+            elif re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", value):
                 packages.add(value)
             else:
                 broad = True
+                if any(c in value for c in "*?["):
+                    includes.append(value)
 
         # Track package scope even when a target consumes the same token.
         # An option following a bare --test/--bin is its value, not a free flag.
@@ -93,8 +126,13 @@ def required_fixtures(args, env, *, full, workspace):
             return ()  # Independent even when fixture overrides are present.
         if not any(key in env for key in ALL_FIXTURES):
             return _REFERENCE_TARGETS.get(selected[0], ALL_FIXTURES)
+    if local and includes and excludes:
+        # Cargo applies workspace exclusions even to explicit -p selectors.
+        packages = {name for name in packages if not any(fnmatchcase(name, pat) for pat in excludes)}
     if full or REFERENCE_MODULE in packages:
         return ALL_FIXTURES
+    if local and includes:
+        return () if "--no-run" in args else grouped_workers(selected, [*includes, *packages], excludes, env)
     if MODEL_PACK in packages:
         return (HARNESS,) if env.get(STORAGE) else (HARNESS, STORAGE)
     return (HARNESS,) if broad or not packages or "rg-search" in packages else ()
@@ -139,15 +177,17 @@ def main(args):
     if HARNESS in fixtures:
         harness, _ = workspace()
         env[HARNESS] = str(harness)
-    if STORAGE in fixtures:
+    if STORAGE in fixtures or ARTIFACTS in fixtures:
         selection = [] if ARTIFACTS in fixtures else ["--package", "session-storage"]
         binaries = json.loads(subprocess.check_output(
             [sys.executable, str(ROOT / "package.py"), "--profile", "dev", *selection, "--print-artifacts"],
             cwd=ROOT, env=env, text=True,
         ))
-        env[STORAGE] = binaries["session-storage"]
-    if ARTIFACTS in fixtures:
-        env[ARTIFACTS] = str(ROOT / "dist/.artifacts/dev.json")
+        if STORAGE in fixtures:
+            env[STORAGE] = binaries["session-storage"]
+        if ARTIFACTS in fixtures:
+            env[ARTIFACTS] = str(ROOT / "dist/.artifacts/dev.json")
+    if fixtures == ALL_FIXTURES:
         # Installer integration tests use the real pinned dependency trees.
         # Fresh CI checkouts have no node_modules to copy into the fixture.
         for relative, options in (("tool/pi-tools", ["--omit=dev"]),

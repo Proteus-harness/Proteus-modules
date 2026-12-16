@@ -77,8 +77,8 @@ impl State {
         let session = &commit.lease.session;
         let writer = leased_writer(&mut self.writers, &commit.lease)?;
         #[cfg(all(unix, feature = "private-conversation"))]
-        let unchanged = if let Some(root) = writer.backend.conversation_root() {
-            !attachments::bind_image_paths(root, &mut record.entry)? && unchanged
+        let unchanged = if let WriterSource::Conversation(source) = &writer.backend {
+            !attachments::bind_image_paths(source.root(), &mut record.entry)? && unchanged
         } else {
             unchanged
         };
@@ -86,7 +86,7 @@ impl State {
         let actual = fold.revision();
         if actual != commit.expected || fold.validation.contains_record_id(&record.record_id) {
             #[cfg(all(unix, feature = "private-conversation"))]
-            let legacy = writer.backend.conversation_root().is_none();
+            let legacy = matches!(writer.backend, WriterSource::Journal { .. });
             if let Some((before, ack)) =
                 self.inspect_commit(session, commit.operation_id, &|| false)?
             {
@@ -115,27 +115,12 @@ impl State {
             );
         }
         let dir = checked_path(session)?;
-        // Keep a head only if it covered the old source and the append succeeds.
-        let head = writer
-            .head
-            .take()
-            .filter(|head| head.matches_source(&dir, self.kind));
         let fold = writer.fold.as_mut().expect("writer initialized");
-        let append = match fold
-            .apply(record.session_id, &record)
-            .and_then(|()| writer.backend.append(&dir, &record, Some(fold)))
-        {
-            Ok(append) => append,
-            Err(error) => {
-                // Replay the durable prefix before the next operation.
-                writer.fold = None;
-                return Err(error);
-            }
-        };
-        writer.head = head.and_then(|mut head| {
-            head.advance(&dir, self.kind, append)?;
-            Some(head)
-        });
+        if let Err(error) = writer.backend.commit(&dir, self.kind, &record, fold) {
+            // Replay the durable prefix before the next operation.
+            writer.fold = None;
+            return Err(error);
+        }
         Ok((
             SessionStorageResponse::Committed {
                 ack: commit_ack(fold.revision(), record),
@@ -213,5 +198,34 @@ impl State {
             fold.restore_terminal_history(&mut ack.record, 0);
         }
         Ok(found)
+    }
+}
+
+impl WriterSource {
+    fn commit(
+        &mut self,
+        dir: &Path,
+        kind: BackendKind,
+        record: &JournalRecord,
+        fold: &mut Fold,
+    ) -> Result<()> {
+        match self {
+            #[cfg(all(unix, feature = "private-conversation"))]
+            Self::Conversation(source) => {
+                fold.apply(record.session_id, record)?;
+                source.append(record, fold)
+            }
+            Self::Journal { journal, head } => {
+                // Keep a head only if it covered the old source and the append succeeds.
+                let previous = head.take().filter(|head| head.matches_source(dir, kind));
+                fold.apply(record.session_id, record)?;
+                let append = journal.append(dir, record, Some(fold))?;
+                *head = previous.and_then(|mut head| {
+                    head.advance(dir, kind, append)?;
+                    Some(head)
+                });
+                Ok(())
+            }
+        }
     }
 }

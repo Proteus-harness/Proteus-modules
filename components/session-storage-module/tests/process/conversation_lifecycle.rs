@@ -248,18 +248,37 @@ fn ordinary_conversation_preview_stops_at_resets_and_oversized_rows() {
             source_matches: false,
         }
     );
-    // The bounded preview keeps the newest complete messages of a large batch.
-    let mut expected = commit(&mut client, batch(rows.revision, 513)).record;
-    let JournalEntry::HistoryMutated(change) = &mut expected.entry else {
-        panic!()
-    };
-    change.messages.drain(..change.messages.len() - 100);
+    // A readable batch larger than one wire page supplies whole trailing
+    // messages only. The durable commit keeps its original revision and data.
+    let mut trimmed = commit(&mut client, batch(rows.revision, 513));
     let preview = reader.execute(request.clone());
     request.validate_response(&preview).unwrap();
+    assert!(serde_json::to_vec(&preview).unwrap().len() <= SESSION_STORAGE_PAGE_BYTE_BUDGET);
+    let JournalEntry::HistoryMutated(change) = &mut trimmed.record.entry else {
+        unreachable!()
+    };
+    change.messages.drain(..change.messages.len() - 100);
     assert_eq!(
         preview,
         SessionStorageResponse::DisplayTail {
-            records: vec![expected],
+            records: vec![trimmed.record],
+            source_matches: false,
+        }
+    );
+    // If even the last message cannot fit, do not truncate it or leak older rows.
+    let mut blocked = batch(trimmed.revision, 0);
+    let JournalEntry::HistoryMutated(change) = &mut blocked.entry else {
+        unreachable!()
+    };
+    change.messages.push(CanonicalMessage::text(
+        MessageRole::User,
+        "z".repeat(SESSION_STORAGE_PAGE_BYTE_BUDGET),
+    ));
+    commit(&mut client, blocked);
+    assert_eq!(
+        reader.execute(request),
+        SessionStorageResponse::DisplayTail {
+            records: vec![],
             source_matches: false
         }
     );
@@ -429,4 +448,61 @@ fn negotiated_prefix_miss_never_commits_partial_history() {
     let state = resume(&mut client, &lease);
     assert_eq!(state.revision, revision);
     assert_eq!(state.messages, vec![seed]);
+}
+
+#[test]
+fn private_checkpoint_follows_the_leased_writer_not_just_a_revision() {
+    use SessionStorageRequest::*;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut client = Client::new("conversation");
+    let mut start = |text: &str| {
+        let session = create(&mut client, root.path(), workspace.path()).session;
+        let (lease, revision) = acquire(&mut client, &session);
+        let message = CanonicalMessage::text(MessageRole::User, text);
+        let ack = commit(
+            &mut client,
+            append(lease.clone(), revision, message.clone()),
+        );
+        (lease, message, ack.revision)
+    };
+    let (a, first, revision) = start("one");
+    let (b, other, same) = start("two");
+    assert_eq!(revision, same);
+    let (still_a, _) = acquire(&mut client, &a.session);
+    let SessionStorageResponse::Snapshot { snapshot } = client.execute(OpenSnapshot {
+        session: a.session.clone(),
+    }) else {
+        panic!()
+    };
+
+    // One bounded slot: B displaces A. A's cold replay must not consume B.
+    for lease in [&a, &a, &b] {
+        client.execute(HibernateWriter {
+            lease: lease.clone(),
+        });
+    }
+    assert_eq!(resume(&mut client, &a).messages, [first.clone()]);
+    assert_eq!(resume(&mut client, &b).messages, [other]);
+    let next = CanonicalMessage::text(MessageRole::User, "next");
+    client.execute(HibernateWriter { lease: a.clone() });
+    client.execute(ReleaseWriter { lease: a.clone() });
+    commit(&mut client, append(still_a.clone(), revision, next.clone()));
+    let SessionStorageResponse::Conversation { conversation } = client.execute(ReadConversation {
+        snapshot,
+        point: StorageHistoryPoint::Current,
+    }) else {
+        panic!()
+    };
+    assert_eq!(conversation.messages, [first.clone()]);
+    client.execute(HibernateWriter {
+        lease: still_a.clone(),
+    });
+    client.execute(ReleaseWriter {
+        lease: still_a.clone(),
+    });
+    let (fresh, _) = acquire(&mut client, &a.session);
+    client.send(&Resume { lease: still_a });
+    assert!(client.receive().get("error").is_some());
+    assert_eq!(resume(&mut client, &fresh).messages, [first, next]);
 }

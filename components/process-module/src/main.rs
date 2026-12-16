@@ -1,4 +1,3 @@
-mod config_schema;
 mod dispatch;
 mod registry;
 mod test_storage;

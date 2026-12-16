@@ -166,7 +166,8 @@ pub(crate) struct SourceVersion {
     pub changed: (i64, i64),
 }
 
-type SequentialRowVisitor<'a> = dyn FnMut(JournalRecord, Option<String>) -> Result<()> + 'a;
+pub(crate) type SequentialRowVisitor<'a> =
+    dyn FnMut(JournalRecord, Option<String>) -> Result<()> + 'a;
 
 /// Physical position and incremental digest within one pinned snapshot.
 #[derive(Clone)]
@@ -268,43 +269,9 @@ pub(crate) trait RecordSnapshot: Send {
 }
 
 pub(crate) trait JournalBackend: Send {
-    // A prepared Conversation binds its image paths to this writer's owner.
-    #[cfg(all(unix, feature = "private-conversation"))]
-    fn conversation_root(&self) -> Option<&Path> {
-        None
-    }
-
-    /// Active Conversation writers maintain their own rolling digest.
-    #[cfg(all(unix, feature = "private-conversation"))]
-    fn matches_conversation_tip(
-        &self,
-        _source: &proteus_contracts::contracts::StorageSnapshot,
-    ) -> bool {
-        false
-    }
-
-    #[cfg(all(unix, feature = "private-conversation"))]
-    fn has_working_state(&self) -> bool {
-        false
-    }
-
-    #[cfg(all(unix, feature = "private-conversation"))]
-    fn checkpoint_conversation(&self, _file: &std::fs::File) {}
-
-    #[cfg(all(unix, feature = "private-conversation"))]
-    fn verified_conversation_files(&self) -> bool {
-        false
-    }
-
     fn snapshot(&mut self, dir: &Path, id: SessionId) -> Result<Box<dyn RecordSnapshot>>;
     /// Caller holds the persistent writer lease. Only recovery may repair a torn tail.
     fn recover(&mut self, dir: &Path, id: SessionId) -> Result<()>;
-    #[cfg(all(unix, feature = "private-conversation"))]
-    fn restore_suspended_fold(&mut self, _fold: &Fold) -> bool {
-        false
-    }
-    /// Drop only read projections tied to the suspended fold, never its writer lease.
-    fn discard_fold_projection(&mut self) {}
     fn restore_fold(&mut self, _id: SessionId) -> Result<Option<Fold>> {
         Ok(None)
     }

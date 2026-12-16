@@ -72,15 +72,29 @@ impl ModuleExport {
     /// Registration and schema generation borrow configuration from the binding.
     /// Only slots that receive the raw config on invocation retain it here.
     pub fn register(
-        mut binding: ProcessComponentExportInitialize,
+        binding: ProcessComponentExportInitialize,
         register: impl FnOnce(&mut dyn ModuleRegistry, &ProcessComponentExportInitialize) -> Result<()>,
         schema: impl FnOnce(
             &ProcessComponentExportInitialize,
         ) -> Option<proteus_contracts::domain::ModuleConfigSchema>,
     ) -> Result<Self> {
+        Self::register_with_schema(binding, |modules, binding| {
+            register(modules, binding)?;
+            Ok(schema(binding))
+        })
+    }
+
+    /// Let an aggregate select registration and schema from the same route.
+    /// The route owns registration order and must finish before the manifest is sent.
+    pub fn register_with_schema(
+        mut binding: ProcessComponentExportInitialize,
+        configure: impl FnOnce(
+            &mut dyn ModuleRegistry,
+            &ProcessComponentExportInitialize,
+        ) -> Result<Option<proteus_contracts::domain::ModuleConfigSchema>>,
+    ) -> Result<Self> {
         let mut modules = CollectedModules::with_config(&binding.module_config);
-        register(&mut modules, &binding)?;
-        let config_schema = schema(&binding);
+        let config_schema = configure(&mut modules, &binding)?;
 
         let id = &binding.module_id;
         let selected = match binding.slot.as_str() {

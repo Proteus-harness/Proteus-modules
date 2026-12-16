@@ -44,33 +44,39 @@ pub(super) struct RecordStore {
     execution: Option<ExecutionLogBinding>,
 }
 
-// This is a short local read, not a detached token or a lease on the
-// current pathname. Concurrent commits do not change its historical view.
-pub(super) struct ExecutionSnapshot {
-    rows: encoded_rows::PinnedKeyedPrefix,
+// A read owns the verified SQLite view from opening through the only scan.
+struct ExecutionSnapshot {
+    db: Connection,
+    head: u64,
     fold: ExecutionLogFold,
 }
 
 impl ExecutionSnapshot {
-    /// Consume the partial fold on error. No page returns domain records.
-    pub(super) fn page(self, limit: u64) -> Result<Self> {
-        ensure!(
-            (1..=MAX_EXECUTION_ROWS).contains(&limit),
-            "invalid execution page size"
-        );
-        let Self { rows, mut fold } = self;
-        let rows = rows.page(limit, |sequence, row| {
-            let key = operation_key(row)?;
-            let bytes = payload_bytes(row, 2)?;
-            fold.push(sequence, key, AggregateRow::decode(bytes)?)
-        })?;
-        Ok(Self { rows, fold })
+    fn finish(self, expected_input_sha256: Option<&str>) -> Result<ExecutionProjection> {
+        let Self { db, head, mut fold } = self;
+        visit_keyed_prefix(
+            &db,
+            head,
+            PrefixRows::LimitedWithKey,
+            |sequence, key, bytes| fold.push(sequence, key, AggregateRow::decode(bytes)?),
+        )?;
+        fold.finish_matching(head, expected_input_sha256)
     }
+}
 
-    pub(super) fn finish(self, expected_input_sha256: Option<&str>) -> Result<ExecutionProjection> {
-        let verified = self.rows.finish()?;
-        self.fold
-            .finish_matching(verified.sequence(), expected_input_sha256)
+fn visit_keyed_prefix(
+    db: &Connection,
+    head: u64,
+    projection: PrefixRows,
+    mut visit: impl FnMut(u64, Uuid, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let status = encoded_rows::visit_strict_prefix(db, head, projection, |sequence, row| {
+        visit(sequence, operation_key(row)?, payload_bytes(row, 2)?)
+    })?;
+    match status {
+        PrefixStatus::Complete => Ok(()),
+        PrefixStatus::InvalidSequence => anyhow::bail!("RecordStore sequence is invalid"),
+        PrefixStatus::Incomplete => anyhow::bail!("incomplete RecordStore prefix"),
     }
 }
 
@@ -299,18 +305,10 @@ impl RecordStore {
         &self,
         db: &Connection,
         limit: u64,
-        mut visit: impl FnMut(u64, Uuid, &[u8]) -> Result<()>,
+        visit: impl FnMut(u64, Uuid, &[u8]) -> Result<()>,
     ) -> Result<u64> {
         let end = self.committed_head(db, limit)?;
-        let status =
-            encoded_rows::visit_strict_prefix(db, end, PrefixRows::AllWithKey, |sequence, row| {
-                visit(sequence, operation_key(row)?, payload_bytes(row, 2)?)
-            })?;
-        match status {
-            PrefixStatus::Complete => {}
-            PrefixStatus::InvalidSequence => anyhow::bail!("RecordStore sequence is invalid"),
-            PrefixStatus::Incomplete => anyhow::bail!("incomplete RecordStore prefix"),
-        }
+        visit_keyed_prefix(db, end, PrefixRows::AllWithKey, visit)?;
         Ok(end)
     }
 
@@ -353,15 +351,13 @@ impl RecordStore {
         Ok((fold, head))
     }
 
-    pub(super) fn pin_execution(&self) -> Result<ExecutionSnapshot> {
+    fn pin_execution(&self) -> Result<ExecutionSnapshot> {
         let fold = ExecutionLogFold::new(*self.execution_binding()?)?;
-        let rows = encoded_rows::PinnedKeyedPrefix::open(
-            &self.existing_path()?,
-            MAX_EXECUTION_ROWS,
-            |db| self.check_identity(db),
-        )?;
-        ensure!(rows.position().0 >= 1, "uninitialized execution log");
-        Ok(ExecutionSnapshot { rows, fold })
+        let db = encoded_rows::open_pinned(&self.existing_path()?)?;
+        // Identity and max sequence pin the actual view before scanning.
+        let head = self.committed_head(&db, MAX_EXECUTION_ROWS)?;
+        ensure!(head >= 1, "uninitialized execution log");
+        Ok(ExecutionSnapshot { db, head, fold })
     }
 
     /// SQLite may create WAL and SHM sidecars even for OPEN_READ_ONLY. For
@@ -378,11 +374,7 @@ impl RecordStore {
                 return fold.finish_matching(head, expected);
             }
         }
-        // The pinned head is bounded by this same limit. A single page
-        // covers it or fails; finish still verifies the complete prefix.
-        self.pin_execution()?
-            .page(MAX_EXECUTION_ROWS)
-            .and_then(|complete| complete.finish(expected))
+        self.pin_execution()?.finish(expected)
     }
 
     pub(super) fn read_execution(
@@ -697,40 +689,21 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
     ));
     db.execute_batch("DROP TRIGGER stop_head").unwrap();
 
-    // Both read connections must be pinned before the real write completes.
-    // One has not requested any page; the other has not authenticated EOF.
+    // Pin the actual read before the real write completes, without decoding it.
     let dormant = store.pin_execution().unwrap();
-    let active = store.pin_execution().unwrap().page(1).unwrap();
-    assert_eq!(dormant.rows.position(), (1, 0));
-    assert_eq!(active.rows.position(), (1, 1));
+    assert_eq!(dormant.head, 1);
     let receipt = store.append_execution(append(10)).unwrap();
     assert_eq!(receipt.sequence, 2);
-    // The two old snapshots prevent checkpointing. New reads must see the
+    // The old snapshot prevents checkpointing. New reads must see the
     // completion in the WAL even while the main file still shows admission.
     assert!(fs::metadata(slot.join("records.sqlite-wal")).unwrap().len() > 0);
     assert!(matches!(open().unwrap().read_execution(&read).unwrap(),
         ExecutionLogRead::VerifiedAccepted { receipt: confirmed } if confirmed == receipt));
+    assert_eq!(dormant.finish(None).unwrap(), ExecutionProjection::Admitted);
+    let current = store.pin_execution().unwrap();
+    assert_eq!(current.head, 2);
     assert_eq!(
-        dormant.page(1).unwrap().finish(None).unwrap(),
-        ExecutionProjection::Admitted
-    );
-    let active = active.page(1).unwrap();
-    assert_eq!(active.rows.position(), (1, 1));
-    assert_eq!(active.finish(None).unwrap(), ExecutionProjection::Admitted);
-
-    let current = store.pin_execution().unwrap().page(1).unwrap();
-    assert_eq!(current.rows.position(), (2, 1));
-    assert!(
-        store
-            .pin_execution()
-            .unwrap()
-            .page(1)
-            .unwrap()
-            .finish(None)
-            .is_err()
-    );
-    assert_eq!(
-        current.page(1).unwrap().finish(None).unwrap(),
+        current.finish(None).unwrap(),
         ExecutionProjection::Accepted(receipt.clone())
     );
     assert_eq!(
@@ -753,7 +726,7 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
             r.get(0)
         })
         .unwrap();
-    // A change *within* the pinned head distinguishes a true pre-page pin
+    // A change *within* the pinned head distinguishes a true pre-scan pin
     // from merely saving the head while leaving the read transaction lazy.
     let historical = store.pin_execution().unwrap();
     db.execute(
@@ -766,20 +739,14 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
     assert!(store.read_execution(&changed).is_err());
     assert!(open().is_err());
     assert_eq!(
-        historical
-            .page(1)
-            .unwrap()
-            .page(1)
-            .unwrap()
-            .finish(None)
-            .unwrap(),
+        historical.finish(None).unwrap(),
         ExecutionProjection::Accepted(receipt.clone())
     );
     db.execute("UPDATE journal SET payload=?1 WHERE sequence=2", [original])
         .unwrap();
 
     let original_generation = binding.generation.to_string();
-    let historical = store.pin_execution().unwrap().page(1).unwrap();
+    let historical = store.pin_execution().unwrap();
     db.execute(
         "UPDATE record_store_identity SET incarnation=?1",
         [id(99).to_string()],
@@ -788,7 +755,7 @@ fn execution_head_and_completion_are_committed_together_and_cold_reads_verify_th
     assert!(store.pin_execution().is_err());
     assert!(open().is_err());
     assert_eq!(
-        historical.page(1).unwrap().finish(None).unwrap(),
+        historical.finish(None).unwrap(),
         ExecutionProjection::Accepted(receipt)
     );
     db.execute(

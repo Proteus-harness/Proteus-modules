@@ -10,9 +10,6 @@ import tempfile
 import tomllib
 
 
-ROOT = Path(__file__).resolve().parent
-
-
 @dataclass(frozen=True)
 class Package:
     identity: str
@@ -123,8 +120,3 @@ def load_package(identity, indexed):
     return Package(identity, binary, version, manifest.resolve(), implementation, exports,
                    requirements, model_connections(manifest.with_name("model-connections.json"), exports),
                    description=description)
-
-
-def packages(root=ROOT):
-    return {identity: load_package(identity, indexed)
-            for identity, indexed in package_index(root).items()}

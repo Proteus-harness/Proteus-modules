@@ -32,6 +32,10 @@ fn commit(f: &mut Fixture, attribution: StorageRecordAttribution, entry: Journal
 }
 
 fn add_turn(f: &mut Fixture, failed: bool) -> TurnId {
+    add_turn_with_model(f, failed, "usage")
+}
+
+fn add_turn_with_model(f: &mut Fixture, failed: bool, name: &str) -> TurnId {
     let turn = new_turn_id();
     let owner = || StorageRecordAttribution {
         execution_id: Some(new_execution_id()),
@@ -61,7 +65,7 @@ fn add_turn(f: &mut Fixture, failed: bool) -> TurnId {
             origin: ModelCallOrigin::Direct,
             owner: OperationOwner::Workflow,
             request: CanonicalModelRequest::new(
-                ModelRef::new("synthetic", "usage"),
+                ModelRef::new("synthetic", name),
                 vec![text("ordinary model request")],
             ),
         }),
@@ -991,4 +995,97 @@ fn repack_replays_only_the_changed_suffix_without_a_working_state() {
     );
     f.lease = lease;
     f.append(vec![text("still writable")]);
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn cold_conversation_usage_reuses_only_a_bounded_verified_projection() {
+    use SessionStorageRequest::*;
+    let oversized = "й".repeat(10_000);
+    for (model, expect_scan) in [("meter", false), (oversized.as_str(), true)] {
+        let mut f = Fixture::with_service(StorageService::conversation());
+        f.append(vec![text("ordinary history")]);
+        add_turn(&mut f, false);
+        add_turn_with_model(&mut f, true, model);
+        let live = f.snapshot();
+        let expected = read(&f, &live);
+        f.service
+            .execute(ReleaseWriter {
+                lease: f.lease.clone(),
+            })
+            .unwrap();
+        f.service = StorageService::conversation();
+
+        // Force a cold validation rather than the independent fast path
+        // for sessions with a verified working set or recovery sidecar.
+        let Session { descriptor } = f
+            .service
+            .execute(Describe {
+                session: f.descriptor.session.clone(),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let backup = f
+            .descriptor
+            .local_path
+            .as_ref()
+            .unwrap()
+            .join(".storage-recovery-v1");
+        if backup.exists() {
+            std::fs::remove_file(backup).unwrap();
+        }
+        rusqlite::Connection::open(descriptor.record_location.unwrap())
+            .unwrap()
+            .execute("DROP TABLE conversation_working", [])
+            .unwrap();
+
+        crate::diagnostics::reset();
+        let pinned = f.snapshot();
+        assert_eq!(pinned.revision, live.revision);
+        assert_eq!(pinned.content_sha256, live.content_sha256);
+        assert_eq!(
+            crate::diagnostics::get().decoded,
+            pinned.revision.session_seq
+        );
+        let page = |after_seq| {
+            f.service
+                .execute(ReadRecords {
+                    snapshot: pinned.clone(),
+                    after_seq,
+                    limit: 1,
+                })
+                .unwrap()
+        };
+        let first = page(0);
+        crate::diagnostics::reset();
+        assert_eq!(read(&f, &pinned), expected);
+        assert_eq!(crate::diagnostics::get().decoded > 0, expect_scan);
+        assert_eq!(page(0), first);
+        let SessionStorageResponse::Records { page: tail } = page(pinned.revision.session_seq - 1)
+        else {
+            panic!("missing final page");
+        };
+        assert_eq!(tail.records.len(), 1);
+        assert!(tail.next_after_seq.is_none());
+
+        let bad_source = StorageSnapshot {
+            content_sha256: "0".repeat(64),
+            ..pinned.clone()
+        };
+        assert!(
+            f.service
+                .execute(ReadUsage {
+                    snapshot: bad_source
+                })
+                .is_err()
+        );
+        f.service
+            .execute(ReleaseSnapshot {
+                snapshot: pinned.clone(),
+            })
+            .unwrap();
+        assert!(f.service.execute(ReadUsage { snapshot: pinned }).is_err());
+    }
 }

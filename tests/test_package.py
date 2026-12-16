@@ -36,7 +36,10 @@ class PackageTests(unittest.TestCase):
         (self.root / "LICENSE").write_text("synthetic license")
         for identity in ("one", "two"):
             write_package(self.root, identity, component_name=identity, version="1.0.0")
-        self.packages = package.packages(self.root)
+        self.packages = {
+            identity: package.load_package(identity, metadata)
+            for identity, metadata in package.package_index(self.root).items()
+        }
         self.outputs = {}
         for identity, item in self.packages.items():
             binary = self.root / "external cache/a-target/release" / item.binary
@@ -52,12 +55,13 @@ class PackageTests(unittest.TestCase):
             records.append({"reason": "build-finished", "success": True})
         result = subprocess.CompletedProcess(["cargo"], status, "\n".join(map(json.dumps, records)))
         with patch.object(package.subprocess, "run", return_value=result) as run:
-            outputs = package.build(selected, "release", root=self.root)
+            outputs = package._build_artifacts(selected, "release", root=self.root)
         return outputs, run.call_args
 
     def test_one_package_build_uses_exact_artifact_and_no_other_build_roots(self):
         outputs, call = self.build(["one"])
-        self.assertEqual(outputs, {"one": self.outputs["one"]})
+        payload = self.outputs["one"]
+        self.assertEqual(outputs, {"one": package.VerifiedArtifact(payload, package.file_sha256(payload))})
         self.assertEqual(call.args[0], ["cargo", "build", "--locked", "--profile", "release",
             "--message-format=json-render-diagnostics", "-p", "proteus-one-module",
             "--bin", "proteus-one-module"])
@@ -65,7 +69,10 @@ class PackageTests(unittest.TestCase):
 
     def test_complete_build_is_one_invocation_and_preserves_unselected_index_entries(self):
         outputs, call = self.build(["one", "two"])
-        self.assertEqual(outputs, self.outputs)
+        self.assertEqual(outputs, {
+            identity: package.VerifiedArtifact(path, package.file_sha256(path))
+            for identity, path in self.outputs.items()
+        })
         self.assertIn("--bins", call.args[0])
         before = json.loads(package.index_path("release", self.root).read_text())["packages"]["two"]
         self.build(["one"])
@@ -137,10 +144,11 @@ class PackageTests(unittest.TestCase):
     def test_reuse_uses_recorded_external_path_without_cargo(self):
         self.build(["one"])
         with patch.object(package.subprocess, "run") as run:
-            self.assertEqual(package.reuse([self.packages["one"]], "release", self.root),
-                             {"one": self.outputs["one"]})
+            self.assertEqual(package._reuse_artifacts([self.packages["one"]], "release", self.root),
+                             {"one": package.VerifiedArtifact(self.outputs["one"],
+                                                               package.file_sha256(self.outputs["one"]))})
             with self.assertRaises(SystemExit):
-                package.reuse([self.packages["two"]], "release", self.root)
+                package._reuse_artifacts([self.packages["two"]], "release", self.root)
         run.assert_not_called()
 
     def test_install_updates_only_selected_binary_and_its_metadata(self):
@@ -206,8 +214,6 @@ class PackageTests(unittest.TestCase):
                 for args in (["--package", "two"], []):
                     with self.assertRaises(ValueError):
                         package.main([*args, "--no-build", "--print-artifacts"], root=self.root)
-                with self.assertRaises(ValueError):
-                    package.packages(self.root)
             if original is None:
                 path.unlink()
             else:
@@ -227,7 +233,7 @@ class PackageTests(unittest.TestCase):
                   "env_allowlist": ["PATH", "SYNTHETIC_API_KEY"],
                   "auth": {"command": ["local-auth"], "credential_file_key": "credential_file"}}
         (component / "model-connections.json").write_text(json.dumps([preset]))
-        selected = package.packages(self.root)["one"]
+        selected = package.load_package("one", package.package_index(self.root)["one"])
         destination = self.root / "runtime"
         package.install(selected, self.outputs["one"], destination, self.root)
         manifest = json.loads((destination / "share/modules/one/module.json").read_text())
@@ -247,7 +253,7 @@ class PackageTests(unittest.TestCase):
                         [{**preset, "auth": {"command": ["auth\nlogin"], "credential_file_key": "auth_file"}}]):
             path.write_text(json.dumps(presets))
             with self.subTest(presets=presets), self.assertRaises(ValueError):
-                package.packages(self.root)
+                package.load_package("one", package.package_index(self.root)["one"])
 
     def test_zip_contains_one_executable_with_licenses_and_metadata(self):
         archive = package.archive(self.packages["one"], self.outputs["one"], self.root / "dist", self.root)
@@ -316,17 +322,17 @@ class PackageTests(unittest.TestCase):
                 changed["packages"]["one"][field] = value
                 index_path.write_text(json.dumps(changed))
                 with self.assertRaises(SystemExit):
-                    package.reuse([self.packages["one"]], "release", self.root)
+                    package._reuse_artifacts([self.packages["one"]], "release", self.root)
         index_path.write_text(json.dumps(index))
         self.outputs["one"].write_bytes(b"changed artifact")
         with self.assertRaises(SystemExit):
-            package.reuse([self.packages["one"]], "release", self.root)
+            package._reuse_artifacts([self.packages["one"]], "release", self.root)
 
     def snapshot(self, destination):
         return {str(path.relative_to(destination)): (path.read_bytes(), path.stat().st_mode)
                 for path in destination.rglob("*") if path.is_file()}
 
-    def assert_install_failure(self, destination, phase, at, *, fail_restore=False):
+    def assert_install_failure(self, destination, phase, at, *, fail_restore=False, mode=None):
         """Fail one matching file by ordinal or name and require the original error after rollback."""
         owner, operation, marker = {
             "stage": (package.shutil, "copy2", ".stage-"),
@@ -352,7 +358,10 @@ class PackageTests(unittest.TestCase):
             return original(source, target)
 
         with patch.object(owner, operation, side_effect=fail), self.assertRaises(OSError) as caught:
-            package.install(self.packages["one"], self.outputs["one"], destination, self.root)
+            if mode:
+                package.main(["--no-build", mode, str(destination)], root=self.root)
+            else:
+                package.install(self.packages["one"], self.outputs["one"], destination, self.root)
         self.assertIs(caught.exception, failure)
         return failure
 
@@ -368,6 +377,39 @@ class PackageTests(unittest.TestCase):
             with self.subTest(phase=phase, count=count):
                 self.assert_install_failure(destination, phase, count)
             self.assertEqual(self.snapshot(destination), previous)
+
+    def test_second_package_failure_preserves_entire_bundle(self):
+        destination = self.root / "runtime"
+        self.build(["one", "two"])
+        package.main(["--no-build", "--bundle", str(destination)], root=self.root)
+        (destination / "bin/foreign").write_bytes(b"unrelated")
+        previous = self.snapshot(destination)
+        self.outputs["one"].write_bytes(b"updated one")
+        self.build(["one"])
+        for phase, count in (("stage", 4), ("backup", 6), ("publish", 6)):
+            with self.subTest(phase=phase):
+                self.assert_install_failure(destination, phase, count, mode="--bundle")
+                self.assertEqual(self.snapshot(destination), previous)
+        fresh = self.root / "first bundle"
+        self.assert_install_failure(fresh, "publish", 6, mode="--bundle")
+        self.assertEqual(self.snapshot(fresh), {})
+
+    def test_failed_second_zip_keeps_the_previous_set_and_announces_nothing(self):
+        self.build(["one", "two"])
+        output = self.root / "archives"
+        args = ["--no-build", "--output", str(output)]
+        with patch.object(sys, "stdout", new_callable=StringIO) as messages:
+            package.main(args, root=self.root)
+        self.assertEqual(messages.getvalue().splitlines(), [str(output / f"{i}.zip") for i in ("one", "two")])
+        (output / "other.zip").write_bytes(b"unrelated")
+        previous = self.snapshot(output)
+        self.outputs["one"].write_bytes(b"updated one")
+        self.build(["one"])
+        for phase in ("backup", "publish"):
+            with self.subTest(phase=phase), patch.object(sys, "stdout", new_callable=StringIO) as messages:
+                self.assert_install_failure(output, phase, 2, mode="--output")
+                self.assertEqual(self.snapshot(output), previous)
+                self.assertEqual(messages.getvalue(), "")
 
     def test_failed_first_install_removes_new_outputs(self):
         destination = self.root / "runtime"
@@ -409,7 +451,7 @@ class PackageTests(unittest.TestCase):
         self.assertFalse((self.root / "zip/one.zip").exists())
 
     def test_invalid_selection_fails_before_cargo(self):
-        with patch.object(package, "build") as build:
+        with patch.object(package, "_build_artifacts") as build:
             for args in (["--package", "missing"], ["--package", "one", "--package", "one"],
                          ["--install", str(self.root)]):
                 with self.subTest(args=args), self.assertRaises(SystemExit):

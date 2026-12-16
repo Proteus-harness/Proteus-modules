@@ -650,7 +650,6 @@ fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix()
     assert!(pinned.read_bounded(base + 2, 0, |_| Ok(())).is_err());
     assert!(pinned.read(base + 2, |_| Ok(())).is_err());
     assert!(pinned.find(second_id, |_| Ok(())).unwrap().is_none());
-    drop(pinned);
     drop(writer);
 
     let cold = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
@@ -671,6 +670,26 @@ fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix()
         cold.read(base + 2, |record| Ok(record.receipt)).unwrap(),
         second_receipt
     );
+    for (snapshot, expected) in [
+        (&cold, vec![first_receipt.clone(), second_receipt.clone()]),
+        (&pinned, vec![first_receipt.clone()]),
+    ] {
+        let mut receipts = Vec::new();
+        snapshot
+            .visit_owned_rows(
+                |row| Ok((row.receipt, row.body.to_vec())),
+                |(receipt, body)| {
+                    let expected = snapshot.read(receipt.current.session_seq, |r| {
+                        Ok((r.receipt, r.body.to_vec()))
+                    })?;
+                    assert_eq!((receipt.clone(), body), expected);
+                    receipts.push(receipt);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(receipts, expected);
+    }
     let mut visited = 0;
     cold.visit_after(base + 1, |record| {
         assert_eq!(record.receipt, second_receipt);
@@ -835,7 +854,14 @@ fn canonical_chunk_corruption_blocks_read_and_cold_writer_admission() {
     drop(db);
 
     let snapshot = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
-    assert!(snapshot.read(base + 1, |_| Ok(())).is_err());
+    let point_error = snapshot.read(base + 1, |_| Ok(())).unwrap_err();
+    let sweep_error = snapshot
+        .visit_owned_rows(
+            |_| panic!("invalid payload reached the decoder"),
+            |_: ()| Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(format!("{point_error:#}"), format!("{sweep_error:#}"));
     assert!(snapshot.visit_after(base, |_| Ok(())).is_err());
     assert!(CanonicalWriter::open_reusing(root.path(), &binding, base, Some(&proof)).is_err());
     assert!(CanonicalWriter::open(root.path(), &binding, base).is_err());

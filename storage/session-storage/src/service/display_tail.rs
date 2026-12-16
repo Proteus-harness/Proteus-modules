@@ -185,10 +185,12 @@ fn conversation_tail(
         if !record.entry.kind().is_display_record() {
             continue;
         }
-        if bytes > wire {
-            trim_preview(&mut record, wire)?;
-        }
-        let Some(left) = wire.checked_sub(compact_json_len(&record)?) else {
+        let size = if bytes > wire {
+            trimmed_preview_size(&mut record, wire)?
+        } else {
+            compact_json_len(&record)?
+        };
+        let Some(left) = wire.checked_sub(size) else {
             break;
         };
         wire = left;
@@ -202,9 +204,10 @@ fn conversation_tail(
     Ok(records)
 }
 
-// Display only. Never truncate a message or modify the authoritative snapshot.
+// Display only: keep whole messages. Return the final encoded size so the
+// caller does not have to traverse the retained rows again to charge the frame.
 #[cfg(all(unix, feature = "private-conversation"))]
-fn trim_preview(record: &mut JournalRecord, budget: usize) -> Result<()> {
+fn trimmed_preview_size(record: &mut JournalRecord, budget: usize) -> Result<usize> {
     loop {
         let JournalEntry::HistoryMutated(change) = &mut record.entry else {
             break;
@@ -218,11 +221,12 @@ fn trim_preview(record: &mut JournalRecord, budget: usize) -> Result<()> {
         change
             .tool_results
             .retain(|binding| change.messages.iter().any(|m| m.id == binding.message_id));
-        if compact_json_len(record)? <= budget {
-            break;
+        let size = compact_json_len(record)?;
+        if size <= budget || keep == 1 {
+            return Ok(size);
         }
     }
-    Ok(())
+    compact_json_len(record)
 }
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {

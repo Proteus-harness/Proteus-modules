@@ -30,12 +30,12 @@ class CatalogTests(unittest.TestCase):
 
     def test_catalog_contains_exactly_the_independent_delivery_packages(self):
         value = catalog.catalog()
-        available = catalog._package_manifest.packages(ROOT)
+        available = catalog._package_manifest.package_index(ROOT)
         self.assertTrue(available)
         self.assertEqual({entry["id"] for entry in value["entries"]}, set(available))
         self.assertNotIn("process-module", {entry["id"] for entry in value["entries"]})
         for entry in value["entries"]:
-            selected = available[entry["id"]]
+            selected = catalog._package_manifest.load_package(entry["id"], available[entry["id"]])
             with self.subTest(identity=entry["id"]):
                 self.assertEqual(entry["version"], selected.version)
                 self.assertTrue((ROOT / entry["path"] / "Cargo.toml").is_file())

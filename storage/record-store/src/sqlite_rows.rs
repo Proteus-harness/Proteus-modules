@@ -40,8 +40,12 @@ pub fn is_writer_journal(conn: &Connection) -> bool {
 pub enum PrefixRows {
     /// sequence, payload; retain only the caller-selected prefix.
     PayloadThroughHead,
+    /// Same columns and bounds; a malformed sequence requests caller fallback.
+    ProbePayloadThroughHead,
     /// sequence, record_id, payload; inspect all rows even after a match.
     AllWithKey,
+    /// sequence, record_id, payload; the one complete, bounded ExecutionLog read.
+    LimitedWithKey,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -65,28 +69,43 @@ pub fn visit_strict_prefix(
         "SQLite ordered prefix requires a transaction"
     );
     let mut stmt = conn.prepare(match projection {
-        PrefixRows::PayloadThroughHead => {
+        PrefixRows::PayloadThroughHead | PrefixRows::ProbePayloadThroughHead => {
             "SELECT sequence,payload FROM journal WHERE sequence<=?1 ORDER BY sequence"
         }
         PrefixRows::AllWithKey => {
             "SELECT sequence,record_id,payload FROM journal ORDER BY sequence"
         }
+        PrefixRows::LimitedWithKey => {
+            "SELECT sequence,record_id,payload FROM journal ORDER BY sequence LIMIT ?1"
+        }
     })?;
     let rows = match projection {
-        PrefixRows::PayloadThroughHead => stmt.query([i64::try_from(head)?])?,
+        PrefixRows::PayloadThroughHead | PrefixRows::ProbePayloadThroughHead => {
+            stmt.query([i64::try_from(head)?])?
+        }
         PrefixRows::AllWithKey => stmt.query([])?,
+        PrefixRows::LimitedWithKey => stmt.query([i64::try_from(head)?])?,
     };
-    visit_ordered(rows, 0, head, visit)
+    let probe = matches!(projection, PrefixRows::ProbePayloadThroughHead);
+    visit_ordered(rows, head, probe, visit)
 }
 
 fn visit_ordered(
     mut rows: Rows<'_>,
-    mut seen: u64,
     head: u64,
+    probe: bool,
     mut visit: impl FnMut(u64, &rusqlite::Row<'_>) -> Result<()>,
 ) -> Result<PrefixStatus> {
+    let mut seen = 0_u64;
     while let Some(row) = rows.next()? {
-        let sequence = u64::try_from(row.get::<_, i64>(0)?)?;
+        let sequence = match row.get::<_, i64>(0) {
+            Ok(value) if probe && value < 0 => return Ok(PrefixStatus::InvalidSequence),
+            Ok(value) => u64::try_from(value)?,
+            Err(rusqlite::Error::InvalidColumnType(..)) if probe => {
+                return Ok(PrefixStatus::InvalidSequence);
+            }
+            Err(error) => return Err(error.into()),
+        };
         if seen.checked_add(1) != Some(sequence) || sequence > head {
             return Ok(PrefixStatus::InvalidSequence);
         }
@@ -162,75 +181,6 @@ pub fn verify_committed_head(conn: &Connection, declared: u64, limit: u64) -> Re
         "RecordStore log exceeds admitted row limit"
     );
     Ok(declared)
-}
-
-/// Exclusive owner of a keyed read cursor. Neither the transaction nor its
-/// progress can be supplied by the caller after opening the readonly view.
-pub struct PinnedKeyedPrefix {
-    db: Connection,
-    head: u64,
-    seen: u64,
-}
-
-/// Produced only after covering the pinned sequence range in its read transaction.
-pub struct VerifiedSqliteHead(u64);
-
-impl VerifiedSqliteHead {
-    pub fn sequence(self) -> u64 {
-        self.0
-    }
-}
-
-impl PinnedKeyedPrefix {
-    pub fn open(
-        path: &Path,
-        limit: u64,
-        read_declared_head: impl FnOnce(&Connection) -> Result<u64>,
-    ) -> Result<Self> {
-        let db = open_pinned(path)?;
-        // BEGIN DEFERRED is not itself a snapshot. Identity and max pin
-        // this SQLite view before any page is read.
-        let declared = read_declared_head(&db)?;
-        let head = verify_committed_head(&db, declared, limit)?;
-        Ok(Self { db, head, seen: 0 })
-    }
-
-    pub fn position(&self) -> (u64, u64) {
-        (self.head, self.seen)
-    }
-
-    pub fn page(
-        mut self,
-        limit: u64,
-        visit: impl FnMut(u64, &rusqlite::Row<'_>) -> Result<()>,
-    ) -> Result<Self> {
-        let page_len = limit.min(self.head - self.seen);
-        if page_len != 0 {
-            let target = self.seen + page_len;
-            // The first page must also notice any invalid non-positive row.
-            let mut stmt = self.db.prepare(if self.seen == 0 {
-                "SELECT sequence,record_id,payload FROM journal ORDER BY sequence LIMIT ?1"
-            } else {
-                "SELECT sequence,record_id,payload FROM journal WHERE sequence>?2 ORDER BY sequence LIMIT ?1"
-            })?;
-            let rows = if self.seen == 0 {
-                stmt.query([i64::try_from(page_len)?])?
-            } else {
-                stmt.query(params![i64::try_from(page_len)?, i64::try_from(self.seen)?])?
-            };
-            match visit_ordered(rows, self.seen, target, visit)? {
-                PrefixStatus::Complete => self.seen = target,
-                PrefixStatus::InvalidSequence => anyhow::bail!("RecordStore sequence is invalid"),
-                PrefixStatus::Incomplete => anyhow::bail!("incomplete RecordStore prefix"),
-            }
-        }
-        Ok(self)
-    }
-
-    pub fn finish(self) -> Result<VerifiedSqliteHead> {
-        ensure!(self.seen == self.head, "incomplete RecordStore prefix");
-        Ok(VerifiedSqliteHead(self.head))
-    }
 }
 
 const INSERT_ROW: &str = "INSERT INTO journal(sequence,record_id,payload) VALUES(?1,?2,?3)";

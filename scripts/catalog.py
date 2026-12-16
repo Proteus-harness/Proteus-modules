@@ -41,7 +41,11 @@ def catalog(root=ROOT):
     root = Path(root).resolve()
     entries = []
     categories = set()
-    for identity, selected in sorted(_package_manifest.packages(root).items()):
+    # Load all payloads in component path order before ranking or formatting.
+    loaded = (_package_manifest.load_package(identity, indexed)
+              for identity, indexed in _package_manifest.package_index(root).items())
+    for selected in sorted(loaded, key=lambda item: item.identity):
+        identity = selected.identity
         slot = selected.implementation.relative_to(root).parts[0]
         exports = exported_names(selected.exports)
         # A single known export already says what the package does, regardless

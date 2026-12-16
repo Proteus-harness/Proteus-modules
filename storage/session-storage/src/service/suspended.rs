@@ -12,9 +12,14 @@ pub(super) const CONVERSATION_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct SuspendedWriter {
     session: SessionLocator,
-    // None is the private state of a still-leased Conversation writer.
-    head: Option<catalog::WriterHead>,
+    head: SavedHead,
     file: File,
+}
+
+enum SavedHead {
+    Journal(Box<catalog::WriterHead>),
+    #[cfg(all(unix, feature = "private-conversation"))]
+    Conversation(Box<conversation::WriterTip>),
 }
 
 impl SuspendedWriter {
@@ -22,22 +27,28 @@ impl SuspendedWriter {
         &self.session
     }
 
-    pub(super) fn restore(
+    #[cfg(all(unix, feature = "private-conversation"))]
+    pub(super) fn restore_conversation(
+        self,
+        source: &mut conversation::WriterBackend,
+    ) -> Option<Fold> {
+        let SavedHead::Conversation(tip) = self.head else {
+            return None;
+        };
+        let fold = serde_json::from_reader(BufReader::new(self.file)).ok()?;
+        source.restore_checkpoint(tip, &fold).then_some(fold)
+    }
+
+    pub(super) fn restore_journal(
         self,
         dir: &Path,
         kind: BackendKind,
-        backend: &mut dyn JournalBackend,
-    ) -> Option<(Option<catalog::WriterHead>, Fold)> {
-        #[cfg(all(unix, feature = "private-conversation"))]
-        if self.head.is_none() {
-            let fold = serde_json::from_reader(BufReader::new(self.file)).ok()?;
-            return backend
-                .restore_suspended_fold(&fold)
-                .then_some((None, fold));
-        }
-        #[cfg(not(all(unix, feature = "private-conversation")))]
-        let _ = backend;
-        let head = self.head?;
+    ) -> Option<(Box<catalog::WriterHead>, Fold)> {
+        let head = match self.head {
+            SavedHead::Journal(head) => head,
+            #[cfg(all(unix, feature = "private-conversation"))]
+            SavedHead::Conversation(_) => return None,
+        };
         let unchanged = match catalog::source_stamp(dir, kind) {
             Ok(observed) if &observed == head.stamps.as_ref() => true,
             // The current file cannot extend this worker-owned fold. Don't
@@ -50,7 +61,7 @@ impl SuspendedWriter {
             && catalog::durable::matches_blob_stamps(dir, &head.blobs) == Some(true)
             && head.matches_source(dir, kind)
         {
-            return Some((Some(head), fold));
+            return Some((head, fold));
         }
         let stamps = catalog::source_stamp(dir, kind).ok()?;
         if !can_extend(kind, &head.stamps, &stamps) {
@@ -75,7 +86,7 @@ impl SuspendedWriter {
         }
         let (extent, hash) = frames.writer_head();
         Some((
-            Some(catalog::WriterHead {
+            Box::new(catalog::WriterHead {
                 stamps: Box::new(stamps),
                 blobs,
                 extent,
@@ -153,11 +164,11 @@ impl StagedFold {
     pub(super) fn bind(
         self,
         session: SessionLocator,
-        head: catalog::WriterHead,
+        head: Box<catalog::WriterHead>,
     ) -> SuspendedWriter {
         SuspendedWriter {
             session,
-            head: Some(head),
+            head: SavedHead::Journal(head),
             file: self.0,
         }
     }
@@ -181,23 +192,30 @@ impl State {
     pub(super) fn suspend_writer(&mut self, lease: &StorageWriterLease) -> Result<bool> {
         let writer = leased_writer(&mut self.writers, lease)?;
         let fold = writer.fold.take();
-        let head = writer.head.take();
         let had_fold = fold.is_some();
-        #[cfg(all(unix, feature = "private-conversation"))]
-        if let Some(fold) = fold.as_ref()
-            && !writer.backend.has_working_state()
-            && writer.backend.verified_conversation_files()
-            && let Ok(dir) = checked_path(&lease.session)
-            && let Some(staged) = StagedFold::capture_conversation(&dir, fold)
-        {
-            writer.backend.checkpoint_conversation(&staged.0);
-            self.suspended = Some(SuspendedWriter {
-                session: lease.session.clone(),
-                head: None,
-                file: staged.0,
-            });
-        }
-        writer.backend.discard_fold_projection();
+        let head = match &mut writer.backend {
+            WriterSource::Journal { head, .. } => head.take(),
+            #[cfg(all(unix, feature = "private-conversation"))]
+            WriterSource::Conversation(source) => {
+                let staged = fold
+                    .as_ref()
+                    .filter(|_| !source.has_working_state() && source.verified_files())
+                    .and_then(|fold| {
+                        StagedFold::capture_conversation(&checked_path(&lease.session).ok()?, fold)
+                    });
+                if let Some(staged) = &staged {
+                    source.checkpoint_conversation(&staged.0);
+                }
+                if let (Some(tip), Some(staged)) = (source.suspend(), staged) {
+                    self.suspended = Some(SuspendedWriter {
+                        session: lease.session.clone(),
+                        head: SavedHead::Conversation(tip),
+                        file: staged.0,
+                    });
+                }
+                return Ok(had_fold);
+            }
+        };
         if matches!(self.kind, BackendKind::Jsonl)
             && let (Some(fold), Some(head)) = (fold, head)
         {

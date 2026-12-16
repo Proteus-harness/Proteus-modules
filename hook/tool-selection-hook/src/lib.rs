@@ -4,7 +4,6 @@
 //! Codex parity. It only narrows the preceding policy-visible tools.
 
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     io::{self, Write},
 };
@@ -14,6 +13,7 @@ use proteus_contracts::{
     domain::{ToolSafety, ToolSpec, ToolSurface},
     process_module::{HookModule, HookModuleHost, ModuleRegistry, ProcessModuleError},
 };
+use proteus_tool_lexical::{score as lexical_score, tokenize};
 #[cfg(test)]
 use serde_json::json;
 use serde_json::{Map, Value};
@@ -290,7 +290,7 @@ fn score_tool(tool: &ToolSpec, query_terms: &HashSet<String>) -> ScoredTool {
         reason = "metadata_hot";
     }
 
-    let lexical = lexical_score(tool, query_terms);
+    let lexical = lexical_score(tool, query_terms, [6.0, 2.0, 1.0]);
     if lexical > 0.0 {
         score += lexical;
         if reason == "codex_hot_set" && priority.is_none() {
@@ -313,25 +313,6 @@ fn codex_priority(name: &str) -> Option<f32> {
         .iter()
         .position(|candidate| *candidate == name)
         .map(|index| (STABLE_PRIORITY.len() - index) as f32)
-}
-
-fn lexical_score(tool: &ToolSpec, query_terms: &HashSet<String>) -> f32 {
-    if query_terms.is_empty() {
-        return 0.0;
-    }
-    // Each query word counts once per field, even across nested metadata.
-    let overlap = |text: &str| {
-        let mut matched = HashSet::new();
-        collect_matches(text, query_terms, &mut matched);
-        matched.len() as f32
-    };
-    let mut score = overlap(&tool.name) * 6.0;
-    score += overlap(&tool.description) * 2.0;
-    score += overlap(&tool.input_schema.to_string());
-
-    let mut matched = HashSet::new();
-    collect_metadata_matches(&tool.metadata, query_terms, &mut matched);
-    score + matched.len() as f32 * 2.0
 }
 
 fn safety_adjustment(safety: &ToolSafety) -> f32 {
@@ -438,60 +419,6 @@ impl Write for JsonByteCounter {
 
 fn has_any(terms: &HashSet<String>, needles: &[&str]) -> bool {
     needles.iter().any(|needle| terms.contains(*needle))
-}
-
-fn tokenize(value: &str) -> HashSet<String> {
-    words(&value.to_lowercase()).map(str::to_owned).collect()
-}
-
-fn words(lowercase: &str) -> impl Iterator<Item = &str> {
-    lowercase
-        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-        .filter(|term| term.len() > 2)
-}
-
-fn collect_matches<'q>(value: &str, query: &'q HashSet<String>, matched: &mut HashSet<&'q str>) {
-    if matched.len() == query.len() {
-        return;
-    }
-    let lowercase = if value
-        .bytes()
-        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
-    {
-        Cow::Borrowed(value)
-    } else {
-        Cow::Owned(value.to_lowercase())
-    };
-    for word in words(&lowercase) {
-        if let Some(term) = query.get(word) {
-            matched.insert(term.as_str());
-            if matched.len() == query.len() {
-                break;
-            }
-        }
-    }
-}
-
-fn collect_metadata_matches<'q>(
-    value: &Value,
-    query: &'q HashSet<String>,
-    matched: &mut HashSet<&'q str>,
-) {
-    match value {
-        Value::String(text) => collect_matches(text, query, matched),
-        Value::Array(items) => {
-            for item in items {
-                collect_metadata_matches(item, query, matched);
-            }
-        }
-        Value::Object(map) => {
-            for (key, value) in map {
-                collect_matches(key, query, matched);
-                collect_metadata_matches(value, query, matched);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn metadata_hot(metadata: &Value) -> bool {

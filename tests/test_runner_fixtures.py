@@ -136,6 +136,42 @@ class RunnerFixturesTests(unittest.TestCase):
         capture, setup, _ = self.invoke(["--manifest-path=elsewhere/Cargo.toml", *args])
         self.assertEqual((capture.call_count, setup.call_count), (1, 0))
 
+    def test_cargo_groups_prepare_only_selected_worker_consumers(self):
+        for args, storage, inventory in (
+            (["--workspace"], True, True),
+            (["--workspace", "--exclude", "proteus-*"], True, False),
+            (["--all", "--exclude=model-pack"], False, True),
+            (["--workspace", "--exclude=proteus-reference-module", "--exclude", "model-*"], False, False),
+            (["-p", "proteus-*", "--test", "independent_*"], False, True),
+            (["-p", "*", "--test=context_profile_swap"], False, True),
+            (["--workspace", "--test=patch_transaction"], False, False),
+            (["--workspace", "--lib"], True, False),
+            (["--workspace", "-p", "proteus-reference-module", "--exclude=proteus-*"], True, False),
+            (["--workspace", "-p", "model-pack", "--exclude=model-pack"], False, True),
+            (["--workspace", "--tests"], True, True),
+            (["--manifest-path=other/Cargo.toml", "--workspace"], False, False),
+        ):
+            with self.subTest(args=args):
+                capture, setup, cargo = self.invoke(args)
+                setup.assert_not_called()
+                self.assertEqual(cargo.call_args.args[0], ["cargo", "test", "--locked", *args])
+                env = cargo.call_args.kwargs["env"]
+                self.assertEqual(runner.STORAGE in env, storage)
+                self.assertEqual(runner.ARTIFACTS in env, inventory)
+                self.assertEqual(capture.call_count, 1 + int(storage or inventory))
+                if storage or inventory:
+                    self.assertEqual("--package" in capture.call_args.args[0], not inventory)
+        self.assert_full_setup(["full", "--no-run"])
+        self.assert_full_setup(["--workspace", "-p", "proteus-reference-module", "--no-run"])
+        self.assert_cargo_only(["--workspace", "--no-run"])
+        self.assert_cargo_only(["-p", "*", "--no-run"])
+        supplied = {runner.STORAGE: "/local/storage", runner.ARTIFACTS: "/local/index"}
+        capture, setup, cargo = self.invoke(["--workspace"], supplied)
+        capture.assert_called_once()
+        setup.assert_not_called()
+        for name, value in supplied.items():
+            self.assertEqual(cargo.call_args.kwargs["env"][name], value)
+
     def test_model_selector_spellings_keep_storage_preparation(self):
         for args in (
             ["-p", "model-pack"], ["-pmodel-pack"], ["--package=model-pack"],

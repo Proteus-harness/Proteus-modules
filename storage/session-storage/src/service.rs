@@ -88,10 +88,30 @@ struct Writer {
     // State::writers owns the full locator. No single handle owns this writer.
     generation: Uuid,
     tokens: HashSet<Uuid>,
-    backend: Box<dyn JournalBackend>,
+    backend: WriterSource,
     fold: Option<Fold>,
-    head: Option<catalog::WriterHead>,
     _ownership: SessionWriteOwnership,
+}
+
+// Only a leased Conversation has a prepared owner, a live digest and a
+// resumable stage. Physical journals do not implement dummy versions of them.
+enum WriterSource {
+    Journal {
+        journal: Box<dyn JournalBackend>,
+        head: Option<Box<catalog::WriterHead>>,
+    },
+    #[cfg(all(unix, feature = "private-conversation"))]
+    Conversation(Box<conversation::WriterBackend>),
+}
+
+impl Writer {
+    fn journal_head(&self) -> Option<&catalog::WriterHead> {
+        match &self.backend {
+            WriterSource::Journal { head, .. } => head.as_deref(),
+            #[cfg(all(unix, feature = "private-conversation"))]
+            WriterSource::Conversation(_) => None,
+        }
+    }
 }
 
 fn lock_for_read<'a, T>(
@@ -304,7 +324,7 @@ impl StorageService {
                 writer.tokens.remove(&lease.token);
                 if writer.tokens.is_empty() {
                     let mut writer = state.writers.remove(&lease.session).expect("writer exists");
-                    if let (Some(fold), Some(head)) = (writer.fold.take(), writer.head.as_ref()) {
+                    if let (Some(fold), Some(head)) = (writer.fold.take(), writer.journal_head()) {
                         state.checkpoint_writer_display(&lease.session, fold, head);
                     }
                     state.close_writer(&lease.session, writer);
@@ -573,6 +593,12 @@ impl State {
             _ownership,
             ..
         } = writer;
+        // The private checkpoint belongs to this writer, not to the durable
+        // generation (which can survive releasing the last lease).
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if matches!(backend, WriterSource::Conversation(_)) {
+            self.discard_suspended_writer(session);
+        }
         // SQLite may checkpoint and remove its WAL when the last writer
         // connection closes. Rebind an already verified head while the
         // session lease still excludes another writer.
@@ -629,57 +655,73 @@ impl Writer {
     ) -> Result<&mut Fold> {
         let dir = &checked_path(session)?;
         let id = session.session_id;
-        if self.fold.is_none()
-            && suspended
-                .as_ref()
-                .is_some_and(|saved| saved.session() == session)
-        {
-            self.backend.recover(dir, id)?;
-            if let Some((head, fold)) = suspended
-                .take()
-                .and_then(|saved| saved.restore(dir, kind, self.backend.as_mut()))
-            {
-                self.fold = Some(fold);
-                self.head = head;
-            }
+        if let Some(ref mut fold) = self.fold {
+            return Ok(fold);
         }
-        if self.fold.is_none() {
-            self.backend.recover(dir, id)?;
-            if let Some(fold) = self.backend.restore_fold(id)? {
-                self.head = None;
+        let (journal, head) = match &mut self.backend {
+            #[cfg(all(unix, feature = "private-conversation"))]
+            WriterSource::Conversation(source) => {
+                let saved = suspended.take_if(|saved| saved.session() == session);
+                let fold = match saved
+                    .filter(|_| !self.tokens.is_empty())
+                    .and_then(|saved| saved.restore_conversation(source))
+                {
+                    Some(fold) => fold,
+                    None => source.restore_fold(id)?,
+                };
                 return Ok(self.fold.insert(fold));
             }
-            let stamps = catalog::source_stamp(dir, kind)?;
-            let blobs = catalog::durable::blob_stamps(dir);
-            let (source, fold) = kind.replay_projected::<Fold, false>(
-                dir,
-                id,
-                None,
-                |_| Fold::default(),
-                |fold, record, _, _| fold.apply_replayed(id, record, |_| {}),
-            )?;
-            self.head = blobs
-                .filter(|blobs| {
-                    catalog::durable::matches_source_and_blobs(dir, kind, &stamps, blobs)
-                        .unwrap_or(false)
-                })
-                .map(|blobs| catalog::WriterHead {
+            WriterSource::Journal { journal, head } => (journal, head),
+        };
+        if suspended
+            .as_ref()
+            .is_some_and(|saved| saved.session() == session)
+        {
+            journal.recover(dir, id)?;
+            if let Some((saved, fold)) = suspended
+                .take()
+                .and_then(|saved| saved.restore_journal(dir, kind))
+            {
+                *head = Some(saved);
+                return Ok(self.fold.insert(fold));
+            }
+        }
+        journal.recover(dir, id)?;
+        if let Some(fold) = journal.restore_fold(id)? {
+            *head = None;
+            return Ok(self.fold.insert(fold));
+        }
+        let stamps = catalog::source_stamp(dir, kind)?;
+        let blobs = catalog::durable::blob_stamps(dir);
+        let (source, fold) = kind.replay_projected::<Fold, false>(
+            dir,
+            id,
+            None,
+            |_| Fold::default(),
+            |fold, record, _, _| fold.apply_replayed(id, record, |_| {}),
+        )?;
+        *head = blobs
+            .filter(|blobs| {
+                catalog::durable::matches_source_and_blobs(dir, kind, &stamps, blobs)
+                    .unwrap_or(false)
+            })
+            .map(|blobs| {
+                Box::new(catalog::WriterHead {
                     stamps: Box::new(stamps),
                     blobs,
                     extent: source.extent(),
                     hash: source.read_hash(),
-                });
-            self.backend.seed_fold(id, &fold, source.fingerprint())?;
-            if matches!(kind, BackendKind::Sqlite)
-                && let Some(head) = &mut self.head
-            {
-                // The catalog tracks file stamps. The SQLite seed just wrote
-                // derived tables after confirming the same canonical digest.
-                *head.stamps = catalog::source_stamp(dir, kind)?;
-            }
-            self.fold = Some(fold);
+                })
+            });
+        journal.seed_fold(id, &fold, source.fingerprint())?;
+        if matches!(kind, BackendKind::Sqlite)
+            && let Some(head) = head
+        {
+            // The catalog tracks file stamps. The SQLite seed just wrote
+            // derived tables after confirming the same canonical digest.
+            *head.stamps = catalog::source_stamp(dir, kind)?;
         }
-        Ok(self.fold.as_mut().expect("writer fold initialized"))
+        Ok(self.fold.insert(fold))
     }
 }
 

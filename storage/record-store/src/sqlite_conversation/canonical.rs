@@ -463,6 +463,26 @@ impl CanonicalSnapshot {
         Ok(())
     }
 
+    /// Project owned rows over the entire already pinned tail. Keep the same
+    /// ordered receipt checks as visit_after, but release large raw scratch
+    /// before the caller folds each typed result into its answer.
+    pub fn visit_owned_rows<T>(
+        &self,
+        project: impl FnMut(CanonicalRecord<'_>) -> Result<T>,
+        visit: impl FnMut(T) -> Result<()>,
+    ) -> Result<()> {
+        let base = self.base_session_seq;
+        visit_rows_projecting(
+            &self.db,
+            &self.binding,
+            base,
+            (base_revision(&self.binding, base), self.head),
+            chunks::Reader::owned_rows(),
+            project,
+            visit,
+        )
+    }
+
     /// The caller must supply the same private service key used at seal time.
     pub fn authenticate_checkpoint(
         &self,
@@ -712,9 +732,29 @@ fn visit_rows(
     db: &Connection,
     binding: &ConversationBinding,
     base_session_seq: u64,
-    mut at: CanonicalRevision,
+    at: CanonicalRevision,
     head: CanonicalRevision,
-    mut visit: impl FnMut(CanonicalRecord<'_>) -> Result<()>,
+    visit: impl FnMut(CanonicalRecord<'_>) -> Result<()>,
+) -> Result<()> {
+    visit_rows_projecting(
+        db,
+        binding,
+        base_session_seq,
+        (at, head),
+        chunks::Reader::sequential(),
+        visit,
+        |_| Ok(()),
+    )
+}
+
+fn visit_rows_projecting<T>(
+    db: &Connection,
+    binding: &ConversationBinding,
+    base_session_seq: u64,
+    (mut at, head): (CanonicalRevision, CanonicalRevision),
+    mut scratch: chunks::Reader,
+    mut project: impl FnMut(CanonicalRecord<'_>) -> Result<T>,
+    mut visit: impl FnMut(T) -> Result<()>,
 ) -> Result<()> {
     let mut stmt = db.prepare(if at.session_seq == base_session_seq {
         "SELECT sequence,record_id,payload FROM journal ORDER BY sequence"
@@ -726,7 +766,6 @@ fn visit_rows(
     } else {
         stmt.query([i64::try_from(at.session_seq - base_session_seq)?])?
     };
-    let mut scratch = chunks::Reader::sequential();
     while let Some(row) = rows.next()? {
         let record = decode_record(db, binding, base_session_seq, row, &mut scratch)?;
         ensure!(
@@ -734,7 +773,9 @@ fn visit_rows(
             "discontinuous canonical Conversation tail"
         );
         at = record.receipt.current;
-        visit(record)?;
+        let owned = project(record)?;
+        scratch.finish_projection();
+        visit(owned)?;
     }
     ensure!(at == head, "incomplete canonical Conversation tail");
     Ok(())

@@ -6,18 +6,11 @@ pub fn run() -> anyhow::Result<()> {
         if binding.slot == "session_storage" {
             return crate::test_storage::load(binding);
         }
-        Ok(Box::new(proteus_module_runtime::ModuleExport::register(
-            binding,
-            |modules, binding| {
-                crate::registry::register(modules, &binding.slot, &binding.module_id)
-            },
-            |binding| {
-                crate::config_schema::describe(
-                    &binding.slot,
-                    &binding.module_id,
-                    &binding.module_config,
-                )
-            },
-        )?))
+        Ok(Box::new(
+            proteus_module_runtime::ModuleExport::register_with_schema(
+                binding,
+                crate::registry::configure,
+            )?,
+        ))
     })
 }

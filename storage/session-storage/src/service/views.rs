@@ -88,9 +88,10 @@ impl State {
             let mut observed = None;
             let (source, revision, large) = if let Some(writer) = self.writers.get_mut(session)
                 && let Some(fold) = &writer.fold
+                && let WriterSource::Conversation(source) = &mut writer.backend
             {
-                let pinned = writer.backend.snapshot(dir, id)?;
-                if writer.backend.verified_conversation_files() {
+                let pinned = source.snapshot(id)?;
+                if source.verified_files() {
                     observed = cache::SourceFiles::observe(&owner);
                 }
                 (pinned, fold.revision(), false)
@@ -138,7 +139,7 @@ impl State {
         let (mut source, revision) = if let Some(cached) = cached {
             warm(cached)?
         } else if let Some(writer) = self.writers.get(session)
-            && let (Some(fold), Some(head)) = (&writer.fold, &writer.head)
+            && let (Some(fold), Some(head)) = (&writer.fold, writer.journal_head())
             && *head.stamps == stamps
             && catalog::durable::matches_blob_stamps(dir, &head.blobs) == Some(true)
         {
@@ -306,8 +307,10 @@ impl Writer {
     #[cfg(all(unix, feature = "private-conversation"))]
     fn conversation_fold(&self, snapshot: &StorageSnapshot) -> Option<&Fold> {
         let fold = self.fold.as_ref()?;
-        (fold.revision() == snapshot.revision && self.backend.matches_conversation_tip(snapshot))
-            .then_some(fold)
+        let WriterSource::Conversation(source) = &self.backend else {
+            return None;
+        };
+        (fold.revision() == snapshot.revision && source.matches_tip(snapshot)).then_some(fold)
     }
 
     // A matching prefix does not by itself establish that the source or its blobs are current.
@@ -317,7 +320,7 @@ impl Writer {
         fingerprint: &str,
     ) -> Option<(&Fold, &catalog::WriterHead)> {
         let fold = self.fold.as_ref()?;
-        let head = self.head.as_ref()?;
+        let head = self.journal_head()?;
         (fold.revision() == revision && head.matches_fingerprint(fingerprint))
             .then_some((fold, head))
     }

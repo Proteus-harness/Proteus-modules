@@ -128,20 +128,20 @@ fn identity(owner: &ConversationOwner) -> Result<ring::digest::Digest> {
 }
 
 pub(super) fn save(backend: &WriterBackend, file: &std::fs::File) -> Result<()> {
-    let Some((_, head, hash)) = &backend.verified else {
+    let Some((_, tip)) = &backend.verified else {
         return Ok(());
     };
-    if head.session_seq < 128 {
+    if tip.revision.session_seq < 128 {
         return Ok(());
     }
-    let body = encode(&backend.owner, hash, file)?;
-    save_body(backend, &key(true)?, *head, &body)
+    let body = encode(&backend.owner, &tip.hash, file)?;
+    save_body(backend, &key(true)?, tip.revision, &body)
 }
 
 pub(super) fn save_recovered(backend: &WriterBackend, fold: &Fold) -> Result<()> {
-    let (_, head, hash) = backend.verified.as_ref().context("unverified cold state")?;
-    let (key, body) = working_bytes(&backend.owner, hash, fold)?;
-    save_body(backend, &key, *head, &body)
+    let (_, tip) = backend.verified.as_ref().context("unverified cold state")?;
+    let (key, body) = working_bytes(&backend.owner, &tip.hash, fold)?;
+    save_body(backend, &key, tip.revision, &body)
 }
 
 fn save_body(
@@ -151,10 +151,7 @@ fn save_body(
     body: &[u8],
 ) -> Result<()> {
     let tag = backend.writer.seal_checkpoint(key, position(head), body)?;
-    ensure!(
-        backend.verified_conversation_files(),
-        "source changed during checkpoint"
-    );
+    ensure!(backend.verified_files(), "source changed during checkpoint");
     publish(&backend.owner, &tag, body, true)
 }
 
@@ -334,10 +331,7 @@ pub(super) fn backup(backend: &WriterBackend, replace: bool) -> Result<()> {
     }
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     backend.writer.copy_working_state(LIMIT, &mut temp)?;
-    ensure!(
-        backend.verified_conversation_files(),
-        "changed recovery source"
-    );
+    ensure!(backend.verified_files(), "changed recovery source");
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     crate::io::sync_directory(dir)
