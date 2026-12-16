@@ -456,6 +456,12 @@ pub(super) struct Admission {
     proof: record_store::sqlite_conversation::VerifiedTail,
 }
 
+impl Admission {
+    pub(super) fn seed_checkpoint(&self) {
+        let _ = checkpoint::seed(self);
+    }
+}
+
 impl ConversationSnapshot {
     pub(super) fn stage_writer(
         &self,

@@ -102,6 +102,11 @@ pub(super) struct StagedFold(File);
 
 impl StagedFold {
     #[cfg(all(unix, feature = "private-conversation"))]
+    pub(super) fn file(&self) -> &File {
+        &self.0
+    }
+
+    #[cfg(all(unix, feature = "private-conversation"))]
     pub(super) fn decode(self) -> Option<Fold> {
         use std::io::Read;
         let mut bytes = Vec::new();

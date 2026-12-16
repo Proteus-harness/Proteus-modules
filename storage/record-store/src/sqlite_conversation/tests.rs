@@ -655,6 +655,10 @@ fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix()
 
     let cold = CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
     assert_eq!(cold.head(), second_receipt.current);
+    assert!(cold.preview_changes_history(base + 1, 5).unwrap());
+    assert!(!cold.preview_changes_history(base + 2, 5).unwrap());
+    assert!(cold.preview_changes_history(base + 2, 4).is_err());
+    assert!(cold.verified_tail().is_err());
     assert_eq!(
         cold.find(first_id, |record| {
             assert_eq!(record.body, first_body);

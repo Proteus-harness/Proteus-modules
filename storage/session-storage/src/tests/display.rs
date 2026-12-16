@@ -289,6 +289,82 @@ fn oversized_conversation_preview_keeps_complete_recent_messages_only() {
     assert_eq!(snapshot.revision.session_seq, 1);
 }
 
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn cold_preview_skips_large_diagnostics_and_reads_one_large_history_batch() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("older")]);
+    let messages: Vec<_> = (0..128)
+        .map(|i| text(&format!("{i}:{}", "x".repeat(72 * 1024))))
+        .collect();
+    f.append(messages.clone());
+    append_hook(&mut f);
+    append_hook(&mut f);
+    let latest = text("newest");
+    f.append(vec![latest.clone()]);
+    let request = SessionStorageRequest::ReadDisplayTail {
+        session: f.descriptor.session.clone(),
+        source: None,
+    };
+    crate::diagnostics::reset();
+    let response = StorageService::conversation()
+        .execute(request.clone())
+        .unwrap();
+    request.validate_response(&response).unwrap();
+    let SessionStorageResponse::DisplayTail {
+        records,
+        source_matches: false,
+    } = response
+    else {
+        panic!("preview must not confirm a snapshot")
+    };
+    assert_eq!(crate::diagnostics::get().decoded, 2);
+    assert_eq!(records.len(), 2);
+    assert_eq!((records[0].session_seq, records[1].session_seq), (2, 5));
+    assert!(serde_json::to_vec(&records).unwrap().len() < SESSION_STORAGE_PAGE_BYTE_BUDGET);
+    let JournalEntry::HistoryMutated(batch) = &records[0].entry else {
+        panic!()
+    };
+    assert_eq!(batch.messages, messages[96..]);
+    let JournalEntry::HistoryMutated(last) = &records[1].entry else {
+        panic!()
+    };
+    assert_eq!(last.messages, [latest]);
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn cold_preview_never_shows_messages_before_a_large_replacement() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("obsolete")]);
+    let replacement = vec![text(&"b".repeat(300 * 1024)), text(&"c".repeat(300 * 1024))];
+    let mut commit = f.append_record(replacement.clone());
+    let JournalEntry::HistoryMutated(change) = &mut commit.entry else {
+        panic!()
+    };
+    change.mutation = HistoryMutationKind::Replace;
+    f.submit_append(commit);
+    append_hook(&mut f);
+    let SessionStorageResponse::DisplayTail {
+        records,
+        source_matches: false,
+    } = f
+        .service
+        .execute(SessionStorageRequest::ReadDisplayTail {
+            session: f.descriptor.session.clone(),
+            source: None,
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(records.len(), 1);
+    let JournalEntry::HistoryMutated(change) = &records[0].entry else {
+        panic!()
+    };
+    assert_eq!(change.messages, replacement);
+}
+
 #[test]
 fn display_tail_only_confirms_a_cache_matching_the_current_durable_source() {
     let mut f = Fixture::new(BackendKind::Jsonl);

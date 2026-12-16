@@ -430,6 +430,73 @@ fn long_conversation_validates_parallel_decodes_in_record_order() {
 
 #[cfg(all(unix, feature = "private-conversation"))]
 #[test]
+fn strict_display_replay_seeds_one_restart_and_repairs_the_display_hint() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    for i in 0..128 {
+        f.append_owned(vec![text(&format!("row {i}"))]);
+    }
+    let session = f.descriptor.session.clone();
+    let dir = f.descriptor.local_path.as_ref().unwrap();
+    let checkpoint = dir.join(".storage-writer-v1");
+    let tail = |source| ReadDisplayTail {
+        session: session.clone(),
+        source,
+    };
+    drop(f.service);
+    let reader = StorageService::conversation();
+    reader.execute(tail(None)).unwrap();
+    assert!(!checkpoint.exists());
+    let DisplaySnapshot {
+        projection: Some(projection),
+    } = reader
+        .execute(OpenDisplaySnapshot {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(checkpoint.is_file());
+    drop(reader);
+
+    // Simulate maintenance which discards the display stamp without changing any rows.
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".storage-cache-")
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    crate::diagnostics::reset();
+    let confirm = || {
+        assert!(matches!(
+            StorageService::conversation().execute(tail(Some(projection.snapshot.clone()))).unwrap(),
+            DisplayTail { source_matches: true, records } if records.is_empty()
+        ));
+    };
+    confirm();
+    let Writer { revision, .. } = StorageService::conversation()
+        .execute(AcquireWriter {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(revision, f.revision);
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    std::fs::remove_file(checkpoint).unwrap();
+    confirm();
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
 fn authenticated_writer_checkpoint_survives_restart_and_rejects_edits_and_stale_heads() {
     use SessionStorageRequest::*;
     use SessionStorageResponse::*;

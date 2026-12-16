@@ -285,6 +285,17 @@ impl StorageService {
                 }
                 Some((source, state, display, admission))
             });
+        // Only the completed replay has a verified tail. The provisional
+        // page cannot create a writer checkpoint. Keep disk I/O outside the lock.
+        if revision.session_seq >= 128
+            && let Some((_, _, _, Some(saved))) = &prepared
+            && observed.is_some()
+            && observed == cache::SourceFiles::observe(owner)
+        {
+            check_cancelled(cancelled)?;
+            checked_path(&session)?;
+            saved.seed_checkpoint();
+        }
         let mut service = lock_for_read(&self.state, cancelled)?;
         checked_path(&session)?;
         let Some((source, state, display, admission)) = prepared else {

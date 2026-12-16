@@ -130,10 +130,29 @@ fn checkpoint_digest(
     body: &[u8],
 ) -> Result<(digest::Digest, digest::Digest)> {
     let physical = physical_digest(db)?;
+    let signed = checkpoint_payload(binding, base, head, &physical, body);
+    Ok((physical, signed))
+}
+
+fn checkpoint_payload(
+    binding: &ConversationBinding,
+    base: u64,
+    head: CanonicalRevision,
+    physical: &digest::Digest,
+    body: &[u8],
+) -> digest::Digest {
     let mut hash = binding_digest("proteus-writer-checkpoint/v1", binding, Uuid::nil());
     hash.update(physical.as_ref());
-    let signed = finish_row_digest(hash, &[base, head.session_seq, head.history_revision], body);
-    Ok((physical, signed))
+    finish_row_digest(hash, &[base, head.session_seq, head.history_revision], body)
+}
+
+impl VerifiedTail {
+    /// Bind a projection from a complete pinned visit to that exact tail.
+    /// Reopening still checks the physical digest under the writer lease.
+    pub fn seal_checkpoint(&self, key: &ring::hmac::Key, body: &[u8]) -> ring::hmac::Tag {
+        let signed = checkpoint_payload(&self.binding, self.base, self.head, &self.digest, body);
+        ring::hmac::sign(key, signed.as_ref())
+    }
 }
 
 impl CanonicalWriter {
@@ -338,6 +357,30 @@ impl CanonicalSnapshot {
         visit: impl FnOnce(CanonicalRecord<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
         self.read_selected(Lookup::Bounded(self.ordinal(session_seq)?, max_body), visit)
+    }
+
+    /// Routing hint for a provisional display scan only. An unchanged revision
+    /// lets the reader skip a large diagnostic without loading its chunks.
+    /// The header alone cannot authenticate a row or confirm a snapshot.
+    pub fn preview_changes_history(&self, session_seq: u64, expected: u64) -> Result<bool> {
+        let ordinal = self.ordinal(session_seq)?;
+        let blob = self
+            .db
+            .blob_open(rusqlite::MAIN_DB, c"journal", c"payload", ordinal, true)?;
+        canonical_body_len(blob.len())?;
+        let mut header = [0; 16];
+        blob.read_at_exact(&mut header, 0)?;
+        blob.close()?;
+        let previous = u64::from_be_bytes(header[..8].try_into()?) & !chunks::PACKED;
+        let current = u64::from_be_bytes(header[8..].try_into()?);
+        ensure!(
+            current == expected
+                && previous >= self.binding.base_history_revision
+                && current <= self.head.history_revision
+                && valid_history_step(previous, current),
+            "invalid Conversation preview revision"
+        );
+        Ok(previous != current)
     }
 
     /// Seek within the already pinned logical extent and authenticate the

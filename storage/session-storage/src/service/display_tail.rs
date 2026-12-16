@@ -84,10 +84,13 @@ impl StorageService {
                     let state = lock_for_read(&self.state, cancelled)?;
                     !state.writers.contains_key(&session)
                 }
+                && let Some(files) = cache::SourceFiles::observe(&owner)
                 && let Some((snapshot, saved)) = conversation::load_checkpoint(&owner)
                 && snapshot.revision() == candidate.revision
                 && crate::backend::RecordSnapshot::fingerprint(&snapshot)
                     == candidate.content_sha256
+                // Renew the hint only if the files stayed stable throughout verification.
+                && files.verified(candidate, &owner).is_some()
             {
                 lock_for_read(&self.state, cancelled)?.admission = Some(saved);
                 return publish((vec![], true), None);
@@ -141,37 +144,36 @@ fn conversation_tail(
     let mut records = Vec::new();
     let mut remaining = WINDOW_BYTES as usize;
     let mut wire = RECORD_BYTES;
+    let mut revision = tail.head().history_revision;
     for previous in (base..tail.head().session_seq)
         .rev()
         .take(SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS)
     {
         check_cancelled(cancelled)?;
         let seq = previous + 1;
-        // Settlement is often the last row after a large checkpoint. Admit
-        // one bounded batch behind it; the response still fits one wire page.
-        let latest = seq == tail.head().session_seq
-            || (seq + 1 == tail.head().session_seq
-                && matches!(
-                    records.last(),
-                    Some(JournalRecord {
-                        entry: JournalEntry::TurnSettled(_),
-                        ..
-                    })
-                ));
-        let limit = if latest {
-            2 * SESSION_STORAGE_PAGE_BYTE_BUDGET
-        } else {
-            remaining
-        };
-        let Some((mut record, bytes)) = tail.read_bounded(seq, limit, |row| {
+        let decode = |row: record_store::sqlite_conversation::CanonicalRecord<'_>| {
+            ensure!(
+                row.receipt.current.history_revision == revision,
+                "Conversation preview revision mismatch"
+            );
             let record =
                 conversation::decode(&owner.root, id, seq, row.receipt.record_id, row.body)?;
-            Ok((record, row.body.len()))
-        })?
-        else {
-            // The omitted row might have replaced all earlier history.
-            break;
+            Ok((
+                record,
+                row.body.len(),
+                row.receipt.previous.history_revision,
+            ))
         };
+        // An oversized request or hook can sit between settlement and the
+        // last visible batch. Only a history change may exceed the window,
+        // once, and that row still goes through the authenticated reader.
+        let (mut record, bytes, previous_revision) =
+            match tail.read_bounded(seq, remaining, decode)? {
+                Some(row) => row,
+                None if !tail.preview_changes_history(seq, revision)? => continue,
+                None => tail.read(seq, decode)?,
+            };
+        revision = previous_revision;
         if bytes > remaining
             && !matches!(&record.entry,
                 JournalEntry::HistoryMutated(change) if change.messages.len() > 1
@@ -183,7 +185,7 @@ fn conversation_tail(
         if !record.entry.kind().is_display_record() {
             continue;
         }
-        if bytes > wire && latest {
+        if bytes > wire {
             trim_preview(&mut record, wire)?;
         }
         let Some(left) = wire.checked_sub(compact_json_len(&record)?) else {

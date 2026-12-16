@@ -95,14 +95,7 @@ pub(super) fn save(backend: &WriterBackend, file: &std::fs::File) -> Result<()> 
     if head.session_seq < 128 {
         return Ok(());
     }
-    let len = usize::try_from(file.metadata()?.len())?;
-    ensure!(len <= suspended::CONVERSATION_BYTES, "fold too large");
-    let mut body = Vec::with_capacity(len + 512);
-    body.extend_from_slice(identity(&backend.owner)?.as_ref());
-    body.extend_from_slice(&hash.serialize());
-    let offset = body.len();
-    body.resize(offset + len, 0);
-    file.read_exact_at(&mut body[offset..], 0)?;
+    let body = encode(&backend.owner, hash, file)?;
     let tag = backend
         .writer
         .seal_checkpoint(&key(true)?, position(*head), &body)?;
@@ -110,15 +103,52 @@ pub(super) fn save(backend: &WriterBackend, file: &std::fs::File) -> Result<()> 
         backend.verified_conversation_files(),
         "source changed during checkpoint"
     );
-    let dir = backend
-        .owner
+    publish(&backend.owner, &tag, &body, true)
+}
+
+// Only seed a missing checkpoint after strict replay. A concurrent writer
+// owns any newer checkpoint and must never be overwritten by this reader.
+pub(super) fn seed(saved: &Admission) -> Result<()> {
+    let SavedFold::Anonymous(staged) = &saved.fold else {
+        return Ok(());
+    };
+    let owner = &saved.owner;
+    if owner
         .root
         .parent()
-        .context("missing session directory")?;
+        .context("missing session directory")?
+        .join(FILE)
+        .try_exists()?
+    {
+        return Ok(());
+    }
+    let body = encode(owner, &saved.hash, staged.file())?;
+    let tag = saved.proof.seal_checkpoint(&key(true)?, &body);
+    publish(owner, &tag, &body, false)
+}
+
+fn encode(owner: &ConversationOwner, hash: &HashContext, file: &std::fs::File) -> Result<Vec<u8>> {
+    let len = usize::try_from(file.metadata()?.len())?;
+    ensure!(len <= suspended::CONVERSATION_BYTES, "fold too large");
+    let mut body = Vec::with_capacity(len + 512);
+    body.extend_from_slice(identity(owner)?.as_ref());
+    body.extend_from_slice(&hash.serialize());
+    let offset = body.len();
+    body.resize(offset + len, 0);
+    file.read_exact_at(&mut body[offset..], 0)?;
+    Ok(body)
+}
+
+fn publish(owner: &ConversationOwner, tag: &hmac::Tag, body: &[u8], replace: bool) -> Result<()> {
+    let dir = owner.root.parent().context("missing session directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(tag.as_ref())?;
-    temp.write_all(&body)?;
-    temp.persist(dir.join(FILE))?;
+    temp.write_all(body)?;
+    if replace {
+        temp.persist(dir.join(FILE))?;
+    } else {
+        temp.persist_noclobber(dir.join(FILE))?;
+    }
     Ok(())
 }
 
