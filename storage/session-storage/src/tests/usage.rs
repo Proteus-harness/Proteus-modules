@@ -893,3 +893,102 @@ fn writer_runs_while_archive_display_is_paused() {
         reader.join().unwrap().unwrap();
     });
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn repack_replays_only_the_changed_suffix_without_a_working_state() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    let dir = f.descriptor.local_path.clone().unwrap();
+    let session = f.descriptor.session.clone();
+    let turn = new_turn_id();
+    let mut owner = StorageRecordAttribution {
+        execution_id: Some(new_execution_id()),
+        thread_id: Some(f.thread),
+        turn_id: Some(turn),
+    };
+    let workspace = f.descriptor.workspace_path.clone();
+    commit(
+        &mut f,
+        owner.clone(),
+        JournalEntry::TurnOpened(TurnOpened {
+            task: AgentTask::new("repack", workspace),
+            intent: None,
+            base_history_revision: 0,
+            module_epoch: 0,
+            config_snapshot: serde_json::json!({}),
+        }),
+    );
+    owner.execution_id = None;
+    let mut messages = vec![text(&"original message".repeat(8192))];
+    for i in 0..16 {
+        messages.push(text(&format!("append {i}")));
+        commit(
+            &mut f,
+            owner.clone(),
+            JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: i,
+                new_revision: i + 1,
+                mutation: HistoryMutationKind::Checkpoint,
+                messages: messages.clone(),
+                compaction: None,
+                tool_results: vec![],
+            }),
+        );
+    }
+    commit(
+        &mut f,
+        owner,
+        JournalEntry::TurnSettled(TurnSettled {
+            status: TurnSettlementStatus::Success,
+            output: Some(AgentOutput::text("done")),
+            error: None,
+        }),
+    );
+    add_turn(&mut f, false);
+    let before = f
+        .service
+        .execute(Resume {
+            lease: f.lease.clone(),
+        })
+        .unwrap();
+    let Session { descriptor } = f
+        .service
+        .execute(Describe {
+            session: session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    let db = descriptor.record_location.unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("packed");
+    assert!(crate::export_repacked(&dir, &file).is_err());
+    assert!(!file.exists());
+    f.service = StorageService::conversation();
+    let report = crate::export_repacked(&dir, &file).unwrap();
+    assert_eq!(report.suffixes, 15);
+    assert_eq!(report.requests, 1);
+    assert_eq!(report.records, f.revision.session_seq);
+    assert!(report.logical_bytes < 180_000);
+    assert!(crate::export_repacked(&dir, &file).is_err());
+    assert!(!dir.join(".storage-recovery-v1").exists());
+    assert!(!dir.join(".storage-writer-v1").exists());
+    std::fs::rename(file, db).unwrap();
+    let Writer { lease, revision } = f.service.execute(AcquireWriter { session }).unwrap() else {
+        panic!()
+    };
+    assert_eq!(revision, f.revision);
+    assert_eq!(
+        f.service
+            .execute(Resume {
+                lease: lease.clone()
+            })
+            .unwrap(),
+        before
+    );
+    f.lease = lease;
+    f.append(vec![text("still writable")]);
+}

@@ -27,3 +27,6 @@ pub use service::{activate_conversation, conversation_migration};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(unix, feature = "private-conversation"))]
+pub use service::{RepackReport, export_repacked};

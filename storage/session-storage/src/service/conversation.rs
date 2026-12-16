@@ -12,6 +12,7 @@ use record_store::{
 };
 use sha2::{Digest, Sha256 as HashContext};
 mod checkpoint;
+pub(crate) mod repack;
 use std::sync::{Arc, Mutex as StageMutex};
 
 /// Companion of the canonical journal, not of the archived legacy stage.

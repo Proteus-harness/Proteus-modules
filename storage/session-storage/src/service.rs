@@ -891,3 +891,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+pub use conversation::repack::{RepackReport, export_repacked};
