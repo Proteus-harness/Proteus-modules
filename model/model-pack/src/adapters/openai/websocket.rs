@@ -118,6 +118,20 @@ impl Socket {
 }
 
 impl Pool {
+    fn cool_down(&self) {
+        *self.retry_after.lock().unwrap() = Some(Instant::now() + Duration::from_secs(300));
+    }
+
+    // A write may have reached the server. Let the workflow decide whether
+    // to retry from its checkpoint; only change transport for future calls.
+    fn disconnected(&self, detail: &str) -> ModelFailure {
+        self.cool_down();
+        ModelFailure::new(
+            ModelFailureKind::StreamDisconnected,
+            format!("Responses WebSocket disconnected ({detail})"),
+        )
+    }
+
     pub async fn acquire(
         &self,
         client: &OpenAiResponsesClient,
@@ -125,6 +139,14 @@ impl Pool {
         auth: &HeaderMap,
         identity: &HeaderMap,
     ) -> Option<Socket> {
+        if self
+            .retry_after
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t > Instant::now())
+        {
+            return None;
+        }
         let mut headers = auth.clone();
         headers.extend(identity.clone());
         if matches!(client.endpoint, Endpoint::Codex(_)) || client.model_profile.codex_gateway {
@@ -142,19 +164,11 @@ impl Pool {
         {
             return Some(socket);
         }
-        if self
-            .retry_after
-            .lock()
-            .unwrap()
-            .is_some_and(|t| t > Instant::now())
-        {
-            return None;
-        }
         // Only the upgrade is replayable over HTTP. Never retry an ambiguous send.
         let Ok(Ok(wire)) =
             tokio::time::timeout(Duration::from_secs(3), connect(&client.base_url, &headers)).await
         else {
-            *self.retry_after.lock().unwrap() = Some(Instant::now() + Duration::from_secs(300));
+            self.cool_down();
             return None;
         };
         Some(Socket {
@@ -204,19 +218,18 @@ async fn connect(base: &str, headers: &HeaderMap) -> Result<Wire> {
     Ok(WebSocketStream::from_raw_socket(response.upgrade().await?, Role::Client, None).await)
 }
 
-fn disconnected() -> ModelFailure {
-    ModelFailure::new(
-        ModelFailureKind::StreamDisconnected,
-        "Responses WebSocket disconnected",
-    )
-}
-
-async fn read(wire: &mut Wire) -> Option<String> {
+async fn read(wire: &mut Wire) -> Result<String, String> {
     loop {
-        match wire.next().await? {
-            Ok(Message::Text(text)) => return Some(text.to_string()),
-            Ok(Message::Ping(_) | Message::Pong(_)) => continue,
-            _ => return None,
+        match wire.next().await {
+            Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            // Report the code without exposing arbitrary peer-supplied text.
+            Some(Ok(Message::Close(Some(frame)))) => {
+                return Err(format!("close code {}", u16::from(frame.code)));
+            }
+            Some(Ok(Message::Close(None))) | None => return Err("closed without code".into()),
+            Some(Err(_)) => return Err("read failed".into()),
+            Some(Ok(_)) => return Err("unexpected frame".into()),
         }
     }
 }
@@ -235,38 +248,45 @@ impl Socket {
         self.wire
             .send(Message::Text(send.into()))
             .await
-            .map_err(|_| disconnected())?;
+            .map_err(|_| pool.disconnected("send failed"))?;
         // Keep the original only until we know the server recognized the reference.
         let mut full = delta.map(|_| body);
         let events = async_stream::stream! {
-           let mut state=OpenAiStreamState::default();
-           loop {
-             let Ok(Some(frame))=tokio::time::timeout(idle,read(&mut self.wire)).await else {
-                yield Ok(ModelStreamEvent::Error{failure:disconnected()});
-                break;
-             };
-             if let Some(original)=full.take() && missing_reference(&frame){
-                let retry=serde_json::to_string(&original).expect("JSON value");
-                drop(original);
-                if self.wire.send(Message::Text(retry.into())).await.is_err(){
-                   yield Ok(ModelStreamEvent::Error{failure:disconnected()});
-                   break;
+            let mut state = OpenAiStreamState::default();
+            loop {
+                let frame = match tokio::time::timeout(idle, read(&mut self.wire)).await {
+                    Ok(Ok(frame)) => frame,
+                    Ok(Err(detail)) => {
+                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected(&detail) });
+                        break;
+                    }
+                    Err(_) => {
+                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected("idle timeout") });
+                        break;
+                    }
+                };
+                if let Some(original) = full.take() && missing_reference(&frame) {
+                    let retry = serde_json::to_string(&original).expect("JSON value");
+                    drop(original);
+                    if self.wire.send(Message::Text(retry.into())).await.is_err() {
+                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected("send failed") });
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-             }
-             let Some(event)=state.translate_frame(frame) else {continue};
-             match &event {
-               ModelStreamEvent::Response{response}=>{
-                 self.prefix=prefix.completed(response);
-                 self.touched=Instant::now();
-                 *pool.idle.lock().unwrap()=Some(Parked::new(self));
-                 yield Ok(event);
-                 break;
-               }
-               ModelStreamEvent::Error{..}=>{yield Ok(event);break;}
-               _=>yield Ok(event)
-             }
-           }
+                let Some(event) = state.translate_frame(frame) else { continue };
+                match &event {
+                    ModelStreamEvent::Response { response } => {
+                        self.prefix = prefix.completed(response);
+                        self.touched = Instant::now();
+                        *pool.idle.lock().unwrap() = Some(Parked::new(self));
+                        yield Ok(event);
+                        break;
+                    }
+                    ModelStreamEvent::Error { .. } => { yield Ok(event); break; }
+                    _ => yield Ok(event),
+                }
+            }
         };
         Ok(Box::pin(events))
     }

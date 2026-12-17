@@ -195,6 +195,72 @@ async fn upgrade_refused_posts_full_input_once_and_uses_cooldown() {
 }
 
 #[tokio::test]
+async fn interrupted_stream_defers_websocket_and_posts_only_the_next_request() {
+    use crate::adapters::test_http;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    for partial in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = client(&listener);
+        let server = tokio::spawn(async move {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            next(&mut socket).await;
+            if partial {
+                let delta = json!({"type":"response.output_text.delta","delta":"partial"});
+                socket
+                    .send(Message::Text(delta.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            socket
+                .close(Some(CloseFrame {
+                    code: CloseCode::Size,
+                    reason: "private peer message".into(),
+                }))
+                .await
+                .unwrap();
+            drop(socket);
+
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let http = test_http::read(&mut tcp).await;
+            assert!(
+                http.target.starts_with("POST /responses "),
+                "{}",
+                http.target
+            );
+            let body: Value = serde_json::from_str(&http.body).unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["input"][0]["content"][0]["text"], "next request");
+            assert!(body.get("previous_response_id").is_none());
+            let (status, kind, body) = test_http::sse(json!({"status":"completed","output":[]}));
+            test_http::reply(&mut tcp, status, kind, &body).await;
+        });
+        let mut stream = client.stream(request()).await.unwrap();
+        if partial {
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(ModelStreamEvent::TextDelta { .. }))
+            ));
+        }
+        let Some(Ok(ModelStreamEvent::Error { failure })) = stream.next().await else {
+            panic!("a disconnected request must terminate without transport replay");
+        };
+        assert_eq!(failure.kind, ModelFailureKind::StreamDisconnected);
+        assert!(failure.message.contains("1009"));
+        assert!(!failure.message.contains("private peer message"));
+        assert!(stream.next().await.is_none());
+        let mut req = request();
+        req.messages = vec![CanonicalMessage::text(MessageRole::User, "next request")];
+        tokio::time::timeout(Duration::from_secs(5), advance(&client, &mut req))
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn between_turns_answers_ping_and_probes_before_reusing_an_old_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let c = client(&listener);
