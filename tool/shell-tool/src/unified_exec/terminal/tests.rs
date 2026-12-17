@@ -79,6 +79,60 @@ fn cursor_ring_preserves_binary_bytes_and_reports_dropped_prefix() {
     assert!(record.read(Some(snapshot.end_cursor + 1), 10, 0).is_err());
 }
 #[test]
+fn terminal_reads_preserve_single_padding_across_the_ring_seam() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = invocation_context(dir.path());
+    let owner = ExecSessionOwner::from_context(&context, context.cwd.to_str().unwrap());
+    let admitted = Admission::prepare(owner, true, "fixture").unwrap();
+    let record = admitted.record();
+    let bytes: Vec<u8> = (0..32).map(|index| (index * 17 + 255) as u8).collect();
+    for shift in [0, 1, 2, 3, 13, 29] {
+        {
+            let mut state = lock(&record.state);
+            state.bytes = VecDeque::with_capacity(bytes.len());
+            let capacity = state.bytes.capacity();
+            state.bytes.extend(std::iter::repeat_n(0, capacity));
+            state.bytes.drain(..shift);
+            // Refill after advancing the head to create both physical slices.
+            state.bytes.extend(std::iter::repeat_n(0, shift));
+            for (index, value) in state.bytes.iter_mut().enumerate() {
+                *value = bytes[index % bytes.len()];
+            }
+            state.bytes.truncate(bytes.len());
+            state.end = 100 + bytes.len() as u64;
+            if shift != 0 && capacity == bytes.len() {
+                assert!(!state.bytes.as_slices().1.is_empty());
+            }
+        }
+        for offset in 0..=bytes.len() {
+            for requested in [0, 1, 2, 3, 4, 5, 9, 24, u32::MAX] {
+                let end = (offset + requested.clamp(1, READ_LIMIT as u32) as usize).min(bytes.len());
+                let response = control(
+                    ToolTerminalRequest {
+                        handle: record.handle.clone(),
+                        action: ToolTerminalAction::Read {
+                            cursor: Some(100 + offset as u64),
+                            max_bytes: requested,
+                            wait_ms: 0,
+                        },
+                    },
+                    context.clone(),
+                )
+                .unwrap();
+                let ToolTerminalResponse::Read(snapshot) = response else {
+                    panic!("expected terminal snapshot");
+                };
+                assert_eq!(snapshot.data_base64, STANDARD.encode(&bytes[offset..end]));
+                assert_eq!(snapshot.start_cursor, 100 + offset as u64);
+                assert_eq!(snapshot.next_cursor, 100 + end as u64);
+                assert_eq!(snapshot.end_cursor, 100 + bytes.len() as u64);
+                assert!(!snapshot.gap);
+            }
+        }
+    }
+}
+
+#[test]
 fn record_retention_is_bounded_and_expiration_does_not_remove_active_records() {
     let dir = tempfile::tempdir().unwrap();
     let context = invocation_context(dir.path());

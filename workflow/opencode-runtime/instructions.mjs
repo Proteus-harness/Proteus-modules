@@ -45,12 +45,17 @@ export function instructionEvents(messages = []) {
 
 export function projectInstructions(messages, model) {
     // Rebuild the derived projection so a repeated BeforeModel is idempotent.
-    const source = messages.filter(message => !message.metadata?.[PROJECTED]);
+    const source = [];
     const seen = new Set();
-    let insertions;
     const events = [];
-    for (let i = 0; i < source.length; i++) {
-        const message = source[i];
+    const eligible = message => !message.metadata?.[PROJECTED];
+    // Preserve top-level shape errors before translating any event.
+    if (!Array.isArray(messages) || messages.some(message => message == null)) {
+        return messages.filter(eligible);
+    }
+    const append = message => {
+        if (!eligible(message)) return;
+        source.push(message);
         events.length = 0;
         collectInstructionEvents(message, events);
         for (const [index, event] of events.entries()) {
@@ -59,30 +64,16 @@ export function projectInstructions(messages, model) {
             for (const path of paths) seen.add(path);
             const id = instructionId(`${message.id}:${index}:opencode-instructions`);
             const [native] = toLLMMessages([{ ...event, id }], nativeModelRef(model));
-            (insertions ??= []).push([i + 1, {
+            source.push({
                 id, role: "User", phase: null, name: null, tool_call_id: null,
                 parts: native.content.map((part, partIndex) => {
                     if (part.type !== "text") throw new Error("Unexpected native synthetic instruction content");
                     return requestContextPart(instructionId(`${id}:${partIndex}`), { Text: { text: part.text } });
                 }),
                 metadata: { [PROJECTED]: event },
-            }]);
+            });
         }
-    }
-    if (!insertions) return source;
-
-    // Expand the fresh filtered array from the tail so each range moves at most once.
-    let end = source.length;
-    let write = end + insertions.length;
-    source.length = write;
-    for (let i = insertions.length - 1; i >= 0; i--) {
-        const [after, projected] = insertions[i];
-        if (after < end) {
-            write -= end - after;
-            source.copyWithin(write, after, end);
-        }
-        source[--write] = projected;
-        end = after;
-    }
+    };
+    messages.forEach(append);
     return source;
 }

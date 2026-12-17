@@ -52,6 +52,31 @@ test("USD budgets preserve shared and independent per-model counters without inf
     assert.throws(() => budgetBuckets([{ ...budget, spentDollars: -1 }]), /Invalid/);
 });
 
+test("ambiguous optional budget ids keep Go meters and never rename a valid bucket", async () => {
+    const perModel = { ...budget, per: "model", coverage: "models", models: [
+        { providerID: "p", modelID: "m", name: "Model", spentDollars: 3 },
+    ] };
+    const overlapping = { ...budget, ruleID: "rule:p/m" };
+    const distinct = { ...budget, ruleID: "rule:p/n" };
+    assert.deepEqual(budgetBuckets([distinct, perModel]).map(b => b.id),
+        ["budget:rule:p/n", "budget:rule:p/m"]);
+    const limited = structuredClone(usage);
+    limited.usage.weekly.status = "rate-limited";
+    const longer = { ...perModel, models: [{ ...perModel.models[0], modelID: "m:q/n" }] };
+    const nested = { ...perModel, ruleID: overlapping.ruleID,
+        models: [{ ...perModel.models[0], providerID: "q", modelID: "n" }] };
+    for (const rules of [[perModel, overlapping], [overlapping, perModel], [longer, nested]]) {
+        assert.throws(() => budgetBuckets(rules), /Invalid OpenCode budget rule/);
+        await withFetch(async url => response(url.includes("/usage") ? limited : rules), async () => {
+            const snapshot = await createGoQuotaReader()(readKey, controller().signal);
+            assert.deepEqual(snapshot.buckets, [goUsageBucket(limited)]);
+            assert.equal(snapshot.notices.length, 1);
+            assert.match(snapshot.notices[0], /бюджеты/);
+            assert.doesNotMatch(snapshot.notices[0], /rule:p/);
+        });
+    }
+});
+
 test("actual model export advertises Go quota and processes null params without model lookup", async () => {
     const original = ModelRuntime.create;
     const signal = controller().signal;

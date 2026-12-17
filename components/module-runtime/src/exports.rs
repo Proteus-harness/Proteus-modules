@@ -1,3 +1,5 @@
+use std::sync::Mutex;
+
 use anyhow::{Result, anyhow, bail, ensure};
 use proteus_contracts::{
     contracts::{
@@ -5,12 +7,12 @@ use proteus_contracts::{
         PROCESS_POLICY_EVALUATE_METHOD, PROCESS_POLICY_VISIBILITY_METHOD,
         PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD, PROCESS_TOOL_TERMINAL_METHOD,
         ProcessComponentExportInitialize, ProcessComponentExportManifest,
-        ProcessContextChunksResponse, ProcessContextInput, ProcessContextResponse,
-        ProcessModuleResponse, ProcessPolicyEvaluateInput, ProcessPolicyResponse,
-        ProcessPolicyVisibilityInput, ProcessToolInvokeInput, ProcessToolInvokeResponse,
-        ProcessToolTerminalInput, ProcessWorkflowInput, ProcessWorkflowResponse,
-        TOOL_TERMINAL_FEATURE, WorkflowOutput,
+        ProcessContextChunksResponse, ProcessContextInput, ProcessModuleResponse,
+        ProcessPolicyEvaluateInput, ProcessPolicyResponse, ProcessPolicyVisibilityInput,
+        ProcessToolInvokeInput, ProcessToolTerminalInput, ProcessWorkflowInput,
+        ProcessWorkflowResponse, TOOL_TERMINAL_FEATURE, WorkflowOutput,
     },
+    domain::{ContextBundle, ModuleConfigSchema, ToolResult},
     process_module::{
         ContextBuilderModule, ContextBuilderModuleInput, ContextBuilderModuleObject,
         ContextProviderModule, ContextProviderModuleObject, HookModule, HookModuleObject,
@@ -31,6 +33,7 @@ use crate::registry::CollectedModules;
 
 mod tools;
 mod workflow_tail;
+mod workflow_wire;
 use tools::ToolCatalog;
 
 #[cfg(all(test, unix))]
@@ -63,9 +66,20 @@ enum BoundExport {
 }
 
 pub struct ModuleExport {
+    module: BoundModule,
+    config_schema: Option<ModuleConfigSchema>,
+}
+
+struct BoundModule {
     binding: ProcessComponentExportInitialize,
     selected: BoundExport,
-    config_schema: Option<proteus_contracts::domain::ModuleConfigSchema>,
+}
+
+/// Only the stock SDK runner owns this adapter and asks for its manifest
+/// once, before serving invocations. The schema is not invocation state.
+pub(super) struct StockExport {
+    module: BoundModule,
+    startup_schema: Mutex<Option<ModuleConfigSchema>>,
 }
 
 impl ModuleExport {
@@ -121,13 +135,24 @@ impl ModuleExport {
             binding.module_config = Value::Null;
         }
         Ok(Self {
-            binding,
-            selected,
+            module: BoundModule { binding, selected },
             config_schema,
         })
     }
 
-    pub(crate) fn manifest(&self) -> ProcessComponentExportManifest {
+    pub(super) fn into_stock(self) -> StockExport {
+        StockExport {
+            module: self.module,
+            startup_schema: Mutex::new(self.config_schema),
+        }
+    }
+}
+
+impl BoundModule {
+    fn manifest(
+        &self,
+        config_schema: impl FnOnce() -> Option<ModuleConfigSchema>,
+    ) -> ProcessComponentExportManifest {
         let authority =
             process_contract_authority(&self.binding.slot, &self.binding.contract_version)
                 .expect("validated process authority");
@@ -170,16 +195,11 @@ impl ModuleExport {
                 })
                 .cloned()
                 .collect(),
-            config_schema: self.config_schema.clone(),
+            config_schema: config_schema(),
         }
     }
 
-    pub(crate) fn dispatch(
-        &self,
-        method: &str,
-        params: Value,
-        bridge: &HostBridge,
-    ) -> Result<Value> {
+    fn dispatch(&self, method: &str, params: Value, bridge: &HostBridge) -> Result<Value> {
         let authority =
             process_contract_authority(&self.binding.slot, &self.binding.contract_version)
                 .expect("validated process authority");
@@ -314,10 +334,7 @@ impl ModuleExport {
                         .any(|feature| feature == TOOL_TERMINAL_FEATURE);
                 let mut host = ToolHostBridge(bridge.clone(), terminal_publish);
                 let output = tool.invoke_json(call_json, context_json, &mut host)?;
-                let result = serde_json::from_str(output.as_str())?;
-                // The parsed result owns the content before we serialize it into the reply.
-                drop(output);
-                encode(ProcessToolInvokeResponse::new(result))
+                finish_legacy_json::<ToolResult>(output)
             }
             _ => unreachable!(),
         }
@@ -465,9 +482,7 @@ impl ModuleExport {
         })?;
         let mut host = ContextHostBridge(bridge.clone());
         let output = builder.build_json(input_json, &mut host)?;
-        encode(ProcessContextResponse::new(serde_json::from_str(
-            output.as_str(),
-        )?))
+        finish_legacy_json::<ContextBundle>(output)
     }
 
     fn context_provider(
@@ -534,7 +549,7 @@ impl ModuleExport {
         if let Some(messages) = output.history_replacement {
             result = result.with_history_replacement(messages);
         }
-        encode(ProcessWorkflowResponse::new(result))
+        workflow_wire::finish(result)
     }
 }
 
@@ -573,13 +588,34 @@ fn encode<T: serde::Serialize>(value: T) -> Result<Value> {
     serde_json::to_value(value).map_err(Into::into)
 }
 
+fn finish_legacy_json<T: serde::de::DeserializeOwned + serde::Serialize>(
+    raw: String,
+) -> Result<Value> {
+    let result = serde_json::from_str::<T>(&raw)?;
+    // The typed decoder owns the accepted result. Do not retain its input
+    // buffer through a separate serialization of the reply.
+    drop(raw);
+    encode(ProcessModuleResponse::new(result))
+}
+
 impl proteus_module_sdk::Export for ModuleExport {
     fn manifest(&self) -> ProcessComponentExportManifest {
-        ModuleExport::manifest(self)
+        self.module.manifest(|| self.config_schema.clone())
     }
 
     fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
-        self.dispatch(method, params, host)
+        self.module.dispatch(method, params, host)
+    }
+}
+
+impl proteus_module_sdk::Export for StockExport {
+    fn manifest(&self) -> ProcessComponentExportManifest {
+        self.module
+            .manifest(|| self.startup_schema.lock().unwrap().take())
+    }
+
+    fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
+        self.module.dispatch(method, params, host)
     }
 }
 
@@ -594,6 +630,7 @@ mod bound_tests {
         },
         process_module::{ContextBuilderModuleHost, ProcessModuleResult},
     };
+    use proteus_module_sdk::Export;
     use serde_json::json;
     use std::sync::{
         Arc,
@@ -645,7 +682,7 @@ mod bound_tests {
             |_| None,
         )
         .unwrap();
-        assert_eq!(export.binding.module_config, config_before);
+        assert_eq!(export.module.binding.module_config, config_before);
         assert!(sibling.load(Ordering::Relaxed));
         assert!(!selected.load(Ordering::Relaxed));
         drop(export);
@@ -684,8 +721,46 @@ mod bound_tests {
                 },
             )
             .unwrap();
-            assert!(export.binding.module_config.is_null(), "{slot}");
+            assert!(export.module.binding.module_config.is_null(), "{slot}");
             assert!(export.manifest().config_schema.is_some());
         }
+    }
+
+    #[test]
+    fn stock_manifest_moves_schema_but_public_export_stays_repeatable() {
+        use proteus_contracts::domain::{ConfigField, ConfigValueSchema};
+        let export = ModuleExport::register(
+            ProcessComponentExportInitialize::new(
+                "context",
+                "selected",
+                PROCESS_CONTEXT_CONTRACT_VERSION,
+                ProcessModuleComposition::SelectOne,
+                Value::Null,
+                Vec::<String>::new(),
+            ),
+            |_, _| Ok(()),
+            |_| {
+                Some(ModuleConfigSchema {
+                    fields: vec![ConfigField::new(
+                        "example",
+                        "Example",
+                        "Startup presentation",
+                        ConfigValueSchema::text(),
+                    )],
+                })
+            },
+        )
+        .unwrap();
+        let fields = export.config_schema.as_ref().unwrap().fields.as_ptr();
+        let reusable = export.manifest();
+        assert_eq!(export.manifest(), reusable);
+        let stock = export.into_stock();
+        let manifest = stock.manifest();
+        assert_eq!(manifest, reusable);
+        assert_eq!(
+            manifest.config_schema.as_ref().unwrap().fields.as_ptr(),
+            fields
+        );
+        assert!(stock.startup_schema.lock().unwrap().is_none());
     }
 }

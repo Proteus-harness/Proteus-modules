@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::{
     adapters::{
+        Implementation,
         anthropic::AnthropicMessagesClient,
         openai::{OpenAiResponsesClient, go::Go},
     },
@@ -85,27 +86,29 @@ fn build(id: &str, config: &Value) -> ProcessModuleResult<Provider> {
         fields.insert("stream".into(), true.into());
         Value::Object(fields)
     };
-    match id {
-        "openai" | "openai_compatible" => Ok(Provider::Responses(Box::new(
-            OpenAiResponsesClient::from_provider_config(streaming_config()).map_err(error)?,
-        ))),
-        "openai_codex" => Ok(Provider::Responses(Box::new(
+    match Implementation::find(id).map(|(_, selected)| selected) {
+        Some(Implementation::OpenAi | Implementation::Compatible) => {
+            Ok(Provider::Responses(Box::new(
+                OpenAiResponsesClient::from_provider_config(streaming_config()).map_err(error)?,
+            )))
+        }
+        Some(Implementation::Codex) => Ok(Provider::Responses(Box::new(
             OpenAiResponsesClient::from_codex_config(streaming_config()).map_err(error)?,
         ))),
-        "opencode_go" => {
+        Some(Implementation::OpenCodeGo) => {
             let go = Go::new().map_err(error)?;
             Ok(Provider::Responses(Box::new(
                 OpenAiResponsesClient::from_opencode_go_config(&go, config.clone(), true)
                     .map_err(error)?,
             )))
         }
-        "anthropic" => Ok(Provider::Messages(Box::new(
+        Some(Implementation::Anthropic) => Ok(Provider::Messages(Box::new(
             AnthropicMessagesClient::from_provider_config(streaming_config()).map_err(error)?,
         ))),
-        "fake" => Ok(Provider::Fake(FakeModelClient::with_streaming(
+        Some(Implementation::Fake) => Ok(Provider::Fake(FakeModelClient::with_streaming(
             fields.get("stream_delay_ms").and_then(Value::as_u64),
         ))),
-        _ => Err(ProcessModuleError::new(format!(
+        None => Err(ProcessModuleError::new(format!(
             "unknown reference model {id}"
         ))),
     }

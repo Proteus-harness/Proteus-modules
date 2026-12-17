@@ -12,24 +12,11 @@ const OPENAI_HINT: &str = "Без явного ключа используетс
 const ANTHROPIC_HINT: &str = "Без явного ключа используется файл ключа или ANTHROPIC_API_KEY.";
 const GO_HINT: &str = "Необязательно. Без этого ключа используется авторизация OpenCode.";
 
-enum Form {
-    Custom,
-    Login,
-    Key(&'static str),
-    Fake,
-}
-
 pub fn config_schema(config: &Value) -> ModuleConfigSchema {
+    use super::Implementation;
+
     let implementation = config["implementation"].as_str().unwrap_or_default();
-    let forms = [
-        ("openai", "OpenAI API", Form::Key(OPENAI_HINT)),
-        ("openai_compatible", "OpenAI-совместимый API", Form::Custom),
-        ("openai_codex", "Подписка ChatGPT", Form::Login),
-        ("anthropic", "Anthropic API", Form::Key(ANTHROPIC_HINT)),
-        ("opencode_go", "OpenCode Go", Form::Key(GO_HINT)),
-        ("fake", "Тестовая модель", Form::Fake),
-    ];
-    let Some((_, title, form)) = forms.iter().find(|(id, ..)| *id == implementation) else {
+    let Some((title, selected)) = Implementation::find(implementation) else {
         // Only an incomplete binding needs the initial choice. Its credentials
         // and endpoints belong to the adapter selected after saving.
         return ModuleConfigSchema {
@@ -38,7 +25,7 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
                     "implementation",
                     "Способ подключения",
                     "Выберите тип подключения и сохраните профиль.",
-                    Kind::choices(&forms.map(|(id, title, _)| (id, title))),
+                    Kind::choices(&Implementation::CHOICES.map(|(id, title, _)| (id, title))),
                 )
                 .required(),
             ],
@@ -55,11 +42,13 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
     .required()
     .advanced()
     .with_default(implementation);
-    let fields = match form {
-        Form::Custom => return custom_server(config, identity),
-        Form::Login => vec![identity], // Login belongs to the package action.
-        Form::Key(hint) => vec![identity, api_key(hint)],
-        Form::Fake => vec![
+    let fields = match selected {
+        Implementation::Compatible => return custom_server(config, identity),
+        Implementation::Codex => vec![identity], // Login belongs to the package action.
+        Implementation::OpenAi => vec![identity, api_key(OPENAI_HINT)],
+        Implementation::Anthropic => vec![identity, api_key(ANTHROPIC_HINT)],
+        Implementation::OpenCodeGo => vec![identity, api_key(GO_HINT)],
+        Implementation::Fake => vec![
             identity,
             Field::new(
                 "stream_delay_ms",

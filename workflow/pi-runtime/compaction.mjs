@@ -35,9 +35,15 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
         ? shouldCompact(hint, model.contextWindow, DEFAULT_COMPACTION_SETTINGS)
         : undefined;
     if (decision === false) {
-        // Keep the same chronological conversion, including its validation
-        // errors and cross-row tool names, without retaining the results.
-        messages.forEach(piHistoryProjector(model));
+        // A single user text part takes the first branch of piMessage and
+        // cannot affect later tool names. No projected row is read here.
+        let project;
+        messages.forEach(message => {
+            const parts = message?.parts;
+            if (message?.role === "User" && Array.isArray(parts) && parts.length === 1
+                && typeof parts[0]?.payload?.Text?.text === "string") return;
+            (project ??= piHistoryProjector(model))(message);
+        });
         return unchanged;
     }
     const pi = piMessages(messages, model);

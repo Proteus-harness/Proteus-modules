@@ -4,7 +4,7 @@
 //! Codex parity. It only narrows the preceding policy-visible tools.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::{self, Write},
 };
 
@@ -100,18 +100,24 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
     let query = query
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_default();
-    let before = estimate_tool_schema_tokens(&input.candidates);
+    let mut omitted_tokens = 0;
     let candidates = input
         .candidates
         .into_iter()
-        .filter(|tool| phase_allows(tool, phase.as_deref()))
+        .filter(|tool| {
+            let allowed = phase_allows(tool, phase.as_deref());
+            if !allowed {
+                omitted_tokens += estimate_tool_schema_tokens([tool]);
+            }
+            allowed
+        })
         .collect::<Vec<_>>();
     let max_tools = selection_limit(&candidates, configured_max_tools, &config.always_include);
 
     if candidates.len() <= max_tools {
         let reasons = candidates
             .iter()
-            .map(|tool| (tool.name.clone(), "all_candidates_fit".to_owned()))
+            .map(|tool| (tool.name.clone(), Value::from("all_candidates_fit")))
             .collect();
         return output(
             candidates,
@@ -119,27 +125,33 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
             max_tools,
             query,
             phase,
-            before,
+            omitted_tokens,
             reasons,
         );
     }
 
     let mut selected_indices = Vec::new();
-    let mut selected_names = HashSet::new();
-    let mut selected_reasons = HashMap::new();
+    // The report map is also the membership index for required selections.
+    let mut reasons = Map::new();
+    let mut select_required =
+        |indices: &mut Vec<usize>, index: usize, tool: &ToolSpec, reason: &str| {
+            if !reasons.contains_key(&tool.name) {
+                reasons.insert(tool.name.clone(), reason.into());
+                indices.push(index);
+            }
+        };
 
     for name in &config.always_include {
         if selected_indices.len() >= max_tools {
             break;
         }
+
         if let Some((index, tool)) = candidates
             .iter()
             .enumerate()
             .find(|(_, tool)| tool.name == name.as_str())
-            && selected_names.insert(tool.name.clone())
         {
-            selected_reasons.insert(tool.name.clone(), "always_include".to_owned());
-            selected_indices.push(index);
+            select_required(&mut selected_indices, index, tool, "always_include");
         }
     }
 
@@ -148,10 +160,7 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
         .enumerate()
         .filter(|(_, tool)| matches!(tool.surface, ToolSurface::ProviderHosted { .. }))
     {
-        if selected_names.insert(tool.name.clone()) {
-            selected_reasons.insert(tool.name.clone(), "provider_hosted_direct".to_owned());
-            selected_indices.push(index);
-        }
+        select_required(&mut selected_indices, index, tool, "provider_hosted_direct");
     }
 
     for (index, tool) in candidates
@@ -159,10 +168,7 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
         .enumerate()
         .filter(|(_, tool)| metadata_category(&tool.metadata) == Some("proteus_agent_control"))
     {
-        if selected_names.insert(tool.name.clone()) {
-            selected_reasons.insert(tool.name.clone(), "control_group".to_owned());
-            selected_indices.push(index);
-        }
+        select_required(&mut selected_indices, index, tool, "control_group");
     }
 
     let remaining = max_tools.saturating_sub(selected_indices.len());
@@ -171,7 +177,7 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
         let mut ranked = candidates
             .iter()
             .enumerate()
-            .filter(|(_, tool)| !selected_names.contains(&tool.name))
+            .filter(|(_, tool)| !reasons.contains_key(&tool.name))
             .map(|(index, tool)| {
                 let scored = score_tool(tool, &query_terms);
                 (scored.score, scored.reason, index)
@@ -186,8 +192,9 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
                 .then_with(|| candidates[*left].name.cmp(&candidates[*right].name))
         });
 
+        // Ranked rows may share a name. Keep both rows and the last reason.
         for (_, reason, index) in ranked.into_iter().take(remaining) {
-            selected_reasons.insert(candidates[index].name.clone(), reason.to_owned());
+            reasons.insert(candidates[index].name.clone(), reason.into());
             selected_indices.push(index);
         }
     }
@@ -198,6 +205,7 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
         .into_iter()
         .map(|index| slots[index].take().expect("candidate selected only once"))
         .collect();
+    omitted_tokens += estimate_tool_schema_tokens(slots.iter().flatten());
     drop(slots);
 
     output(
@@ -206,8 +214,8 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
         max_tools,
         query,
         phase,
-        before,
-        selected_reasons,
+        omitted_tokens,
+        reasons,
     )
 }
 
@@ -331,26 +339,18 @@ fn output(
     max_tools: usize,
     query: String,
     phase: Option<String>,
-    before: usize,
-    mut selected_reasons: HashMap<String, String>,
+    omitted_tokens: usize,
+    reasons: Map<String, Value>,
 ) -> ToolSelectionOutput {
     let selected_count = tools.len();
-    // Selection only removes candidates; if none were removed, the total is unchanged.
-    let after = if selected_count == candidate_count {
-        before
-    } else {
-        estimate_tool_schema_tokens(&tools)
-    };
-    let mut selected_tools = Vec::with_capacity(selected_count);
-    let mut reason_map = Map::new();
-    for tool in &tools {
-        selected_tools.push(Value::String(tool.name.clone()));
-        // Keep list order and duplicates, but only one reason per name.
-        let (name, reason) = selected_reasons
-            .remove_entry(&tool.name)
-            .unwrap_or_else(|| (tool.name.clone(), "selected".to_owned()));
-        reason_map.entry(name).or_insert(Value::String(reason));
-    }
+    // Selected and omitted candidates partition the input. Count each schema
+    // just once, including rows rejected before ranking by the phase filter.
+    let after = estimate_tool_schema_tokens(&tools);
+    let before = after + omitted_tokens;
+    let selected_tools = tools
+        .iter()
+        .map(|tool| Value::String(tool.name.clone()))
+        .collect();
 
     let query_source = if query.is_empty() {
         "stable_hot_set"
@@ -371,7 +371,7 @@ fn output(
     );
     metadata.insert("max_tools".into(), max_tools.into());
     metadata.insert("selected_tools".into(), Value::Array(selected_tools));
-    metadata.insert("selected_tool_reasons".into(), Value::Object(reason_map));
+    metadata.insert("selected_tool_reasons".into(), Value::Object(reasons));
     metadata.insert("estimated_schema_tokens_before".into(), before.into());
     metadata.insert("estimated_schema_tokens_after".into(), after.into());
     metadata.insert(
@@ -384,9 +384,9 @@ fn output(
     output
 }
 
-fn estimate_tool_schema_tokens(tools: &[ToolSpec]) -> usize {
+fn estimate_tool_schema_tokens<'a>(tools: impl IntoIterator<Item = &'a ToolSpec>) -> usize {
     tools
-        .iter()
+        .into_iter()
         .filter_map(|tool| serialized_json_len(tool).ok())
         .map(|bytes| bytes / 4)
         .sum()

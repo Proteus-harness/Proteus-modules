@@ -164,3 +164,27 @@ fn counter_accepts_all_bytes_and_preserves_capacity_overflow_as_panic() {
     assert!(result.is_err());
     assert_eq!(counter.0, usize::MAX);
 }
+
+#[test]
+fn phase_and_rank_omissions_both_contribute_to_the_saved_estimate() {
+    let retained = spec("alpha", "needle", ToolSafety::ReadOnly);
+    let phase_filtered = spec("writes", "needle", ToolSafety::WritesFiles)
+        .with_metadata(json!({"sample": "\n中".repeat(2048)}));
+    let rank_filtered = spec("zeta", "other", ToolSafety::ReadOnly)
+        .with_metadata(json!({"sample": "\n😀".repeat(4096)}));
+    let candidates = vec![phase_filtered, rank_filtered, retained.clone()];
+    let task = AgentTask::new("fixture".to_owned(), std::env::current_dir().unwrap());
+    let request = ToolSelectionRequest::new(task)
+        .with_query("needle")
+        .with_max_tools(1)
+        .with_phase("plan");
+    let before = legacy_estimate(&candidates);
+
+    let output = select_with_input(ToolSelectionInput::new(request, candidates));
+
+    assert_eq!(output.tools, [retained]);
+    let after = legacy_estimate(&output.tools);
+    assert_eq!(output.metadata["estimated_schema_tokens_before"], before);
+    assert_eq!(output.metadata["estimated_schema_tokens_after"], after);
+    assert_eq!(output.metadata["estimated_schema_tokens_saved"], before - after);
+}

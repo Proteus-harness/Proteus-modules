@@ -1,13 +1,11 @@
 import { nativeHeader, canonicalFinish, canonicalUsage } from "../../components/pi-runtime-js/assistant-header.mjs";
 import { randomUUID } from "node:crypto";
-import { assistantMessage, modelPart } from "../../components/module-runtime-js/canonical.mjs";
+import { assistantMessage, ModelParts } from "../../components/module-runtime-js/canonical.mjs";
 
 import { decodedFunctionCall } from "../../components/model-runtime-js/tool-call.mjs";
 
 export function canonicalAnswer(message, id) {
-    const calls = [],
-        parts = [];
-    const nativeParts = [];
+    const content = new ModelParts();
     for (const block of message.content) {
         let payload;
         if (block.type === "text") payload = { Text: { text: block.text } };
@@ -18,13 +16,13 @@ export function canonicalAnswer(message, id) {
         else if (block.type === "toolCall") {
             const call = decodedFunctionCall(block.id, block.name, block.arguments);
             payload = { ToolCall: { call } };
-            calls.push(call);
         } else throw new Error("Unsupported native model content " + block.type);
         // Only retain native fields missing from the canonical block. Long
         // code edits and reasoning text otherwise occur twice in every journal entry.
+        let native;
         if (payload.Opaque) {
             // Its complete native block is already in the opaque payload.
-            nativeParts.push({});
+            native = {};
         } else {
             const {
                 type,
@@ -36,16 +34,16 @@ export function canonicalAnswer(message, id) {
                 arguments: args,
                 ...providerFields
             } = block;
-            nativeParts.push(providerFields);
+            native = providerFields;
         }
-        parts.push(modelPart(randomUUID(), payload));
+        content.push(randomUUID(), payload, native);
     }
     const header = nativeHeader(message);
     const u = message.usage;
     // Preserve native item signatures and source IDs when this conversation resumes.
     return {
-        messages: [assistantMessage(id, parts, { pi_native: { header, parts: nativeParts } })],
-        tool_calls: calls,
+        messages: [assistantMessage(id, content.parts, { pi_native: { header, parts: content.native } })],
+        tool_calls: content.calls,
         finish_reason: canonicalFinish[message.stopReason],
         usage: canonicalUsage(u),
         end_turn: message.endTurn ?? null,

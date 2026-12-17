@@ -15,6 +15,39 @@ pub use anthropic::*;
 pub use openai::*;
 mod images;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Implementation {
+    OpenAi,
+    Compatible,
+    Codex,
+    Anthropic,
+    OpenCodeGo,
+    Fake,
+}
+
+impl Implementation {
+    pub(crate) const CHOICES: [(&'static str, &'static str, Self); 6] = [
+        ("openai", "OpenAI API", Self::OpenAi),
+        (
+            "openai_compatible",
+            "OpenAI-совместимый API",
+            Self::Compatible,
+        ),
+        ("openai_codex", "Подписка ChatGPT", Self::Codex),
+        ("anthropic", "Anthropic API", Self::Anthropic),
+        ("opencode_go", "OpenCode Go", Self::OpenCodeGo),
+        ("fake", "Тестовая модель", Self::Fake),
+    ];
+
+    pub(crate) fn find(id: &str) -> Option<(&'static str, Self)> {
+        Self::CHOICES
+            .into_iter()
+            .find_map(|(name, title, implementation)| {
+                (name == id).then_some((title, implementation))
+            })
+    }
+}
+
 // Cache hints are optional provider metadata, not required config fields.
 fn cache_hint_enabled(value: Option<&serde_json::Value>) -> bool {
     value.and_then(serde_json::Value::as_bool).unwrap_or(true)

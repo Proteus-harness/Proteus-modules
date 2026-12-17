@@ -40,6 +40,7 @@ export function goUsageBucket(body) {
 export function budgetBuckets(body) {
     if (!Array.isArray(body)) throw new Error("Invalid OpenCode budgets response");
     const ids = new Set();
+    let hasSeparator = false;
     const buckets = [];
     for (const rule of body) {
         if (!object(rule) || typeof rule.ruleID !== "string" || !rule.ruleID.trim() || ids.has(rule.ruleID)
@@ -48,7 +49,9 @@ export function budgetBuckets(body) {
             || !["all", "models"].includes(rule.coverage) || !Array.isArray(rule.models)
             || !Array.isArray(rule.vendors) || typeof rule.shared !== "boolean" || typeof rule.picked !== "boolean")
             throw new Error("Invalid OpenCode budget rule");
-        ids.add(rule.ruleID);
+        const ruleID = rule.ruleID;
+        ids.add(ruleID);
+        hasSeparator ||= ruleID.includes(":");
         const reset = timestamp(rule.resetsAt);
         // Only a selected set displays member labels. Collect them while validating,
         // in model-then-vendor order, rather than walking both lists again.
@@ -85,6 +88,13 @@ export function budgetBuckets(body) {
         const coverage = coverageNames ? coverageNames.join(", ") || "выбранные модели" : "все платные модели и сервисы";
         const label = `${scope} · ${coverage}` + (rule.inputPriceAtLeast === undefined ? "" : ` · вход от $${rule.inputPriceAtLeast}/млн`);
         buckets.push(budgetBucket(`budget:${rule.ruleID}`, label, rule.spentDollars, rule.limitDollars, reset));
+    }
+    // Without ':' each rule has its own namespace; per-rule model keys are already unique.
+    // A set id like 'r:p/m' can otherwise collide with model 'p/m' in rule 'r'.
+    if (hasSeparator && ids.size > 1) {
+        ids.clear();
+        for (const bucket of buckets) ids.add(bucket.id);
+        if (ids.size !== buckets.length) throw new Error("Invalid OpenCode budget rule");
     }
     return buckets;
 }

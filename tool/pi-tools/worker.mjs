@@ -14,7 +14,7 @@ await runComponent(async binding => {
     }
     const { loadJsonLineExport } = await import("../../workflow/pi-runtime/binding.mjs");
     const handler = await loadJsonLineExport(binding);
-    if (binding.slot !== "hook") return handler;
-    const { sharedContextHook } = await import("../../components/module-runtime-js/shared-context.mjs");
-    return sharedContextHook(binding, handler);
+    if (binding.slot !== "hook" || binding.module_id !== "pi_compact") return handler;
+    const { stockOutputOnlyContextHook } = await import("../../components/module-runtime-js/shared-context.mjs");
+    return stockOutputOnlyContextHook(binding, handler);
 });

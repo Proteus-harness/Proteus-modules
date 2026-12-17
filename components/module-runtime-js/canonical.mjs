@@ -5,6 +5,17 @@ export function reserveToolResult(call_id, execution_call) {
     return { call_id, execution_call, message_id: randomUUID(), part_id: randomUUID() };
 }
 
+// A null checkpoint can leave the compacted prefix as the working array.
+// Detach only on append. A borrowed input waits for the workflow's ACK.
+export function appendModelReply(messages, progress, reply, borrowed = false) {
+    if (!borrowed) {
+        if (messages === progress.history_replacement) messages = messages.slice();
+        messages.push(...reply.messages);
+    }
+    progress.new_messages.push(...reply.messages);
+    return messages;
+}
+
 export function appendToolResult(messages, progress, binding, result) {
     const message = canonical("Tool", { ToolResult: { result } }, "tool", binding);
     messages.push(message);
@@ -34,6 +45,18 @@ const message = (id, role, parts, tool_call_id, metadata) =>
     ({ id, role, phase: null, parts, name: null, tool_call_id, metadata });
 
 export const assistantMessage = (id, parts, metadata) => message(id, "Assistant", parts, null, metadata);
+
+export class ModelParts {
+    parts = [];
+    native = [];
+    calls = [];
+
+    push(id, payload, native) {
+        this.parts.push(modelPart(id, payload));
+        this.native.push(native);
+        if (Object.hasOwn(payload, "ToolCall")) this.calls.push(payload.ToolCall.call);
+    }
+}
 
 export function canonicalMessage(id, role, parts) {
     return message(id, role, parts, parts[0]?.payload.ToolResult?.result.call_id ?? null, null);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sharedContextHook } from "../shared-context.mjs";
+import { sharedContextHook, stockOutputOnlyContextHook } from "../shared-context.mjs";
 
 const feature = "hook_shared_context_messages_v1";
 const ref = { id: "r1", parts: [{ text: "original" }] };
@@ -45,4 +45,25 @@ test("reject unsupported flags and contradictory compact frames instead of invok
         const p = payload(); invalid(p);
         assert.throws(() => bind([feature]).invoke("hook.invoke", p), /reuse_input_messages/);
     }
+});
+
+test("installed output-only compaction can adopt the parsed messages without changing the response", () => {
+    const p = payload();
+    const handler = {
+        manifest: { module_features: [] },
+        invoke(method, { event: { output } }) {
+            return { result: { action: "context_preparation", output } };
+        },
+    };
+    const binding = { host_features: [feature] };
+    const ordinary = sharedContextHook(binding, handler).invoke("hook.invoke", p);
+    const compact = stockOutputOnlyContextHook(binding, handler);
+    const response = compact.invoke("hook.invoke", p);
+    assert.deepEqual(response, ordinary);
+    assert.equal(response.result.output.messages, p.event.input.messages);
+    assert.notEqual(ordinary.result.output.messages, p.event.input.messages);
+    assert.deepEqual(p.event.output.messages, []);
+    assert.throws(() => compact.invoke("other", p), /reuse_input_messages/);
+    assert.throws(() => stockOutputOnlyContextHook({ host_features: [] }, handler)
+        .invoke("hook.invoke", p), /reuse_input_messages/);
 });

@@ -609,3 +609,36 @@ fn selector_keeps_input_order_when_score_and_name_both_tie() {
         "lexical_match"
     );
 }
+
+#[test]
+fn selector_reports_the_last_ranked_reason_without_deduplicating_rows() {
+    let hot = spec("duplicate", "", ToolSafety::ReadOnly).with_metadata(json!({"hot": true}));
+    let lexical = spec("duplicate", "needle", ToolSafety::ReadOnly);
+    let candidates = vec![
+        lexical.clone(),
+        spec("other", "", ToolSafety::Network),
+        hot.clone(),
+    ];
+
+    let ranked = select("needle", 2, candidates.clone());
+    assert_eq!(ranked.tools, [hot, lexical]);
+    assert_eq!(
+        ranked.metadata["selected_tools"],
+        json!(["duplicate", "duplicate"])
+    );
+    assert_eq!(
+        ranked.metadata["selected_tool_reasons"],
+        json!({"duplicate": "lexical_match"})
+    );
+
+    let all_fit = select("needle", 3, candidates.clone());
+    assert_eq!(all_fit.tools, candidates);
+    assert_eq!(
+        all_fit.metadata["selected_tools"],
+        json!(["duplicate", "other", "duplicate"])
+    );
+    assert_eq!(
+        all_fit.metadata["selected_tool_reasons"],
+        json!({"duplicate": "all_candidates_fit", "other": "all_candidates_fit"})
+    );
+}

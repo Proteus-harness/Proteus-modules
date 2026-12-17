@@ -2,6 +2,16 @@
 const feature = "hook_shared_context_messages_v1";
 
 export function sharedContextHook(binding, hook) {
+    return restoreContextHook(binding, hook, messages => structuredClone(messages));
+}
+
+// Used only by installed stock handlers that consume output.messages and
+// never read or return input.messages.
+export function stockOutputOnlyContextHook(binding, hook) {
+    return restoreContextHook(binding, hook, messages => messages);
+}
+
+function restoreContextHook(binding, hook, restoreMessages) {
     const enabled = binding.host_features.includes(feature);
     return {
         manifest: enabled ? { ...hook.manifest, module_features: [...hook.manifest.module_features, feature] } : hook.manifest,
@@ -14,9 +24,7 @@ export function sharedContextHook(binding, hook) {
                 || !Array.isArray(event.input?.messages) || event.input.messages.length === 0) {
                 throw new Error("Invalid or unnegotiated reuse_input_messages");
             }
-            // As with two separately parsed JSON arrays, a mutation of one row
-            // (including its parts or metadata) must not affect the other field.
-            const output = { ...event.output, messages: structuredClone(event.input.messages) };
+            const output = { ...event.output, messages: restoreMessages(event.input.messages) };
             return hook.invoke(method, { ...rest, event: { ...event, output } }, invocation);
         },
     };

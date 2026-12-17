@@ -4,6 +4,7 @@ from runpy import run_path
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,7 @@ class InstalledContextAdapters(unittest.TestCase):
                 module = load_source(ROOT / relative, name)
                 with patch.object(sys, "argv", [str(ROOT / relative), "--prefix", str(prefix)]), \
                      patch.object(module.subprocess, "run") as npm, \
-                     patch.object(module.shutil, "copytree", side_effect=cached_dependencies), \
+                     patch.object(shutil, "copytree", side_effect=cached_dependencies), \
                      contextlib.redirect_stdout(io.StringIO()):
                     module.main()
                     npm.assert_called_once()

@@ -78,7 +78,7 @@ function descriptor(model) {
     });
 }
 
-function snapshotReader(providerID, load, now, cacheMs, requiredCache = false, retainedSeed) {
+function snapshotReader(providerID, load, now, cacheMs, packaged = false, retainedSeed) {
     let cache, pending;
     async function snapshot(signal) {
         signal?.throwIfAborted();
@@ -94,17 +94,21 @@ function snapshotReader(providerID, load, now, cacheMs, requiredCache = false, r
                 controller.signal.throwIfAborted();
                 const value = snapshots.find(item => item.info.id === providerID);
                 if (!value) throw new Error('OpenCode provider is absent from the model catalog: ' + providerID);
-                const ids = new Set();
+                // Only the immutable package keeps its validated index. Live snapshots
+                // may change and must still be read in the order supplied by the SDK.
+                const ids = packaged ? new Map() : new Set();
                 for (const model of value.models) {
                     if (!model.id?.trim() || ids.has(model.id)) throw new Error('Invalid OpenCode model catalog identity');
-                    ids.add(model.id);
+                    if (packaged) ids.set(model.id, model);
+                    else ids.add(model.id);
                 }
+                const result = packaged ? { source: value, byId: ids } : value;
                 if (current()) {
                     const fits = cacheable(value);
-                    if (requiredCache && !fits) throw new Error('OpenCode packaged model catalog exceeds the retention budget');
-                    cache = fits ? { at: now(), value } : undefined;
+                    if (packaged && !fits) throw new Error('OpenCode packaged model catalog exceeds the retention budget');
+                    cache = fits ? { at: now(), value: result } : undefined;
                 }
-                return value;
+                return result;
             });
         });
         try {
@@ -113,7 +117,7 @@ function snapshotReader(providerID, load, now, cacheMs, requiredCache = false, r
             reader.release();
         }
     }
-    snapshot.retained = () => cache?.value;
+    if (packaged) snapshot.retained = () => cache?.value.source;
     return snapshot;
 }
 
@@ -159,9 +163,14 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
         }).pipe(Effect.provide(LayerNode.compile(source, { replacements })))), { signal });
     }
     const eligible = model => model.providerID === providerID && supportsChat(model);
+    function packagedModel(bundle, id) {
+        const model = bundle?.byId.get(id);
+        return model && eligible(model) ? model : undefined;
+    }
     async function lookup(id, signal, project) {
-        let snap = seed && id !== undefined ? await seed(signal) : undefined;
-        let model = snap?.models.find(model => model.id === id && eligible(model));
+        const bundle = seed && id !== undefined ? await seed(signal) : undefined;
+        let snap = bundle?.source;
+        let model = packagedModel(bundle, id);
         // Environment lookup only needs the provider generation, even on a live model miss.
         if (!project) return model ? snap : snapshot(signal);
         if (!model) {
@@ -180,17 +189,12 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
         async catalog(signal) {
             const live = await snapshot(signal);
             const models = live.models.filter(eligible);
-            const bundled = seed && models.length ? await seed(signal) : live;
-            let local;
-            if (bundled !== live) {
-                local = new Map();
-                for (const model of bundled.models) local.set(model.id, model);
-            }
+            const bundle = seed && models.length ? await seed(signal) : undefined;
+            const local = bundle?.source === live ? undefined : bundle;
             // Live owns discovery and display; choose the effort source before projection.
             for (let index = 0; index < models.length; index++) {
                 const model = models[index];
-                const effortModel = local?.get(model.id);
-                models[index] = catalogEntry(model, effortModel && eligible(effortModel) ? effortModel : model);
+                models[index] = catalogEntry(model, local && packagedModel(local, model.id));
             }
             return { models };
         },

@@ -120,7 +120,7 @@ fn run_phase(
         turn.checkpoint_tools(host, input, &response.tool_calls, phase)?;
         for call in response.tool_calls {
             let result = execute_or_handle_tool(host, input, &call, phase)?;
-            turn.append_tool_results(std::iter::once(result))?;
+            turn.append_tool_result(result)?;
             turn.checkpoint(host, &[])?;
         }
     }

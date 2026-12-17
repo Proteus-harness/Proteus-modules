@@ -166,14 +166,14 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
     turn.checkpoint(&host, &[]).unwrap();
     let mut joined = result.clone();
     joined.metadata["duration_ms"] = json!(0);
-    turn.append_tool_results([joined]).unwrap();
+    turn.append_tool_result(joined).unwrap();
     assert_eq!(
         turn.persistent_messages, ack_messages,
         "joined result keeps the acknowledged reserved identity"
     );
     let mut wrong = result;
     wrong.output = "different outcome".into();
-    assert!(turn.append_tool_results([wrong]).is_err());
+    assert!(turn.append_tool_result(wrong).is_err());
     turn.checkpoint(&host, &[]).unwrap();
     assert!(
         host.checkpoints

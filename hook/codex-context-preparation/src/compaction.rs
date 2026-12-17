@@ -69,44 +69,43 @@ pub(crate) fn compact_with_archive(
             .token_estimate
             .unwrap_or_else(|| estimate_messages_tokens(&input.messages))
     };
-    let unchanged = |mut output: ContextPreparationOutput| {
+    let skipped = |messages, trigger_tokens, reason: &str| {
+        let mut output = ContextPreparationOutput::unchanged(messages);
+        output.token_estimate = Some(token_estimate);
+        output.original_token_estimate = Some(token_estimate);
+        output.trigger_tokens = trigger_tokens;
+        output.skipped_reason = Some(reason.to_owned());
         if remote {
             estimates.write_metadata(&mut output.metadata);
         }
         output
     };
     let Some(trigger_tokens) = resolve_trigger_tokens(&input, config) else {
-        return Ok(unchanged(unchanged_without_trigger(
-            input.messages,
-            token_estimate,
-        )));
+        return Ok(skipped(input.messages, None, "no_trigger_threshold"));
     };
     if input.messages.is_empty() {
-        return Ok(unchanged(unchanged_with_diagnostics(
+        return Ok(skipped(
             input.messages,
-            token_estimate,
-            trigger_tokens,
+            Some(trigger_tokens),
             "no_persistent_history_to_compact",
-        )));
+        ));
     }
     if token_estimate < trigger_tokens {
-        return Ok(unchanged(unchanged_with_diagnostics(
+        return Ok(skipped(
             input.messages,
-            token_estimate,
-            trigger_tokens,
+            Some(trigger_tokens),
             "below_trigger_threshold",
-        )));
+        ));
     }
 
     archive(&input.messages)?;
     let history = split_history(std::mem::take(&mut input.messages));
     if history.compactable_message_count == 0 {
-        return Ok(unchanged(unchanged_with_diagnostics(
+        return Ok(skipped(
             history.summary_history,
-            token_estimate,
-            trigger_tokens,
+            Some(trigger_tokens),
             "no_persistent_history_to_compact",
-        )));
+        ));
     }
 
     if remote {
@@ -151,30 +150,4 @@ pub(crate) fn compact_with_archive(
         "ephemeral_context_messages": ephemeral_count,
     });
     Ok(output)
-}
-
-fn unchanged_without_trigger(
-    messages: Vec<proteus_contracts::model_standard::CanonicalMessage>,
-    token_estimate: u32,
-) -> ContextPreparationOutput {
-    let mut output = ContextPreparationOutput::unchanged(messages);
-    output.token_estimate = Some(token_estimate);
-    output.original_token_estimate = Some(token_estimate);
-    output.skipped_reason = Some("no_trigger_threshold".to_owned());
-    output
-}
-
-fn unchanged_with_diagnostics(
-    messages: Vec<proteus_contracts::model_standard::CanonicalMessage>,
-    token_estimate: u32,
-    trigger_tokens: u32,
-    reason: &str,
-) -> ContextPreparationOutput {
-    let mut output = ContextPreparationOutput::unchanged(messages);
-    output.token_estimate = Some(token_estimate);
-    output.original_token_estimate = Some(token_estimate);
-    output.trigger_tokens = Some(trigger_tokens);
-    output.skipped_reason = Some(reason.to_owned());
-    output.metadata = serde_json::Value::Null;
-    output
 }

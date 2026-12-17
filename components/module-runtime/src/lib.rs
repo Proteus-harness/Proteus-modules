@@ -24,9 +24,9 @@ pub fn main(
     schema: impl Fn(&ProcessComponentExportInitialize) -> Option<ModuleConfigSchema>,
 ) {
     main_with_export(name, version, exports, |binding| {
-        Ok(Box::new(ModuleExport::register(
-            binding, &register, &schema,
-        )?))
+        Ok(Box::new(
+            ModuleExport::register(binding, &register, &schema)?.into_stock(),
+        ))
     });
 }
 

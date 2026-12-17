@@ -5,7 +5,7 @@ import { message, reply, toolReply } from "../../../tests/fixtures/workflow-mode
 import { Schema } from "effect";
 import { Input as NativeReadInput } from "@opencode/core/tool/plugin/read";
 import { readSelection } from "./read-selection-fixture.mjs";
-import { workflow, createWorkflowExport } from "../workflow.mjs";
+import { workflow, createBrokerWorkflowExport } from "../workflow.mjs";
 import { checkpointedRead } from "../../../tests/fixtures/workflow-bound-read.mjs";
 const request = {
     model: { provider: "openai_codex", model: "gpt-6.1-sol" },
@@ -13,8 +13,8 @@ const request = {
 };
 test("workflow binds the selection snapshot contract and rejects the older response shape", () => {
     const binding = { slot: "workflow", module_id: "opencode_loop", contract_version: "v1", composition: "select_one", module_config: {} };
-    assert.equal(createWorkflowExport(binding).manifest.contract_version, "v1");
-    assert.throws(() => createWorkflowExport({ ...binding, contract_version: "v22" }), /Invalid/);
+    assert.equal(createBrokerWorkflowExport(binding).manifest.contract_version, "v1");
+    assert.throws(() => createBrokerWorkflowExport({ ...binding, contract_version: "v22" }), /Invalid/);
 });
 test("upstream loop dispatches the model call once through the bound registry and checkpoints before it", async () => {
     const history = [{ ...message("User", "read the file"), id: "user2" }],

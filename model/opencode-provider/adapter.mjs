@@ -73,7 +73,8 @@ export function modelExport(binding, dependencies = {}) {
             resolveEnvNames: signal => runtime.environment(signal),
         })(signal);
     }
-    const stream = dependencies.stream ?? (async (request, signal, accept) => {
+    const streamOverride = dependencies.stream;
+    const stream = streamOverride ?? (async (request, signal, accept) => {
         await Effect.runPromise(Stream.runForEach(LLMClient.stream(request), event => Effect.promise(() => accept(event))).pipe(
             Effect.provide(LLMClient.layer), Effect.provide(RequestExecutor.fetchLayer)), { signal });
     });
@@ -101,8 +102,11 @@ export function modelExport(binding, dependencies = {}) {
                 const resolved = await runtime.resolve(r.model.model, r.reasoning.effort, await credential(signal, r.model.model), signal);
                 const request = await toNativeRequest(r, resolved.model, { signal, modelInfo: resolved.modelInfo });
                 await stream(request, signal, async event => {
-                    const events = collector.accept(event, params.stream);
-                    if (params.stream) for (const event of events) await delivery.emit(event);
+                    if (streamOverride == null && !params.stream) collector.acceptFinal(event);
+                    else {
+                        const events = collector.accept(event, params.stream);
+                        if (params.stream) for (const frame of events) await delivery.emit(frame);
+                    }
                 });
                 return { event_count: delivery.count, terminal: { kind: 'response', response: collector.finish() } };
             } catch (error) {

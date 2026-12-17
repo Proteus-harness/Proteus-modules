@@ -1,7 +1,7 @@
 //! Независимый от выдачи модели ограниченный журнал живого терминала.
 use super::session::{ExecSession, ExecSessionOwner, lock};
 use anyhow::{Result, bail};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, engine::general_purpose::STANDARD, write::EncoderStringWriter};
 use proteus_contracts::{
     contracts::{
         ToolTerminalAction, ToolTerminalDescriptor, ToolTerminalRequest, ToolTerminalResponse,
@@ -12,6 +12,7 @@ use proteus_contracts::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    io::Write,
     sync::{Arc, Condvar, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
@@ -125,18 +126,15 @@ impl TerminalRecord {
         let available_start = state.end - state.bytes.len() as u64;
         let start = requested.max(available_start);
         let count = ((state.end - start) as usize).min((max_bytes as usize).clamp(1, READ_LIMIT));
-        let data: Vec<u8> = state
-            .bytes
-            .iter()
-            .skip((start - available_start) as usize)
-            .take(count)
-            .copied()
-            .collect();
         Ok(ToolTerminalSnapshot {
             start_cursor: start,
             next_cursor: start + count as u64,
             end_cursor: state.end,
-            data_base64: STANDARD.encode(data),
+            data_base64: encode_terminal_range(
+                &state.bytes,
+                (start - available_start) as usize,
+                count,
+            ),
             gap: requested < available_start || (cursor.is_none() && available_start > 0),
             finished: state.finished,
             exit_code: state.exit_code,
@@ -153,6 +151,28 @@ impl TerminalRecord {
             .finished_at
             .is_some_and(|at| now.saturating_duration_since(at) >= RETENTION)
     }
+}
+
+// A terminal window consists of up to two physical slices of the ring.
+fn encode_terminal_range(bytes: &VecDeque<u8>, offset: usize, count: usize) -> String {
+    let (front, back) = bytes.as_slices();
+    let back_offset = offset.saturating_sub(front.len());
+    let tail = front.get(offset..).unwrap_or_default();
+    let first = &tail[..tail.len().min(count)];
+    let second = &back[back_offset..][..count - first.len()];
+    if first.is_empty() {
+        return STANDARD.encode(second);
+    }
+    if second.is_empty() {
+        return STANDARD.encode(first);
+    }
+    let capacity = base64::encoded_len(count, true).expect("bounded terminal read");
+    let mut encoder = EncoderStringWriter::from_consumer(String::with_capacity(capacity), &STANDARD);
+    // Keep incomplete triples in the same encoder so crossing the seam
+    // cannot introduce padding in the middle of the reply.
+    encoder.write_all(first).expect("writing to a String cannot fail");
+    encoder.write_all(second).expect("writing to a String cannot fail");
+    encoder.into_inner()
 }
 
 // Core ограничивает title байтами; не разрезаем UTF-8 и сохраняем краткий preview.

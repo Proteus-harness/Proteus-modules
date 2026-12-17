@@ -15,14 +15,16 @@ import { toolBarrier } from "./dispatch.mjs";
 import { selectNativeTools } from "./selection.mjs";
 import { repairNativeCall } from "./repair.mjs";
 import { nativeContext } from "./context-projection.mjs";
-import { appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, requestContextPart } from "../../components/module-runtime-js/canonical.mjs";
+import { appendModelReply, appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, requestContextPart } from "../../components/module-runtime-js/canonical.mjs";
 import { receiveModelResponse, samplingInput } from "../../components/module-runtime-js/model-stream.mjs";
 import { createRetryDelay } from "./retry.mjs";
 import * as workflowEvents from "../../components/module-runtime-js/workflow-events.mjs";
 
-function withContext(messages, chunks) {
-    if (!chunks.length) return messages;
-    const anchor = messages.findIndex((m) => m.role === "User");
+function samplingContext(messages, chunks, preview = false) {
+    if (!chunks.length) return;
+    // Preview must not preempt native history errors or a replacement user.
+    const anchor = messages.findIndex((m) => (!preview || m != null) && m.role === "User");
+    if (preview && typeof messages[anchor]?.id !== "string") return;
     if (anchor === -1) throw new Error("OpenCode conversation has no user message");
     // Context is projected only for sampling. Stable identifiers also allow
     // journal replay to compare the complete model request.
@@ -33,7 +35,7 @@ function withContext(messages, chunks) {
         metadata: null,
         parts: chunks.map((chunk, i) => requestContextPart(contextId(key + i), { Context: { chunk } })),
     };
-    return messages.toSpliced(anchor, 0, msg);
+    return { anchor, msg };
 }
 
 function nativeEvents(reply, fragments) {
@@ -142,12 +144,17 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
                 reason: "opencode_before_sampling",
             });
             const { request } = input;
-            // Reuse the native estimator for unmeasured content; a provider
-            // usage observation is an anchor for the next preparation.
-            const estimate = estimateContext(await nativeContext(input, messages));
+            // Only the JSON broker has detached, typed context. Direct callbacks
+            // may mutate it or expose getters; keep their projection after prepare.
+            let contextRow;
+            if (jsonBroker && Array.isArray(context.chunks) && context.chunks.every(c => typeof c?.content === "string"))
+                contextRow = samplingContext(messages, context.chunks, true);
+            const estimate = estimateContext(await nativeContext(input, messages, {}, contextRow));
             input.token_estimate = lastUsage == null ? estimate : Math.max(estimate, lastUsage);
-            await prepare(input);
-            request.messages = withContext(messages, context.chunks);
+            const changed = await prepare(input);
+            // Never put the sampling-only row in prepare/checkpoint history.
+            if (changed || !contextRow) contextRow = samplingContext(messages, context.chunks);
+            request.messages = contextRow ? messages.toSpliced(contextRow.anchor, 0, contextRow.msg) : messages;
             let reply;
             try {
                 reply = await receiveModelResponse(
@@ -181,14 +188,14 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
                     reserveToolResult(call.id, await repairNativeCall(call, selection.tools, signal)),
                 ])),
             );
-            // The broker input can stay read-only until the first append.
+            // Keep the borrowed broker input until the checkpoint either replaces
+            // it or leaves us responsible for appending the local reply.
+            messages = appendModelReply(messages, progress, reply, borrowed);
+            await checkpoint([...bindings.values()]);
             if (borrowed) {
-                messages = [...messages];
+                messages = [...messages, ...reply.messages];
                 borrowed = false;
             }
-            messages.push(...reply.messages);
-            progress.new_messages.push(...reply.messages);
-            await checkpoint([...bindings.values()]);
             // In-process callers can mutate the reply during the checkpoint.
             text = fragments ? fragments.join("\n") : replyText(reply);
             lastUsage = reply.usage ? reply.usage.input_tokens + reply.usage.output_tokens : null;
@@ -261,22 +268,16 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
     }
 }
 
-export const createWorkflowExport = workflowExportFactory();
-
 // Only the installed component broker decodes both inputs and callback replies.
-export const createBrokerWorkflowExport = workflowExportFactory(JSON_BROKER);
-
-function workflowExportFactory(ownership) {
-    return binding => {
-        const invalid = "Invalid OpenCode workflow binding";
-        const manifest = fixedManifest(binding, { module_id: "opencode_loop", slot: "workflow" }, "select_one", invalid);
-        if (Object.keys(binding.module_config).length) throw new Error(invalid);
-        return {
-            manifest,
-            invoke(method, params, invocation) {
-                if (method !== "run") throw new Error("Unsupported workflow method " + method);
-                return workflow(params, invocation, ownership);
-            },
-        };
+export const createBrokerWorkflowExport = binding => {
+    const invalid = "Invalid OpenCode workflow binding";
+    const manifest = fixedManifest(binding, { module_id: "opencode_loop", slot: "workflow" }, "select_one", invalid);
+    if (Object.keys(binding.module_config).length) throw new Error(invalid);
+    return {
+        manifest,
+        invoke(method, params, invocation) {
+            if (method !== "run") throw new Error("Unsupported workflow method " + method);
+            return workflow(params, invocation, JSON_BROKER);
+        },
     };
-}
+};

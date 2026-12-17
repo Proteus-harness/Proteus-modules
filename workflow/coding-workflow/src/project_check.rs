@@ -128,24 +128,28 @@ fn check_project(
         .get("timed_out")
         .and_then(Value::as_bool);
 
+    let test_report = |status, text| CheckReport {
+        text,
+        status,
+        stage: "tests",
+        project: Some(project),
+        git_dirty: Some(git_dirty),
+        exit_code,
+        timed_out,
+        model_calls: 0,
+        model_finish_reason: None,
+    };
     if test_result.ok {
-        return Ok(CheckReport {
-            text: format!(
+        return Ok(test_report(
+            "passed",
+            format!(
                 "Проверка проекта завершена успешно.\n\n- Тип: `{}` (`{}`)\n- Команда: `{}`\n- Рабочее дерево: {}",
                 project.kind,
                 project.marker,
                 project.command,
                 git_state(git_dirty),
             ),
-            status: "passed",
-            stage: "tests",
-            project: Some(project),
-            git_dirty: Some(git_dirty),
-            exit_code,
-            timed_out,
-            model_calls: 0,
-            model_finish_reason: None,
-        });
+        ));
     }
 
     if exit_code.is_none() && timed_out.is_none() {
@@ -155,20 +159,13 @@ fn check_project(
     }
 
     let Some(model_ref) = input.runtime.model_ref.clone() else {
-        return Ok(CheckReport {
-            text: format!(
+        return Ok(test_report(
+            "failed",
+            format!(
                 "Проверка проекта завершилась ошибкой.\n{}",
                 test_result.output
             ),
-            status: "failed",
-            stage: "tests",
-            project: Some(project),
-            git_dirty: Some(git_dirty),
-            exit_code,
-            timed_out,
-            model_calls: 0,
-            model_finish_reason: None,
-        });
+        ));
     };
     let diagnostic = diagnostic_prompt(input, project, git_dirty, &test_result);
     // The explanation uses only this bounded diagnostic, not the full tool result.
@@ -199,8 +196,9 @@ fn check_project(
     };
     let explanation = into_message_text(into_response_output_message(PHASE, response)?);
 
-    Ok(CheckReport {
-        text: format!(
+    let mut report = test_report(
+        "failed",
+        format!(
             "Проверка проекта завершилась ошибкой.\n\n- Тип: `{}` (`{}`)\n- Команда: `{}`\n- Exit code: {}\n- Рабочее дерево: {}\n\nОбъяснение модели:\n{}",
             project.kind,
             project.marker,
@@ -211,15 +209,10 @@ fn check_project(
             git_state(git_dirty),
             explanation,
         ),
-        status: "failed",
-        stage: "tests",
-        project: Some(project),
-        git_dirty: Some(git_dirty),
-        exit_code,
-        timed_out,
-        model_calls: 1,
-        model_finish_reason,
-    })
+    );
+    report.model_calls = 1;
+    report.model_finish_reason = model_finish_reason;
+    Ok(report)
 }
 
 fn run_tool(

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { message, reply, toolReply } from "../../../tests/fixtures/workflow-model.mjs";
-import { preparation } from "../compaction.mjs";
+import { preparation, preparationFromJsonLine } from "../compaction.mjs";
 import { workflow } from "../loop.mjs";
 import { checkpointedRead } from "../../../tests/fixtures/workflow-bound-read.mjs";
 const request = {
@@ -44,6 +44,25 @@ test("Pi compact uses the bound model and retains the latest user turn", async (
     assert.equal(result.result.output.messages.at(-1).id, messages.at(-1).id);
     assert.match(result.result.output.messages[0].parts[0].payload.Text.text, /Earlier work summary/);
 });
+test("Pi compact no-op skips plain user text but still reports the first unsupported row", async () => {
+    const plain = message("User", "keep this input");
+    const bad = payload => ({ ...plain, parts: [{ ...plain.parts[0], payload }] });
+    const first = bad({ FileRef: { path: "description only" } });
+    const later = bad({ Other: {} });
+    const compact = messages => preparationFromJsonLine({
+        event: {
+            event: "before_context",
+            input: { request, token_estimate: 1, reason: "pi_before_sampling" },
+            output: { changed: false, messages },
+        },
+    }, {
+        signal: new AbortController().signal,
+        hostCall() { throw new Error("Below-threshold preparation must not call the host"); },
+    });
+    assert.deepEqual(await compact([plain]), { result: { action: "continue" } });
+    await assert.rejects(compact([plain, first, later]), /Unsupported Pi message part: FileRef/);
+});
+
 test("upstream loop dispatches the model call once through the bound registry and checkpoints before it", async () => {
     const history = [message("User", "read the file")],
         estimates = [],
@@ -102,4 +121,48 @@ test("upstream loop dispatches the model call once through the bound registry an
     // Current user, then fresh model usage + tool result.
     assert.deepEqual(estimates, [4, 108 + 3]);
     assert.equal(trace.filter((m) => m === "host.tools.execute").length, 1);
+});
+
+test("Pi estimates use Core's count without overwriting saved native counters", async () => {
+    for (const legacy of [false, true]) {
+        const prior = message("Assistant", "original");
+        const usage = { input: 10, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 17 };
+        prior.metadata = { pi_native: legacy ? { content: [], usage } : { header: { usage } } };
+        const history = [prior, message("User", "next")];
+        const original = structuredClone(history);
+        let estimate, prepared, requested;
+        const result = await workflow(
+            {
+                task: { cwd: "/work", text: "next" },
+                history,
+                runtime: { instructions: [], model_ref: request.model, reasoning: request.reasoning,
+                    model_context: [{ kind: "usage", total_tokens: 101, last_tokens: 101 }] },
+            },
+            {
+                signal: new AbortController().signal,
+                async hostCall(method, p) {
+                    if (method === "host.context.build") return { chunks: [] };
+                    if (method === "host.tools.select") return { output: { tools: [] } };
+                    if (method === "host.context.prepare") {
+                        estimate = p.input.token_estimate;
+                        prepared = structuredClone(p.input.messages);
+                        return { output: { messages: p.input.messages, changed: false }, target: null };
+                    }
+                    if (method === "host.model.stream.start") {
+                        requested = structuredClone(p.request.messages);
+                        return { stream_id: "fixture" };
+                    }
+                    if (method === "host.model.stream.next") return { type: "response", response: reply("done") };
+                    if (method === "host.history.checkpoint") return { revision: null };
+                    if (method === "host.events.emit") return {};
+                    throw new Error(method);
+                },
+            },
+        );
+        assert.equal(result.status, "success", JSON.stringify(result.failure));
+        assert.ok(estimate >= 101);
+        assert.deepEqual(prepared, original);
+        assert.deepEqual(requested, original);
+        assert.deepEqual(history, original);
+    }
 });

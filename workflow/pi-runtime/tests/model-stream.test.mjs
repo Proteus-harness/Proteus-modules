@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { appendModelReply, preparedHistory } from "../../../components/module-runtime-js/canonical.mjs";
 import { receiveModelResponse } from "../../../components/module-runtime-js/model-stream.mjs";
 
 const request = {model: {provider:"lab", model:"flash"}, messages: [{tool_result:"append already accepted"}]};
@@ -44,4 +45,22 @@ test("user cancellation interrupts backoff without a new model call", async () =
         return 60000;
     }), {name:"AbortError"});
     assert.deepEqual(attempts, [request]);
+});
+
+test("a model reply follows a prepared prefix exactly once, even without a durable ACK", () => {
+    const prefix = Object.freeze([{id:"user"}]);
+    const answer = {messages:[{id:"answer"}]};
+    const prepared = () => preparedHistory({compactions:[]}, prefix, {messages:prefix}, "before_sampling");
+    for (const current of [prefix, [...prefix]]) {
+        const progress = prepared();
+        const working = appendModelReply(current, progress, answer);
+        assert.notEqual(working, prefix);
+        if (current !== prefix) assert.equal(working, current);
+        assert.equal(progress.history_replacement, prefix);
+        assert.deepEqual(progress.new_messages, answer.messages);
+        assert.deepEqual(working, [...prefix, ...progress.new_messages]);
+    }
+    const pending = prepared();
+    assert.equal(appendModelReply(prefix, pending, answer, true), prefix);
+    assert.deepEqual(pending.new_messages, answer.messages);
 });

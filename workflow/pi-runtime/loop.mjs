@@ -10,7 +10,7 @@ import { resolveModel } from "./model-catalog.mjs";
 import { piPromptMarker } from "../../components/pi-runtime-js/prompt-chunk.mjs";
 import { executionCall } from "./tool-arguments.mjs";
 import * as workflowEvents from "../../components/module-runtime-js/workflow-events.mjs";
-import { appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
+import { appendModelReply, appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
 import { assistant, finishedStream, piMessages } from "../../components/pi-runtime-js/messages.mjs";
 import { piResultFields } from "../../components/pi-runtime-js/tool-result.mjs";
 import { codingPackage, codingToolNames } from "../../components/pi-runtime-js/coding-profile.mjs";
@@ -51,12 +51,12 @@ function initialLoopHistory(history, model, prompt) {
         if (anchor >= 0) {
             const row = projected[anchor];
             const usage = row.usage;
-            const native = first ? messages[anchor].metadata?.pi_native : undefined;
-            // New counters belong to the SDK row; saved native counters already share the journal object.
-            if (first && usage && typeof usage === "object"
-                && usage !== native?.header?.usage && usage !== native?.usage) {
-                projected[anchor] = { ...row, usage: { ...usage, totalTokens: usageAnchor.tokens } };
-            } else usage.totalTokens = usageAnchor.tokens;
+            // A native header can alias the journal even after a fresh projection.
+            // Core's estimate belongs only to the estimator, not the SDK or saved history.
+            if (usage && typeof usage === "object") {
+                projected[anchor] = { ...row, usage: Array.isArray(usage) ? usage.slice() : { ...usage } };
+            }
+            projected[anchor].usage.totalTokens = usageAnchor.tokens;
         }
         first = undefined;
         return estimateContextTokens(projected).tokens;
@@ -162,8 +162,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             if (answer.stopReason === "error")
                 throw new Error("Pi model stopped with " + reply.finish_reason);
             usageAnchor = { id: reply.messages.at(-1)?.id, tokens: answer.usage.totalTokens };
-            messages.push(...reply.messages);
-            progress.new_messages.push(...reply.messages);
+            messages = appendModelReply(messages, progress, reply);
             for (const call of reply.tool_calls)
                 pending.set(call.id, reserveToolResult(
                     call.id,

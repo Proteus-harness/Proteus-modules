@@ -1,6 +1,10 @@
 //! Acknowledged results retain their host-reserved canonical identities.
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const INDEXED_BATCH: usize = 4;
+// For a short history the join's extra batch lookup costs more than scans.
+const INDEXED_JOIN_MIN_MESSAGES: usize = 2_048;
 
 impl TurnScaffold {
     pub(super) fn retire_acknowledged_results(
@@ -8,18 +12,14 @@ impl TurnScaffold {
         messages: &[CanonicalMessage],
     ) -> Result<(), ProcessModuleError> {
         // A small batch is cheaper to check directly than to index.
-        let index = (self.result_bindings.len() >= 4)
-            .then(|| index_accepted_results(messages, &self.result_bindings));
+        let index = (self.result_bindings.len() >= INDEXED_BATCH)
+            .then(|| index_accepted_results(messages, |id| self.result_bindings.contains_key(id)));
         let mut completed = Vec::new();
         for (call_id, binding) in &self.result_bindings {
             // Keep error precedence and all-or-nothing retirement by checking
             // in binding order, not by the order of accepted history.
             let accepted = match &index {
-                Some(index) => match index.get(call_id.as_str()) {
-                    Some(Some(accepted)) => Some(*accepted),
-                    Some(None) => return Err(duplicate_accepted_result()),
-                    None => None,
-                },
+                Some(index) => indexed_result(messages, index.get(call_id.as_str()).copied())?,
                 None => accepted_result(messages, call_id)?,
             };
             if let Some((message, result)) = accepted {
@@ -39,12 +39,37 @@ impl TurnScaffold {
 
     pub(crate) fn append_tool_results(
         &mut self,
+        results: Vec<ToolResult>,
+    ) -> Result<(), ProcessModuleError> {
+        if let Some(positions) = joined_positions(&self.persistent_messages, &results) {
+            let mut positions = positions.into_iter();
+            self.append_results(results, move |messages, _| {
+                indexed_result(messages, positions.next().expect("one location per result"))
+            })
+        } else {
+            self.append_results(results, accepted_result)
+        }
+    }
+
+    pub(crate) fn append_tool_result(
+        &mut self,
+        result: ToolResult,
+    ) -> Result<(), ProcessModuleError> {
+        self.append_results(std::iter::once(result), accepted_result)
+    }
+
+    fn append_results(
+        &mut self,
         results: impl IntoIterator<Item = ToolResult>,
+        mut lookup: impl for<'a> FnMut(
+            &'a [CanonicalMessage],
+            &str,
+        )
+            -> Result<Option<AcceptedResult<'a>>, ProcessModuleError>,
     ) -> Result<(), ProcessModuleError> {
         for result in results {
             let call_id = result.call_id.clone();
-            if let Some((message, accepted)) = accepted_result(&self.persistent_messages, &call_id)?
-            {
+            if let Some((message, accepted)) = lookup(&self.persistent_messages, &call_id)? {
                 if !accepted.same_outcome_ignoring_duration(&result) {
                     return Err(ProcessModuleError::new(
                         "joined tool result differs from its accepted checkpoint outcome",
@@ -72,6 +97,34 @@ impl TurnScaffold {
 }
 
 type AcceptedResult<'a> = (&'a CanonicalMessage, &'a ToolResult);
+type Location = (usize, usize);
+// Outer None is absent, inner None is a duplicate.
+type IndexedLocation = Option<Option<Location>>;
+
+fn joined_positions(
+    messages: &[CanonicalMessage],
+    results: &[ToolResult],
+) -> Option<Vec<IndexedLocation>> {
+    if results.len() < INDEXED_BATCH || messages.len() < INDEXED_JOIN_MIN_MESSAGES {
+        return None;
+    }
+    let mut ids = HashSet::with_capacity(results.len());
+    if !results
+        .iter()
+        .all(|result| ids.insert(result.call_id.as_str()))
+    {
+        // A duplicate in the batch can observe the message just appended
+        // for its first occurrence. Keep those joins sequential.
+        return None;
+    }
+    let index = index_accepted_results(messages, |id| ids.contains(id));
+    Some(
+        results
+            .iter()
+            .map(|r| index.get(r.call_id.as_str()).copied())
+            .collect(),
+    )
+}
 
 fn tool_result_parts(messages: &[CanonicalMessage]) -> impl Iterator<Item = AcceptedResult<'_>> {
     messages.iter().flat_map(|message| {
@@ -87,20 +140,41 @@ fn tool_result_parts(messages: &[CanonicalMessage]) -> impl Iterator<Item = Acce
 
 fn index_accepted_results<'a>(
     messages: &'a [CanonicalMessage],
-    bindings: &HashMap<String, WorkflowToolResultBinding>,
-) -> HashMap<&'a str, Option<AcceptedResult<'a>>> {
+    includes: impl Fn(&str) -> bool,
+) -> HashMap<&'a str, Option<Location>> {
     let mut index = HashMap::new();
-    for (message, result) in tool_result_parts(messages) {
-        let id = result.call_id.as_str();
-        if bindings.contains_key(id) {
-            // Present with no pair means duplicate, not absent.
-            index
-                .entry(id)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some((message, result)));
+    for (row, message) in messages.iter().enumerate() {
+        for (column, part) in message.parts.iter().enumerate() {
+            if let ContentPart::ToolResult { result } = &part.payload {
+                let id = result.call_id.as_str();
+                if includes(id) {
+                    // Present with no pair means duplicate, not absent.
+                    index
+                        .entry(id)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some((row, column)));
+                }
+            }
         }
     }
     index
+}
+
+fn indexed_result(
+    messages: &[CanonicalMessage],
+    position: IndexedLocation,
+) -> Result<Option<AcceptedResult<'_>>, ProcessModuleError> {
+    match position {
+        None => Ok(None),
+        Some(None) => Err(duplicate_accepted_result()),
+        Some(Some((row, part))) => {
+            let message = &messages[row];
+            let ContentPart::ToolResult { result } = &message.parts[part].payload else {
+                unreachable!("indexed part is a tool result");
+            };
+            Ok(Some((message, result)))
+        }
+    }
 }
 
 fn accepted_result<'a>(
@@ -123,14 +197,11 @@ fn duplicate_accepted_result() -> ProcessModuleError {
 mod tests {
     use super::*;
     use proteus_contracts::domain::{ToolCall, new_message_id};
+    use proteus_contracts::model_standard::MessageRole;
     use serde_json::json;
 
-    #[test]
-    fn indexed_ack_requires_all_identities_to_match_before_retiring_any_binding() {
-        let binding = |id| WorkflowToolResultBinding::new(ToolCall::new(id, "fixture", json!({})));
-        let a = binding("a");
-        let b = binding("b");
-        let mut turn = TurnScaffold {
+    fn make_turn(result_bindings: HashMap<String, WorkflowToolResultBinding>) -> TurnScaffold {
+        TurnScaffold {
             model_messages: vec![],
             persistent_messages: vec![],
             current_user_message_id: new_message_id(),
@@ -141,13 +212,21 @@ mod tests {
             compactions: vec![],
             history_replacement_len: None,
             pending_preparation: None,
-            result_bindings: HashMap::from([
-                ("a".into(), a.clone()),
-                ("b".into(), b.clone()),
-                ("c".into(), binding("c")),
-                ("d".into(), binding("d")),
-            ]),
-        };
+            result_bindings,
+        }
+    }
+
+    #[test]
+    fn indexed_ack_requires_all_identities_to_match_before_retiring_any_binding() {
+        let binding = |id| WorkflowToolResultBinding::new(ToolCall::new(id, "fixture", json!({})));
+        let a = binding("a");
+        let b = binding("b");
+        let mut turn = make_turn(HashMap::from([
+            ("a".into(), a.clone()),
+            ("b".into(), b.clone()),
+            ("c".into(), binding("c")),
+            ("d".into(), binding("d")),
+        ]));
         let matched = a.message(ToolResult::ok("a".into(), "accepted"));
         let mismatched =
             crate::history::tool_result_message(ToolResult::ok("b".into(), "wrong identity"));
@@ -193,5 +272,44 @@ mod tests {
         assert_eq!(turn.result_bindings.len(), 3);
         assert!(!turn.result_bindings.contains_key("a"));
         assert_eq!(turn.result_bindings.get("b"), Some(&b));
+    }
+
+    #[test]
+    fn indexed_join_keeps_earlier_append_and_stops_at_the_first_bad_result() {
+        let ids = ["appended", "accepted", "duplicate", "after-error"];
+        let mut turn = make_turn(
+            ids.into_iter()
+                .map(|id| {
+                    (
+                        id.to_owned(),
+                        WorkflowToolResultBinding::new(ToolCall::new(id, "fixture", json!({}))),
+                    )
+                })
+                .collect(),
+        );
+        turn.persistent_messages = (0..INDEXED_JOIN_MIN_MESSAGES)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "fixture"))
+            .collect();
+        let result = |id: &str| ToolResult::ok(id.to_owned(), "fixture data");
+        let accepted = turn.result_bindings["accepted"].message(result("accepted"));
+        let duplicate = turn.result_bindings["duplicate"].message(result("duplicate"));
+        turn.persistent_messages
+            .extend([accepted, duplicate.clone(), duplicate]);
+        let appended_id = turn.result_bindings["appended"].message_id;
+        assert_eq!(
+            turn.append_tool_results(ids.into_iter().map(result).collect())
+                .unwrap_err()
+                .message,
+            "accepted history has duplicate tool result calls"
+        );
+        assert_eq!(
+            turn.persistent_messages.len(),
+            INDEXED_JOIN_MIN_MESSAGES + 4
+        );
+        assert_eq!(turn.model_messages[0].id, appended_id);
+        assert_eq!(turn.persistent_messages.last().unwrap().id, appended_id);
+        assert_eq!(turn.result_bindings.len(), 2);
+        assert!(turn.result_bindings.contains_key("duplicate"));
+        assert!(turn.result_bindings.contains_key("after-error"));
     }
 }

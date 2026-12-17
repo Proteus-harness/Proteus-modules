@@ -20,7 +20,7 @@ export function textParts(message) {
 }
 
 /** Canonical -> native durable message shapes. No private database or HTTP. */
-export async function nativeContext(input, messages, config = {}) {
+export async function nativeContext(input, messages, config = {}, contextRow) {
     const request = input.request;
     const ref = nativeModelRef(request.model);
     const { providerID, id: modelID } = ref;
@@ -42,9 +42,9 @@ export async function nativeContext(input, messages, config = {}) {
         });
     });
     const native = [];
-    for (const message of messages) {
+    function project(message) {
         const previous = message.metadata?.opencode_compaction;
-        if (previous) { native.push({ ...previous, id: message.id, type: "compaction", status: "completed" }); continue; }
+        if (previous) { native.push({ ...previous, id: message.id, type: "compaction", status: "completed" }); return; }
         const common = { id: message.id, metadata: message.metadata ?? undefined };
         if (message.role === "User") {
             const files = [];
@@ -77,6 +77,12 @@ export async function nativeContext(input, messages, config = {}) {
             native.push({ ...common, type: "assistant", model: message.metadata?.opencode_model ?? ref, content,
                 ...(message.metadata?.opencode_tokens ? { tokens: message.metadata.opencode_tokens } : {}) });
         } else if (message.role !== "Tool") throw new Error(`Unsupported canonical role ${message.role}`);
+    }
+    // Insert while projecting: no second history vector or new tool-result pass.
+    let index = 0;
+    for (const message of messages) {
+        if (contextRow?.anchor === index++) project(contextRow.msg);
+        project(message);
     }
     const tools = { definitions: (request.tools ?? []).map(tool => nativeToolDefinition(tool, true)) };
     const system = await nativeSystemPrompt(request.model, tools.definitions.map(tool => tool.name));
