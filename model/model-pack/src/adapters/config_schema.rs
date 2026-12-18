@@ -44,7 +44,20 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
     .with_default(implementation);
     let fields = match selected {
         Implementation::Compatible => return custom_server(config, identity),
-        Implementation::Codex => vec![identity], // Login belongs to the package action.
+        Implementation::Codex => {
+            // Keep login, endpoints and secrets managed by the subscription.
+            // Reuse the same constraints and section descriptions as Responses.
+            let mut fields = vec![identity];
+            add_cache_fields(&mut fields);
+            let response = response_section();
+            fields.push(response(context_budget()));
+            let websocket = config
+                .get("base_url")
+                .and_then(Value::as_str)
+                .is_none_or(|url| url == super::codex_auth::CODEX_BASE_URL);
+            add_transport_fields(&mut fields, websocket);
+            fields
+        }
         Implementation::OpenAi => vec![identity, api_key(OPENAI_HINT)],
         Implementation::Anthropic => vec![identity, api_key(ANTHROPIC_HINT)],
         Implementation::OpenCodeGo => vec![identity, api_key(GO_HINT)],
@@ -88,14 +101,108 @@ fn section(
     }
 }
 
-/// Only a user-defined Responses endpoint exposes transport, compatibility,
-/// credential sources and cache overrides. The adapter still reads all keys
+fn cache_section() -> impl Fn(Field) -> Field {
+    section(
+        "cache",
+        "Кэширование",
+        "Подсказки серверу для повторного использования входного контекста.",
+        None,
+    )
+}
+
+fn response_section() -> impl Fn(Field) -> Field {
+    section(
+        "response",
+        "Ответ модели",
+        "Локальный бюджет контекста и параметры ответа, принимаемые провайдером.",
+        None,
+    )
+}
+
+fn network_section() -> impl Fn(Field) -> Field {
+    section(
+        "network",
+        "Сеть и диагностика",
+        "Транспорт, каталог моделей и технические параметры подключения.",
+        None,
+    )
+}
+
+fn add_cache_fields(fields: &mut Vec<Field>) {
+    let cache = cache_section();
+    fields.push(cache(
+        Field::new(
+            "prompt_cache",
+            "Подсказки кэширования",
+            "Передавать провайдеру подсказки кэширования входного контекста. Попадание определяет сервер; это не локальное хранение готовых ответов, и включение не гарантирует cache hit.",
+            Kind::Boolean {},
+        )
+        .with_default(true),
+    ));
+    fields.push(cache(
+        Field::new(
+            "prompt_cache_key",
+            "Ключ кэша",
+            "При пустом значении используется ключ из запроса, когда он есть. Совпадение ключа не гарантирует попадание в кэш.",
+            Kind::text(),
+        ),
+    ));
+}
+
+fn context_budget() -> Field {
+    const POSITIVE_U32: Kind = Kind::Integer {
+        minimum: Some(1),
+        maximum: Some(u32::MAX as i64),
+    };
+    Field::new(
+            "max_input_tokens",
+            "Бюджет входного контекста",
+            "Локальный предел входных токенов, объявляемый адаптером. Используется для бюджета контекста в Proteus; не увеличивает окно модели на сервере. Без значения адаптер не объявляет свой предел.",
+            POSITIVE_U32,
+        )
+        .unit("токенов")
+}
+
+fn add_transport_fields(fields: &mut Vec<Field>, websocket: bool) {
+    let network = network_section();
+    fields.push(network(
+        Field::new(
+            REQUEST_MAX_RETRIES.key,
+            "Повторы запроса",
+            "Повторы при транспортных ошибках и HTTP 5xx; значения выше 100 ограничиваются сотней.",
+            Kind::integer(0),
+        )
+        .with_default(REQUEST_MAX_RETRIES.default),
+    ));
+    fields.push(network(
+        Field::new(
+            STREAM_IDLE_TIMEOUT_MS.key,
+            "Ожидание фрагмента",
+            "Срок ожидания следующего события ответа.",
+            Kind::integer(0),
+        )
+        .with_default(STREAM_IDLE_TIMEOUT_MS.default)
+        .unit("мс"),
+    ));
+    fields.push(network(
+        Field::new(
+            "responses_websocket",
+            "WebSocket Responses",
+            "Передавать только продолжение на совместимых серверах. При отказе подключения используется HTTP.",
+            Kind::Boolean {},
+        )
+        .with_default(websocket),
+    ));
+}
+
+/// Only a user-defined endpoint exposes compatibility and credential sources. The adapter still reads all keys
 /// already present in a profile, including ones absent from this form.
 fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
     const POSITIVE_U32: Kind = Kind::Integer {
         minimum: Some(1),
         maximum: Some(u32::MAX as i64),
     };
+
     let mut fields = Vec::new();
 
     let connection = section(
@@ -160,29 +267,8 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
         "Для списка моделей укажите ключ или его источник явно. Для чата по умолчанию используется OPENAI_API_KEY.",
     )));
 
-    let cache = section(
-        "cache",
-        "Кэширование",
-        "Подсказки серверу для повторного использования входного контекста.",
-        None,
-    );
-    fields.push(cache(
-        Field::new(
-            "prompt_cache",
-            "Подсказки кэширования",
-            "Передавать провайдеру подсказки кэширования входного контекста. Попадание определяет сервер; это не локальное хранение готовых ответов, и включение не гарантирует cache hit.",
-            Kind::Boolean {},
-        )
-        .with_default(true),
-    ));
-    fields.push(cache(
-        Field::new(
-            "prompt_cache_key",
-            "Ключ кэша",
-            "При пустом значении используется ключ из запроса, когда он есть. Совпадение ключа не гарантирует попадание в кэш.",
-            Kind::text(),
-        ),
-    ));
+    add_cache_fields(&mut fields);
+    let cache = cache_section();
     fields.push(cache(Field::new(
         "prompt_cache_retention",
         "Хранение кэша",
@@ -190,21 +276,8 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
         Kind::text(),
     )));
 
-    let response = section(
-        "response",
-        "Ответ модели",
-        "Локальный бюджет контекста и параметры ответа, принимаемые провайдером.",
-        None,
-    );
-    fields.push(response(
-        Field::new(
-            "max_input_tokens",
-            "Бюджет входного контекста",
-            "Локальный предел входных токенов, объявляемый адаптером. Используется для бюджета контекста в Proteus; не увеличивает окно модели на сервере. Без значения адаптер не объявляет свой предел.",
-            POSITIVE_U32,
-        )
-        .unit("токенов"),
-        ));
+    let response = response_section();
+    fields.push(response(context_budget()));
     for (key, title) in [
         ("verbosity", "Подробность ответа"),
         ("default_verbosity", "Подробность по умолчанию"),
@@ -404,12 +477,7 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
         },
     )));
 
-    let network = section(
-        "network",
-        "Сеть и диагностика",
-        "Транспорт, каталог моделей и технические параметры подключения.",
-        None,
-    );
+    let network = network_section();
     for (key, title, description) in [
         (
             "user_agent",
@@ -424,39 +492,12 @@ fn custom_server(config: &Value, identity: Field) -> ModuleConfigSchema {
     ] {
         fields.push(network(Field::new(key, title, description, Kind::text())));
     }
-    fields.push(network(
-        Field::new(
-            REQUEST_MAX_RETRIES.key,
-            "Повторы запроса",
-            "Повторы при транспортных ошибках и HTTP 5xx; значения выше 100 ограничиваются сотней.",
-            Kind::integer(0),
-        )
-        .with_default(REQUEST_MAX_RETRIES.default),
-    ));
-    fields.push(network(
-        Field::new(
-            STREAM_IDLE_TIMEOUT_MS.key,
-            "Ожидание фрагмента",
-            "Срок ожидания следующего события ответа.",
-            Kind::integer(0),
-        )
-        .with_default(STREAM_IDLE_TIMEOUT_MS.default)
-        .unit("мс"),
-    ));
+    add_transport_fields(&mut fields, false);
     fields.push(network(
         Field::new(
             "codex_gateway",
             "Шлюз Codex (Sub2API)",
             "Дополнить список моделей уровнями из /models?format=codex и использовать формат OpenAI Responses для ultra и persistent.",
-            Kind::Boolean {},
-        )
-        .with_default(false),
-    ));
-    fields.push(network(
-        Field::new(
-            "responses_websocket",
-            "WebSocket Responses",
-            "Передавать только продолжение на совместимых серверах. При отказе подключения используется HTTP.",
             Kind::Boolean {},
         )
         .with_default(false),

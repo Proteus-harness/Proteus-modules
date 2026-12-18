@@ -222,7 +222,21 @@ fn creation_templates_present_only_actions_the_user_can_change() {
         let expected: &[&str] = match implementation {
             "openai_codex" => {
                 assert!(preset.get("auth").is_some());
-                assert_eq!(fields.len(), 1);
+                assert_eq!(fields.len(), 7);
+                for name in [
+                    "max_input_tokens",
+                    "prompt_cache",
+                    "prompt_cache_key",
+                    "request_max_retries",
+                    "stream_idle_timeout_ms",
+                    "responses_websocket",
+                ] {
+                    assert!(field(fields, name).advanced);
+                }
+                assert_eq!(
+                    field(fields, "responses_websocket").default,
+                    Some(json!(true))
+                );
                 &[]
             }
             "openai" | "anthropic" | "opencode_go" => {
@@ -264,7 +278,15 @@ fn stored_overrides_do_not_turn_a_preset_into_a_custom_server() {
         config["request_max_retries"] = json!(9);
         let original = config.clone();
         let schema = config_schema(&config);
-        assert_eq!(schema, fresh);
+        if implementation == "openai_codex" {
+            assert_eq!(
+                field(&schema.fields, "responses_websocket").default,
+                Some(json!(false))
+            );
+            assert_eq!(schema.fields.len(), fresh.fields.len());
+        } else {
+            assert_eq!(schema, fresh);
+        }
         let wire = serde_json::to_string(&schema).unwrap();
         assert!(!wire.contains("private-override"));
         assert_eq!(
