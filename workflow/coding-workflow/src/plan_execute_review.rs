@@ -2,8 +2,8 @@ use crate::{MAX_TOOL_ROUNDS, PLAN_EXECUTE_REVIEW_MODULE_ID};
 use crate::{
     host::execute_or_handle_tool,
     metadata::{insert_metadata, output_metadata_with_extra, with_workflow_phase},
-    output_text::{output_text_from_rendered, rendered_message_text},
-    sampling::{SamplingStep, sample_step},
+    output_text::rendered_message_text,
+    sampling::{SamplingStep, checkpoint_output_text, sample_step},
     scaffold::TurnScaffold,
     token_accounting::LastModelUsage,
     validation::response_output_message,
@@ -99,10 +99,7 @@ fn run_phase(
         });
         let start = turn.model_messages.len();
         if run_tools {
-            let saved = turn.persistent_messages.len();
-            turn.persistent_messages.extend(messages);
-            turn.model_messages
-                .extend_from_slice(&turn.persistent_messages[saved..]);
+            turn.append_shared_messages(messages);
         } else {
             turn.model_messages.extend(messages);
         }
@@ -151,17 +148,9 @@ fn run_loop(
         },
     )?;
 
-    // Keep the provider's answer across the checkpoint without copying its
-    // entire message. The fallback still uses the acknowledged history.
-    let text = rendered_message_text(response_output_message("review", &final_response)?);
-    turn.model_messages
-        .extend(final_response.messages.iter().cloned());
-    turn.persistent_messages.extend(final_response.messages);
-    turn.checkpoint(host, &[])?;
-    let text = output_text_from_rendered(
-        text,
-        &turn.model_messages[turn.current_turn_messages_start..],
-    );
+    // Review rejects an invalid final response before updating history.
+    let rendered = rendered_message_text(response_output_message("review", &final_response)?);
+    let text = checkpoint_output_text(turn, host, final_response, Ok(rendered))?;
     let metadata = output_metadata_with_extra(
         PLAN_EXECUTE_REVIEW_MODULE_ID,
         input,

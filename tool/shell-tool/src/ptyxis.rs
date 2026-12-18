@@ -287,7 +287,7 @@ fn read_bounded_file(path: &Path) -> Result<BoundedBuffer> {
             .read_to_end(&mut tail)?;
         buffer.push(&tail);
     }
-    buffer.original_len = usize::try_from(length).unwrap_or(usize::MAX);
+    buffer.set_reported_len(usize::try_from(length).unwrap_or(usize::MAX));
     Ok(buffer)
 }
 
@@ -321,7 +321,7 @@ mod bounded_preview_tests {
         let output = super::read_bounded_file(file.path()).unwrap();
         assert!(output.truncated());
         assert!(
-            output.head.len() + output.tail.len()
+            output.len()
                 <= crate::HEAD_LIMIT_BYTES + crate::TAIL_LIMIT_BYTES
         );
         let text = output.into_text();

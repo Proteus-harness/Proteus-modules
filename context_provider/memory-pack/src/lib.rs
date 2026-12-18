@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
+use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip};
 use proteus_contracts::{
     domain::{MemoryItem, MemoryQuery},
     process_module::{ModuleRegistry, ProcessModuleError},
@@ -89,28 +90,10 @@ impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
     }
 }
 
-// These shapes have neither floating-point normalization nor unbounded nesting.
-// Keep dollar-prefixed map keys on the old path: serde_json can reserve them
-// for special representations depending on the enabled feature set.
-fn stable_metadata(metadata: &serde_json::Value) -> bool {
-    let scalar = |value: &serde_json::Value| {
-        matches!(
-            value,
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_)
-        )
-    };
-    match metadata {
-        serde_json::Value::Object(fields) => {
-            fields.iter().all(|(k, v)| !k.starts_with('$') && scalar(v))
-        }
-        value => scalar(value),
-    }
-}
-
 fn encode_memory_line(item: &MemoryItem) -> Result<Vec<u8>> {
     let item_json = serde_json::to_string(item)?;
     // Preserve legacy numeric/depth normalization for nontrivial metadata.
-    let mut line = if stable_metadata(&item.metadata) {
+    let mut line = if can_skip_metadata_roundtrip(&item.metadata, DirectMetadata::JsonlFlat) {
         item_json.into_bytes()
     } else {
         let normalized: MemoryItem =

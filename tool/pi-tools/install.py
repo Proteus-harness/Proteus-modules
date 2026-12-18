@@ -3,7 +3,6 @@
 import argparse
 from pathlib import Path
 from runpy import run_path
-import subprocess
 
 
 def main():
@@ -11,13 +10,13 @@ def main():
     parser.add_argument("--prefix", required=True, type=Path)
     args = parser.parse_args()
     source = Path(__file__).resolve().parent
-    subprocess.run(["npm", "ci", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund"], cwd=source, check=True)
-    prefix = args.prefix.resolve()
     modules = source.parents[1]
-    install = run_path(str(modules / "components/module-runtime-js/_install.py"))["install_runtime"]
+    runtime = run_path(str(modules / "components/module-runtime-js/_install.py"))
+    runtime["prepare_dependencies"](source, omit_dev=True)
+    prefix = args.prefix.resolve()
     files = ("adapter.mjs", "package-entry.mjs", "worker.mjs", "package.json",
              "package-lock.json", "README.md", "NOTICE", "LICENSE.upstream")
-    launcher = install(
+    launcher = runtime["install_runtime"](
         source, prefix, "pi", "tool/pi-tools", files=files,
         components=("workflow/pi-runtime", "components/module-runtime-js", "components/pi-runtime-js",
                     "components/model-runtime-js", "model/pi-provider"),

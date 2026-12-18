@@ -1,9 +1,4 @@
-fn main() {
-    proteus_module_runtime::main(
-        env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_VERSION"),
-        include_str!("../exports.json"),
-        |registry, _binding| Ok(code_mode::register_modules(registry)?),
-        |_binding| Some(code_mode::config_schema()),
-    );
-}
+proteus_module_runtime::static_registry_main!(
+    code_mode::register_modules,
+    code_mode::config_schema,
+);

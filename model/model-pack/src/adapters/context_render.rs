@@ -83,6 +83,14 @@ pub(super) fn instruction_text(instructions: &[InstructionBlock]) -> String {
     let mut nonblank = instructions
         .iter()
         .filter(|block| nonblank_instruction(block));
+    // Already-ordered requests need neither reference scratch nor a stable sort.
+    // Check priorities only; paragraph assembly still owns blank filtering.
+    if instructions.len() > 4 && instructions.is_sorted_by_key(priority) {
+        return join_paragraphs(
+            String::new(),
+            nonblank.map(|block| block.text.as_str()),
+        );
+    }
     let Some(first) = nonblank.next() else {
         return String::new();
     };
@@ -214,4 +222,14 @@ fn file_reference_keeps_native_path_display_and_body_bytes() {
             );
         }
     }
+}
+
+#[test]
+fn ordered_instruction_text_keeps_equal_priority_and_skips_blank_blocks() {
+    use crate::model_standard::InstructionKind;
+    let instructions = [
+        (" a ", 100), ("\u{2003}", 100), ("b 🦀", 100), ("\t", 50),
+        (" c\r\n", 50), ("", 10), ("d", 0),
+    ].map(|(text, priority)| InstructionBlock::new(InstructionKind::Project, text, priority));
+    assert_eq!(instruction_text(&instructions), " a \n\nb 🦀\n\n c\r\n\n\nd");
 }

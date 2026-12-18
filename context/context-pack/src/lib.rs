@@ -38,42 +38,23 @@ const SIMPLE_MODULE_ID: &str = "simple";
 const REPO_AWARE_MODULE_ID: &str = "repo_aware";
 const CODEX_CONTEXT_MODULE_ID: &str = "codex_context";
 
-#[derive(Default)]
-pub struct SimpleContextBuilderModule;
-
-#[derive(Default)]
-pub struct RepoAwareContextBuilderModule;
-
-#[derive(Default)]
-pub struct CodexContextBuilderModule;
-
-impl ContextBuilderModule for SimpleContextBuilderModule {
-    fn build_json(
-        &self,
-        input_json: String,
-        host: &mut ContextBuilderModuleHostMut<'_>,
-    ) -> Result<String, ProcessModuleError> {
-        build_json(input_json, host, build_simple_context)
-    }
+enum ContextBuilder {
+    Simple,
+    RepoAware,
+    Codex,
 }
 
-impl ContextBuilderModule for RepoAwareContextBuilderModule {
+impl ContextBuilderModule for ContextBuilder {
     fn build_json(
         &self,
         input_json: String,
         host: &mut ContextBuilderModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        build_json(input_json, host, build_repo_aware_context)
-    }
-}
-
-impl ContextBuilderModule for CodexContextBuilderModule {
-    fn build_json(
-        &self,
-        input_json: String,
-        host: &mut ContextBuilderModuleHostMut<'_>,
-    ) -> Result<String, ProcessModuleError> {
-        build_json(input_json, host, build_codex_context)
+        match self {
+            Self::Simple => build_json(input_json, host, build_simple_context),
+            Self::RepoAware => build_json(input_json, host, build_repo_aware_context),
+            Self::Codex => build_json(input_json, host, build_codex_context),
+        }
     }
 }
 
@@ -207,8 +188,8 @@ fn build_ordered_context(
         Repo(_) => REPO_AWARE_MODULE_ID,
         Codex(_) => CODEX_CONTEXT_MODULE_ID,
     };
-    let chunks = apply_byte_budget(chunks, *setting!(max_context_bytes))?;
-    Ok(project_context_bundle(id, providers.len(), chunks))
+    let (chunks, estimate) = apply_byte_budget(chunks, *setting!(max_context_bytes))?;
+    Ok(project_context_bundle(id, providers.len(), chunks, estimate))
 }
 
 fn project_instruction_chunks(
@@ -439,21 +420,25 @@ fn project_context_bundle(
     profile: &str,
     configured_sources: usize,
     chunks: Vec<ContextChunk>,
+    estimate: u32,
 ) -> ContextBundle {
     let summary = format!(
         "{profile} context: {configured_sources} configured source entries, {} retained chunks",
         chunks.len()
     );
-    let token_estimate = token_estimate(&chunks);
     ContextBundle::new(chunks)
         .with_summary(summary)
-        .with_token_estimate(token_estimate)
+        .with_token_estimate(estimate)
+}
+
+fn chunk_token_estimate(bytes: usize) -> usize {
+    bytes / 4 + 1
 }
 
 fn token_estimate(chunks: &[ContextChunk]) -> u32 {
     chunks
         .iter()
-        .map(|chunk| chunk.content.len() / 4 + 1)
+        .map(|chunk| chunk_token_estimate(chunk.content.len()))
         .sum::<usize>() as u32
 }
 
@@ -486,18 +471,15 @@ fn build_json<T: DeserializeOwned>(
 }
 
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
-    let simple: ContextBuilderModuleObject = Box::new(SimpleContextBuilderModule);
-    if let Err(error) = registry.register_context(String::from(SIMPLE_MODULE_ID), simple) {
-        return Err(error);
+    for (id, builder) in [
+        (SIMPLE_MODULE_ID, ContextBuilder::Simple),
+        (REPO_AWARE_MODULE_ID, ContextBuilder::RepoAware),
+        (CODEX_CONTEXT_MODULE_ID, ContextBuilder::Codex),
+    ] {
+        let builder: ContextBuilderModuleObject = Box::new(builder);
+        registry.register_context(id.into(), builder)?;
     }
-
-    let repo_aware: ContextBuilderModuleObject = Box::new(RepoAwareContextBuilderModule);
-    if let Err(error) = registry.register_context(String::from(REPO_AWARE_MODULE_ID), repo_aware) {
-        return Err(error);
-    }
-
-    let codex_context: ContextBuilderModuleObject = Box::new(CodexContextBuilderModule);
-    registry.register_context(String::from(CODEX_CONTEXT_MODULE_ID), codex_context)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -512,7 +494,8 @@ mod context_summary_tests {
         for profile in [REPO_AWARE_MODULE_ID, CODEX_CONTEXT_MODULE_ID] {
             for (configured, retained) in [(0, 0), (4, 0), (4, 1), (1, 3)] {
                 let chunks = vec![ContextChunk::new("sample", "Ёж 🦀"); retained];
-                let bundle = project_context_bundle(profile, configured, chunks.clone());
+                let (admitted, estimate) = apply_byte_budget(chunks.clone(), usize::MAX).unwrap();
+                let bundle = project_context_bundle(profile, configured, admitted, estimate);
                 let expected = format!(
                     "{profile} context: {configured} configured source entries, {retained} retained chunks"
                 );

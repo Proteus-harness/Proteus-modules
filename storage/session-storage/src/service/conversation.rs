@@ -105,7 +105,7 @@ pub(super) fn validated_snapshot(
     let mut remaining = SESSION_STORAGE_PAGE_BYTE_BUDGET;
     let mut usage_budget = SNAPSHOT_USAGE_BYTES;
     let mut usage = Some(UsageProjection::default());
-    let (prefix, tail, hash) = capture(owner, id, &|| false, |record, head| {
+    let (prefix, tail, hash) = capture(owner, id, None, &|| false, |record, head| {
         // Each record can advance the history at most once. A session with
         // one mutation per record has no turn opens or workflow checkpoints.
         // Still check the actual kinds, envelopes, revisions and identities.
@@ -172,6 +172,7 @@ pub(super) fn replay_fold(
     replay_rows(
         owner,
         id,
+        None,
         cancelled,
         |record, _| {
             apply(&mut fold, record)?;
@@ -188,7 +189,7 @@ pub(super) fn replay(
     cancelled: &dyn Fn() -> bool,
     apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
 ) -> Result<(ConversationSnapshot, Fold)> {
-    let (prefix, tail, hash, fold) = replay_pinned(owner, id, cancelled, apply)?;
+    let (prefix, tail, hash, fold) = replay_pinned(owner, id, None, cancelled, apply)?;
     Ok((ConversationSnapshot::new(prefix, tail, id, hash), fold))
 }
 
@@ -196,11 +197,12 @@ pub(super) fn replay(
 fn replay_pinned(
     owner: &ConversationOwner,
     id: SessionId,
+    tail: Option<CanonicalSnapshot>,
     cancelled: &dyn Fn() -> bool,
     mut apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
 ) -> Result<(Arc<VerifiedPrefix>, CanonicalSnapshot, HashContext, Fold)> {
     let mut fold = Fold::default();
-    let (prefix, tail, hash) = capture(owner, id, cancelled, |record, head| {
+    let (prefix, tail, hash) = capture(owner, id, tail, cancelled, |record, head| {
         apply(&mut fold, record, head)?;
         Ok(fold.revision())
     })?;
@@ -210,17 +212,19 @@ fn replay_pinned(
 fn capture(
     owner: &ConversationOwner,
     id: SessionId,
+    tail: Option<CanonicalSnapshot>,
     cancelled: &dyn Fn() -> bool,
     apply: impl FnMut(JournalRecord, StorageRevision) -> Result<StorageRevision>,
 ) -> Result<(Arc<VerifiedPrefix>, CanonicalSnapshot, HashContext)> {
     let mut hash = HashContext::new();
-    let (stage, tail) = replay_rows(owner, id, cancelled, apply, Some(&mut hash))?;
+    let (stage, tail) = replay_rows(owner, id, tail, cancelled, apply, Some(&mut hash))?;
     Ok((VerifiedPrefix::pin(owner, stage), tail, hash))
 }
 
 fn replay_rows(
     owner: &ConversationOwner,
     id: SessionId,
+    tail: Option<CanonicalSnapshot>,
     cancelled: &dyn Fn() -> bool,
     mut apply: impl FnMut(JournalRecord, StorageRevision) -> Result<StorageRevision>,
     mut fingerprint: Option<&mut HashContext>,
@@ -236,7 +240,10 @@ fn replay_rows(
         "Conversation prepared identity differs from the published owner"
     );
     let base = owner.source_revision;
-    let tail = open_tail(owner)?;
+    let tail = match tail {
+        Some(tail) => tail,
+        None => open_tail(owner)?,
+    };
     let head = revision(tail.head());
     let mut current = StorageRevision::default();
     let stage = artifact.open_stage(|sequence, key, body| {
@@ -732,13 +739,16 @@ impl WriterBackend {
     // then unpack it again to rebuild the typed state. Collect both in one
     // pinned visit. The lease still verifies the physical rows and chunks.
     fn cold_admission(owner: &ConversationOwner) -> Result<Option<Box<Admission>>> {
-        if open_tail(owner)?.head().session_seq < 128 {
+        // Continue with the same pinned tail used for admission sizing.
+        let tail = open_tail(owner)?;
+        if tail.head().session_seq < 128 {
             return Ok(None);
         }
         let id = owner.launch.binding.session_id;
-        let (_, tail, hash, fold) = replay_pinned(owner, id, &|| false, |fold, record, _| {
-            fold.apply_replayed(id, record.into(), |_| {})
-        })?;
+        let (_, tail, hash, fold) =
+            replay_pinned(owner, id, Some(tail), &|| false, |fold, record, _| {
+                fold.apply_replayed(id, record.into(), |_| {})
+            })?;
         Ok(Some(Box::new(Admission {
             owner: owner.clone(),
             fold: SavedFold::Replayed(Box::new(fold)),
@@ -928,7 +938,7 @@ impl WriterBackend {
         }
         let observed = cache::SourceFiles::observe(&self.owner);
         let (prefix, _tail, hash, fold) =
-            replay_pinned(&self.owner, id, &|| false, |fold, record, _| {
+            replay_pinned(&self.owner, id, None, &|| false, |fold, record, _| {
                 fold.apply_replayed(id, record.into(), |_| {})
             })?;
         let files = observed

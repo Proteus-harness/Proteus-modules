@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 
 use crate::read_text::decode_read_bytes;
 use crate::util::{
-    err_result, module_error, ok_result, optional_positive_usize, parse_call,
-    parse_invocation_context, workspace_path,
+    err_result, ok_result, optional_positive_usize, parse_invocation, workspace_path,
 };
 
 const DEFAULT_MAX_BYTES_TOTAL: usize = 120 * 1024;
@@ -75,14 +74,7 @@ impl ToolModule for ReadManyFilesTool {
         context_json: String,
         _host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let call = match parse_call(call_json.as_str()) {
-            Ok(c) => c,
-            Err(e) => return module_error(e),
-        };
-        let context = match parse_invocation_context(context_json.as_str()) {
-            Ok(context) => context,
-            Err(error) => return module_error(error),
-        };
+        let (call, context) = parse_invocation(&call_json, &context_json)?;
 
         let paths = match required_paths(&call.args, &call.name) {
             Ok(paths) => paths,

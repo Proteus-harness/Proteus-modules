@@ -3,9 +3,12 @@ resolver = "2"
 exclude = ["research/tool-output-artifacts"]
 members = [
     "components/module-runtime",
+    "support/canonical-wire",
     "support/child-exit-wake",
+    "support/json-byte-count",
     "support/working-context",
     "support/tool-lexical",
+    "support/codex-retry",
     "components/model-pack-module",
     "components/coding-workflow-module",
     "components/small-batches-module",
@@ -85,14 +88,17 @@ default-members = [
 release-version = "0.2.0"
 
 [workspace.dependencies]
+proteus-canonical-wire = { path = "support/canonical-wire" }
 proteus-session-semantics = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "a1871780f2209e83f3cf02970a02779e16fedd7c" }
 proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "a1871780f2209e83f3cf02970a02779e16fedd7c", default-features = false }
 proteus-contracts = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "a1871780f2209e83f3cf02970a02779e16fedd7c" }
 proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "a1871780f2209e83f3cf02970a02779e16fedd7c" }
 proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "a1871780f2209e83f3cf02970a02779e16fedd7c" }
 proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "a1871780f2209e83f3cf02970a02779e16fedd7c" }
+proteus-json-byte-count = { path = "support/json-byte-count" }
 proteus-child-exit-wake = { path = "support/child-exit-wake" }
 proteus-tool-lexical = { path = "support/tool-lexical" }
+proteus-codex-retry = { path = "support/codex-retry" }
 
 [profile.dev]
 debug = "line-tables-only"

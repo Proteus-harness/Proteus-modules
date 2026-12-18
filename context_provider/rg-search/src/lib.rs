@@ -154,39 +154,19 @@ fn run_rg_limited(
 }
 
 fn read_rg_matches(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     query: &SearchQuery,
 ) -> std::io::Result<(Vec<ContextChunk>, bool)> {
     let mut chunks = Vec::new();
-    if query.max_results == 0 {
-        return Ok((chunks, false));
-    }
-    let mut line = String::new();
-    loop {
-        // Limit scratch retained between reads, not the line being read.
-        if line.capacity() > 8 * 1024 {
-            line = String::new();
-        } else {
-            line.clear();
-        }
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
-        let Some(chunk) = parse_rg_match(&line, |path| query.matches_path(path)) else {
-            continue;
+    // Limit scratch retained between reads, not the line being read.
+    let count = rg_capture::visit_bounded_lines(reader, query.max_results, 8 * 1024, |line| {
+        let Some(chunk) = parse_rg_match(line, |path| query.matches_path(path)) else {
+            return false;
         };
         chunks.push(chunk);
-        if chunks.len() >= query.max_results {
-            return Ok((chunks, true));
-        }
-    }
-    Ok((chunks, false))
+        true
+    })?;
+    Ok((chunks, count != 0 && count == query.max_results))
 }
 
 fn parse_rg_match(line: &str, matches_path: impl FnOnce(&str) -> bool) -> Option<ContextChunk> {

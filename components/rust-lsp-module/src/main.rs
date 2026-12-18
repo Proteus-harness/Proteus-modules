@@ -1,9 +1,1 @@
-fn main() {
-    proteus_module_runtime::main(
-        env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_VERSION"),
-        include_str!("../exports.json"),
-        |registry, _binding| Ok(rust_lsp::register_modules(registry)?),
-        |_binding| Some(Default::default()),
-    );
-}
+proteus_module_runtime::static_registry_main!(rust_lsp::register_modules);

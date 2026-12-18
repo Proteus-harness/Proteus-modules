@@ -11,8 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(test, target_os = "linux"))]
 mod exit_wait;
-use exit_wait::ChildExitWait;
+use proteus_child_exit_wake::{ExitHandle, wait_for};
+
+const EXIT_WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(super) fn output(cwd: &Path, args: &[&str], limit: usize) -> anyhow::Result<Option<String>> {
     let mut command = Command::new("git");
@@ -99,13 +102,12 @@ fn capture(mut command: Command, args: &[&str], limit: usize) -> anyhow::Result<
         }
         let pause = deadline
             .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(10));
+            .min(EXIT_WAIT_INTERVAL);
         if reader_done {
             // A process may close stdout before it exits. After the pipe
             // reader finishes, wait for child readiness within the deadline.
-            exit_wait
-                .get_or_insert_with(|| ChildExitWait::new(child.id()))
-                .wait(pause);
+            let handle = exit_wait.get_or_insert_with(|| ExitHandle::open(child.id()));
+            wait_for(handle.as_ref(), pause, EXIT_WAIT_INTERVAL);
         } else {
             reader_done = matches!(
                 wake.recv_timeout(pause),

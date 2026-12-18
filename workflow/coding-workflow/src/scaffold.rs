@@ -46,6 +46,17 @@ pub(crate) struct TurnScaffold {
 }
 
 impl TurnScaffold {
+    /// Add accepted messages to both views without copying existing history.
+    pub(crate) fn append_shared_messages(
+        &mut self,
+        messages: impl IntoIterator<Item = CanonicalMessage>,
+    ) {
+        let start = self.persistent_messages.len();
+        self.persistent_messages.extend(messages);
+        self.model_messages
+            .extend_from_slice(&self.persistent_messages[start..]);
+    }
+
     pub(crate) fn failure(&self, error: ProcessModuleError) -> WorkflowFailure {
         let mut failure = WorkflowFailure::from(error);
         match self.failure_history() {

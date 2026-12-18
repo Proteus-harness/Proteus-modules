@@ -5,7 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{HEAD_LIMIT_BYTES, TAIL_LIMIT_BYTES};
+use super::{HEAD_LIMIT_BYTES, OUTPUT_LIMIT_BYTES};
+use crate::retained_output::RetainedOutput;
+#[cfg(test)]
+use super::TAIL_LIMIT_BYTES;
 
 #[path = "execution/readers.rs"]
 mod readers;
@@ -14,64 +17,54 @@ use readers::OutputReaders;
 /// Head+tail буфер с жёстким потолком памяти: первые `HEAD_LIMIT_BYTES` и
 /// последние `TAIL_LIMIT_BYTES` байта, середина дропается.
 pub(super) struct BoundedBuffer {
-    pub(super) head: Vec<u8>,
-    pub(super) tail: std::collections::VecDeque<u8>,
-    pub(super) original_len: usize,
+    retained: RetainedOutput<OUTPUT_LIMIT_BYTES>,
+    reported_len: Option<usize>,
 }
 
 impl BoundedBuffer {
     pub(super) fn new() -> Self {
         Self {
-            head: Vec::new(),
-            tail: std::collections::VecDeque::new(),
-            original_len: 0,
+            retained: RetainedOutput::default(),
+            reported_len: None,
         }
     }
 
     pub(super) fn push(&mut self, data: &[u8]) {
-        self.original_len += data.len();
-        let mut rest = data;
-        if self.head.len() < HEAD_LIMIT_BYTES {
-            let take = (HEAD_LIMIT_BYTES - self.head.len()).min(rest.len());
-            self.head.extend_from_slice(&rest[..take]);
-            rest = &rest[take..];
-        }
-        if rest.is_empty() {
-            return;
-        }
-        self.tail.extend(rest.iter().copied());
-        if self.tail.len() > TAIL_LIMIT_BYTES {
-            let excess = self.tail.len() - TAIL_LIMIT_BYTES;
-            self.tail.drain(..excess);
-        }
+        self.retained.push(data);
+    }
+
+    pub(super) fn set_reported_len(&mut self, len: usize) {
+        self.reported_len = Some(len);
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.retained.bytes.len()
+    }
+
+    pub(super) fn original_len(&self) -> usize {
+        self.reported_len.unwrap_or_else(|| {
+            self.len().saturating_add(self.retained.dropped_bytes)
+        })
     }
 
     pub(super) fn truncated(&self) -> bool {
-        self.original_len > self.head.len() + self.tail.len()
+        self.original_len() > self.len()
     }
 
-    pub(super) fn into_text(self) -> String {
+    pub(super) fn into_text(mut self) -> String {
+        let original_len = self.original_len();
         let truncated = self.truncated();
-        let Self {
-            mut head,
-            tail,
-            original_len,
-        } = self;
+        self.retained.order();
+        let bytes = self.retained.bytes;
         if !truncated {
-            // Decode the whole stream at once, including a scalar straddling
-            // the split. Valid UTF-8 can take ownership of the byte buffer.
-            let (first, second) = tail.as_slices();
-            head.reserve(tail.len());
-            head.extend_from_slice(first);
-            head.extend_from_slice(second);
-            drop(tail);
-            return String::from_utf8(head)
+            // Decode the whole stream at once, including a scalar straddling the split.
+            return String::from_utf8(bytes)
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
         }
         // A byte limit may split a valid scalar. Trim only the incomplete
         // boundary fragments, keeping genuine malformed bytes lossy-visible.
-        let tail_bytes = Vec::from(tail);
-        let head_end = match std::str::from_utf8(&head) {
+        let (head, tail_bytes) = bytes.split_at(HEAD_LIMIT_BYTES.min(bytes.len()));
+        let head_end = match std::str::from_utf8(head) {
             Err(error) if error.error_len().is_none() => error.valid_up_to(),
             _ => head.len(),
         };

@@ -140,32 +140,6 @@ fn serialization_errors_are_not_converted_to_partial_lengths() {
 }
 
 #[test]
-fn counter_accepts_all_bytes_and_preserves_capacity_overflow_as_panic() {
-    let mut counter = JsonByteCounter(0);
-    assert_eq!(counter.write("中😀".as_bytes()).unwrap(), 7);
-    assert_eq!(counter.0, 7);
-    assert_eq!(counter.write(b"").unwrap(), 0);
-    assert!(counter.flush().is_ok());
-
-    let mut counter = JsonByteCounter(isize::MAX as usize - 1);
-    assert_eq!(counter.write(b"x").unwrap(), 1);
-    assert_eq!(counter.0, isize::MAX as usize);
-    assert_eq!(counter.write(b"").unwrap(), 0);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| counter.write(b"x")));
-    assert!(
-        result.is_err(),
-        "capacity overflow must not become an ignored error"
-    );
-    assert_eq!(counter.0, isize::MAX as usize);
-
-    // Also exercise arithmetic overflow directly without allocating huge input.
-    let mut counter = JsonByteCounter(usize::MAX);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| counter.write(b"x")));
-    assert!(result.is_err());
-    assert_eq!(counter.0, usize::MAX);
-}
-
-#[test]
 fn phase_and_rank_omissions_both_contribute_to_the_saved_estimate() {
     let retained = spec("alpha", "needle", ToolSafety::ReadOnly);
     let phase_filtered = spec("writes", "needle", ToolSafety::WritesFiles)

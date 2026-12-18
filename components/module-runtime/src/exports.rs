@@ -7,7 +7,8 @@ use proteus_contracts::{
         PROCESS_POLICY_EVALUATE_METHOD, PROCESS_POLICY_VISIBILITY_METHOD,
         PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD, PROCESS_TOOL_TERMINAL_METHOD,
         ProcessComponentExportInitialize, ProcessComponentExportManifest,
-        ProcessContextChunksResponse, ProcessContextInput, ProcessModuleResponse,
+        ProcessContextChunksResponse, ProcessContextInput, ProcessModelOutput, ProcessModelTerminal,
+        ProcessModuleResponse,
         ProcessPolicyEvaluateInput, ProcessPolicyResponse, ProcessPolicyVisibilityInput,
         ProcessToolInvokeInput, ProcessToolTerminalInput, ProcessWorkflowInput,
         ProcessWorkflowResponse, TOOL_TERMINAL_FEATURE, WorkflowOutput,
@@ -397,7 +398,7 @@ impl BoundModule {
             }
             PROCESS_MODEL_STREAM_METHOD => {
                 let input = decode(params)?;
-                encode(model.stream(input, &ModelHostBridge(bridge.clone()))?)
+                encode_model_output(model.stream(input, &ModelHostBridge(bridge.clone()))?)
             }
             _ => unreachable!(),
         }
@@ -586,6 +587,35 @@ fn decode_hook_input(mut params: Value, shared_messages_negotiated: bool) -> Res
 
 fn encode<T: serde::Serialize>(value: T) -> Result<Value> {
     serde_json::to_value(value).map_err(Into::into)
+}
+
+fn encode_model_output(mut output: ProcessModelOutput) -> anyhow::Result<Value> {
+    let ProcessModelTerminal::Response { response } = &mut output.terminal else {
+        return encode(output);
+    };
+    if response.provider_metadata.is_null() {
+        return encode(output);
+    }
+    // The response has already been consumed by provider-local bookkeeping.
+    // Keep the normal serializer and move its opaque metadata into the
+    // serialized field instead of copying the whole provider tree.
+    let metadata = std::mem::take(&mut response.provider_metadata);
+    let mut encoded = encode(&output)?;
+    if let Some(slot) = encoded
+        .get_mut("terminal")
+        .and_then(|value| value.get_mut("response"))
+        .and_then(|value| value.get_mut("provider_metadata"))
+        .filter(|slot| slot.is_null())
+    {
+        *slot = metadata;
+        return Ok(encoded);
+    }
+    // A future wire shape change falls back to the generic serializer.
+    let ProcessModelTerminal::Response { response } = &mut output.terminal else {
+        unreachable!()
+    };
+    response.provider_metadata = metadata;
+    encode(output)
 }
 
 fn finish_legacy_json<T: serde::de::DeserializeOwned + serde::Serialize>(

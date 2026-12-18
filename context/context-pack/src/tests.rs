@@ -83,15 +83,15 @@ fn context_entrypoints_decode_config_before_calling_providers() {
     };
     for (builder, config) in [
         (
-            &SimpleContextBuilderModule as &dyn ContextBuilderModule,
+            &ContextBuilder::Simple as &dyn ContextBuilderModule,
             json!({"memory_provider":"fixture_provider","max_search_results":0}),
         ),
         (
-            &RepoAwareContextBuilderModule as &dyn ContextBuilderModule,
+            &ContextBuilder::RepoAware as &dyn ContextBuilderModule,
             json!({"providers":["fixture_provider"]}),
         ),
         (
-            &CodexContextBuilderModule as &dyn ContextBuilderModule,
+            &ContextBuilder::Codex as &dyn ContextBuilderModule,
             json!({"providers":["fixture_provider"]}),
         ),
     ] {
@@ -223,11 +223,11 @@ fn both_profiles_honor_manifest_and_tree_limits() {
     .unwrap();
     for (builder, profile) in [
         (
-            &RepoAwareContextBuilderModule as &dyn ContextBuilderModule,
+            &ContextBuilder::RepoAware as &dyn ContextBuilderModule,
             "repo_aware",
         ),
         (
-            &CodexContextBuilderModule as &dyn ContextBuilderModule,
+            &ContextBuilder::Codex as &dyn ContextBuilderModule,
             "codex_context",
         ),
     ] {
@@ -249,7 +249,9 @@ fn exact_byte_budget_keeps_every_chunk_in_provider_order() {
         ContextChunk::new("rules", "a").with_metadata(json!({"provider": "project_instructions"})),
         ContextChunk::new("high", "").with_score(1.0),
     ];
-    assert_eq!(apply_byte_budget(chunks.clone(), 3).unwrap(), chunks);
+    let (retained, estimate) = apply_byte_budget(chunks.clone(), 3).unwrap();
+    assert_eq!(retained, chunks);
+    assert_eq!(estimate, token_estimate(&retained));
 }
 
 #[test]
@@ -260,7 +262,8 @@ fn byte_budget_prefers_higher_score_and_restores_original_order() {
         ContextChunk::new("high_b", "33333").with_score(0.8),
     ];
 
-    let selected = apply_byte_budget(chunks, 10).unwrap();
+    let (selected, estimate) = apply_byte_budget(chunks, 10).unwrap();
+    assert_eq!(estimate, token_estimate(&selected));
 
     assert_eq!(
         selected
@@ -281,7 +284,7 @@ fn regression_context_budget_keeps_project_instructions_before_ranked_evidence()
         "project_instructions",
         "project instruction file",
     );
-    let selected = apply_byte_budget(
+    let (selected, estimate) = apply_byte_budget(
         vec![
             ContextChunk::new("search", "noise").with_score(1.0),
             instructions,
@@ -289,6 +292,7 @@ fn regression_context_budget_keeps_project_instructions_before_ranked_evidence()
         5,
     )
     .unwrap();
+    assert_eq!(estimate, token_estimate(&selected));
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].content, "rules");
 }
@@ -321,7 +325,8 @@ fn byte_budget_keeps_tie_score_order() {
         ContextChunk::new("third", "33333").with_score(0.5),
     ];
 
-    let selected = apply_byte_budget(chunks, 10).unwrap();
+    let (selected, estimate) = apply_byte_budget(chunks, 10).unwrap();
+    assert_eq!(estimate, token_estimate(&selected));
 
     assert_eq!(
         selected
@@ -568,13 +573,13 @@ fn provider_enrichment_preserves_metadata_precedence_and_non_object_handling() {
     .unwrap();
 
     let codex: ContextBundle = serde_json::from_str(
-        &CodexContextBuilderModule
+        &ContextBuilder::Codex
             .build_json(input.clone(), &mut FixtureHost)
             .unwrap(),
     )
     .unwrap();
     let repo: ContextBundle = serde_json::from_str(
-        &RepoAwareContextBuilderModule
+        &ContextBuilder::RepoAware
             .build_json(input, &mut FixtureHost)
             .unwrap(),
     )

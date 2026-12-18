@@ -221,10 +221,13 @@ fn trimmed_preview_size(record: &mut JournalRecord, budget: usize) -> Result<usi
             break;
         }
         let keep = (count / 2).min(100);
-        change.messages.drain(..count - keep);
+        // A provisional result may keep 100 rows of a much larger mutation.
+        // Move that suffix out instead of retaining the decoded row allocation.
+        change.messages = change.messages.split_off(count - keep);
         change
             .tool_results
             .retain(|binding| change.messages.iter().any(|m| m.id == binding.message_id));
+        change.tool_results.shrink_to_fit();
         let size = compact_json_len(record)?;
         if size <= budget || keep == 1 {
             return Ok(size);

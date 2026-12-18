@@ -11,8 +11,8 @@ use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModu
 use serde_json::{Value, json};
 
 use crate::util::{
-    err_result, module_error, ok_result, optional_positive_usize, parse_call,
-    parse_invocation_context, required_string, run_lines_limited, workspace_path,
+    err_result, ok_result, optional_positive_usize, parse_invocation, required_string,
+    run_lines_limited, workspace_path,
 };
 
 pub struct GrepTool;
@@ -62,14 +62,7 @@ impl ToolModule for GrepTool {
         context_json: String,
         host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let call = match parse_call(call_json.as_str()) {
-            Ok(c) => c,
-            Err(e) => return module_error(e),
-        };
-        let context = match parse_invocation_context(context_json.as_str()) {
-            Ok(context) => context,
-            Err(error) => return module_error(error),
-        };
+        let (call, context) = parse_invocation(&call_json, &context_json)?;
 
         let pattern = match required_string(&call.args, "pattern", &call.name) {
             Ok(p) => p.to_owned(),

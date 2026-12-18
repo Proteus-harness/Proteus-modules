@@ -11,6 +11,7 @@
 use std::{path::PathBuf, sync::Mutex};
 
 use anyhow::{Context, Result, anyhow};
+use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip};
 use proteus_contracts::{
     domain::{MemoryItem, MemoryQuery},
     process_module::{ModuleRegistry, ProcessModuleError},
@@ -84,26 +85,11 @@ impl SqliteMemoryStore {
     }
 }
 
-fn metadata_needs_no_roundtrip(value: &Value, levels: u8) -> bool {
-    // A small, number-free tree is unchanged by compact JSON. Leave number
-    // normalization and all deeper metadata to the existing serde path.
-    match value {
-        Value::Null | Value::Bool(_) | Value::String(_) => true,
-        Value::Array(items) if levels != 0 => items
-            .iter()
-            .all(|item| metadata_needs_no_roundtrip(item, levels - 1)),
-        Value::Object(fields) if levels != 0 => fields
-            .values()
-            .all(|item| metadata_needs_no_roundtrip(item, levels - 1)),
-        _ => false,
-    }
-}
-
-const DIRECT_METADATA_LEVELS: u8 = 4;
+const DIRECT_METADATA: DirectMetadata = DirectMetadata::SqliteNested(4);
 
 impl memory_adapter::MemoryStore for SqliteMemoryStore {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
-        let saved = if metadata_needs_no_roundtrip(&item.metadata, DIRECT_METADATA_LEVELS) {
+        let saved = if can_skip_metadata_roundtrip(&item.metadata, DIRECT_METADATA) {
             remember_item(&self.conn, item)
         } else {
             let payload = serde_json::to_string(item)
@@ -119,7 +105,7 @@ impl memory_adapter::MemoryStore for SqliteMemoryStore {
         // the typed rows directly rather than copying their text through JSON.
         if items
             .iter()
-            .all(|item| metadata_needs_no_roundtrip(&item.metadata, DIRECT_METADATA_LEVELS))
+            .all(|item| can_skip_metadata_roundtrip(&item.metadata, DIRECT_METADATA))
         {
             return Ok(items);
         }

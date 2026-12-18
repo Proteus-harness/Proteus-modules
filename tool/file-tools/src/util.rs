@@ -3,11 +3,25 @@
 
 use std::{io::BufRead, process::Command, time::Duration};
 
-pub(crate) use proteus_contracts::tool_support::{
-    err_result, module_error, ok_result, optional_positive_usize, optional_string_array,
-    parse_call, parse_invocation_context, required_string, workspace_file_for_atomic_write,
-    workspace_path,
+use proteus_contracts::{
+    process_module::{ProcessModuleError, ProcessModuleResult, ToolModuleInvocationContext},
+    tool_support::{ToolCallDto, parse_call, parse_invocation_context},
 };
+
+pub(crate) use proteus_contracts::tool_support::{
+    err_result, ok_result, optional_positive_usize, optional_string_array, required_string,
+    workspace_file_for_atomic_write, workspace_path,
+};
+
+/// Decode the call before the context, so malformed calls keep error priority.
+pub(crate) fn parse_invocation(
+    call_json: &str,
+    context_json: &str,
+) -> ProcessModuleResult<(ToolCallDto, ToolModuleInvocationContext)> {
+    let call = parse_call(call_json).map_err(ProcessModuleError::new)?;
+    let context = parse_invocation_context(context_json).map_err(ProcessModuleError::new)?;
+    Ok((call, context))
+}
 
 pub(crate) fn run_lines_limited(
     command: Command,
@@ -34,29 +48,20 @@ pub(crate) fn run_lines_limited(
 }
 
 fn collect_lines(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     max_results: usize,
     render_line: fn(&str) -> &str,
 ) -> std::io::Result<(String, usize)> {
     let mut output = String::new();
-    let mut line = String::new();
-    let mut count = 0;
-    while count < max_results {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        // Match BufRead::lines: CR is stripped only immediately before LF.
-        let text = match line.strip_suffix('\n') {
-            Some(text) => text.strip_suffix('\r').unwrap_or(text),
-            None => line.as_str(),
-        };
-        if count > 0 {
+    let mut first = true;
+    let count = rg_capture::visit_bounded_lines(reader, max_results, usize::MAX, |line| {
+        if !first {
             output.push('\n');
         }
-        output.push_str(render_line(text));
-        count += 1;
-    }
+        first = false;
+        output.push_str(render_line(line));
+        true
+    })?;
     Ok((output, count))
 }
 #[cfg(test)]

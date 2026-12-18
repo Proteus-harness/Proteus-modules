@@ -33,7 +33,7 @@ fn a_capture_that_grew_after_its_size_check_is_not_truncated() {
     let mut buffer = BoundedBuffer::new();
     buffer.push(b"capture grew");
     // Ptyxis records file size before reading bounded head and tail bytes.
-    buffer.original_len -= 1;
+    buffer.set_reported_len(buffer.original_len() - 1);
     assert!(!buffer.truncated());
     assert_eq!(buffer.into_text(), "capture grew");
 }

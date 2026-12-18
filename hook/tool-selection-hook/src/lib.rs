@@ -3,16 +3,14 @@
 //! This stable hot-set and optional intent-ranking strategy is not upstream
 //! Codex parity. It only narrows the preceding policy-visible tools.
 
-use std::{
-    collections::HashSet,
-    io::{self, Write},
-};
+use std::collections::HashSet;
 
 use proteus_contracts::{
     contracts::{HookEvent, HookInput, HookResponse, ToolSelectionInput, ToolSelectionOutput},
     domain::{ToolSafety, ToolSpec, ToolSurface},
     process_module::{HookModule, HookModuleHost, ModuleRegistry, ProcessModuleError},
 };
+use proteus_json_byte_count::serialized_json_len;
 use proteus_tool_lexical::{score as lexical_score, tokenize};
 #[cfg(test)]
 use serde_json::json;
@@ -390,31 +388,6 @@ fn estimate_tool_schema_tokens<'a>(tools: impl IntoIterator<Item = &'a ToolSpec>
         .filter_map(|tool| serialized_json_len(tool).ok())
         .map(|bytes| bytes / 4)
         .sum()
-}
-
-fn serialized_json_len(value: &impl serde::Serialize) -> serde_json::Result<usize> {
-    let mut counter = JsonByteCounter(0);
-    serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.0)
-}
-
-struct JsonByteCounter(usize);
-
-impl Write for JsonByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        // Match the representable length of to_string's Vec<u8>, not a
-        // saturating estimate or a serialization error that would be skipped.
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .filter(|length| *length <= isize::MAX as usize)
-            .expect("capacity overflow");
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn has_any(terms: &HashSet<String>, needles: &[&str]) -> bool {

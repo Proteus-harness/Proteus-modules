@@ -6,7 +6,6 @@ use proteus_contracts::{
     contracts::{ContextPreparationInput, ContextPreparationOutput},
     process_module::{HookModuleHost, ProcessModuleError},
 };
-use serde_json::json;
 
 use crate::{
     budget::{estimate_messages_tokens, resolve_trigger_tokens, user_message_budget_tokens},
@@ -123,14 +122,17 @@ pub(crate) fn compact_with_archive(
     // Filter newest-first so exhausted budgets never classify or clone older users.
     let preserved_user_messages =
         select_recent_user_messages(&history.summary_history, user_message_budget_tokens());
+    let report = history.report(
+        token_estimate,
+        trigger_tokens,
+        preserved_user_messages.messages.len(),
+    );
     let summary = complete_summary_with_recovery(
         input.request.as_ref(),
         config.stream_max_retries,
         history.summary_history,
         host,
     )?;
-    let retained_count = preserved_user_messages.messages.len();
-    let ephemeral_count = history.ephemeral_context.len();
     let replacement = replacement_messages(
         history.ephemeral_context,
         preserved_user_messages.messages,
@@ -138,16 +140,10 @@ pub(crate) fn compact_with_archive(
     );
     let output_token_estimate = estimate_messages_tokens(&replacement);
 
-    let mut output = ContextPreparationOutput::changed(replacement, Some(summary));
-    output.user_message_replacements = preserved_user_messages.replacements;
-    output.token_estimate = Some(output_token_estimate);
-    output.original_token_estimate = Some(token_estimate);
-    output.trigger_tokens = Some(trigger_tokens);
-    output.summary_source = Some("model".to_owned());
-    output.metadata = json!({
-        "compacted_messages": history.compactable_message_count,
-        "preserved_user_messages": retained_count,
-        "ephemeral_context_messages": ephemeral_count,
-    });
-    Ok(output)
+    Ok(report.complete(
+        replacement,
+        Some(summary),
+        preserved_user_messages.replacements,
+        output_token_estimate,
+    ))
 }

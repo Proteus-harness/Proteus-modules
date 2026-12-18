@@ -1,5 +1,13 @@
-"""Private file delivery for the two optional Node runtimes, after npm ci."""
+"""Private dependency preparation and file delivery for optional Node runtimes."""
 import shutil
+import subprocess
+
+
+def prepare_dependencies(source, *, omit_dev=False, env=None):
+    command = ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+    if omit_dev:
+        command.append("--omit=dev")
+    subprocess.run(command, cwd=source, env=env, check=True)
 
 
 def install_runtime(source, prefix, name, entry, *, files, components, launcher,

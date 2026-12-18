@@ -213,26 +213,19 @@ fn handle_search(
     let safety = args.get("safety").and_then(Value::as_str);
     let mut tools = all_policy_visible_tools(host, input)?;
     let query_terms = tokenize(query);
-    let mut ranked = tools
+    let ranked = tools
         .iter_mut()
         .filter(|tool| !is_meta_tool(&tool.name))
         .filter(|tool| safety_matches(tool, safety))
-        .map(|tool| (lexical_score(tool, &query_terms, [5.0, 1.5, 0.5]), tool))
-        .filter(|(score, _)| *score > 0.0)
+        .enumerate()
+        .map(|(ordinal, tool)| (lexical_score(tool, &query_terms, [5.0, 1.5, 0.5]), ordinal, tool))
+        .filter(|(score, _, _)| *score > 0.0)
         .collect::<Vec<_>>();
 
     drop(query_terms);
-    ranked.sort_by(|(left_score, left_tool), (right_score, right_tool)| {
-        right_score
-            .partial_cmp(left_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left_tool.name.cmp(&right_tool.name))
-    });
-
-    let matches = ranked
+    let matches = top_search_matches(ranked, limit, |tool| tool.name.as_str())
         .into_iter()
-        .take(limit)
-        .map(|(score, tool)| take_search_match(tool, score))
+        .map(|(score, _, tool)| take_search_match(tool, score))
         .collect();
     let searched = tools.len();
     // Only the compact matches are needed while encoding the reply.
@@ -245,6 +238,28 @@ fn handle_search(
             ("searched".into(), searched.into()),
         ])),
     )
+}
+
+// The original stable sort retained discovery order for equal names and
+// scores. Include that ordinal before partitioning, so ties at the cutoff
+// select exactly the same entries.
+fn top_search_matches<T>(
+    mut ranked: Vec<(f32, usize, T)>,
+    limit: usize,
+    name: impl Fn(&T) -> &str,
+) -> Vec<(f32, usize, T)> {
+    let compare = |left: &(f32, usize, T), right: &(f32, usize, T)| {
+        right.0.partial_cmp(&left.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| name(&left.2).cmp(name(&right.2)))
+            .then_with(|| left.1.cmp(&right.1))
+    };
+    if ranked.len() > limit {
+        ranked.select_nth_unstable_by(limit, &compare);
+        ranked.truncate(limit);
+    }
+    ranked.sort_unstable_by(compare);
+    ranked
 }
 
 fn handle_describe(
@@ -437,4 +452,19 @@ fn take_search_match(tool: &mut ToolSpec, score: f32) -> Value {
         ("required_args".into(), Value::Array(required)),
         ("metadata".into(), Value::Object(metadata)),
     ]))
+}
+
+#[cfg(test)]
+#[test]
+fn search_cutoff_matches_stable_full_sort() {
+    let rows: Vec<_> = (0..64)
+        .map(|index| ((index % 5 + 1) as f32, index, ["é", "a", "a", "b"][index % 4]))
+        .collect();
+    let mut sorted = rows.clone();
+    sorted.sort_by(|left, right| {
+        right.0.partial_cmp(&left.0).unwrap().then_with(|| left.2.cmp(right.2))
+    });
+    for count in 1..=20 {
+        assert_eq!(top_search_matches(rows.clone(), count, |name| name), sorted[..count]);
+    }
 }

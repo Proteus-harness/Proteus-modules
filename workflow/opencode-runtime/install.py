@@ -5,7 +5,6 @@ import importlib.util
 import json
 from pathlib import Path
 from runpy import run_path
-import subprocess
 
 # Load shared code from this installer's checkout, not the caller's data path.
 _manifest_spec = importlib.util.spec_from_file_location(
@@ -35,14 +34,14 @@ def main():
     parser.add_argument("--prefix", type=Path, required=True)
     args = parser.parse_args()
     source = Path(__file__).resolve().parent
-    subprocess.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=source, check=True)
-    prefix = args.prefix.resolve()
     modules = source.parents[1]
-    install = run_path(str(modules / "components/module-runtime-js/_install.py"))["install_runtime"]
+    runtime = run_path(str(modules / "components/module-runtime-js/_install.py"))
+    runtime["prepare_dependencies"](source)
+    prefix = args.prefix.resolve()
     files = ("package.json", "package-lock.json", "NOTICE", "LICENSE.upstream", "README.md")
     seeds = [f"{provider}.a177c5468699a3ce48b27bc417847a0804af1564.json"
              for provider in ("opencode-go", "opencode")]
-    binary = install(
+    binary = runtime["install_runtime"](
         source, prefix, "opencode", "workflow/opencode-runtime",
         files=files, scripts=True,
         components=("components/module-runtime-js", "components/model-runtime-js", "model/opencode-provider"),

@@ -1,3 +1,4 @@
+use proteus_json_byte_count::{ByteCounter, serialized_json_len};
 use proteus_contracts::{
     domain::{TokenUsageCategory, TokenUsageSnapshot, TokenUsageSource, ToolResult},
     model_standard::{
@@ -156,31 +157,6 @@ fn displayed_path_bytes(path: &std::path::Path) -> usize {
         .unwrap_or_else(|| path.display().to_string().len())
 }
 
-fn serialized_json_len(value: &impl serde::Serialize) -> serde_json::Result<usize> {
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.0)
-}
-
-struct ByteCounter(usize);
-
-impl std::io::Write for ByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        // Match the representable length of the rendered String, not a
-        // saturating estimate or an error the JSON estimator might skip.
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .filter(|length| *length <= isize::MAX as usize)
-            .expect("capacity overflow");
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn json_value_bytes(value: &Value) -> usize {
     serialized_json_len(value).expect("JSON value is serializable")
 }
@@ -192,11 +168,11 @@ fn tool_result_text_bytes(result: &ToolResult) -> usize {
         None => {
             // Empty direct fields use the canonical joined text/status
             // formatter, but accounting needs no owned rendering.
-            let mut bytes = ByteCounter(0);
+            let mut bytes = ByteCounter::default();
             result
                 .write_text_or_status(&mut bytes)
                 .expect("tool result text can always be counted");
-            bytes.0
+            bytes.into_count()
         }
     }
 }

@@ -122,9 +122,7 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
     }
     try {
         if (runtime.intent) throw new Error("Unsupported OpenCode workflow intent " + runtime.intent);
-        await workflowEvents.taskReceived(hostCall, task);
-        const context = await hostCall("host.context.build", { task });
-        await workflowEvents.contextBuilt(hostCall, context);
+        const context = await workflowEvents.buildContext(hostCall, task);
         const ref = runtime.model_ref;
         let text = "";
         let measured = runtime.model_context?.at(-1);

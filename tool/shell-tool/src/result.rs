@@ -17,8 +17,8 @@ pub(super) fn render_output(
     let success = status.success() && !timed_out;
     let status = status.code();
     metadata["exit_code"] = json!(status);
-    metadata["stdout_bytes"] = json!(stdout.original_len);
-    metadata["stderr_bytes"] = json!(stderr.original_len);
+    metadata["stdout_bytes"] = json!(stdout.original_len());
+    metadata["stderr_bytes"] = json!(stderr.original_len());
     metadata["stdout_truncated"] = json!(stdout.truncated());
     metadata["stderr_truncated"] = json!(stderr.truncated());
     let mut rendered = stdout.into_text();

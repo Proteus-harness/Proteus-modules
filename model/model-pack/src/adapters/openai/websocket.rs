@@ -274,8 +274,8 @@ impl Socket {
                     }
                     continue;
                 }
-                let Some(event) = state.translate_frame(frame) else { continue };
-                match &event {
+                let Some(mut event) = state.translate_frame(frame) else { continue };
+                match &mut event {
                     ModelStreamEvent::Response { response } => {
                         self.prefix = prefix.completed(response);
                         self.touched = Instant::now();

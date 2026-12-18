@@ -10,8 +10,8 @@ use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModu
 use serde_json::json;
 
 use crate::util::{
-    err_result, module_error, ok_result, parse_call, parse_invocation_context, required_string,
-    workspace_file_for_atomic_write, workspace_path,
+    err_result, ok_result, parse_invocation, required_string, workspace_file_for_atomic_write,
+    workspace_path,
 };
 
 const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -55,14 +55,7 @@ impl ToolModule for EditFileTool {
         context_json: String,
         _host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let call = match parse_call(call_json.as_str()) {
-            Ok(c) => c,
-            Err(e) => return module_error(e),
-        };
-        let context = match parse_invocation_context(context_json.as_str()) {
-            Ok(context) => context,
-            Err(error) => return module_error(error),
-        };
+        let (call, context) = parse_invocation(&call_json, &context_json)?;
 
         let path_str = match required_string(&call.args, "path", &call.name) {
             Ok(p) => p,

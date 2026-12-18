@@ -2,15 +2,15 @@ use crate::SINGLE_LOOP_MODULE_ID;
 use crate::{
     host::execute_tools,
     metadata::output_metadata_with_extra,
-    output_text::{output_text_from_rendered, rendered_message_text},
-    sampling::{SamplingStep, sample_step},
+    output_text::rendered_message_text,
+    sampling::{SamplingStep, checkpoint_output_text, sample_step},
     scaffold::TurnScaffold,
     token_accounting::LastModelUsage,
     validation::response_output_message,
 };
 use proteus_contracts::{
     contracts::WorkflowFailure,
-    model_standard::{CanonicalModelResponse, FinishReason},
+    model_standard::FinishReason,
     process_module::{
         ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput, WorkflowModuleOutput,
     },
@@ -65,12 +65,12 @@ fn run_loop(
             },
         )?;
 
-        turn.model_messages
-            .extend(response.messages.iter().cloned());
         let should_run_tools =
             response.finish_reason == FinishReason::ToolCalls && !response.tool_calls.is_empty();
         if forced_final || !should_run_tools {
-            let text = checkpoint_output_text(turn, host, phase, response)?;
+            // Defer selection errors until after the response checkpoint.
+            let rendered = response_output_message(phase, &response).map(rendered_message_text);
+            let text = checkpoint_output_text(turn, host, response, rendered)?;
             let extra = if forced_final {
                 json!({
                     "max_tool_rounds": max_tool_rounds,
@@ -90,6 +90,7 @@ fn run_loop(
             return turn.finish(host, text, metadata);
         }
 
+        turn.model_messages.extend(response.messages.iter().cloned());
         turn.persistent_messages.extend(response.messages);
         if let Some(usage) = response.usage {
             last_usage = Some(LastModelUsage {
@@ -103,21 +104,4 @@ fn run_loop(
         turn.checkpoint(host, &[])?;
         remaining -= 1;
     }
-}
-
-fn checkpoint_output_text(
-    turn: &mut TurnScaffold,
-    host: &WorkflowModuleHostMut<'_>,
-    phase: &str,
-    response: CanonicalModelResponse,
-) -> Result<String, ProcessModuleError> {
-    // Keep only the provider's rendered answer. Report selection errors
-    // after the checkpoint, and use its acknowledged history for fallback.
-    let rendered = response_output_message(phase, &response).map(rendered_message_text);
-    turn.persistent_messages.extend(response.messages);
-    turn.checkpoint(host, &[])?;
-    Ok(output_text_from_rendered(
-        rendered?,
-        &turn.model_messages[turn.current_turn_messages_start..],
-    ))
 }

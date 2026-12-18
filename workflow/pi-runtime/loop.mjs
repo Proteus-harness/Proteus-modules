@@ -80,9 +80,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
     try {
         if (runtime.intent) throw new Error("Unsupported Pi workflow intent " + runtime.intent);
         const model = resolveModel(runtime.model_ref, catalogProvider);
-        await workflowEvents.taskReceived(hostCall, task);
-        const context = await hostCall("host.context.build", { task });
-        await workflowEvents.contextBuilt(hostCall, context);
+        const context = await workflowEvents.buildContext(hostCall, task);
         const { output: selection } = await hostCall("host.tools.select", beforeModelTools(task, "pi"));
         const specs = selection.tools.toSorted((a, b) => codingToolNames.indexOf(a.name) - codingToolNames.indexOf(b.name));
         let systemChunk;

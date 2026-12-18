@@ -9,22 +9,22 @@ use proteus_contracts::{
 use serde_json::Value;
 use std::mem;
 
-pub(super) type MessageSlot = (Vec<CanonicalMessage>, &'static [&'static str], &'static str);
+pub type MessageSlot = (Vec<CanonicalMessage>, &'static [&'static str], &'static str);
 
 const MIN_COMPACT_LEAF_BYTES: usize = 4 * 1024;
 
-pub(super) fn take_compact_string(text: &mut String) -> Option<String> {
+pub fn take_compact_string(text: &mut String) -> Option<String> {
     (text.len() >= MIN_COMPACT_LEAF_BYTES && text.capacity() == text.len()).then(|| mem::take(text))
 }
 
 // Follow only keys that the DTO emitted. No JSON pointer parsing, insertion or reordering.
-pub(super) fn slot_at<'a>(value: &'a mut Value, path: &[&str]) -> Option<&'a mut Value> {
+pub fn slot_at<'a>(value: &'a mut Value, path: &[&str]) -> Option<&'a mut Value> {
     path.iter().try_fold(value, |node, key| node.get_mut(*key))
 }
 
 // Fill only an existing empty slot emitted by the DTO serializer. Never
 // insert a key (which could change wire order) or overwrite another value.
-pub(super) fn restore_string(
+pub fn restore_string(
     slot: Option<&mut Value>,
     text: String,
     missing: &'static str,
@@ -47,13 +47,13 @@ fn single_argument(args: &mut Value) -> Option<&mut Value> {
     }
 }
 
-pub(super) struct ToolCallPayload {
+pub struct ToolCallPayload {
     raw: Option<String>,
     argument: Option<String>,
 }
 
 impl ToolCallPayload {
-    pub(super) fn take(call: &mut ToolCall) -> Option<Self> {
+    pub fn take(call: &mut ToolCall) -> Option<Self> {
         let raw = call.raw_arguments.as_mut().and_then(take_compact_string);
         let argument = match single_argument(&mut call.args) {
             Some(Value::String(text)) => take_compact_string(text),
@@ -62,7 +62,7 @@ impl ToolCallPayload {
         (raw.is_some() || argument.is_some()).then_some(Self { raw, argument })
     }
 
-    pub(super) fn restore(self, call: Option<&mut Value>) -> Result<()> {
+    pub fn restore(self, call: Option<&mut Value>) -> Result<()> {
         let call = call.context("serialized tool call is missing")?;
         if let Some(raw) = self.raw {
             restore_string(
@@ -84,10 +84,10 @@ impl ToolCallPayload {
     }
 }
 
-pub(super) struct ToolResultPayload([Option<String>; 2], Vec<ToolContent>);
+pub struct ToolResultPayload([Option<String>; 2], Vec<ToolContent>);
 
 impl ToolResultPayload {
-    pub(super) fn take(result: &mut ToolResult) -> Self {
+    pub fn take(result: &mut ToolResult) -> Self {
         Self(
             [
                 take_compact_string(&mut result.output),
@@ -97,7 +97,7 @@ impl ToolResultPayload {
         )
     }
 
-    pub(super) fn restore(self, envelope: &mut Value, path: &[&str]) -> Result<()> {
+    pub fn restore(self, envelope: &mut Value, path: &[&str]) -> Result<()> {
         if self.0.iter().all(Option::is_none) && self.1.is_empty() {
             return Ok(());
         }
@@ -149,7 +149,7 @@ impl ToolResultPayload {
 
 // The caller selects the DTO slot; lookup, order and owned-leaf restoration
 // are shared by ordinary conversation, display snapshot and journal replies.
-pub(super) fn restore_messages(
+pub fn restore_messages(
     envelope: &mut Value,
     (messages, path, missing): MessageSlot,
 ) -> Result<()> {
@@ -264,7 +264,7 @@ impl PartPayload {
     }
 }
 
-pub(super) fn restore_parts(value: &mut Value, parts: Vec<CanonicalPart>) -> Result<()> {
+pub fn restore_parts(value: &mut Value, parts: Vec<CanonicalPart>) -> Result<()> {
     let serialized_parts = value
         .get_mut("parts")
         .and_then(Value::as_array_mut)

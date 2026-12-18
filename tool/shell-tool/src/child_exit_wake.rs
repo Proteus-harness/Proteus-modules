@@ -2,7 +2,7 @@
 //! the existing lifetime owner. Unsupported kernels retain the polling fallback.
 
 use proteus_child_exit_wake::{ExitHandle, Wake};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const FALLBACK_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -33,20 +33,7 @@ impl ChildExitWake {
     /// A deadline-owning caller must regain control even while the child lives.
     /// This is separate from the session owner's unbounded exit notification.
     pub(super) fn wait_for(&self, remaining: Duration) {
-        if remaining.is_zero() {
-            return;
-        }
-        let started = Instant::now();
-        if let Some(descriptor) = &self.descriptor
-            && descriptor.poll(Some(remaining)) != Wake::Fallback
-        {
-            return;
-        }
-        std::thread::sleep(
-            remaining
-                .saturating_sub(started.elapsed())
-                .min(FALLBACK_INTERVAL),
-        );
+        proteus_child_exit_wake::wait_for(self.descriptor.as_ref(), remaining, FALLBACK_INTERVAL);
     }
 }
 

@@ -12,8 +12,8 @@ use serde_json::json;
 
 use crate::read_text::decode_read_bytes;
 use crate::util::{
-    err_result, module_error, ok_result, optional_positive_usize, parse_call,
-    parse_invocation_context, required_string, workspace_path,
+    err_result, ok_result, optional_positive_usize, parse_invocation, required_string,
+    workspace_path,
 };
 
 pub(crate) const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -68,14 +68,7 @@ impl ToolModule for ReadFileTool {
         context_json: String,
         _host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let call = match parse_call(call_json.as_str()) {
-            Ok(c) => c,
-            Err(e) => return module_error(e),
-        };
-        let context = match parse_invocation_context(context_json.as_str()) {
-            Ok(context) => context,
-            Err(error) => return module_error(error),
-        };
+        let (call, context) = parse_invocation(&call_json, &context_json)?;
 
         let path_str = match required_string(&call.args, "path", &call.name) {
             Ok(p) => p,

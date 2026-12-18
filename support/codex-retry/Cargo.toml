@@ -1,0 +1,8 @@
+[package]
+name = "proteus-codex-retry"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rand = "0.9"

@@ -95,7 +95,7 @@ impl Prefix {
         ))
     }
 
-    pub fn completed(mut self, response: &CanonicalModelResponse) -> Option<Self> {
+    pub fn completed(mut self, response: &mut CanonicalModelResponse) -> Option<Self> {
         let metadata = &response.provider_metadata;
         self.response_id = metadata["id"]
             .as_str()
@@ -123,12 +123,13 @@ impl Prefix {
         }
         // The next input re-encodes canonical messages (including encrypted
         // reasoning and raw tool arguments), not the provider's output envelopes.
+        // Retain the original messages for delivery, without a deep clone.
         let items = super::super::request::to_openai_input(
-            &mut response.messages.clone(),
+            &mut response.messages,
             true,
             true,
             true,
-            false,
+            true,
         )
         .ok()?;
         if items.len() != output.len() {

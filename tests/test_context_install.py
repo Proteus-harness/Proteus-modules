@@ -37,12 +37,15 @@ class InstalledContextAdapters(unittest.TestCase):
                                    ("workflow/opencode-runtime/install.py", "context_opencode_installer")]:
                 module = load_source(ROOT / relative, name)
                 with patch.object(sys, "argv", [str(ROOT / relative), "--prefix", str(prefix)]), \
-                     patch.object(module.subprocess, "run") as npm, \
+                     patch.object(subprocess, "run") as npm, \
                      patch.object(shutil, "copytree", side_effect=cached_dependencies), \
                      contextlib.redirect_stdout(io.StringIO()):
                     module.main()
                     npm.assert_called_once()
-                    self.assertEqual(npm.call_args.args[0][:2], ["npm", "ci"])
+                    command = ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
+                    if relative.startswith("tool/"):
+                        command.append("--omit=dev")
+                    npm.assert_called_once_with(command, cwd=(ROOT / relative).parent, env=None, check=True)
 
             script = prefix / "check.mjs"
             script.write_text('''

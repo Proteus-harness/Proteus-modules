@@ -89,8 +89,7 @@ impl TurnScaffold {
                 Some(binding) => binding.message(result),
                 None => crate::history::tool_result_message(result),
             };
-            self.model_messages.push(message.clone());
-            self.persistent_messages.push(message);
+            self.append_shared_messages([message]);
         }
         Ok(())
     }
@@ -126,13 +125,16 @@ fn joined_positions(
     )
 }
 
-fn tool_result_parts(messages: &[CanonicalMessage]) -> impl Iterator<Item = AcceptedResult<'_>> {
-    messages.iter().flat_map(|message| {
+fn tool_result_parts(
+    messages: &[CanonicalMessage],
+) -> impl Iterator<Item = (Location, AcceptedResult<'_>)> {
+    messages.iter().enumerate().flat_map(|(row, message)| {
         message
             .parts
             .iter()
-            .filter_map(move |part| match &part.payload {
-                ContentPart::ToolResult { result } => Some((message, result)),
+            .enumerate()
+            .filter_map(move |(column, part)| match &part.payload {
+                ContentPart::ToolResult { result } => Some(((row, column), (message, result))),
                 _ => None,
             })
     })
@@ -143,18 +145,14 @@ fn index_accepted_results<'a>(
     includes: impl Fn(&str) -> bool,
 ) -> HashMap<&'a str, Option<Location>> {
     let mut index = HashMap::new();
-    for (row, message) in messages.iter().enumerate() {
-        for (column, part) in message.parts.iter().enumerate() {
-            if let ContentPart::ToolResult { result } = &part.payload {
-                let id = result.call_id.as_str();
-                if includes(id) {
-                    // Present with no pair means duplicate, not absent.
-                    index
-                        .entry(id)
-                        .and_modify(|slot| *slot = None)
-                        .or_insert(Some((row, column)));
-                }
-            }
+    for (location, (_, result)) in tool_result_parts(messages) {
+        let id = result.call_id.as_str();
+        if includes(id) {
+            // Present with no pair means duplicate, not absent.
+            index
+                .entry(id)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(location));
         }
     }
     index
@@ -181,7 +179,9 @@ fn accepted_result<'a>(
     messages: &'a [CanonicalMessage],
     call_id: &str,
 ) -> Result<Option<AcceptedResult<'a>>, ProcessModuleError> {
-    let mut matches = tool_result_parts(messages).filter(|(_, result)| result.call_id == call_id);
+    let mut matches = tool_result_parts(messages)
+        .map(|(_, accepted)| accepted)
+        .filter(|(_, result)| result.call_id == call_id);
     let result = matches.next();
     if matches.next().is_some() {
         return Err(duplicate_accepted_result());

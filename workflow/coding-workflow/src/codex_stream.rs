@@ -176,8 +176,7 @@ impl SampleProgress {
                     _ => {}
                 }
             }
-            turn.model_messages.push(message.clone());
-            turn.persistent_messages.push(message);
+            turn.append_shared_messages([message]);
         };
         match messages {
             Items::Completed(message) => record(Cow::Owned(message)),

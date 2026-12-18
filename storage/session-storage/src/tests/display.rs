@@ -1101,3 +1101,43 @@ fn migrated_display_does_not_confuse_one_sealed_row_with_the_whole_snapshot() {
     };
     assert_eq!(page.records[0].session_seq, 1);
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn trimmed_conversation_preview_releases_the_full_mutation_buffer() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    let rows: Vec<_> = (0..4096)
+        .map(|index| text(&format!("row {index} {}", "x".repeat(1024))))
+        .collect();
+    let expected = rows[rows.len() - 100..].to_vec();
+    f.append_owned(rows);
+
+    let request = ReadDisplayTail {
+        session: f.descriptor.session.clone(),
+        source: None,
+    };
+    let response = f.service.execute(request.clone()).unwrap();
+    request.validate_response(&response).unwrap();
+    let DisplayTail {
+        records,
+        source_matches: false,
+    } = response
+    else {
+        panic!("expected an unverified preview");
+    };
+    let [last] = records.as_slice() else {
+        panic!("expected exactly the last mutation");
+    };
+    let JournalEntry::HistoryMutated(change) = &last.entry else {
+        panic!("expected trimmed history");
+    };
+    assert_eq!(last.session_seq, 1);
+    assert_eq!(change.messages, expected);
+    assert_eq!(change.messages.capacity(), 100);
+    assert_eq!(
+        f.conversation(f.snapshot(), StorageHistoryPoint::Current).messages.len(),
+        4096
+    );
+}

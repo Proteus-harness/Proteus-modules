@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+from runpy import run_path
 import subprocess
 import sys
 
@@ -190,10 +191,9 @@ def main(args):
     if fixtures == ALL_FIXTURES:
         # Installer integration tests use the real pinned dependency trees.
         # Fresh CI checkouts have no node_modules to copy into the fixture.
-        for relative, options in (("tool/pi-tools", ["--omit=dev"]),
-                                  ("workflow/opencode-runtime", [])):
-            subprocess.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", *options],
-                           cwd=ROOT / relative, env=env, check=True)
+        prepare = run_path(str(ROOT / "components/module-runtime-js/_install.py"))["prepare_dependencies"]
+        prepare(ROOT / "tool/pi-tools", omit_dev=True, env=env)
+        prepare(ROOT / "workflow/opencode-runtime", env=env)
         subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests",
                         "-p", "test_*.py"], cwd=ROOT, env=env, check=True)
     if HOOK_SDK in fixtures:

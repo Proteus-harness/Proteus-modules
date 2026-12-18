@@ -147,6 +147,7 @@ pub fn export_repacked(source: &Path, destination: &Path) -> Result<RepackReport
     let (_, source_tail) = replay_rows(
         &owner,
         id,
+        None,
         &|| false,
         |mut record, _| {
             let seq = record.session_seq;

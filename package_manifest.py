@@ -85,10 +85,15 @@ def atomic_output(directory, destination, mode):
         Path(temporary.name).unlink(missing_ok=True)
 
 
+def write_json(value, stream):
+    """Write the package JSON representation to an already-owned stream."""
+    json.dump(value, stream, ensure_ascii=False, indent=2)
+    stream.write("\n")
+
+
 def atomic_json(value, destination):
     with atomic_output(destination.parent, destination, "w") as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2)
-        stream.write("\n")
+        write_json(value, stream)
 
 
 def package_index(root):

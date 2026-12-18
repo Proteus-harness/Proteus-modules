@@ -53,8 +53,10 @@ class PackageTests(unittest.TestCase):
         if records is None:
             records = [cargo_artifact(item, self.outputs[item.identity]) for item in selected]
             records.append({"reason": "build-finished", "success": True})
-        result = subprocess.CompletedProcess(["cargo"], status, "\n".join(map(json.dumps, records)))
-        with patch.object(package.subprocess, "run", return_value=result) as run:
+        with patch.object(package.subprocess, "Popen") as run:
+            child = run.return_value.__enter__.return_value
+            child.stdout = StringIO("\n".join(map(json.dumps, records)))
+            child.wait.return_value = status
             outputs = package._build_artifacts(selected, "release", root=self.root)
         return outputs, run.call_args
 
@@ -95,7 +97,7 @@ class PackageTests(unittest.TestCase):
         ]
 
         self.assertEqual(
-            package._collect_cargo_artifacts("\r\n".join(lines), [selected], self.root, diagnostics),
+            package._collect_cargo_artifacts(StringIO("\r\n".join(lines)), [selected], self.root, diagnostics),
             ({"one": [self.outputs["one"]]}, [True], {selected.binary, "transitive"}, True),
         )
         self.assertEqual(diagnostics.getvalue(), "first diagnostic\nmalformed Cargo output\n")
@@ -105,7 +107,7 @@ class PackageTests(unittest.TestCase):
         item = self.packages["one"]
         name = self.root / "generated\u2028on\u2029build"
         name.write_bytes(b"valid fixture")
-        # The first event exceeds two batching windows. The artifact after it
+        # The first event exceeds a typical pipe buffer. The artifact after it
         # must still be recognized and the rendered diagnostic left intact.
         rendered = "warning\u2028here\u2029" + "x" * (3 * 64 * 1024) + "\n"
         records = [
@@ -116,10 +118,49 @@ class PackageTests(unittest.TestCase):
         diagnostics = StringIO()
         wire = "\r\n".join(json.dumps(event, ensure_ascii=False) for event in records)
         self.assertEqual(
-            package._collect_cargo_artifacts(wire, [item], self.root, diagnostics),
+            package._collect_cargo_artifacts(StringIO(wire), [item], self.root, diagnostics),
             ({"one": [name]}, [True], {item.binary}, False),
         )
         self.assertEqual(diagnostics.getvalue(), rendered)
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses a Cargo executable script")
+    def test_build_observes_diagnostic_before_cargo_exits(self):
+        item = self.packages["one"]
+        notice = "first diagnostic"
+        acknowledged = self.root / "diagnostic-seen"
+        cargo = self.root / "cargo"
+        records = (
+            {"reason": "compiler-message", "message": {"rendered": notice}},
+            cargo_artifact(item, self.outputs["one"]),
+            {"reason": "build-finished", "success": True},
+        )
+        cargo.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys, time\n"
+            f"records = {records!r}\n"
+            f"path = pathlib.Path({str(acknowledged)!r})\n"
+            "print(json.dumps(records[0]), flush=True)\n"
+            "deadline = time.monotonic() + 3\n"
+            "while not path.exists():\n"
+            "    if time.monotonic() > deadline:\n"
+            "        sys.exit(42)\n"
+            "    time.sleep(0.01)\n"
+            "print(json.dumps(records[1]))\n"
+            "print(json.dumps(records[2]))\n"
+        )
+        cargo.chmod(0o755)
+
+        class Sink(StringIO):
+            def write(self, text):
+                if text == notice:
+                    acknowledged.touch()
+                return super().write(text)
+
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
+        with patch.object(package.sys, "stderr", Sink()):
+            outputs = package._build_artifacts([item], "release", env=env, root=self.root)
+        self.assertEqual(outputs["one"].path, self.outputs["one"])
+        self.assertTrue(acknowledged.exists())
 
     def test_failed_build_never_replaces_recorded_outputs(self):
         self.build(["one"])
@@ -143,13 +184,61 @@ class PackageTests(unittest.TestCase):
 
     def test_reuse_uses_recorded_external_path_without_cargo(self):
         self.build(["one"])
-        with patch.object(package.subprocess, "run") as run:
+        with patch.object(package.subprocess, "Popen") as run:
             self.assertEqual(package._reuse_artifacts([self.packages["one"]], "release", self.root),
                              {"one": package.VerifiedArtifact(self.outputs["one"],
                                                                package.file_sha256(self.outputs["one"]))})
             with self.assertRaises(SystemExit):
                 package._reuse_artifacts([self.packages["two"]], "release", self.root)
         run.assert_not_called()
+
+    def test_no_build_checks_each_binary_at_the_consumer_boundary(self):
+        self.build(["one", "two"])
+        digests = {path: package.file_sha256(path) for path in self.outputs.values()}
+        for options in (["--print-artifacts"], ["--bundle", str(self.root / "installed")],
+                        ["--output", str(self.root / "archives")]):
+            with (self.subTest(options=options),
+                  patch.object(sys, "stdout", new_callable=StringIO) as out,
+                  patch.object(package, "file_sha256", wraps=package.file_sha256) as digest):
+                package.main(["--no-build", *options], root=self.root)
+            reads = [call.args[0] for call in digest.call_args_list]
+            if options[0] == "--print-artifacts":
+                self.assertEqual(reads, list(self.outputs.values()))
+                self.assertEqual(json.loads(out.getvalue()),
+                                 {identity: str(path) for identity, path in self.outputs.items()})
+            else:
+                self.assertEqual(len(reads), 2)
+                self.assertTrue(all(path not in digests for path in reads))
+        for identity, binary in self.outputs.items():
+            manifest = Path(f"share/modules/{identity}/module.json")
+            saved = json.loads((self.root / "installed" / manifest).read_text())
+            with zipfile.ZipFile(self.root / "archives" / f"{identity}.zip") as archive:
+                self.assertEqual(json.loads(archive.read(manifest.as_posix())), saved)
+            self.assertEqual(saved["sha256"], digests[binary])
+
+    def test_no_build_refuses_changed_last_binary_without_publishing_earlier_packages(self):
+        self.build(["one", "two"])
+        for flag, name in (("--bundle", "installed"), ("--output", "archives")):
+            destination = self.root / name
+            args = ["--no-build", flag, str(destination)]
+            with patch.object(sys, "stdout", new_callable=StringIO):
+                package.main(args, root=self.root)
+            previous = self.snapshot(destination)
+            binary = self.outputs["two"]
+            before = binary.read_bytes()
+            try:
+                binary.write_bytes(b"the recorded bytes are different")
+                with (self.assertRaisesRegex(SystemExit, "artifact changed before publication"),
+                      patch.object(sys, "stdout", new_callable=StringIO) as out):
+                    package.main(args, root=self.root)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(self.snapshot(destination), previous)
+                with (self.assertRaisesRegex(SystemExit, "recorded artifact bytes have changed"),
+                      patch.object(sys, "stdout", new_callable=StringIO) as out):
+                    package.main(["--no-build", "--print-artifacts"], root=self.root)
+                self.assertEqual(out.getvalue(), "")
+            finally:
+                binary.write_bytes(before)
 
     def test_install_updates_only_selected_binary_and_its_metadata(self):
         destination = self.root / "runtime"

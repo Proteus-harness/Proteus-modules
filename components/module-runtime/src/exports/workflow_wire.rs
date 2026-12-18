@@ -1,12 +1,9 @@
 //! Success settlement borrows the canonical wire shape, not its payloads.
 use anyhow::Result;
+use proteus_canonical_wire::{restore_messages, restore_string, slot_at, take_compact_string};
 use proteus_contracts::contracts::{ProcessWorkflowResponse, WorkflowOutput};
 use serde_json::Value;
 use std::mem;
-
-#[path = "../../../../support/canonical-wire.rs"]
-mod canonical_wire;
-use canonical_wire::{restore_messages, restore_string, slot_at, take_compact_string};
 
 pub(super) fn finish(mut result: WorkflowOutput) -> Result<Value> {
     let messages = mem::take(&mut result.new_messages);

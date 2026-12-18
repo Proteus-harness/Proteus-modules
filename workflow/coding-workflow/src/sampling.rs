@@ -3,6 +3,7 @@
 //! Phase selection and history/tool-result ownership remain with the caller.
 use crate::{
     host::{RequestStage, complete_model, emit_event, request_from_state},
+    output_text::output_text_from_rendered,
     scaffold::{PersistentRepair, TurnScaffold},
     token_accounting::LastModelUsage,
     validation::validate_model_response,
@@ -98,4 +99,21 @@ pub(crate) fn sample_prepared(
     validate_model_response(phase, request, &response)?;
     // Callers consume the validated response, not the raw provider envelope.
     Ok(response.with_provider_metadata(serde_json::Value::Null))
+}
+
+/// Persist the final response before rendering a fallback from acknowledged history.
+/// Callers choose whether a display-selection error precedes the checkpoint.
+pub(crate) fn checkpoint_output_text(
+    turn: &mut TurnScaffold,
+    host: &WorkflowModuleHostMut<'_>,
+    response: CanonicalModelResponse,
+    rendered: Result<Option<String>, ProcessModuleError>,
+) -> Result<String, ProcessModuleError> {
+    turn.model_messages.extend(response.messages.iter().cloned());
+    turn.persistent_messages.extend(response.messages);
+    turn.checkpoint(host, &[])?;
+    Ok(output_text_from_rendered(
+        rendered?,
+        &turn.model_messages[turn.current_turn_messages_start..],
+    ))
 }

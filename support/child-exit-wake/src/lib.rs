@@ -1,7 +1,7 @@
 //! An optional exit notification for an owned child. The caller retains
 //! the child, its deadline, fallback cadence and sole responsibility for wait.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -18,6 +18,24 @@ pub enum Wake {
     TimedOut,
     Interrupted,
     Fallback,
+}
+
+/// Wait until exit readiness, caller deadline, or its fallback cadence.
+pub fn wait_for(handle: Option<&ExitHandle>, remaining: Duration, fallback_interval: Duration) {
+    if remaining.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    if let Some(handle) = handle
+        && handle.poll(Some(remaining)) != Wake::Fallback
+    {
+        return;
+    }
+    std::thread::sleep(
+        remaining
+            .saturating_sub(started.elapsed())
+            .min(fallback_interval),
+    );
 }
 
 #[cfg(not(target_os = "linux"))]

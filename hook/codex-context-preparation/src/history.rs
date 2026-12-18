@@ -4,7 +4,9 @@ use crate::{
     budget::truncate_to_tokens,
     message_text::{SUMMARY_PREFIX, message_text},
 };
-use proteus_contracts::domain::CompactionUserMessageReplacement;
+use proteus_contracts::{
+    contracts::ContextPreparationOutput, domain::CompactionUserMessageReplacement,
+};
 use proteus_contracts::model_standard::{
     CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
 };
@@ -18,6 +20,55 @@ pub(crate) struct HistoryParts {
     pub(crate) summary_history: Vec<CanonicalMessage>,
     /// Number of durable conversation items in the input history.
     pub(crate) compactable_message_count: usize,
+}
+
+impl HistoryParts {
+    pub(crate) fn report(
+        &self,
+        original_tokens: u32,
+        trigger_tokens: u32,
+        preserved_users: usize,
+    ) -> CompactionReport {
+        CompactionReport {
+            original_tokens,
+            trigger_tokens,
+            preserved_users,
+            compacted_messages: self.compactable_message_count,
+            ephemeral_messages: self.ephemeral_context.len(),
+        }
+    }
+}
+
+/// Shared report fields for model-generated local and remote compaction.
+pub(crate) struct CompactionReport {
+    original_tokens: u32,
+    trigger_tokens: u32,
+    preserved_users: usize,
+    compacted_messages: usize,
+    ephemeral_messages: usize,
+}
+
+impl CompactionReport {
+    pub(crate) fn complete(
+        self,
+        messages: Vec<CanonicalMessage>,
+        summary: Option<String>,
+        replacements: Vec<CompactionUserMessageReplacement>,
+        output_tokens: u32,
+    ) -> ContextPreparationOutput {
+        let mut output = ContextPreparationOutput::changed(messages, summary);
+        output.user_message_replacements = replacements;
+        output.token_estimate = Some(output_tokens);
+        output.original_token_estimate = Some(self.original_tokens);
+        output.trigger_tokens = Some(self.trigger_tokens);
+        output.summary_source = Some("model".to_owned());
+        output.metadata = serde_json::json!({
+            "compacted_messages": self.compacted_messages,
+            "preserved_user_messages": self.preserved_users,
+            "ephemeral_context_messages": self.ephemeral_messages,
+        });
+        output
+    }
 }
 
 pub(crate) fn split_history(messages: Vec<CanonicalMessage>) -> HistoryParts {

@@ -159,8 +159,7 @@ fn validate_domains(field: &str, domains: &[String]) -> Result<()> {
     if domains.len() > 100 {
         bail!("openai hosted_tools.web_search.{field} supports at most 100 domains");
     }
-    let mut unique = BTreeSet::new();
-    for domain in domains {
+    validate_distinct(domains, format_args!("web_search.{field}"), |domain| {
         let trimmed = domain.trim();
         if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
             bail!("openai hosted_tools.web_search.{field} entries must be bare non-empty domains");
@@ -170,26 +169,34 @@ fn validate_domains(field: &str, domains: &[String]) -> Result<()> {
                 "openai hosted_tools.web_search.{field} entries must not contain surrounding whitespace"
             );
         }
-        if !unique.insert(domain) {
-            bail!("openai hosted_tools.web_search.{field} contains duplicate '{domain}'");
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn validate_vector_store_ids(ids: &[String]) -> Result<()> {
     if ids.is_empty() {
         bail!("openai hosted_tools.file_search.vector_store_ids must not be empty");
     }
-    let mut unique = BTreeSet::new();
-    for id in ids {
+    validate_distinct(ids, format_args!("file_search.vector_store_ids"), |id| {
         if id.trim().is_empty() || id.trim() != id {
             bail!(
                 "openai hosted_tools.file_search.vector_store_ids entries must be non-empty and trimmed"
             );
         }
-        if !unique.insert(id) {
-            bail!("openai hosted_tools.file_search.vector_store_ids contains duplicate '{id}'");
+        Ok(())
+    })
+}
+
+fn validate_distinct(
+    entries: &[String],
+    field: std::fmt::Arguments<'_>,
+    validate_entry: impl Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let mut unique = BTreeSet::new();
+    for entry in entries {
+        validate_entry(entry)?;
+        if !unique.insert(entry) {
+            bail!("openai hosted_tools.{field} contains duplicate '{entry}'");
         }
     }
     Ok(())

@@ -1,7 +1,9 @@
 //! Remote V2 compaction, adapted from Codex 67cc3c3 compact_remote_v2.rs.
 //! Transport, OAuth and opaque encoding belong to the selected model module.
+
 use std::time::Duration;
 
+use proteus_codex_retry::{retry_delay, wait_for_retry};
 use proteus_contracts::{
     contracts::{ContextPreparationInput, ContextPreparationOutput},
     domain::{ResponseFormat, ToolChoice},
@@ -17,7 +19,7 @@ use serde_json::json;
 use crate::{
     config::{CompactorConfig, REMOTE_STREAM_RETRY_LIMIT},
     history::HistoryParts,
-    host_call::{ensure_not_cancelled, retry_delay, suppress_stream_deltas, wait_for_retry},
+    host_call::{ensure_not_cancelled, suppress_stream_deltas},
     remote_history::{estimate_messages_with_estimates, select_recent_users},
 };
 
@@ -31,31 +33,20 @@ pub(crate) fn compact(
     host: &mut dyn HookModuleHost,
 ) -> Result<ContextPreparationOutput, ProcessModuleError> {
     let retained = select_recent_users(&history.summary_history, 64_000);
+    let report = history.report(token_estimate, trigger_tokens, retained.messages.len());
     let request = request(input, history.summary_history, estimates)?;
     let model = request.model.clone();
     let checkpoint = complete_checkpoint(request, config, host)?;
     ensure_not_cancelled(host)?;
 
-    let retained_count = retained.messages.len();
     let mut messages = retained.messages;
     let insertion = messages.len().saturating_sub(1);
-    let ephemeral_count = history.ephemeral_context.len();
     messages.splice(insertion..insertion, history.ephemeral_context);
     messages.push(checkpoint);
     let estimates = crate::input_estimates::for_messages(&model, &messages, host)?;
     let output_estimate = estimate_messages_with_estimates(&messages, &estimates);
-    let mut output = ContextPreparationOutput::changed(messages, None);
-    output.user_message_replacements = retained.replacements;
-    output.token_estimate = Some(output_estimate);
-    output.original_token_estimate = Some(token_estimate);
-    output.trigger_tokens = Some(trigger_tokens);
-    output.summary_source = Some("model".to_owned());
-    output.metadata = json!({
-        "compacted_messages": history.compactable_message_count,
-        "preserved_user_messages": retained_count,
-        "ephemeral_context_messages": ephemeral_count,
-        "remote_compaction": true,
-    });
+    let mut output = report.complete(messages, None, retained.replacements, output_estimate);
+    output.metadata["remote_compaction"] = json!(true);
     estimates.write_metadata(&mut output.metadata);
     Ok(output)
 }
@@ -132,7 +123,9 @@ fn complete_checkpoint(
                     return Err(error);
                 }
                 retries += 1;
-                wait_for_retry(host, delay.unwrap_or_else(|| retry_delay(retries)))?;
+                wait_for_retry(delay.unwrap_or_else(|| retry_delay(retries)), || {
+                    ensure_not_cancelled(host)
+                })?;
             }
         }
     }

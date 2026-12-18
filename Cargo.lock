@@ -508,9 +508,9 @@ version = "0.2.0"
 dependencies = [
  "hex",
  "libc",
+ "proteus-codex-retry",
  "proteus-contracts",
  "proteus-working-context",
- "rand",
  "ring",
  "serde",
  "serde_json",
@@ -533,9 +533,10 @@ dependencies = [
 name = "coding-workflow"
 version = "0.2.0"
 dependencies = [
+ "proteus-codex-retry",
  "proteus-contracts",
+ "proteus-json-byte-count",
  "proteus-tool-lexical",
- "rand",
  "serde",
  "serde_json",
 ]
@@ -2213,6 +2214,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "proteus-canonical-wire"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "proteus-contracts",
+ "serde_json",
+]
+
+[[package]]
 name = "proteus-coding-workflow-module"
 version = "0.2.0"
 dependencies = [
@@ -2236,6 +2246,13 @@ version = "0.2.0"
 dependencies = [
  "context-pack",
  "proteus-module-runtime",
+]
+
+[[package]]
+name = "proteus-codex-retry"
+version = "0.2.0"
+dependencies = [
+ "rand",
 ]
 
 [[package]]
@@ -2332,6 +2349,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "proteus-json-byte-count"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "proteus-kernel"
 version = "0.2.0"
 source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=a1871780f2209e83f3cf02970a02779e16fedd7c#a1871780f2209e83f3cf02970a02779e16fedd7c"
@@ -2394,6 +2419,7 @@ name = "proteus-module-runtime"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "proteus-canonical-wire",
  "proteus-contracts",
  "proteus-module-sdk",
  "serde",
@@ -2516,6 +2542,7 @@ name = "proteus-session-storage-module"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "proteus-canonical-wire",
  "proteus-contracts",
  "proteus-module-sdk",
  "record-store",
@@ -3756,6 +3783,7 @@ name = "tool-selection-hook"
 version = "0.2.0"
 dependencies = [
  "proteus-contracts",
+ "proteus-json-byte-count",
  "proteus-tool-lexical",
  "serde",
  "serde_json",

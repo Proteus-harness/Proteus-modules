@@ -44,29 +44,6 @@ def artifact_record(package, executable):
             "sha256": file_sha256(executable)}
 
 
-def cargo_lines(text):
-    """Split LF-delimited Cargo JSON without splitting Unicode string data."""
-    batch = 64 * 1024
-    start = 0
-    size = len(text)
-    while start < size:
-        limit = min(start + batch, size)
-        end = text.rfind("\n", start, limit)
-        if end != -1:
-            for line in text[start:end].split("\n"):
-                yield line.removesuffix("\r")
-            start = end + 1
-            continue
-        # Oversized events still need only one complete-line copy.
-        end = text.find("\n", limit)
-        if end == -1:
-            yield text[start:]
-            return
-        line_end = end - 1 if text[end - 1] == "\r" else end
-        yield text[start:line_end]
-        start = end + 1
-
-
 def _collect_cargo_artifacts(stdout, selected, root, diagnostics):
     """Observe Cargo stdout without launching a build or publishing records."""
     manifests = {package.manifest: package for package in selected}
@@ -75,7 +52,8 @@ def _collect_cargo_artifacts(stdout, selected, root, diagnostics):
     finished = []
     targets = set()
     invalid = False
-    for line in cargo_lines(stdout):
+    for line in stdout:
+        line = line.removesuffix("\n").removesuffix("\r")
         try:
             record = json.loads(line)
         except ValueError:
@@ -121,13 +99,14 @@ def _build_artifacts(selected, profile="release", target_dir=None, env=None, roo
     if target_dir is not None:
         command += ["--target-dir", str(Path(target_dir).resolve())]
     print("+ " + " ".join(command), file=sys.stderr, flush=True)
-    result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE, text=True)
-    outputs, finished, targets, invalid = _collect_cargo_artifacts(
-        result.stdout, selected, root, sys.stderr)
-    if result.returncode:
-        raise subprocess.CalledProcessError(result.returncode, command, output=result.stdout)
-    # Only a failed Cargo process needs the full transcript. Release it before hashing artifacts.
-    del result
+    # Only the artifact observations outlive a successful build. Read the
+    # pipe by line, rather than carrying Cargo's complete transcript in RAM.
+    with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, text=True) as process:
+        outputs, finished, targets, invalid = _collect_cargo_artifacts(
+            process.stdout, selected, root, sys.stderr)
+        status = process.wait()
+    if status:
+        raise subprocess.CalledProcessError(status, command)
     if invalid or len(finished) != 1 or finished[0] is not True:
         raise SystemExit("Cargo did not report a successful module build")
     for identity, paths in outputs.items():
@@ -145,8 +124,8 @@ def _build_artifacts(selected, profile="release", target_dir=None, env=None, roo
             for identity, record in records.items()}
 
 
-def _reuse_artifacts(selected, profile="release", root=ROOT):
-    """Verify recorded bytes and metadata, without checking source freshness."""
+def _reuse_artifacts(selected, profile="release", root=ROOT, *, verify_source=True):
+    """Check metadata, and check bytes here if no staged output will verify them."""
     path = index_path(profile, root)
     if not path.is_file():
         raise SystemExit(f"No recorded {profile} module artifacts; run package.py without --no-build")
@@ -165,7 +144,7 @@ def _reuse_artifacts(selected, profile="release", root=ROOT):
         if record.get("version") != package.version or record.get("exports") != package.exports:
             raise SystemExit(f"{package.identity}: version or exports differ from the recorded build; "
                              "rebuild that package without --no-build")
-        if file_sha256(executable) != digest:
+        if verify_source and file_sha256(executable) != digest:
             raise SystemExit(f"{package.identity}: recorded artifact bytes have changed; "
                              "rebuild that package without --no-build")
         outputs[package.identity] = VerifiedArtifact(executable, digest)
@@ -227,8 +206,7 @@ def _stage_module(package, binary, destination, root, allocate, expected_sha256)
         manifest = _package_manifest.installed_manifest(
             package.identity, package.version, package.binary, package.exports, digest,
             connections=package.model_connections or None)
-        json.dump(manifest, stream, ensure_ascii=False, indent=2)
-        stream.write("\n")
+        _package_manifest.write_json(manifest, stream)
     return staged
 
 
@@ -370,8 +348,10 @@ def main(argv=None, *, root=ROOT):
     if args.install and (not args.package or len(requested) != 1):
         parser.error("--install requires exactly one --package")
     selected = [load_package(name, available[name]) for name in requested]
-    outputs = (_reuse_artifacts(selected, args.profile, root=root) if args.no_build else
-               _build_artifacts(selected, args.profile, args.target_dir, root=root))
+    # A published package always verifies the staged copy against this
+    # receipt. A path printed for another consumer has no such copy.
+    outputs = (_reuse_artifacts(selected, args.profile, root=root, verify_source=args.print_artifacts)
+               if args.no_build else _build_artifacts(selected, args.profile, args.target_dir, root=root))
     if args.print_artifacts:
         print(json.dumps({identity: str(artifact.path) for identity, artifact in outputs.items()}))
         return

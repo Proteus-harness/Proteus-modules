@@ -30,6 +30,25 @@ pub fn main(
     });
 }
 
+/// Declare a package whose registration and schema do not depend on its binding.
+/// Custom or binding-dependent packages keep using `main` or `main_with_export`.
+#[macro_export]
+macro_rules! static_registry_main {
+    ($register:path $(, $schema:path)? $(,)?) => {
+        fn main() {
+            $crate::main(
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_PKG_VERSION"),
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/exports.json")),
+                |registry, _| Ok($register(registry)?),
+                |_| Some($crate::static_registry_main!(@schema $($schema)?)),
+            );
+        }
+    };
+    (@schema $schema:path) => { $schema() };
+    (@schema) => { Default::default() };
+}
+
 /// Run a typed SDK export with the same package CLI and export allowlist as
 /// registry-backed implementations.
 pub fn main_with_export(

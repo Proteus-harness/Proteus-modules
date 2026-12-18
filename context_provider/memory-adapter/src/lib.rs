@@ -8,6 +8,7 @@ use proteus_contracts::{
     domain::{MemoryItem, MemoryQuery},
     process_module::{ModuleRegistry, ProcessModuleResult},
 };
+use serde_json::Value;
 
 pub trait MemoryStore: Send + Sync + 'static {
     fn remember(&self, item: &MemoryItem) -> ProcessModuleResult<()>;
@@ -33,4 +34,29 @@ pub fn register(
         provider_id.into(),
         Box::new(provider::MemoryProvider { store }),
     )
+}
+
+/// Shapes trusted by each backend to skip its historical JSON normalization.
+#[derive(Clone, Copy)]
+pub enum DirectMetadata {
+    JsonlFlat,
+    SqliteNested(u8),
+}
+
+pub fn can_skip_metadata_roundtrip(value: &Value, mode: DirectMetadata) -> bool {
+    use DirectMetadata::{JsonlFlat, SqliteNested};
+    let scalar = |value: &Value| matches!(value, Value::Null | Value::Bool(_) | Value::String(_));
+    match (value, mode) {
+        (Value::Object(fields), JsonlFlat) => fields.iter().all(|(key, value)| {
+            // Keep serde_json's feature-dependent reserved keys on the old path.
+            !key.starts_with('$') && scalar(value)
+        }),
+        (Value::Array(items), SqliteNested(depth)) if depth > 0 => items
+            .iter()
+            .all(|item| can_skip_metadata_roundtrip(item, SqliteNested(depth - 1))),
+        (Value::Object(fields), SqliteNested(depth)) if depth > 0 => fields
+            .values()
+            .all(|item| can_skip_metadata_roundtrip(item, SqliteNested(depth - 1))),
+        (value, _) => scalar(value),
+    }
 }

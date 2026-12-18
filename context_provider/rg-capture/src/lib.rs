@@ -1,11 +1,39 @@
 //! Shared capture and child lifecycle for ripgrep's line and JSON modes.
 
 use std::{
-    io::{self, BufReader, Read},
+    io::{self, BufRead, BufReader, Read},
     process::{ChildStdout, Command, ExitStatus, Stdio},
     sync::mpsc::{self, TryRecvError},
     time::{Duration, Instant},
 };
+
+/// Visit decoded lines until `max_results` have been accepted or EOF is reached.
+pub fn visit_bounded_lines(
+    mut reader: impl BufRead,
+    max_results: usize,
+    retained_line_capacity: usize,
+    mut accept: impl FnMut(&str) -> bool,
+) -> io::Result<usize> {
+    let mut line = String::new();
+    let mut accepted = 0;
+    while accepted < max_results {
+        if line.capacity() > retained_line_capacity {
+            line = String::new();
+        } else {
+            line.clear();
+        }
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        // Match BufRead::lines: CR is stripped only immediately before LF.
+        let text = match line.strip_suffix('\n') {
+            Some(text) => text.strip_suffix('\r').unwrap_or(text),
+            None => line.as_str(),
+        };
+        accepted += usize::from(accept(text));
+    }
+    Ok(accepted)
+}
 
 /// Run the existing rg command with concurrent stderr draining (retain 8 KiB).
 /// The parser returns its result and whether it reached its result cap.

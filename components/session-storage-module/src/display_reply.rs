@@ -8,9 +8,7 @@ use proteus_module_sdk::contracts::{
 use serde_json::Value;
 use std::mem;
 
-#[path = "../../../support/canonical-wire.rs"]
-mod canonical_wire;
-use canonical_wire::{
+use proteus_canonical_wire::{
     MessageSlot, ToolCallPayload, ToolResultPayload, restore_messages, restore_parts,
     restore_string, slot_at,
 };

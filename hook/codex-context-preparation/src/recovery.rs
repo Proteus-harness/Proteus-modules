@@ -1,13 +1,14 @@
 //! Local summary retry and context-window recovery at the compactor boundary.
-use crate::{
-    host_call::{retry_delay, wait_for_retry},
-    summary::try_model_summary,
-};
+
+use std::collections::HashSet;
+
+use proteus_codex_retry::{retry_delay, wait_for_retry};
 use proteus_contracts::{
     model_standard::{CanonicalMessage, CanonicalModelRequest, ContentPart, ModelFailureKind},
     process_module::{HookModuleHost, ProcessModuleError},
 };
-use std::collections::HashSet;
+
+use crate::{host_call::ensure_not_cancelled, summary::try_model_summary};
 
 pub(crate) fn complete_summary_with_recovery(
     template: Option<&CanonicalModelRequest>,
@@ -41,7 +42,7 @@ pub(crate) fn complete_summary_with_recovery(
                     if retries < max_retries =>
                 {
                     retries += 1;
-                    wait_for_retry(host, retry_delay(retries))?;
+                    wait_for_retry(retry_delay(retries), || ensure_not_cancelled(host))?;
                 }
                 Some(ModelFailureKind::Other) | Some(_) | None => return Err(error),
             },

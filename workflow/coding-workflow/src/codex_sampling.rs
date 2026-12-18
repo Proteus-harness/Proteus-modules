@@ -3,12 +3,12 @@
 
 use std::time::Duration;
 
+use proteus_codex_retry::{retry_delay, wait_for_retry};
 use proteus_contracts::{
     domain::Event,
     model_standard::{CanonicalModelRequest, ModelFailureKind},
     process_module::{ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput},
 };
-use rand::Rng;
 
 use crate::{
     codex_stream::Sample,
@@ -70,29 +70,7 @@ pub(crate) fn complete_sampling_request(
         let delay = advice
             .map(Duration::from_millis)
             .unwrap_or_else(|| retry_delay(retries));
-        wait_for_retry(host, delay)?;
+        wait_for_retry(delay, || ensure_not_cancelled(host))?;
         request.messages.clone_from(&turn.model_messages);
     }
-}
-
-fn retry_delay(attempt: u64) -> Duration {
-    let exponent = attempt.saturating_sub(1).min(63);
-    let base = 200u64.saturating_mul(1u64 << exponent);
-    let jitter = rand::rng().random_range(0.9..1.1);
-    Duration::from_millis((base as f64 * jitter) as u64)
-}
-
-fn wait_for_retry(
-    host: &mut WorkflowModuleHostMut<'_>,
-    delay: Duration,
-) -> Result<(), ProcessModuleError> {
-    let mut remaining = delay;
-    let slice = Duration::from_millis(20);
-    while !remaining.is_zero() {
-        ensure_not_cancelled(host)?;
-        let current = remaining.min(slice);
-        std::thread::sleep(current);
-        remaining = remaining.saturating_sub(current);
-    }
-    ensure_not_cancelled(host)
 }

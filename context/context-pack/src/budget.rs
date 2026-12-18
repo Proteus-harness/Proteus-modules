@@ -7,16 +7,19 @@ use std::cmp::Ordering;
 pub(super) fn apply_byte_budget(
     mut chunks: Vec<ContextChunk>,
     max_context_bytes: usize,
-) -> anyhow::Result<Vec<ContextChunk>> {
+) -> anyhow::Result<(Vec<ContextChunk>, u32)> {
     // Ranking only affects admission when a whole chunk must be dropped.
-    if chunks
+    if let Some((_, estimate)) = chunks
         .iter()
-        .try_fold(max_context_bytes, |remaining, chunk| {
-            remaining.checked_sub(chunk.content.len())
+        .try_fold((max_context_bytes, 0usize), |(remaining, estimate), chunk| {
+            let bytes = chunk.content.len();
+            Some((
+                remaining.checked_sub(bytes)?,
+                estimate + super::chunk_token_estimate(bytes),
+            ))
         })
-        .is_some()
     {
-        return Ok(chunks);
+        return Ok((chunks, estimate as u32));
     }
 
     // Keep the original vector as the sole owner of the payload. Rank only
@@ -24,6 +27,7 @@ pub(super) fn apply_byte_budget(
     let mut selected = vec![false; chunks.len()];
     let mut ranked = Vec::new();
     let mut used = 0usize;
+    let mut estimate = 0usize;
     for (index, chunk) in chunks.iter().enumerate() {
         if chunk.metadata["provider"] == "project_instructions" {
             used = used
@@ -33,6 +37,7 @@ pub(super) fn apply_byte_budget(
                 used <= max_context_bytes,
                 "max_context_bytes ({max_context_bytes}) cannot fit loaded project instructions ({used} bytes)"
             );
+            estimate += super::chunk_token_estimate(chunk.content.len());
             selected[index] = true;
         } else {
             ranked.push(index);
@@ -50,6 +55,7 @@ pub(super) fn apply_byte_budget(
         let bytes = chunks[index].content.len();
         if bytes <= max_context_bytes - used {
             used += bytes;
+            estimate += super::chunk_token_estimate(bytes);
             selected[index] = true;
         }
     }
@@ -57,5 +63,5 @@ pub(super) fn apply_byte_budget(
     chunks.retain(|_| selected.next() == Some(true));
     // A heavily filtered vector must not retain all its original slots.
     chunks.shrink_to_fit();
-    Ok(chunks)
+    Ok((chunks, estimate as u32))
 }
