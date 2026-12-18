@@ -492,6 +492,37 @@ impl RecordSnapshot for ConversationSnapshot {
         Ok(true)
     }
 
+    fn verified_prefix_matches(&self, prefix: &StorageSnapshot) -> Result<Option<bool>> {
+        let cut = prefix.revision.session_seq;
+        if cut <= self.prefix.rows || cut >= self.extent() {
+            return Ok(None);
+        }
+        // The signed working state authenticates the full digest, not a byte
+        // offset supplied by the caller. Check that digest on the same pinned
+        // transaction as the cut. No JSON decode or second semantic fold.
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        for seq in 1..=self.prefix.rows {
+            Self::visit_row(&self.prefix, &self.tail, seq, |_, body| {
+                hash.update(body);
+                Ok(())
+            })?;
+        }
+        let mut matches = false;
+        self.tail.visit_after(self.prefix.rows, |row| {
+            hash.update(row.body);
+            if row.receipt.current.session_seq == cut {
+                matches = revision(row.receipt.current) == prefix.revision
+                    && crate::io::digest_hex(hash.clone().finish()) == prefix.content_sha256;
+            }
+            Ok(())
+        })?;
+        ensure!(
+            crate::io::digest_hex(hash.finish()) == self.fingerprint,
+            "Conversation snapshot fingerprint mismatch"
+        );
+        Ok(Some(matches))
+    }
+
     fn next(&mut self) -> Result<Option<JournalRecord>> {
         if self.at_pinned_end() {
             return Ok(None);

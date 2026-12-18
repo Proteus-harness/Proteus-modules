@@ -80,6 +80,10 @@ impl StorageService {
             // are identical. A signed projection can still prove this exact tip.
             if let Some(candidate) = source.as_ref()
                 && candidate.session == session
+                // A stale page cannot be confirmed by deserializing the entire
+                // working state. Let the suffix reader open that state once.
+                && conversation::open_tail(&owner)?.head().session_seq
+                    == candidate.revision.session_seq
                 && {
                     let state = lock_for_read(&self.state, cancelled)?;
                     !state.writers.contains_key(&session)

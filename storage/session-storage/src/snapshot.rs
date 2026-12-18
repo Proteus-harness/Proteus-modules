@@ -129,6 +129,14 @@ impl SnapshotState {
         }
         // If reauthentication could not prove equality, keep the original
         // replay (including its precise corruption and I/O errors).
+        if self.verified
+            && let Some(matches) = self.source.verified_prefix_matches(prefix)?
+        {
+            if matches {
+                self.compared_boundary = Some((prefix.revision, prefix.content_sha256.clone()));
+            }
+            return Ok(matches);
+        }
         let Some(hash) = self
             .source
             .prefix_fingerprint(prefix.revision.session_seq)?

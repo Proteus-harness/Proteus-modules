@@ -260,6 +260,38 @@ fn page(f: &Fixture, snapshot: &StorageSnapshot, after_seq: u64) -> StorageRecor
 
 #[cfg(all(unix, feature = "private-conversation"))]
 #[test]
+fn conversation_prefix_checks_the_authenticated_cut_without_decoding_old_messages() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text(&"q".repeat(128 * 1024))]);
+    let prefix = f.snapshot();
+    f.append(vec![text("after cut")]);
+    let snapshot = f.snapshot();
+    crate::diagnostics::reset();
+    let check = |prefix| {
+        let SessionStorageResponse::SnapshotPrefix { matches } = f
+            .service
+            .execute(SessionStorageRequest::CompareSnapshots {
+                snapshot: snapshot.clone(),
+                prefix,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        matches
+    };
+    let mut wrong = prefix.clone();
+    wrong.revision.history_revision = 0;
+    assert!(!check(wrong));
+    let mut changed = prefix.clone();
+    changed.content_sha256 = "0".repeat(64);
+    assert!(!check(changed));
+    assert!(check(prefix));
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
 fn oversized_conversation_preview_keeps_complete_recent_messages_only() {
     let mut f = Fixture::with_service(StorageService::conversation());
     let messages: Vec<_> = (0..128)

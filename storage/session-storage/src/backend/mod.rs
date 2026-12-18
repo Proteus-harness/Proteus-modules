@@ -219,6 +219,14 @@ pub(crate) trait RecordSnapshot: Send {
     fn confirm_verified_data(&self) -> Result<bool> {
         Ok(false)
     }
+    /// An immutable, already validated source can certify an earlier boundary
+    /// from authenticated receipts, without projecting the journal a second time.
+    fn verified_prefix_matches(
+        &self,
+        _prefix: &proteus_contracts::contracts::StorageSnapshot,
+    ) -> Result<Option<bool>> {
+        Ok(None)
+    }
     fn next(&mut self) -> Result<Option<JournalRecord>>;
     /// Full sequential replay may lend reusable raw-record storage. It is not
     /// part of the snapshot identity and is not needed by every backend.
