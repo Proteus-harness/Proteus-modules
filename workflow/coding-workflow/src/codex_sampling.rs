@@ -14,8 +14,9 @@ use crate::{
     codex_stream::Sample,
     codex_tools::CodexToolRun,
     config::CodexLoopConfig,
-    host::{emit_event, emit_token_usage, ensure_not_cancelled},
+    host::{emit_event, ensure_not_cancelled},
     scaffold::TurnScaffold,
+    token_accounting::{finish_usage, request_token_usage_snapshot},
 };
 
 pub(crate) fn complete_sampling_request(
@@ -37,9 +38,15 @@ pub(crate) fn complete_sampling_request(
                 model: request.model.clone(),
             },
         )?;
+        let estimate = request_token_usage_snapshot(request, None, "codex_loop");
         let error = match crate::codex_stream::sample(host, input, turn, request, tools) {
             Ok(response) => {
-                emit_token_usage(host, request, response.usage(), "codex_loop")?;
+                emit_event(
+                    host,
+                    &Event::TokenUsageUpdated {
+                        usage: finish_usage(estimate, response.usage()),
+                    },
+                )?;
                 return Ok(response);
             }
             Err(error) => error,

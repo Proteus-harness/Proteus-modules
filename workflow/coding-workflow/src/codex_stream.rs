@@ -52,26 +52,30 @@ pub(crate) fn sample(
     host: &mut WorkflowModuleHostMut<'_>,
     input: &WorkflowModuleInput,
     turn: &mut TurnScaffold,
-    request: &CanonicalModelRequest,
+    request: &mut CanonicalModelRequest,
     tools: &mut CodexToolRun,
 ) -> Result<Sample, ProcessModuleError> {
     std::thread::scope(|scope| {
         let host = &*host;
         let mut sample = SampleProgress::default();
         let mut in_flight = InFlight::default();
-        let mut accept = |messages: Items<'_>| {
-            sample.accept(
-                host,
-                input,
-                turn,
-                request,
-                tools,
-                messages,
-                |batch, parallel| in_flight.start(scope, host, input, batch, parallel),
-            )
-        };
         let outcome = (|| {
             let cursor = host.start_model_stream(request)?;
+            // No borrow of input survives start_model_stream. Dispatch and
+            // validation only need request.tools. Retries use the turn's
+            // accepted history, never this transport copy.
+            request.messages.clear();
+            let mut accept = |messages: Items<'_>| {
+                sample.accept(
+                    host,
+                    input,
+                    turn,
+                    request,
+                    tools,
+                    messages,
+                    |batch, parallel| in_flight.start(scope, host, input, batch, parallel),
+                )
+            };
             loop {
                 crate::host::ensure_not_cancelled(host)?;
                 let item = host.next_model_stream(&cursor)?;

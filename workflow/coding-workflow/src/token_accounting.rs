@@ -12,18 +12,10 @@ pub(crate) fn request_token_usage_snapshot(
     actual: Option<TokenUsage>,
     phase: &str,
 ) -> TokenUsageSnapshot {
-    let mut categories = estimate_request_categories(request);
+    let categories = estimate_request_categories(request);
     let estimated_input_tokens = categories
         .iter()
         .fold(0u32, |sum, category| sum.saturating_add(category.tokens));
-    if let Some(actual_usage) = actual.as_ref() {
-        append_provider_cache_categories(&mut categories, actual_usage);
-    }
-    let source = if actual.is_some() {
-        TokenUsageSource::Mixed
-    } else {
-        TokenUsageSource::Estimated
-    };
     // Порог автокомпакта кладёт в metadata request_from_state по отчёту
     // компактора — берём его, чтобы метка в клиентах совпадала с триггером.
     let compaction_trigger_tokens = request
@@ -31,12 +23,27 @@ pub(crate) fn request_token_usage_snapshot(
         .get("compaction_trigger_tokens")
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok());
-    TokenUsageSnapshot::new(request.model.clone(), estimated_input_tokens, categories)
-        .with_phase(phase)
-        .with_max_input_tokens(request.limits.max_input_tokens)
-        .with_compaction_trigger_tokens(compaction_trigger_tokens)
-        .with_actual(actual)
-        .with_source(source)
+    let estimate =
+        TokenUsageSnapshot::new(request.model.clone(), estimated_input_tokens, categories)
+            .with_phase(phase)
+            .with_max_input_tokens(request.limits.max_input_tokens)
+            .with_compaction_trigger_tokens(compaction_trigger_tokens);
+    finish_usage(estimate, actual)
+}
+
+/// The streamed request can release its messages once the host has taken
+/// them. Only the small input estimate and terminal provider usage are needed.
+pub(crate) fn finish_usage(
+    mut estimate: TokenUsageSnapshot,
+    actual: Option<TokenUsage>,
+) -> TokenUsageSnapshot {
+    if let Some(usage) = actual.as_ref() {
+        append_provider_cache_categories(&mut estimate.categories, usage);
+        estimate.source = TokenUsageSource::Mixed;
+    } else {
+        estimate.source = TokenUsageSource::Estimated;
+    }
+    estimate.with_actual(actual)
 }
 
 fn estimate_request_categories(request: &CanonicalModelRequest) -> Vec<TokenUsageCategory> {
