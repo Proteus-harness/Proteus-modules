@@ -2,7 +2,10 @@
 //! conversation segments may be excluded. No journal or message is modified.
 mod completed;
 
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use proteus_contracts::{
     domain::{ToolCall, ToolContent, ToolResult},
@@ -15,13 +18,19 @@ use sha2::{Digest, Sha256};
 pub(super) struct Block {
     pub id: String,
     pub range: Range<usize>,
-    completed: bool,
+    retired: bool,
+    pub unbound: bool,
     pub label: String,
     pub preview: String,
     pub bytes: usize,
 }
 
+#[cfg(test)]
 pub(super) fn scan(messages: &[CanonicalMessage]) -> Vec<Block> {
+    scan_request(messages, &HashSet::new())
+}
+
+pub(super) fn scan_request(messages: &[CanonicalMessage], unbound: &HashSet<String>) -> Vec<Block> {
     // A request may end with injected context. It doesn't prove the model has
     // seen the last tool output or moved on from the last answer.
     let boundary = messages.iter().rposition(|message| {
@@ -41,12 +50,17 @@ pub(super) fn scan(messages: &[CanonicalMessage]) -> Vec<Block> {
             }
         })
     });
-    collect(messages, boundary.unwrap_or(0))
+    collect(messages, boundary.unwrap_or(0), unbound)
+}
+
+#[cfg(test)]
+fn scan_for_archive(messages: &[CanonicalMessage]) -> Vec<Block> {
+    settled(messages, &HashSet::new())
 }
 
 /// Manual compaction can preserve the settled tail without making it prunable.
-pub(super) fn scan_for_archive(messages: &[CanonicalMessage]) -> Vec<Block> {
-    collect(messages, messages.len())
+pub(super) fn settled(messages: &[CanonicalMessage], unbound: &HashSet<String>) -> Vec<Block> {
+    collect(messages, messages.len(), unbound)
 }
 
 fn has_calls(message: &CanonicalMessage) -> bool {
@@ -57,7 +71,29 @@ fn has_calls(message: &CanonicalMessage) -> bool {
             .any(|part| matches!(part.payload, ContentPart::ToolCall { .. }))
 }
 
-fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
+// An adapter may split a single model response into a private prelude and
+// a visible item. Only the immediately adjacent, model-only prelude follows
+// its owner. No checkpoints, context, user data or standalone index entries.
+fn prelude(message: &CanonicalMessage) -> bool {
+    message.role == MessageRole::Assistant
+        && message.tool_call_id.is_none()
+        && !protected(&message.metadata)
+        && !message.parts.is_empty()
+        && message.parts.iter().all(|part| {
+            part.scope == PartScope::Conversation
+                && part.provenance == PartProvenance::Model
+                && matches!(
+                    part.payload,
+                    ContentPart::Reasoning { .. } | ContentPart::ReasoningSummary { .. }
+                )
+        })
+}
+
+fn collect(
+    messages: &[CanonicalMessage],
+    boundary: usize,
+    unbound: &HashSet<String>,
+) -> Vec<Block> {
     // Count even protected messages. A reused ID or a second output elsewhere
     // makes removal ambiguous.
     let mut counts = HashMap::<&str, usize>::new();
@@ -103,8 +139,17 @@ fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
         // Message, part and call IDs are transport identities. Hash framed
         // visible fields instead, without cloning long transcripts per scan.
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        let retired = completed.contains(&start) && group.len() == 2;
-        if retired {
+        let closed = completed.contains(&start) && group.len() == 2;
+        let detached = if closed || unbound.is_empty() {
+            None
+        } else {
+            completed::detached(group, &counts, unbound)
+        };
+        let retired = closed || detached.is_some();
+        if let Some(id) = detached {
+            hash.update(b"detached-v1");
+            hash.update(id.as_bytes());
+        } else if closed {
             // Late eligibility must not renumber any previously indexed
             // block with the same visible output (including reused handles).
             hash.update(b"retired-v1");
@@ -114,7 +159,11 @@ fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
                 hash.update(generation.as_bytes());
             }
         }
-        let mut bytes = 0;
+        let mut bytes = if detached.is_some() {
+            UNAVAILABLE.len()
+        } else {
+            0
+        };
         let mut preview = String::new();
         let Some(label) = project(group, retired, |field| {
             if preview.is_empty() && !field.starts_with('[') {
@@ -135,10 +184,17 @@ fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
             .finalize();
         *ordinal += 1;
         let id = hex::encode(&digest[..12]);
+        // The range can grow; the visible digest, archive, and occurrence
+        // order must not. Existing selections keep their original IDs.
+        let mut range = range;
+        while range.start > 0 && prelude(&messages[range.start - 1]) {
+            range.start -= 1;
+        }
         blocks.push(Block {
             id,
             range,
-            completed: retired,
+            retired,
+            unbound: detached.is_some(),
             label,
             preview,
             bytes,
@@ -147,12 +203,17 @@ fn collect(messages: &[CanonicalMessage], boundary: usize) -> Vec<Block> {
     blocks
 }
 
+const UNAVAILABLE: &str = "[terminal unavailable; command outcome unknown]\n";
+
 pub(super) fn archive(block: &Block, messages: &[CanonicalMessage]) -> String {
     let Some(group) = messages.get(block.range.clone()) else {
         return String::new();
     };
     let mut text = String::with_capacity(block.bytes);
-    if project(group, block.completed, |field| {
+    if block.unbound {
+        text.push_str(UNAVAILABLE);
+    }
+    if project(group, block.retired, |field| {
         text.push_str(field);
         text.push('\n');
     })

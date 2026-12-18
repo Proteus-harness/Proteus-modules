@@ -1,6 +1,7 @@
 //! Model-managed, request-only projection. Ordinary pruning must never become
 //! a journal checkpoint. An explicit /compact or a full window still uses the
 //! original provider's compaction implementation.
+mod advice;
 mod blocks;
 mod store;
 
@@ -65,6 +66,16 @@ fn relevant(event: &HookEvent) -> bool {
     }
 }
 
+// Never forward the host-only binding hint to a provider, including /compact.
+fn take_unbound(request: &mut CanonicalModelRequest) -> HashSet<String> {
+    request
+        .metadata
+        .as_object_mut()
+        .and_then(|meta| meta.remove("proteus/unbound_terminals_v1"))
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
 fn invoke(
     event: &HookEvent,
     path: PathBuf,
@@ -95,11 +106,12 @@ fn invoke(
             .with_window_tokens(input.window_tokens);
             prepared_input.reason = input.reason.clone();
             let mut input = prepared_input;
+            let unbound = input.request.as_mut().map(take_unbound).unwrap_or_default();
             let mut store = Store::open(path, session).map_err(error)?;
             // The pre-turn view omits the new user message. Use the complete
             // settled tail, but validate new edits against the *published* index.
             let hidden = if store.requires_projection() {
-                let blocks = blocks::scan_for_archive(&input.messages);
+                let blocks = blocks::settled(&input.messages, &unbound);
                 store
                     .update(&blocks, &input.messages, false)
                     .map_err(error)?;
@@ -126,7 +138,7 @@ fn invoke(
                 .is_some_and(|c| c.supports_compaction);
             let prepared =
                 compaction::compact_with_archive(input, &config, remote, host, move |messages| {
-                    for block in blocks::scan_for_archive(messages) {
+                    for block in blocks::settled(messages, &unbound) {
                         store.archive(&block, messages).map_err(error)?;
                     }
                     Ok(())
@@ -172,7 +184,9 @@ fn project(
     mut request: CanonicalModelRequest,
     store: &mut Store,
 ) -> Result<HookResponse, ProcessModuleError> {
-    let blocks = blocks::scan(&request.messages);
+    let repeat = advice::repetition(&request.messages);
+    let unbound = take_unbound(&mut request);
+    let blocks = blocks::scan_request(&request.messages, &unbound);
     store
         .update(&blocks, &request.messages, true)
         .map_err(error)?;
@@ -196,7 +210,7 @@ fn project(
     } else {
         estimate(&request.messages)
     };
-    let window = request.limits.max_input_tokens;
+    let window = request.limits.max_input_tokens.filter(|&n| n > 0);
     let extra = request
         .instructions
         .iter()
@@ -206,7 +220,10 @@ fn project(
         .saturating_add(store.memory.notes.len());
     let approx = kept.saturating_add(u32::try_from(extra.div_ceil(4)).unwrap_or(u32::MAX));
     let pressure = window.is_some_and(|n| approx >= n.saturating_sub(n / 5));
+    let selectable = advice::removable_bytes(&blocks, &store.memory.exclude);
+    let (warning, band) = advice::budget(store, window, approx, selectable);
     let meter = json!({
+        "warningBand":band,"selectableBytes":selectable,"repeatedCheck":repeat.is_some(),
         "atLeast80Percent":pressure,
         "estimatedInputTokens": approx, "windowTokens":window,
         "previousUsage":request.metadata.get("previous_model_usage"),
@@ -237,15 +254,15 @@ fn project(
     let header = anchor.unwrap_or(end);
     // Warnings belong to this request only. Appending after a complete
     // result keeps every prior call/result pair and the prefix intact.
-    if pressure || store.rejected {
-        let mut alert = String::new();
-        if pressure {
-            alert.push_str("Context at least 80% full. Check live usage. ");
-        }
-        if store.rejected {
-            alert.push_str("Invalid or stale memory.json edit rejected. Re-read the current file.");
-        }
-        request.messages.push(marker(alert));
+    let rejection = store
+        .rejected
+        .then_some("Invalid or stale memory.json edit rejected. Re-read the current file.");
+    if warning.is_some() || repeat.is_some() || rejection.is_some() {
+        let alerts = [warning, repeat, rejection]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        request.messages.push(marker(alerts.join(" ")));
     }
     if !store.memory.notes.is_empty() {
         let notes = serde_json::to_string(&store.memory.notes).map_err(error)?;
@@ -257,7 +274,7 @@ fn project(
         );
     }
     let header_text = format!(
-        "Working context: {window_text} token window. Live usage, block and exclusion counts: $PROTEUS_CONTEXT/meter.json."
+        "Working context: {window_text} token window. Automatic context reminders enabled; no routine checks needed."
     );
     request.messages.insert(header, marker(header_text));
     Ok(HookResponse::ModelContext {

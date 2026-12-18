@@ -456,3 +456,44 @@ fn completion_is_specific_to_a_child_and_generation_and_does_not_consume_the_rep
         }
     }
 }
+
+#[test]
+fn detached_requires_host_evidence_for_that_uuid_and_never_assumes_exit() {
+    let id = "53b0b898-b69d-4c03-8872-8b5e7ee6c200";
+    let live = "26fba8b5-976d-4ac7-ab2a-60081a6dfa95";
+    let meta = |id: &str| json!({"tool_terminal":{"id":id,"tty":false,"title":"term"},"exited":false,"session_id":42});
+    let launch = |n: &str, m: Value| pair(n, "exec_command", json!({"cmd":"build"}), "running", m);
+    let mut history = Vec::from(launch("old", meta(id)));
+    history.extend(launch("new", meta(live)));
+    history.extend(pair(
+        "poll",
+        "write_stdin",
+        json!({"session_id":42}),
+        "polling",
+        meta(id),
+    ));
+    history.push(text("tail"));
+    assert!(scan(&history).is_empty());
+    let retired = HashSet::from([id.to_owned()]);
+    assert!(scan_request(&history[..2], &retired).is_empty());
+    let blocks = scan_request(&history, &retired);
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks[0].unbound);
+    assert_eq!(blocks[0].range, 0..2);
+    let body = archive(&blocks[0], &history);
+    assert!(body.contains("running") && !body.contains(id) && !body.contains("polling"));
+    for mut metadata in [meta(id), meta("invalid")] {
+        metadata["secret"] = true.into();
+        assert!(settled(&launch("a", metadata), &retired).is_empty());
+    }
+    let mut wrong = meta(id);
+    wrong["session_id"] = json!(-1);
+    assert!(settled(&launch("a", wrong), &retired).is_empty());
+    assert!(
+        settled(
+            &launch("a", meta("invalid")),
+            &HashSet::from(["invalid".to_string()])
+        )
+        .is_empty()
+    );
+}

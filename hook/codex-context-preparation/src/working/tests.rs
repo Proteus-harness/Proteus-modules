@@ -81,6 +81,7 @@ impl HookModuleHost for Host {
     fn complete_model_json(&self, req: String) -> Result<String, ProcessModuleError> {
         self.0.fetch_add(1, Ordering::Relaxed);
         assert!(!req.contains("Working context:"));
+        assert!(!req.contains("proteus/unbound_terminals_v1"));
         serde_json::to_string(&CanonicalModelResponse::new(
             CanonicalMessage::text(MessageRole::Assistant, "checkpoint"),
             vec![],
@@ -456,4 +457,265 @@ fn exclusions_alone_do_not_move_notes_and_bad_hints_cannot_change_the_text() {
     );
     assert_eq!(restored.last(), history.last());
     assert_eq!(session.json("meter.json")["excluded"], 1);
+}
+
+fn hidden_item() -> CanonicalMessage {
+    CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![ContentPart::Reasoning {
+            text: "not for the index".into(),
+            signature: Some("private fixture".into()),
+        }],
+    )
+}
+
+#[test]
+fn old_selections_remove_the_adjacent_prelude_without_changing_id_or_archiving_it() {
+    let session = Session::new();
+    let mut history = conversation();
+    session.send(&history);
+    let id = session.first()["id"].clone();
+    session.edit(|m| m["exclude"] = json!([id]));
+    history.insert(1, hidden_item());
+    history.insert(
+        2,
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ReasoningSummary {
+                text: "private summary".into(),
+            }],
+        ),
+    );
+    let projected = session.send(&history);
+    assert_eq!(
+        projected[1..],
+        [history[0].clone(), history[5].clone(), history[6].clone()]
+    );
+    let first = session.first();
+    assert_eq!(first["id"], id);
+    assert_eq!(
+        (first["first"].as_u64(), first["end"].as_u64()),
+        (Some(1), Some(5))
+    );
+    let body =
+        fs::read_to_string(session.path(&format!("archive/blocks/{}.txt", id.as_str().unwrap())))
+            .unwrap();
+    assert!(body.contains("cargo test"));
+    for private in ["private", "not for the index"] {
+        assert!(!first.to_string().contains(private) && !body.contains(private));
+    }
+    session.edit(|m| m["exclude"] = json!([]));
+    assert_eq!(session.send(&history)[1..], history);
+}
+
+#[test]
+fn projection_keeps_boundaries_and_never_uses_a_private_item_by_itself() {
+    let mut history = conversation();
+    let mut trace = hidden_item();
+    trace.parts[0].scope = PartScope::Trace;
+    history.splice(1..1, [hidden_item(), trace, hidden_item()]);
+    let blocks = blocks::scan(&history);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].range, 3..6);
+    assert!(blocks::scan(&history[..6]).is_empty());
+    let mut user = CanonicalMessage::text(MessageRole::User, "keep");
+    user.parts[0].scope = PartScope::Request;
+    history.insert(4, user);
+    assert_eq!(blocks::scan(&history)[0].range, 5..7);
+}
+
+#[test]
+fn long_turn_prunes_a_batch_without_an_orphan_or_a_meter_poll() {
+    let session = Session::new();
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "original task")];
+    for n in 0..400 {
+        let id = n.to_string();
+        rows.push(hidden_item());
+        rows.push(CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: ToolCall::new(&id, "exec_command", json!({"cmd":format!("read {n}")})),
+            }],
+        ));
+        rows.push(
+            CanonicalMessage::new(
+                MessageRole::Tool,
+                vec![ContentPart::ToolResult {
+                    result: ToolResult::ok(id.clone(), "x".repeat(800)),
+                }],
+            )
+            .with_tool_call_id(id),
+        );
+    }
+    let send = || {
+        let mut req = request(&rows);
+        req.limits.max_input_tokens = None;
+        let mut store = Store::open(session.path(""), "abc").unwrap();
+        let HookResponse::ModelContext { messages, .. } = project(req, &mut store).unwrap() else {
+            panic!()
+        };
+        messages
+    };
+    let first = send();
+    assert!(
+        serde_json::to_string(first.last().unwrap())
+            .unwrap()
+            .contains("Window size unknown")
+    );
+    assert_eq!(session.json("meter.json")["atLeast80Percent"], false);
+    assert_eq!(
+        send().len(),
+        rows.len() + 1,
+        "do not repeat at the same pressure"
+    );
+    let indices = fs::read_to_string(session.path("index.jsonl")).unwrap();
+    let ids: Vec<_> = indices
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].clone())
+        .collect();
+    assert_eq!(ids.len(), 399, "the last exchange must be seen first");
+    session.edit(|m| {
+        m["notes"] = json!("results saved, next: check report");
+        m["exclude"] = json!(ids);
+    });
+    let kept = send();
+    assert_eq!(
+        kept.len(),
+        6,
+        "header, task, note and the latest complete exchange"
+    );
+    assert_eq!(&kept[3..], &rows[rows.len() - 3..]);
+    let meter = session.json("meter.json");
+    assert_eq!(meter["excluded"], 399);
+    assert_eq!(meter["warningBand"], 0);
+    assert_eq!(meter["selectableBytes"], 0);
+    assert!(meter["windowTokens"].is_null());
+    assert_eq!(
+        fs::read_dir(session.path("archive/blocks"))
+            .unwrap()
+            .count(),
+        399
+    );
+}
+
+#[test]
+fn pressure_uses_crossings_not_the_number_of_model_calls() {
+    let session = Session::new();
+    let store = Store::open(session.path(""), "abc").unwrap();
+    for (tokens, warn) in [
+        (799, false),
+        (800, true),
+        (801, false),
+        (850, true),
+        (849, false),
+        (850, false),
+        (900, true),
+        (999, false),
+        (200, false),
+        (811, true),
+    ] {
+        let (notice, band) = advice::budget(&store, Some(1000), tokens, 0);
+        assert_eq!(notice.is_some(), warn, "{tokens}");
+        store
+            .publish(&[], &json!({"windowTokens":1000,"warningBand":band}))
+            .unwrap();
+    }
+    assert!(advice::budget(&store, None, 1000000, 0).0.is_none());
+    assert!(advice::budget(&store, None, 100, 262144).0.is_some());
+}
+
+#[test]
+fn warn_once_on_repeated_probes_even_with_different_commands_not_across_users_or_polls() {
+    let session = Session::new();
+    let mut history = Vec::new();
+    let exchange = |n: usize, cmd: &str, name: &str| {
+        let id = n.to_string();
+        [
+            CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::ToolCall {
+                    call: ToolCall::new(&id, name, json!({"cmd":cmd})),
+                }],
+            ),
+            CanonicalMessage::new(
+                MessageRole::Tool,
+                vec![ContentPart::ToolResult {
+                    result: ToolResult::ok(id, "ok"),
+                }],
+            ),
+        ]
+    };
+    for n in 1..=5 {
+        history.extend(exchange(
+            n,
+            &format!("cat $PROTEUS_CONTEXT/meter.json; echo private{n}"),
+            "exec_command",
+        ));
+        let sent = session.send(&history);
+        assert_eq!(session.json("meter.json")["repeatedCheck"], n == 3);
+        assert_eq!(sent.len(), history.len() + 1 + usize::from(n == 3));
+        if n == 3 {
+            let notice = serde_json::to_string(sent.last().unwrap()).unwrap();
+            assert!(notice.contains("Repeated context checks") && !notice.contains("private"));
+        }
+    }
+    history.push(CanonicalMessage::text(MessageRole::User, "another request"));
+    for n in 6..10 {
+        history.extend(exchange(n, "git status", "exec_command"));
+        assert_eq!(advice::repetition(&history).is_some(), n == 8);
+    }
+    for n in 10..14 {
+        history.extend(exchange(n, "", "write_stdin"));
+    }
+    assert!(advice::repetition(&history).is_none());
+}
+
+#[test]
+fn a_lost_binding_is_selectable_across_preflight_and_resume_not_a_completion() {
+    let session = Session::new();
+    let terminal = "53b0b898-b69d-4c03-8872-8b5e7ee6c200";
+    let mut rows = conversation();
+    let ContentPart::ToolResult { result } = &mut rows[2].parts[0].payload else {
+        panic!()
+    };
+    result.metadata = json!({"session_id":42,"exited":false,"tool_terminal":{"id":terminal,"tty":false,"title":"lab"}});
+    let mut req = request(&rows);
+    req.metadata = json!({"proteus/unbound_terminals_v1":[terminal]});
+    let send = || {
+        let mut store = Store::open(session.path(""), "abc").unwrap();
+        let HookResponse::ModelContext { messages, .. } = project(req.clone(), &mut store).unwrap()
+        else {
+            panic!()
+        };
+        messages
+    };
+    assert_eq!(&send()[1..], &rows);
+    let first = session.first();
+    assert_eq!(first["terminalUnavailable"], true);
+    assert!(!first.to_string().contains(terminal));
+    let id = first["id"].as_str().unwrap();
+    session.edit(|m| m["exclude"] = json!([id]));
+    let input = ContextPreparationInput::from_request(req.clone()).with_window_tokens(Some(64_000));
+    let output = ContextPreparationOutput::unchanged(input.messages.clone());
+    let event = HookEvent::BeforeContext {
+        input,
+        output,
+        model_capabilities: None,
+        target: None,
+    };
+    let result = invoke(&event, session.path(""), "abc", &mut Host::default()).unwrap();
+    assert!(matches!(
+        result,
+        HookResponse::ContextPreparationDiagnostics { .. }
+    ));
+    assert_eq!(session.json("last-good.json")["exclude"], json!([id]));
+    assert_eq!(send().len(), 4);
+    let archive = fs::read_to_string(session.path(&format!("archive/blocks/{id}.txt"))).unwrap();
+    assert!(archive.contains("outcome unknown") && !archive.contains(terminal));
+    assert_eq!(archive.len() as u64, first["bytes"].as_u64().unwrap());
+    assert_eq!(
+        &session.send(&rows)[1..],
+        &rows,
+        "without host evidence, fail closed"
+    );
 }

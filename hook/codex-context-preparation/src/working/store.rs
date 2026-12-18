@@ -269,6 +269,26 @@ impl Store {
         Ok(after)
     }
 
+    pub fn last_warning_band(&self, window: Option<u32>) -> u32 {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Meter {
+            window_tokens: Option<u32>,
+            warning_band: u32,
+        }
+        let Ok(file) = regular(&self.path.join("meter.json"), false) else {
+            return 0;
+        };
+        let mut bytes = Vec::new();
+        if file.take(4096).read_to_end(&mut bytes).is_err() {
+            return 0;
+        }
+        match serde_json::from_slice::<Meter>(&bytes) {
+            Ok(m) if m.window_tokens == window => m.warning_band,
+            _ => 0,
+        }
+    }
+
     pub fn publish(&self, blocks: &[Block], meter: &serde_json::Value) -> io::Result<()> {
         let excluded = self.memory.exclude.iter().collect::<HashSet<_>>();
         let mut index = Vec::new();
@@ -278,7 +298,8 @@ impl Store {
                 &serde_json::json!({
                     "id":block.id, "label":block.label, "bytes":block.bytes, "preview":block.preview,
                     "excluded":excluded.contains(&block.id),
-                    "first":block.range.start, "end":block.range.end
+                    "first":block.range.start, "end":block.range.end,
+                    "terminalUnavailable":block.unbound
                 }),
             )?;
             index.push(b'\n');

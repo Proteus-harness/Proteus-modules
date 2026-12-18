@@ -1,4 +1,4 @@
-//! Evidence that a previously live operation has ended. Never infer completion
+//! Evidence that a previous exchange can be selected. Never infer completion
 //! from a rendered shell line, an idle timeout or a reused session number.
 use super::*;
 use proteus_contracts::{
@@ -8,7 +8,6 @@ use proteus_contracts::{
     },
     domain::ExecutionId,
 };
-use std::collections::HashSet;
 
 // Only singleton exchanges can supply evidence. Parallel groups, request
 // repairs, secret answers and ambiguous IDs keep the conservative rules.
@@ -44,6 +43,31 @@ fn exchange<'a>(
         && !protected_flags(&result.metadata)
         && call.args.get("questions").is_none())
     .then_some((call, result))
+}
+
+/// A launch may outlive the client that could poll it. A retired terminal
+/// is evidence of lost access, *not* an exit receipt. Do not unlock stdin,
+/// infer a return code, or correlate an older command by a reused number.
+pub(super) fn detached<'a>(
+    group: &'a [CanonicalMessage],
+    counts: &HashMap<&str, usize>,
+    unbound: &HashSet<String>,
+) -> Option<&'a str> {
+    let (call, result) = exchange(group, counts)?;
+    let meta = &result.metadata;
+    if call.name != "exec_command"
+        || meta["exited"] != false
+        || !meta["session_id"].as_i64().is_some_and(|id| id > 0)
+    {
+        return None;
+    }
+    let raw = meta["tool_terminal"]["id"].as_str()?;
+    if !unbound.contains(raw) {
+        return None;
+    }
+    let terminal: proteus_contracts::contracts::ToolTerminalRef =
+        serde::Deserialize::deserialize(&meta["tool_terminal"]).ok()?;
+    (terminal.id.get_version_num() == 4 && terminal.id.to_string() == raw).then_some(raw)
 }
 
 #[derive(Default)]
