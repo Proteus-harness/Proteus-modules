@@ -82,6 +82,50 @@ fn cache_name_filter_preserves_quota_keep_and_normal_missing_directory_error() {
 }
 
 #[test]
+fn quota_prefers_obsolete_revisions_over_reused_pages_and_inflight_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mib = 1024 * 1024;
+    let page = "a".repeat(64);
+    let pack = "b".repeat(64);
+    let other = "c".repeat(64);
+    let file = |hash: &str| path(dir, &format!("display-data-{hash}"));
+    let obsolete = path(dir, "display-revision-retired");
+    let head = path(dir, "display-view-v2-head");
+    let pending = path(dir, "display-data-pending");
+    let keep = path(dir, "display-data-new");
+    for (i, path) in [file(&page), file(&pack), file(&other), obsolete.clone()]
+        .iter()
+        .enumerate()
+    {
+        size_and_age(dir, path.file_name().unwrap(), 28 * mib, i as u64);
+    }
+    let index = serde_json::json!({"value": {
+        "transcript":{"pages":[{"hash":page}],"packs":[{"hash":pack}]},
+        "conversation":{"pages":[{"hash":other}]},"context":{"pages":[]}
+    }});
+    fs::write(&head, index.to_string()).unwrap();
+    File::options()
+        .write(true)
+        .open(&head)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_004))
+        .unwrap();
+    size_and_age(dir, pending.file_name().unwrap(), 12 * mib, 5);
+    size_and_age(dir, keep.file_name().unwrap(), 12 * mib, 6);
+    evict(dir, &keep).unwrap();
+    assert!(!obsolete.exists());
+    for p in [file(&page), file(&pack), file(&other), head, pending] {
+        assert!(p.exists());
+    }
+    // The quota is hard even when the working set itself no longer fits.
+    size_and_age(dir, keep.file_name().unwrap(), 44 * mib, 7);
+    evict(dir, &keep).unwrap();
+    assert!(!file(&other).exists());
+    assert!(file(&page).exists() && file(&pack).exists());
+}
+
+#[test]
 fn quota_does_not_evict_a_second_page_after_a_peer_removed_the_oldest() {
     let dir = tempfile::tempdir().unwrap();
     let old = OsStr::new(".storage-cache-old.json");

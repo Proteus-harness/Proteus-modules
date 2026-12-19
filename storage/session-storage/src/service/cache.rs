@@ -6,6 +6,7 @@ use std::io::{BufWriter, Write};
 
 #[cfg(all(target_os = "linux", feature = "private-conversation"))]
 mod quota;
+mod retention;
 
 const CACHE_ENVELOPE_ALLOWANCE: usize = 1024 * 1024;
 const MAX_CACHE_FILE_BYTES: usize = SESSION_STORAGE_MAX_CACHE_BYTES + CACHE_ENVELOPE_ALLOWANCE;
@@ -348,7 +349,16 @@ fn evict_oldest(
     if total <= CACHE_QUOTA_BYTES {
         return Ok(());
     }
-    files.sort_by_key(|(modified, _, _)| *modified);
+    // Appending a turn reuses sealed leaves without touching their mtimes.
+    // Evicting solely by age makes the start of the active chat disappear
+    // before obsolete revisions, including while a repair is publishing.
+    let active = retention::Display::read(dir);
+    files.sort_by_cached_key(|(modified, name, _)| {
+        (
+            active.as_ref().map(|view| view.priority(name, *modified)),
+            *modified,
+        )
+    });
     for (_, name, bytes) in files {
         if total <= CACHE_QUOTA_BYTES {
             break;

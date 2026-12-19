@@ -254,7 +254,15 @@ fn project(
     let previous = store.last_meter();
     let reading = steps::Reading::current(request);
     let baseline = previous.baseline(request, &messages, store.memory.revision, reading);
-    let (note_at, step_count, step_bytes) = steps::annotate(&mut messages, store, note_at, reading);
+    // Old running hosts may pick up a newer worker after a portable update.
+    // Keep their three slots for header, notes and warnings. Never erase saved
+    // readings merely because this host cannot represent the extra annotations.
+    let (note_at, step_count, step_bytes) =
+        if request.metadata["proteus/per_result_projection_v1"] == true {
+            steps::annotate(&mut messages, store, note_at, reading)
+        } else {
+            (note_at, 0, 0)
+        };
     let extra = extra.saturating_add(step_bytes);
     let approx = kept.saturating_add(u32::try_from(extra.div_ceil(4)).unwrap_or(u32::MAX));
     let projected = baseline.map_or(approx, |(input, old)| {

@@ -37,13 +37,9 @@ impl Session {
         .unwrap();
     }
     fn send(&self, messages: &[CanonicalMessage]) -> Vec<CanonicalMessage> {
-        let mut store = Store::open(self.path(""), "abc").unwrap();
-        let HookResponse::ModelContext { messages, .. } =
-            project(&request(messages), &mut store, DEFAULT_TARGET).unwrap()
-        else {
-            panic!("expected request-local context")
-        };
-        messages
+        let mut req = request(messages);
+        req.metadata["proteus/per_result_projection_v1"] = json!(true);
+        measured(self, &req)
     }
     fn prepare(
         &self,
@@ -809,7 +805,7 @@ fn usage_receipt_is_stable_across_retries_and_leaves_with_its_result() {
     let rows = conversation();
     s.send(&rows[..1]);
     let mut req = request(&rows[..3]);
-    req.metadata = json!({"previous_model_usage":{"resultId":rows[2].id,"inputTokens":17000,"cachedInputTokens":15123}});
+    req.metadata = json!({"proteus/per_result_projection_v1":true,"previous_model_usage":{"resultId":rows[2].id,"inputTokens":17000,"cachedInputTokens":15123}});
     let first = measured(&s, &req);
     assert_eq!(first.len(), 5);
     assert_eq!(&first[1..4], &rows[..3]);
@@ -823,6 +819,16 @@ fn usage_receipt_is_stable_across_retries_and_leaves_with_its_result() {
     assert_eq!(meter["stepMeters"], 1);
     assert!(meter["projectedInputTokens"].as_u64().unwrap() > 17000);
     assert!(!s.json("step-usage.json").to_string().contains("cargo test"));
+    let mut legacy = req.clone();
+    legacy
+        .metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("proteus/per_result_projection_v1");
+    let compatible = measured(&s, &legacy);
+    assert_eq!(&compatible[1..], &rows[..3]);
+    assert_eq!(s.json("meter.json")["stepMeters"], 0);
+    assert_ne!(s.json("step-usage.json"), json!({}));
     req.metadata["previous_model_usage"]["cachedInputTokens"] = json!(0);
     let retry = measured(&s, &req);
     assert_eq!(retry[4].parts[0].payload, marker.payload);
@@ -857,7 +863,7 @@ fn only_the_matching_end_of_a_complete_parallel_group_can_take_a_receipt() {
             }],
         ),
     );
-    req.metadata = json!({"previous_model_usage":{"resultId":rows[2].id,"inputTokens":512}});
+    req.metadata = json!({"proteus/per_result_projection_v1":true,"previous_model_usage":{"resultId":rows[2].id,"inputTokens":512}});
     assert_eq!(measured(&s, &req).len(), 5, "incomplete");
     req.messages.push(
         CanonicalMessage::new(
