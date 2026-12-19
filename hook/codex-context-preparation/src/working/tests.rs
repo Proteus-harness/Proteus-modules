@@ -39,7 +39,7 @@ impl Session {
     fn send(&self, messages: &[CanonicalMessage]) -> Vec<CanonicalMessage> {
         let mut store = Store::open(self.path(""), "abc").unwrap();
         let HookResponse::ModelContext { messages, .. } =
-            project(request(messages), &mut store).unwrap()
+            project(&request(messages), &mut store, DEFAULT_TARGET).unwrap()
         else {
             panic!("expected request-local context")
         };
@@ -67,6 +67,7 @@ impl Session {
             self.path(""),
             "abc",
             host,
+            DEFAULT_TARGET,
         )
         .unwrap()
     }
@@ -282,7 +283,7 @@ fn an_archive_failure_cannot_commit_an_exclusion() {
     s.edit(|m| m["exclude"] = json!([id]));
     fs::remove_dir(s.path("archive/blocks")).unwrap();
     let mut store = Store::open(s.path(""), "abc").unwrap();
-    assert!(project(request(&history), &mut store).is_err());
+    assert!(project(&request(&history), &mut store, DEFAULT_TARGET).is_err());
     assert_eq!(s.json("last-good.json")["exclude"], json!([]));
 }
 
@@ -303,7 +304,9 @@ fn a_large_index_stays_on_disk_and_only_counters_and_notes_reach_the_request() {
         "inputTokens": 512, "outputTokens": 25, "cachedInputTokens": 300
     }});
     let mut store = Store::open(session.path(""), "abc").unwrap();
-    let HookResponse::ModelContext { messages, .. } = project(request, &mut store).unwrap() else {
+    let HookResponse::ModelContext { messages, .. } =
+        project(&request, &mut store, DEFAULT_TARGET).unwrap()
+    else {
         panic!()
     };
     let meter = session.json("meter.json");
@@ -541,7 +544,7 @@ fn long_turn_prunes_a_batch_without_an_orphan_or_a_meter_poll() {
             CanonicalMessage::new(
                 MessageRole::Tool,
                 vec![ContentPart::ToolResult {
-                    result: ToolResult::ok(id.clone(), "x".repeat(800)),
+                    result: ToolResult::ok(id.clone(), "x".repeat(1400)),
                 }],
             )
             .with_tool_call_id(id),
@@ -551,7 +554,9 @@ fn long_turn_prunes_a_batch_without_an_orphan_or_a_meter_poll() {
         let mut req = request(&rows);
         req.limits.max_input_tokens = None;
         let mut store = Store::open(session.path(""), "abc").unwrap();
-        let HookResponse::ModelContext { messages, .. } = project(req, &mut store).unwrap() else {
+        let HookResponse::ModelContext { messages, .. } =
+            project(&req, &mut store, DEFAULT_TARGET).unwrap()
+        else {
             panic!()
         };
         messages
@@ -560,7 +565,7 @@ fn long_turn_prunes_a_batch_without_an_orphan_or_a_meter_poll() {
     assert!(
         serde_json::to_string(first.last().unwrap())
             .unwrap()
-            .contains("Window size unknown")
+            .contains("Working budget")
     );
     assert_eq!(session.json("meter.json")["atLeast80Percent"], false);
     assert_eq!(
@@ -614,14 +619,31 @@ fn pressure_uses_crossings_not_the_number_of_model_calls() {
         (200, false),
         (811, true),
     ] {
-        let (notice, band) = advice::budget(&store, Some(1000), tokens, 0);
-        assert_eq!(notice.is_some(), warn, "{tokens}");
+        let a = store
+            .last_meter()
+            .budget(Some(1000), DEFAULT_TARGET, tokens, tokens, 0);
+        assert_eq!(a.notice.is_some(), warn, "{tokens}");
         store
-            .publish(&[], &json!({"windowTokens":1000,"warningBand":band}))
+            .publish(
+                &[],
+                &json!({"windowTokens":1000,"warningBand":a.window_band}),
+            )
             .unwrap();
     }
-    assert!(advice::budget(&store, None, 1000000, 0).0.is_none());
-    assert!(advice::budget(&store, None, 100, 262144).0.is_some());
+    assert!(
+        store
+            .last_meter()
+            .budget(None, DEFAULT_TARGET, 1_000_000, 1_000_000, 0)
+            .notice
+            .is_none()
+    );
+    assert!(
+        store
+            .last_meter()
+            .budget(None, DEFAULT_TARGET, 100, 100, 262144)
+            .notice
+            .is_none()
+    );
 }
 
 #[test]
@@ -683,7 +705,8 @@ fn a_lost_binding_is_selectable_across_preflight_and_resume_not_a_completion() {
     req.metadata = json!({"proteus/unbound_terminals_v1":[terminal]});
     let send = || {
         let mut store = Store::open(session.path(""), "abc").unwrap();
-        let HookResponse::ModelContext { messages, .. } = project(req.clone(), &mut store).unwrap()
+        let HookResponse::ModelContext { messages, .. } =
+            project(&req, &mut store, DEFAULT_TARGET).unwrap()
         else {
             panic!()
         };
@@ -703,7 +726,14 @@ fn a_lost_binding_is_selectable_across_preflight_and_resume_not_a_completion() {
         model_capabilities: None,
         target: None,
     };
-    let result = invoke(&event, session.path(""), "abc", &mut Host::default()).unwrap();
+    let result = invoke(
+        &event,
+        session.path(""),
+        "abc",
+        &mut Host::default(),
+        DEFAULT_TARGET,
+    )
+    .unwrap();
     assert!(matches!(
         result,
         HookResponse::ContextPreparationDiagnostics { .. }
@@ -718,4 +748,164 @@ fn a_lost_binding_is_selectable_across_preflight_and_resume_not_a_completion() {
         &rows,
         "without host evidence, fail closed"
     );
+}
+
+#[test]
+fn working_target_is_optional_positive_and_not_a_provider_limit() {
+    assert_eq!(WorkingContext::parse(&json!({})).unwrap().target, 100_000);
+    assert_eq!(
+        WorkingContext::parse(&json!({"target_tokens":60000}))
+            .unwrap()
+            .target,
+        60000
+    );
+    for invalid in [
+        json!({"target_tokens":0}),
+        json!({"target_tokens":null}),
+        json!({"target_tokens":-3}),
+        json!({"target_tokens":1u64<<32}),
+        json!({"target_tokes":1200}),
+        json!([]),
+    ] {
+        assert!(WorkingContext::parse(&invalid).is_err());
+    }
+    let s = Session::new();
+    let mut store = Store::open(s.path(""), "abc").unwrap();
+    let mut req = request(&conversation());
+    req.limits.max_input_tokens = None;
+    let HookResponse::ModelContext { messages, .. } = project(&req, &mut store, 4_000).unwrap()
+    else {
+        panic!()
+    };
+    let meter = s.json("meter.json");
+    assert_eq!(meter["targetTokens"], 4000);
+    assert!(meter["windowTokens"].is_null());
+    assert_eq!(meter["atLeast80Percent"], false);
+    assert!(
+        serde_json::to_string(&messages[0])
+            .unwrap()
+            .contains("4000 input")
+    );
+    assert!(
+        serde_json::to_string(messages.last().unwrap())
+            .unwrap()
+            .contains("Working budget")
+    );
+}
+
+fn measured(s: &Session, req: &CanonicalModelRequest) -> Vec<CanonicalMessage> {
+    let mut store = Store::open(s.path(""), "abc").unwrap();
+    let HookResponse::ModelContext { messages, .. } =
+        project(req, &mut store, DEFAULT_TARGET).unwrap()
+    else {
+        panic!()
+    };
+    messages
+}
+
+#[test]
+fn usage_receipt_is_stable_across_retries_and_leaves_with_its_result() {
+    let s = Session::new();
+    let rows = conversation();
+    s.send(&rows[..1]);
+    let mut req = request(&rows[..3]);
+    req.metadata = json!({"previous_model_usage":{"resultId":rows[2].id,"inputTokens":17000,"cachedInputTokens":15123}});
+    let first = measured(&s, &req);
+    assert_eq!(first.len(), 5);
+    assert_eq!(&first[1..4], &rows[..3]);
+    let marker = &first[4].parts[0];
+    assert_eq!(marker.scope, PartScope::Request);
+    let ContentPart::Context { chunk } = &marker.payload else {
+        panic!()
+    };
+    assert_eq!(chunk.content, "Previous input=17000 tokens, cached=15123.");
+    let meter = s.json("meter.json");
+    assert_eq!(meter["stepMeters"], 1);
+    assert!(meter["projectedInputTokens"].as_u64().unwrap() > 17000);
+    assert!(!s.json("step-usage.json").to_string().contains("cargo test"));
+    req.metadata["previous_model_usage"]["cachedInputTokens"] = json!(0);
+    let retry = measured(&s, &req);
+    assert_eq!(retry[4].parts[0].payload, marker.payload);
+    let next = s.send(&rows);
+    assert_eq!(next[4].parts[0].payload, marker.payload);
+    assert_eq!(&next[5..], &rows[3..]);
+    let id = s.first()["id"].clone();
+    s.edit(|m| m["exclude"] = json!([id]));
+    let pruned = s.send(&rows);
+    assert_eq!(pruned.len(), 4);
+    assert_eq!(&pruned[2..], &rows[3..]);
+    assert_eq!(s.json("meter.json")["stepMeters"], 0);
+    assert_eq!(s.json("step-usage.json"), json!({}));
+    assert!(
+        !fs::read_to_string(s.path(&format!("archive/blocks/{}.txt", id.as_str().unwrap())))
+            .unwrap()
+            .contains("15123")
+    );
+}
+
+#[test]
+fn only_the_matching_end_of_a_complete_parallel_group_can_take_a_receipt() {
+    let s = Session::new();
+    let rows = conversation();
+    let mut req = request(&rows[..3]);
+    req.messages.insert(
+        2,
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: ToolCall::new("b", "exec_command", json!({"cmd":"pwd"})),
+            }],
+        ),
+    );
+    req.metadata = json!({"previous_model_usage":{"resultId":rows[2].id,"inputTokens":512}});
+    assert_eq!(measured(&s, &req).len(), 5, "incomplete");
+    req.messages.push(
+        CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok("b".into(), "ok"),
+            }],
+        )
+        .with_tool_call_id("b".into()),
+    );
+    assert_eq!(measured(&s, &req).len(), 6, "wrong id");
+    req.metadata["previous_model_usage"]["resultId"] = json!(req.messages[4].id);
+    req.metadata["previous_model_usage"]["cachedInputTokens"] = json!(513);
+    assert_eq!(measured(&s, &req).len(), 6, "impossible cache count");
+    req.metadata["previous_model_usage"]["cachedInputTokens"] = Value::Null;
+    let full = measured(&s, &req);
+    assert_eq!(full.len(), 7);
+    assert_eq!(&full[1..6], &req.messages);
+    let ContentPart::Context { chunk } = &full[6].parts[0].payload else {
+        panic!()
+    };
+    assert_eq!(chunk.content, "Previous input=512 tokens.");
+    fs::write(s.path("step-usage.json"), b"broken").unwrap();
+    assert_eq!(s.send(&req.messages).len(), 6);
+}
+
+#[test]
+fn budget_hysteresis_is_independent_from_window_warnings() {
+    let s = Session::new();
+    let store = Store::open(s.path(""), "abc").unwrap();
+    for (projected, expected) in [
+        (119_999, false),
+        (120_000, true),
+        (121_000, false),
+        (140_000, true),
+        (125_000, false),
+        (145_000, false),
+        (80_000, false),
+        (121_000, true),
+    ] {
+        let a = store
+            .last_meter()
+            .budget(None, DEFAULT_TARGET, projected, projected, 30_000);
+        assert_eq!(a.notice.is_some(), expected, "{projected}");
+        store.publish(&[],&json!({"windowTokens":null,"targetTokens":DEFAULT_TARGET,"targetBand":a.target_band})).unwrap();
+    }
+    let a = store
+        .last_meter()
+        .budget(Some(150000), DEFAULT_TARGET, 121000, 121000, 30000);
+    assert!(a.notice.unwrap().contains("80% full"));
 }

@@ -161,7 +161,9 @@ fn codex_loop_runs_tool_round_then_stops_on_non_tool_response() {
     let call = ToolCall::new(new_call_id(), "read_file", json!({ "path": "src/lib.rs" }));
     let mut host = FakeHost::with_responses(vec![
         // Tool calls still require another round despite an explicit end flag.
-        tool_call_response(call.clone()).with_end_turn(true),
+        tool_call_response(call.clone())
+            .with_end_turn(true)
+            .with_usage(TokenUsage::new(120, 10).with_cached_input_tokens(Some(96))),
         CanonicalModelResponse::new(
             CanonicalMessage::text(MessageRole::Assistant, "final answer"),
             Vec::new(),
@@ -215,6 +217,19 @@ fn codex_loop_runs_tool_round_then_stops_on_non_tool_response() {
 
     let requests = host.requests.lock().expect("requests");
     assert_eq!(requests.len(), 2);
+    assert!(requests[0].metadata.get("previous_model_usage").is_none());
+    let last = &requests[1].metadata["previous_model_usage"];
+    assert_eq!(last["inputTokens"], 120);
+    assert_eq!(last["cachedInputTokens"], 96);
+    assert_eq!(
+        last["resultId"],
+        json!(requests[1].messages.last().unwrap().id)
+    );
+    assert!(
+        !requests[1]
+            .client_metadata
+            .contains_key("previous_model_usage")
+    );
     assert!(
         requests
             .iter()

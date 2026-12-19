@@ -3,7 +3,7 @@ mod budget;
 mod compaction;
 mod config;
 mod config_schema;
-pub use config_schema::config_schema;
+pub use config_schema::{config_schema, working_config_schema};
 mod base_instructions;
 mod history;
 mod host_call;
@@ -104,17 +104,8 @@ pub fn register_base_instructions(
 pub fn register_working_context(
     registry: &mut dyn ModuleRegistry,
 ) -> Result<(), ProcessModuleError> {
-    if !registry
-        .module_config()
-        .as_object()
-        .is_some_and(|config| config.is_empty())
-    {
-        return Err(error("working_context expects an empty configuration"));
-    }
-    registry.register_hook(
-        "working_context".to_owned(),
-        Box::new(working::WorkingContext),
-    )
+    let settings = working::WorkingContext::parse(registry.module_config())?;
+    registry.register_hook("working_context".to_owned(), Box::new(settings))
 }
 
 #[cfg(test)]

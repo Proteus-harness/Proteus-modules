@@ -165,18 +165,25 @@ pub(super) fn request_from_state(
             [("compaction_trigger_tokens", trigger.into())],
         );
     }
-    // Request-local telemetry for context hooks. Client metadata would send
-    // these counters to the provider, so keep them on the internal request.
+    // Keep counters off the provider's client metadata. A compaction or a
+    // follow-up without usage can leave an older estimate in last_usage;
+    // only bind a sample to a result when its entire suffix is still here.
     if let RequestStage::CodexFollowUp {
         last_usage: Some(last),
         ..
     } = stage
+        && !compaction.as_ref().is_some_and(|report| report.changed)
+        && let Some(suffix) = request.messages.get(last.message_count..)
+        && suffix
+            .iter()
+            .all(|m| m.role == proteus_contracts::model_standard::MessageRole::Tool)
     {
         insert_metadata(
             &mut request.metadata,
             [(
                 "previous_model_usage",
                 serde_json::json!({
+                    "resultId": suffix.last().map(|message| message.id),
                     "inputTokens": last.usage.input_tokens,
                     "outputTokens": last.usage.output_tokens,
                     "cachedInputTokens": last.usage.cached_input_tokens,

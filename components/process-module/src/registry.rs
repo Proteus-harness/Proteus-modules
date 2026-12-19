@@ -24,7 +24,7 @@ pub(crate) fn configure(
         }
         ("hook", "working_context") => {
             codex_context_preparation::register_working_context(modules)?;
-            ModuleConfigSchema::default()
+            codex_context_preparation::working_config_schema()
         }
         ("hook", "tool_selection.dynamic") => {
             tool_selection_hook::register_modules(modules)?;

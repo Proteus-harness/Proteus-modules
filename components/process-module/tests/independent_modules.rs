@@ -135,7 +135,10 @@ async fn every_independent_package_preserves_manifests_and_tool_catalogs() {
                 .iter()
                 .find(|export| export.slot == "hook" && export.module_id == "working_context")
                 .expect("the preparation package must publish working_context");
-            assert_eq!(hook.config_schema, Some(Default::default()));
+            assert_eq!(
+                hook.config_schema,
+                Some(codex_context_preparation::working_config_schema())
+            );
         }
         if identity == "session-storage" {
             let declared = manifest

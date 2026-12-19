@@ -63,6 +63,23 @@ pub(super) fn settled(messages: &[CanonicalMessage], unbound: &HashSet<String>) 
     collect(messages, messages.len(), unbound)
 }
 
+/// Only newly completed, self-contained exchanges receive a meter. In
+/// particular, later retirement of a terminal must not change its old prefix.
+pub(super) fn completed_tail(messages: &[CanonicalMessage]) -> bool {
+    let tools = messages
+        .iter()
+        .rev()
+        .take_while(|m| m.role == MessageRole::Tool)
+        .count();
+    let end = messages.len() - tools;
+    let calls = messages[..end]
+        .iter()
+        .rev()
+        .take_while(|m| has_calls(m))
+        .count();
+    tools != 0 && calls != 0 && project(&messages[end - calls..], false, |_| {}).is_some()
+}
+
 fn has_calls(message: &CanonicalMessage) -> bool {
     message.role == MessageRole::Assistant
         && message

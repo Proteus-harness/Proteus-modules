@@ -32,3 +32,17 @@ pub fn config_schema() -> ModuleConfigSchema {
         fields: vec![trigger, retries],
     }
 }
+
+/// The working set and native compaction have independent controls.
+pub fn working_config_schema() -> ModuleConfigSchema {
+    ModuleConfigSchema {
+        fields: vec![ConfigField::new(
+            "target_tokens",
+            "Рабочий контекст",
+            "Ориентир среднего размера запроса. Напоминание помогает агенту убрать завершённые блоки. Не меняет окно модели и не запускает сжатие.",
+            ConfigValueSchema::Integer { minimum: Some(1), maximum: Some(u32::MAX as i64) },
+        )
+        .with_default(crate::working::DEFAULT_TARGET)
+        .unit("токенов")],
+    }
+}

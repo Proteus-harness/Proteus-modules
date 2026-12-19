@@ -3,8 +3,29 @@
 use super::*;
 use proteus_contracts::model_standard::{PartProvenance, PartScope};
 
-// A soft budget for *selectable* material, not a guessed context window.
-const BATCH: usize = 256 * 1024;
+use proteus_contracts::domain::{MessageId, ModelRef};
+
+// A measurement is about the *previous* request. Rebase only when that
+// request is still a prefix; a prune, checkpoint or switch invalidates it.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Previous {
+    model: Option<ModelRef>,
+    revision: u64,
+    window_tokens: Option<u32>,
+    target_tokens: u32,
+    estimated_input_tokens: u32,
+    visible_count: usize,
+    last_message_id: Option<MessageId>,
+    warning_band: u32,
+    target_band: u32,
+}
+
+pub(super) struct Advice {
+    pub notice: Option<String>,
+    pub window_band: u32,
+    pub target_band: u32,
+}
 
 pub(super) fn removable_bytes(blocks: &[Block], excluded: &[String]) -> usize {
     let excluded: HashSet<_> = excluded.iter().collect();
@@ -14,37 +35,80 @@ pub(super) fn removable_bytes(blocks: &[Block], excluded: &[String]) -> usize {
         .fold(0usize, |total, b| total.saturating_add(b.bytes))
 }
 
-/// Record the high-water mark with the existing meter. Warn on entering a
-/// band, not on every request in it, or a small oscillation around a boundary.
-/// Dropping back below the threshold re-arms the reminder. Missing/corrupt
-/// meter data can only cause a repeat notification.
-pub(super) fn budget(
-    store: &Store,
-    window: Option<u32>,
-    tokens: u32,
-    selectable: usize,
-) -> (Option<&'static str>, u32) {
-    let (band, message) = match window {
-        Some(n) if n > 0 && tokens >= n - n / 5 => {
-            let percent = u64::from(tokens) * 100 / u64::from(n);
-            let band = match percent {
+impl Previous {
+    pub fn baseline(
+        &self,
+        request: &CanonicalModelRequest,
+        messages: &[CanonicalMessage],
+        revision: u64,
+        reading: Option<(MessageId, steps::Reading)>,
+    ) -> Option<(u32, u32)> {
+        let (_, reading) = reading?;
+        if self.model.as_ref() != Some(&request.model)
+            || self.revision != revision
+            || self.estimated_input_tokens == 0
+            || self.window_tokens != request.limits.max_input_tokens
+            || self.visible_count == 0
+            || self.visible_count >= messages.len()
+            || Some(messages[self.visible_count - 1].id) != self.last_message_id
+        {
+            return None;
+        }
+        Some((reading.input, self.estimated_input_tokens))
+    }
+
+    /// Separate high-water marks: a soft reminder must not suppress 80/85/90%
+    /// safety warnings. Keep a wide working range so a prune pays for its cache miss.
+    pub fn budget(
+        &self,
+        window: Option<u32>,
+        target: u32,
+        projected: u32,
+        approx: u32,
+        selectable: usize,
+    ) -> Advice {
+        let window_band = match window {
+            Some(n) if n > 0 && approx >= n - n / 5 => match u64::from(approx) * 100 / u64::from(n)
+            {
                 90.. => 3,
                 85.. => 2,
                 _ => 1,
-            };
-            (
-                band,
-                "Context at least 80% full. Keep current progress and pending work in notes; exclude only settled blocks if helpful.",
-            )
+            },
+            _ => 0,
+        };
+        let step = (target / 5).max(1);
+        let target_band = if selectable >= step as usize {
+            projected.saturating_sub(target) / step
+        } else {
+            0
+        };
+        let same_window = window == self.window_tokens;
+        let prev_window = if same_window && window_band > 0 {
+            self.warning_band
+        } else {
+            0
+        };
+        let prev_target = if same_window && self.target_tokens == target && target_band > 0 {
+            self.target_band
+        } else {
+            0
+        };
+        let notice = if window_band > prev_window {
+            Some("Context at least 80% full. Save progress and pending work; exclude settled blocks in one batch if useful.".to_owned())
+        } else if target_band > prev_target {
+            Some(format!(
+                "Working budget: ~{projected} input tokens. Save progress and prune settled blocks in one batch toward {} tokens if possible. Keep the stable prefix and recent evidence; do not loop if little is removable.",
+                target.saturating_sub(step)
+            ))
+        } else {
+            None
+        };
+        Advice {
+            notice,
+            window_band: prev_window.max(window_band),
+            target_band: prev_target.max(target_band),
         }
-        None if selectable >= BATCH => (
-            (selectable / BATCH).min(u32::MAX as usize) as u32,
-            "At least 256 KiB of selectable history. Window size unknown. If needed, save progress and prune settled blocks in one batch.",
-        ),
-        _ => return (None, 0),
-    };
-    let previous = store.last_warning_band(window);
-    ((band > previous).then_some(message), previous.max(band))
+    }
 }
 
 /// Only look at singleton, settled calls in the current user turn. Three

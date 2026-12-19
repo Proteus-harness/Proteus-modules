@@ -269,23 +269,32 @@ impl Store {
         Ok(after)
     }
 
-    pub fn last_warning_band(&self, window: Option<u32>) -> u32 {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Meter {
-            window_tokens: Option<u32>,
-            warning_band: u32,
-        }
-        let Ok(file) = regular(&self.path.join("meter.json"), false) else {
-            return 0;
+    // Telemetry is disposable. Only numeric fields and result identities
+    // are read; malformed or oversized hints never invalidate the draft.
+    fn hint<T: serde::de::DeserializeOwned + Default>(&self, name: &str, limit: u64) -> T {
+        let read = || -> Option<T> {
+            let file = regular(&self.path.join(name), false).ok()?;
+            let mut bytes = Vec::new();
+            file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 > limit {
+                return None;
+            }
+            serde_json::from_slice(&bytes).ok()
         };
-        let mut bytes = Vec::new();
-        if file.take(4096).read_to_end(&mut bytes).is_err() {
-            return 0;
-        }
-        match serde_json::from_slice::<Meter>(&bytes) {
-            Ok(m) if m.window_tokens == window => m.warning_band,
-            _ => 0,
+        read().unwrap_or_default()
+    }
+
+    pub fn last_meter(&self) -> super::advice::Previous {
+        self.hint("meter.json", 4096)
+    }
+
+    pub fn readings(&self) -> super::steps::Readings {
+        self.hint("step-usage.json", 2 * 1024 * 1024)
+    }
+
+    pub fn save_readings(&self, readings: &super::steps::Readings) {
+        if let Ok(bytes) = serde_json::to_vec(readings) {
+            let _ = replace(&self.path.join("step-usage.json"), &bytes);
         }
     }
 

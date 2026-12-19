@@ -14,10 +14,10 @@ fn main() {
             Ok(())
         },
         |binding| {
-            Some(if binding.module_id == "codex_compact" {
-                codex_context_preparation::config_schema()
-            } else {
-                Default::default()
+            Some(match binding.module_id.as_str() {
+                "codex_compact" => codex_context_preparation::config_schema(),
+                "working_context" => codex_context_preparation::working_config_schema(),
+                _ => Default::default(),
             })
         },
     );
