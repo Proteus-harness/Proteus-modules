@@ -11,6 +11,7 @@ use std::{fs, os::unix::fs::PermissionsExt};
 
 mod adaptive;
 mod indexed;
+mod journal;
 
 struct Session(tempfile::TempDir);
 

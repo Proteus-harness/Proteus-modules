@@ -1,12 +1,11 @@
 //! Shared wiring for independently linked implementations. Wire, authority and
 //! callbacks remain owned by the pinned Core SDK; this crate selects no modules.
 mod exports;
-mod process_memory;
 mod registry;
 
 pub use exports::ModuleExport;
-pub use process_memory::initialize as initialize_process;
 pub use proteus_contracts as contracts;
+pub use proteus_module_sdk::process_memory::initialize as initialize_process;
 
 use anyhow::{Result, bail};
 use proteus_contracts::{

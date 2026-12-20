@@ -337,14 +337,24 @@ fn project(
         .saturating_add(serde_json::to_vec(&request.tools).map_err(error)?.len())
         .saturating_add(store.memory.notes.len());
     let previous = store.last_meter();
-    let reading = steps::Reading::current(request);
+    let journal = request
+        .metadata
+        .get(proteus_contracts::contracts::MODEL_STEPS_KEY);
+    let reading = steps::Reading::current(request, journal);
     let baseline = previous.baseline(request, &messages, store.memory.revision, reading);
     // Old running hosts may pick up a newer worker after a portable update.
     // Keep their three slots for header, notes and warnings. Never erase saved
     // readings merely because this host cannot represent the extra annotations.
     let (note_at, step_count, step_bytes) =
         if request.metadata["proteus/per_result_projection_v1"] == true {
-            steps::annotate(&mut messages, &request.messages, store, note_at, reading)
+            steps::annotate(
+                &mut messages,
+                &request.messages,
+                store,
+                note_at,
+                reading,
+                journal,
+            )
         } else {
             (note_at, 0, 0)
         };
@@ -357,6 +367,13 @@ fn project(
     let selectable_tokens =
         u32::try_from(crate::budget::estimate_text_bytes(selectable)).unwrap_or(u32::MAX);
     let advice = previous.budget(window, target, baseline, approx, selectable_tokens);
+    let usage = if journal.is_some() {
+        reading.map(
+            |(id, r)| json!({"resultId":id,"inputTokens":r.input,"cachedInputTokens":r.cached}),
+        )
+    } else {
+        request.metadata.get("previous_model_usage").cloned()
+    };
     let meter = json!({
         "model": request.model, "targetTokens":target, "stepMeters":step_count,
         "visibleCount":visible_count,"lastMessageId":last_message_id,
@@ -366,7 +383,7 @@ fn project(
         "selectableBytes":selectable, "estimatedSelectableTokens":selectable_tokens,
         "atLeast80Percent":advice.window_band > 0,
         "estimatedInputTokens": approx, "windowTokens":window,
-        "previousUsage":request.metadata.get("previous_model_usage"),
+        "previousUsage":usage,
         "estimatedHistoryTokens":original, "estimatedVisibleTokens":kept,
         "notesBytes":store.memory.notes.len(), "blocks":blocks.len(), "excluded":hidden,
         "revision":store.memory.revision, "editRejected":store.rejected

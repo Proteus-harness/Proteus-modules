@@ -10,8 +10,8 @@ use proteus_module_sdk::{
         ProcessComponentExportManifest, SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
         SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE, SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
         SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
-        SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE, SessionStorageRequest,
-        SessionStorageResponse,
+        SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE, SESSION_STORAGE_MODEL_STEPS_FEATURE,
+        SessionStorageRequest, SessionStorageResponse,
     },
     contracts::storage::journal::{HistoryMutationKind, JournalEntry},
     hosts::HostBridge,
@@ -71,6 +71,7 @@ struct HistoryMatch {
 struct StorageExport {
     history_match: bool,
     paged_resume: bool,
+    model_steps: bool,
     standard: SessionStorageExport<Backend>,
     backend: Backend,
     projection_negotiated: bool,
@@ -88,6 +89,11 @@ impl Export for StorageExport {
         let mut manifest = self.standard.manifest();
         if self.history_match {
             manifest.module_features.push(HISTORY_MATCH.into());
+        }
+        if self.model_steps {
+            manifest
+                .module_features
+                .push(SESSION_STORAGE_MODEL_STEPS_FEATURE.into());
         }
         if self.paged_resume {
             manifest
@@ -236,13 +242,18 @@ impl Export for StorageExport {
             Writer => service.execute(request)?,
             Cancellable => service.execute_with_cancellation(request, &|| host.is_cancelled())?,
         };
-        if !self.checkpoint_suffix
-            && let SessionStorageResponse::ExecutionState {
-                explicit_history_prefix_len,
-                ..
-            } = &mut response
+        if let SessionStorageResponse::ExecutionState {
+            explicit_history_prefix_len,
+            model_steps,
+            ..
+        } = &mut response
         {
-            *explicit_history_prefix_len = None;
+            if !self.checkpoint_suffix {
+                *explicit_history_prefix_len = None;
+            }
+            if !self.model_steps {
+                *model_steps = None;
+            }
         }
         display_reply::into_value(response, route)
     }
@@ -272,6 +283,10 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         .host_features
         .iter()
         .any(|name| name == HISTORY_MATCH);
+    let model_steps = binding
+        .host_features
+        .iter()
+        .any(|name| name == SESSION_STORAGE_MODEL_STEPS_FEATURE);
     let paged_resume = binding
         .host_features
         .iter()
@@ -305,6 +320,7 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     Ok(Box::new(StorageExport {
         history_match,
         paged_resume,
+        model_steps,
         standard,
         backend,
         projection_negotiated,
@@ -322,6 +338,7 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     }))
 }
 fn main() {
+    proteus_module_sdk::process_memory::initialize_history();
     if let Err(error) = run() {
         eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));
         std::process::exit(1);

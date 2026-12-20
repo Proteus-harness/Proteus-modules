@@ -171,6 +171,27 @@ fn assert_retired(client: &mut Client, session: SessionLocator) {
 }
 
 #[test]
+fn execution_step_usage_is_opt_in_even_for_empty_history() {
+    for offered in [&[][..], &[SESSION_STORAGE_MODEL_STEPS_FEATURE][..]] {
+        let (mut client, manifest) = Client::with_features("conversation", offered);
+        assert_eq!(manifest, json!(offered));
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let session = create(&mut client, root.path(), workspace.path()).session;
+        let (lease, _) = acquire(&mut client, &session);
+        client.send(&SessionStorageRequest::ReadExecutionState { lease });
+        let reply = client.receive();
+        assert_eq!(reply["result"]["result"], "execution_state");
+        let steps = reply["result"].get("model_steps");
+        if offered.is_empty() {
+            assert!(steps.is_none());
+        } else {
+            assert_eq!(steps, Some(&json!({})));
+        }
+    }
+}
+
+#[test]
 fn ordinary_conversation_preview_stops_at_resets_and_oversized_rows() {
     let module = "conversation";
     let config = tempfile::tempdir().unwrap();

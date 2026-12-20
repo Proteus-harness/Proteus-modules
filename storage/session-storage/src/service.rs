@@ -504,6 +504,7 @@ impl StorageService {
                 let fold = state.writer_fold(&lease)?;
                 Ok(SessionStorageResponse::ExecutionState {
                     revision: fold.revision(),
+                    model_steps: fold.model_context.steps_for(fold.validation.history()),
                     interrupted_turns: fold.validation.interrupted_turns(),
                     explicit_history_prefix_len: self
                         .conversation_only
