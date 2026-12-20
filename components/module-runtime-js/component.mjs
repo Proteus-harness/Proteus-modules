@@ -69,10 +69,10 @@ export async function runComponent(factory) {
         ready = true;
         send({ id: request.id, result: { protocol_version: "proteus.component/v1", component_id: params.component_id, exports: [...exports.values()].map(handler => handler.manifest) } });
     }
-    function invoke(request) {
-        hostId(request.id);
-        if (active.has(request.id)) throw new Error("Duplicate active invocation");
-        const params = object(request.params, ["export", "lineage", "params"]);
+    function invoke({ id, method, params: envelope }) {
+        hostId(id);
+        if (active.has(id)) throw new Error("Duplicate active invocation");
+        const params = object(envelope, ["export", "lineage", "params"]);
         object(params.export, ["slot", "module_id"]);
         const handler = exports.get(keyOf(params.export));
         if (!handler) throw new Error("Unconfigured export");
@@ -80,51 +80,66 @@ export async function runComponent(factory) {
         hostId(lineage.root_invocation_id);
         if (!Number.isSafeInteger(lineage.depth) || lineage.depth < 0) throw new Error("Invalid lineage depth");
         if (lineage.depth === 0) {
-            if (lineage.root_invocation_id !== request.id || lineage.parent_invocation_id !== null) throw new Error("Invalid root lineage");
+            if (lineage.root_invocation_id !== id || lineage.parent_invocation_id !== null) throw new Error("Invalid root lineage");
         } else hostId(lineage.parent_invocation_id);
         const controller = new AbortController();
-        active.set(request.id, controller);
-        const context = { signal: controller.signal, invocationId: request.id,
-            hostCall: (method, args) => hostCall(request.id, controller.signal, method, args) };
-        Promise.resolve().then(() => handler.invoke(request.method, params.params, context)).then(
-            result => send({ id: request.id, result }),
-            error => failure(request.id, error, controller.signal.aborted ? -32800 : -32000),
-        ).finally(() => active.delete(request.id));
+        active.set(id, controller);
+        const context = { signal: controller.signal, invocationId: id,
+            hostCall: (callback, args) => hostCall(id, controller.signal, callback, args) };
+        // Only the initial microtask needs the payload. A pending callback
+        // must not pin the whole request after the handler releases it.
+        Promise.resolve(params.params).then(payload => handler.invoke(method, payload, context)).then(
+            result => send({ id, result }),
+            error => failure(id, error, controller.signal.aborted ? -32800 : -32000),
+        ).finally(() => active.delete(id));
     }
     const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-    for await (const line of lines) {
-        let request;
-        try {
-            request = JSON.parse(line);
-            if (request.jsonrpc !== "2.0") throw new Error("jsonrpc must be 2.0");
-            if (ready && ("result" in request || "error" in request)) {
-                object(request, ["jsonrpc", "id", "result" in request ? "result" : "error"]);
-                const waiter = takeCallback(request.id);
-                if (waiter === null) continue;
-                if (request.error) {
-                    const error = new Error(request.error.message);
-                    error.data = request.error.data;
-                    waiter.reject(error);
-                } else waiter.resolve(request.result);
-                continue;
+    const iterator = lines[Symbol.asyncIterator]();
+    try {
+        for (;;) {
+            let item = await iterator.next();
+            if (item.done) break;
+            let request;
+            try {
+                request = JSON.parse(item.value);
+                if (request.jsonrpc !== "2.0") throw new Error("jsonrpc must be 2.0");
+                if (ready && ("result" in request || "error" in request)) {
+                    object(request, ["jsonrpc", "id", "result" in request ? "result" : "error"]);
+                    const waiter = takeCallback(request.id);
+                    if (waiter === null) continue;
+                    if (request.error) {
+                        const error = new Error(request.error.message);
+                        error.data = request.error.data;
+                        waiter.reject(error);
+                    } else waiter.resolve(request.result);
+                    continue;
+                }
+                if (ready && request.method === "$/cancelRequest") {
+                    object(request.params, ["invocation_id", "cause"]);
+                    hostId(request.params.invocation_id);
+                    if (!["user", "timeout", "shutdown"].includes(request.params.cause)) throw new Error("Invalid cancel cause");
+                    active.get(request.params.invocation_id)?.abort(new Error(`Invocation canceled: ${request.params.cause}`));
+                    continue;
+                }
+                object(request, ["jsonrpc", "id", "method", "params"]);
+                if (!ready) {
+                    if (request.method !== "initialize") throw new Error("First request must be initialize");
+                    await initialize(request);
+                } else invoke(request);
+            } catch (error) {
+                if (typeof request?.id === "string") failure(request.id, error, -32602);
+                else console.error(error);
+                if (!ready || typeof request?.id !== "string") { process.exitCode = 1; break; }
+            } finally {
+                // V8 can keep the last iterator result and the decoded request
+                // alive throughout an idle wait. Release both before next().
+                item = undefined;
+                request = undefined;
             }
-            if (ready && request.method === "$/cancelRequest") {
-                object(request.params, ["invocation_id", "cause"]);
-                hostId(request.params.invocation_id);
-                if (!["user", "timeout", "shutdown"].includes(request.params.cause)) throw new Error("Invalid cancel cause");
-                active.get(request.params.invocation_id)?.abort(new Error(`Invocation canceled: ${request.params.cause}`));
-                continue;
-            }
-            object(request, ["jsonrpc", "id", "method", "params"]);
-            if (!ready) {
-                if (request.method !== "initialize") throw new Error("First request must be initialize");
-                await initialize(request);
-            } else invoke(request);
-        } catch (error) {
-            if (typeof request?.id === "string") failure(request.id, error, -32602);
-            else console.error(error);
-            if (!ready || typeof request?.id !== "string") { process.exitCode = 1; break; }
         }
+    } finally {
+        lines.close();
+        for (const controller of active.values()) controller.abort(new Error("Component stdin closed"));
+        await iterator.return?.();
     }
-    for (const controller of active.values()) controller.abort(new Error("Component stdin closed"));
 }

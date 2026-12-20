@@ -1,0 +1,70 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { workerWire } from "../../../tests/fixtures/worker-wire.mjs";
+
+function startWorker(t) {
+    const runtime = new URL("../component.mjs", import.meta.url);
+    const child = spawn(process.execPath, ["--input-type=module", "--eval", `
+        import { runComponent } from ${JSON.stringify(runtime.href)};
+        await runComponent(binding => ({
+            manifest: binding,
+            invoke(method, payload, context) {
+                if (method === "fail") throw new Error("handler failed");
+                return context.hostCall("lookup", { key: payload.key });
+            },
+        }));
+    `], { stdio: ["pipe", "pipe", "inherit"] });
+    t.after(() => child.kill());
+    const unexpected = [];
+    const { write, register } = workerWire(child, frame => unexpected.push(frame));
+    const read = id => new Promise(resolve => register(id, resolve));
+    return { child, write, read, unexpected, closed: once(child, "close") };
+}
+
+test("parallel requests retain their callback identities across cancellation", { timeout: 10000 }, async t => {
+    const { child, write, read, unexpected, closed } = startWorker(t);
+    const binding = { slot: "tool", module_id: "fixture" };
+    const first = read("h:7:0");
+    write({ jsonrpc: "2.0", id: "h:7:0", method: "initialize", params: {
+        protocol_version: "proteus.component/v1", component_id: "fixture",
+        exports: [{ ...binding, contract_version: "v1", composition: "ordered_many", module_config: {}, host_features: [] }],
+    } });
+    assert.ok((await first).result);
+    function invoke(id, method) {
+        const result = read(id);
+        write({ jsonrpc: "2.0", id, method, params: {
+            export: binding, lineage: { root_invocation_id: id, parent_invocation_id: null, depth: 0 },
+            params: { key: id, history: "x".repeat(16384) },
+        } });
+        return result;
+    }
+    const a = read("m:7:1"), b = read("m:7:2");
+    const canceled = invoke("h:7:1", "read"), completed = invoke("h:7:2", "read");
+    assert.deepEqual((await a).params, { invocation_id: "h:7:1", params: { key: "h:7:1" } });
+    assert.deepEqual((await b).params, { invocation_id: "h:7:2", params: { key: "h:7:2" } });
+    write({ jsonrpc: "2.0", method: "$/cancelRequest", params: { invocation_id: "h:7:1", cause: "user" } });
+    assert.equal((await canceled).error.code, -32800);
+    write({ jsonrpc: "2.0", id: "m:7:1", result: "late" });
+    write({ jsonrpc: "2.0", id: "m:7:2", result: "ok" });
+    assert.equal((await completed).result, "ok");
+    assert.equal((await invoke("h:7:3", "fail")).error.message, "handler failed");
+    const next = read("m:7:3");
+    const pending = invoke("h:7:4", "read");
+    await next;
+    child.stdin.end();
+    assert.deepEqual((await pending).error, { code: -32800, message: "Component stdin closed" });
+    // Wait for stdout to drain so a duplicate reply cannot escape the check.
+    assert.deepEqual(await closed, [0, null]);
+    assert.deepEqual(unexpected, []);
+});
+
+test("fatal protocol errors close the reader even if stdin stays open", { timeout: 10000 }, async t => {
+    const { write, read, unexpected, closed } = startWorker(t);
+    const first = read("h:7:0");
+    write({ jsonrpc: "2.0", id: "h:7:0", method: "initialize", params: {} });
+    assert.equal((await first).error.code, -32602);
+    assert.deepEqual(await closed, [1, null]);
+    assert.deepEqual(unexpected, []);
+});
