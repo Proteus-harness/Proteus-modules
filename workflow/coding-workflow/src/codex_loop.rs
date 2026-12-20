@@ -18,10 +18,8 @@ use crate::{
     host::{PreparedRequest, RequestStage, emit_event, request_from_state},
     metadata::{output_metadata_with_extra, with_workflow_phase},
     model_context::preflight_estimate_hint,
-    output_text::into_message_text,
     scaffold::{PersistentRepair, TurnScaffold},
     token_accounting::LastModelUsage,
-    validation::into_response_output_message,
 };
 
 pub(crate) fn run_codex_loop(
@@ -33,11 +31,7 @@ pub(crate) fn run_codex_loop(
     let config = CodexLoopConfig::from_config(&input.config)?;
     let mut turn =
         TurnScaffold::begin_without_context(host, &mut input).map_err(WorkflowFailure::from)?;
-    super::codex_recovery::prepare_interrupted_turns(
-        &mut turn.model_messages,
-        &input.runtime.interrupted_turns,
-    );
-    super::history::normalize_missing_tool_outputs(&mut turn.model_messages);
+    turn.recover(&input.runtime.interrupted_turns);
     match run_loop(&input, host, module_id, &mut turn, config) {
         Ok((text, metadata)) => turn
             .finish(host, text, metadata)
@@ -56,6 +50,7 @@ fn run_loop(
     let mut tools = CodexToolRun::default();
     let mut last_usage: Option<LastModelUsage> = None;
     let mut context_hint = preflight_estimate_hint(&input.runtime.model_context);
+    let runtime_blocks = turn.instructions.len();
 
     let (mut first_request, context_position) = if input.runtime.continuation.is_some() {
         // Resume the full preceding candidate; the original user is already anchored.
@@ -63,41 +58,48 @@ fn run_loop(
     } else {
         // Admission already persisted the current user. It must not participate in
         // the pre-turn summary or be truncated before the first coding request.
-        let current_user_position =
-            crate::history::current_user_index(&turn.model_messages, turn.current_user_message_id)
-                .ok_or_else(|| {
+        let user_id = turn.current_user_message_id;
+        let instructions = std::mem::take(&mut turn.instructions);
+        let (mut prepared, manual, empty) = turn.with_model(|messages| {
+            let position =
+                crate::history::current_user_index(messages, user_id).ok_or_else(|| {
                     ProcessModuleError::new("pre-turn history dropped the current user message")
                 })?;
-        let manual = config.manual_compact
-            && input.runtime.intent.is_none()
-            && is_compact_command(&turn.model_messages[current_user_position]);
-        let stage = if manual {
-            RequestStage::ManualCompact { context_hint }
-        } else {
-            RequestStage::CodexPreTurn { context_hint }
-        };
-        // Exclude the current user and any later rows without cloning the prefix.
-        let current = turn.model_messages.split_off(current_user_position);
-        let prepared = request_from_state(
-            input,
-            host,
-            crate::host::RequestHistory::fresh(&mut turn.model_messages),
-            stage,
-        );
-        turn.model_messages.extend(current);
-        let mut prepared = prepared?;
-        let mut compacted = std::mem::take(&mut prepared.request.messages);
-        if prepared
-            .compaction
-            .as_ref()
-            .is_some_and(|report| report.changed)
-        {
-            compacted.push(turn.model_messages[current_user_position].clone());
-        }
+            let manual = config.manual_compact
+                && input.runtime.intent.is_none()
+                && is_compact_command(&messages[position]);
+            let stage = if manual {
+                RequestStage::ManualCompact { context_hint }
+            } else {
+                RequestStage::CodexPreTurn { context_hint }
+            };
+            // Normally only the admitted user is excluded. No tail allocation
+            // unless recovery also inserted later rows.
+            let prefix = PreTurnPrefix::new(messages, position);
+            let mut prepared = request_from_state(
+                input,
+                host,
+                crate::host::RequestHistory::fresh(prefix.messages, instructions),
+                stage,
+            )?;
+            if prepared
+                .compaction
+                .as_ref()
+                .is_some_and(|report| report.changed)
+            {
+                // Both the pending replacement and rollback own this anchor until ACK.
+                prepared.request.messages.reserve_exact(1);
+                prepared
+                    .request
+                    .messages
+                    .push(prefix.current.as_ref().unwrap().clone());
+            }
+            Ok::<_, ProcessModuleError>((prepared, manual, position == 0))
+        })?;
         let changed = turn.apply_compaction_report(
             prepared.compaction,
             prepared.preparation_target,
-            &mut compacted,
+            &mut prepared.request.messages,
             PersistentRepair::ReplaceAfter,
         )?;
         if changed {
@@ -107,17 +109,10 @@ fn run_loop(
         if manual {
             // The preparation ACK is the durability boundary. Never include
             // the receipt in the replacement or send another model request.
-            return Ok(compact_receipt(
-                input,
-                module_id,
-                turn,
-                changed,
-                current_user_position == 0,
-            ));
+            return Ok(compact_receipt(input, module_id, turn, changed, empty));
         }
         let context_position = if changed {
-            crate::history::current_user_index(&turn.model_messages, turn.current_user_message_id)
-                .unwrap()
+            turn.current_turn_messages_start - 1
         } else {
             0
         };
@@ -139,20 +134,18 @@ fn run_loop(
                     preparation_target: None,
                 }
             } else {
-                request_from_state(
+                turn.prepare_request(
                     input,
                     host,
-                    turn.request_history(),
                     RequestStage::CodexFirst {
                         trigger_tokens: None,
                     },
                 )?
             }
         } else {
-            request_from_state(
+            turn.prepare_request(
                 input,
                 host,
-                turn.request_history(),
                 RequestStage::CodexFollowUp {
                     last_usage: last_usage.as_ref(),
                     context_hint,
@@ -173,8 +166,10 @@ fn run_loop(
         let mut request = prepared.request;
         let response =
             complete_sampling_request(host, input, turn, &mut request, config, &mut tools)?;
-        // The stream validated the terminal response before accepting it;
-        // usage accounting was the last consumer of the request.
+        // Keep only the original runtime blocks. Intent and dynamic tool
+        // instructions are selected anew for the next sampling request.
+        turn.instructions = std::mem::take(&mut request.instructions);
+        turn.instructions.truncate(runtime_blocks);
         drop(request);
         emit_event(
             host,
@@ -191,37 +186,59 @@ fn run_loop(
                     context_hint = None;
                     last_usage = Some(LastModelUsage {
                         usage,
-                        message_count: turn.model_messages.len().saturating_sub(tool_count),
+                        message_count: turn.model_len().saturating_sub(tool_count),
                     });
                 }
                 (None, false)
             }
             Sample::Final {
-                response,
+                text,
                 history_checkpointed,
-            } => {
-                // Never publish the display text if the checkpoint fails.
-                let message = into_response_output_message("codex_loop", response)?;
-                (Some(into_message_text(message)), history_checkpointed)
-            }
+                ..
+            } => (Some(text), history_checkpointed),
         };
         if !history_checkpointed {
             turn.checkpoint(host, &[])?;
         }
         let Some(text) = text else { continue };
-        let metadata = output_metadata_with_extra(
+        let mut metadata = output_metadata_with_extra(
             module_id,
             input,
-            &turn.model_messages,
+            turn.model_token_estimate(),
             turn.context_chunks,
             turn.context_token_estimate,
             json!({
                 "tool_rounds": tools.tool_rounds,
                 "phases": ["turn_loop"],
-                "executed_tools": tools.executed_tools,
             }),
         );
+        metadata["executed_tools"] = Value::Array(tools.executed_tools);
         return Ok((text, metadata));
+    }
+}
+
+struct PreTurnPrefix<'a> {
+    messages: &'a mut Vec<CanonicalMessage>,
+    current: Option<CanonicalMessage>,
+    later: Vec<CanonicalMessage>,
+}
+
+impl<'a> PreTurnPrefix<'a> {
+    fn new(messages: &'a mut Vec<CanonicalMessage>, position: usize) -> Self {
+        let later = messages.split_off(position + 1);
+        let current = messages.pop();
+        Self {
+            messages,
+            current,
+            later,
+        }
+    }
+}
+
+impl Drop for PreTurnPrefix<'_> {
+    fn drop(&mut self) {
+        self.messages.push(self.current.take().unwrap());
+        self.messages.append(&mut self.later);
     }
 }
 
@@ -255,12 +272,11 @@ fn compact_receipt(
             ContentPart::Text { text: text.into() },
         )],
     );
-    turn.persistent_messages
-        .push(with_workflow_phase(receipt, module_id, "manual_compact"));
+    turn.append_shared_messages([with_workflow_phase(receipt, module_id, "manual_compact")]);
     let metadata = output_metadata_with_extra(
         module_id,
         input,
-        &turn.persistent_messages,
+        crate::token_accounting::estimate_message_tokens(&turn.persistent_messages),
         0,
         None,
         json!({

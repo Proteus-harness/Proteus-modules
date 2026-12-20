@@ -382,7 +382,7 @@ fn finish(
         PROJECT_CHECK_MODULE_ID,
         report.stage,
     );
-    turn.persistent_messages.push(message);
+    turn.append_shared_messages([message]);
     turn.finish(host, text, metadata)
 }
 

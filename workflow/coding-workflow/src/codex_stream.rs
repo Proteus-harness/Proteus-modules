@@ -5,10 +5,9 @@ use std::{borrow::Cow, collections::HashSet};
 
 use proteus_contracts::{
     contracts::{WorkflowModelStreamCursor, WorkflowModelStreamItem},
-    domain::MessageId,
+    domain::{MessageId, ToolCall},
     model_standard::{
-        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart, FinishReason,
-        TokenUsage,
+        CanonicalMessage, CanonicalModelRequest, ContentPart, FinishReason, TokenUsage,
     },
     process_module::{ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput},
 };
@@ -18,8 +17,8 @@ use crate::{codex_tools::CodexToolRun, scaffold::TurnScaffold};
 mod in_flight;
 use in_flight::InFlight;
 
-// Only a final answer needs its original items for display. Follow-up
-// history already belongs to the turn, even while tools are being joined.
+// Accepted items belong to the turn. Only display text and accounting need
+// to survive the terminal checkpoint and outstanding tool joins.
 pub(crate) enum Sample {
     FollowUp {
         finish_reason: FinishReason,
@@ -27,7 +26,9 @@ pub(crate) enum Sample {
         tool_count: usize,
     },
     Final {
-        response: CanonicalModelResponse,
+        text: String,
+        finish_reason: FinishReason,
+        usage: Option<TokenUsage>,
         history_checkpointed: bool,
     },
 }
@@ -35,15 +36,15 @@ pub(crate) enum Sample {
 impl Sample {
     pub(crate) fn usage(&self) -> Option<TokenUsage> {
         match self {
-            Self::FollowUp { usage, .. } => usage.clone(),
-            Self::Final { response, .. } => response.usage.clone(),
+            Self::FollowUp { usage, .. } | Self::Final { usage, .. } => usage.clone(),
         }
     }
 
     pub(crate) fn finish_reason(&self) -> FinishReason {
         match self {
-            Self::FollowUp { finish_reason, .. } => finish_reason.clone(),
-            Self::Final { response, .. } => response.finish_reason.clone(),
+            Self::FollowUp { finish_reason, .. } | Self::Final { finish_reason, .. } => {
+                finish_reason.clone()
+            }
         }
     }
 }
@@ -92,10 +93,7 @@ pub(crate) fn sample(
                         if (response.finish_reason == FinishReason::ToolCalls && tool_count != 0)
                             || response.end_turn == Some(false)
                         {
-                            // Dispatch uses the original message parts, not the
-                            // response-level mirror of their arguments.
-                            drop(response.tool_calls);
-                            accept(Items::FollowUp(response.messages))?;
+                            accept(Items::Validated(response.messages, response.tool_calls))?;
                             return Ok(Sample::FollowUp {
                                 finish_reason: response.finish_reason,
                                 usage: response.usage,
@@ -104,9 +102,15 @@ pub(crate) fn sample(
                         }
                         // Steering anchors can settle at the terminal response.
                         // A checkpoint for an earlier stream item is insufficient.
-                        let history_checkpointed = accept(Items::Retained(&response.messages))?;
+                        let text = crate::output_text::message_text(
+                            crate::validation::response_output_message("codex_loop", &response)?,
+                        );
+                        let history_checkpointed =
+                            accept(Items::Validated(response.messages, response.tool_calls))?;
                         return Ok(Sample::Final {
-                            response,
+                            text,
+                            finish_reason: response.finish_reason,
+                            usage: response.usage,
                             history_checkpointed,
                         });
                     }
@@ -126,11 +130,10 @@ pub(crate) fn sample(
     })
 }
 
-// Final responses and failures must keep their original items. All other
-// items can move straight into the persistent history after ID admission.
+// Only the failure envelope must keep its original completed items.
 enum Items<'a> {
     Completed(CanonicalMessage),
-    FollowUp(Vec<CanonicalMessage>),
+    Validated(Vec<CanonicalMessage>, Vec<ToolCall>),
     Retained(&'a [CanonicalMessage]),
 }
 
@@ -141,6 +144,67 @@ struct SampleProgress {
 }
 
 impl SampleProgress {
+    /// Validation proved that the mirrors match the message parts in order.
+    /// Reuse their argument buffers, skipping calls on items already accepted
+    /// from this stream. No ID set allocation for a single terminal item.
+    fn append_validated(
+        &mut self,
+        turn: &mut TurnScaffold,
+        messages: Vec<CanonicalMessage>,
+        mut calls: Vec<ToolCall>,
+    ) -> Vec<ToolCall> {
+        if let [only] = messages.as_slice() {
+            if self.messages.contains(&only.id) {
+                return Vec::new();
+            }
+            turn.append_shared_messages(messages);
+            return calls;
+        }
+        let mut read = 0;
+        let mut kept = 0;
+        for message in messages {
+            let fresh = self.messages.insert(message.id);
+            if read < calls.len() {
+                for part in &message.parts {
+                    if matches!(part.payload, ContentPart::ToolCall { .. }) {
+                        if fresh {
+                            calls.swap(kept, read);
+                            kept += 1;
+                        }
+                        read += 1;
+                    }
+                }
+            }
+            if fresh {
+                turn.append_shared_messages([message]);
+            }
+        }
+        calls.truncate(kept);
+        calls
+    }
+
+    fn append_streamed<'a>(
+        &mut self,
+        turn: &mut TurnScaffold,
+        items: impl Iterator<Item = Cow<'a, CanonicalMessage>>,
+    ) -> Vec<ToolCall> {
+        let mut calls = Vec::new();
+        for message in items {
+            if !self.messages.insert(message.id) {
+                continue;
+            }
+            // Keep shared pages read-only, especially on failure when the
+            // caller retains another view of the same item.
+            for part in &message.parts {
+                if let ContentPart::ToolCall { call } = &part.payload {
+                    calls.push(call.clone());
+                }
+            }
+            turn.append_shared_messages([message.into_owned()]);
+        }
+        calls
+    }
+
     fn accept(
         &mut self,
         host: &WorkflowModuleHostMut<'_>,
@@ -154,31 +218,15 @@ impl SampleProgress {
             bool,
         ) -> Result<(), ProcessModuleError>,
     ) -> Result<bool, ProcessModuleError> {
-        let mut calls = Vec::new();
-        let mut changed = false;
-        let mut record = |message: Cow<'_, CanonicalMessage>| {
-            if !self.messages.insert(message.id) {
-                return;
+        let before = turn.persistent_messages.len();
+        let calls = match messages {
+            Items::Validated(messages, calls) => self.append_validated(turn, messages, calls),
+            Items::Completed(message) => {
+                self.append_streamed(turn, std::iter::once(Cow::Owned(message)))
             }
-            changed = true;
-            let mut message = message.into_owned();
-            // A detached checkpoint keeps this item rather than replacing it
-            // with an ACK. Don't retain spare stream text or part capacity.
-            message.parts.shrink_to_fit();
-            for part in &mut message.parts {
-                match &mut part.payload {
-                    ContentPart::ToolCall { call } => calls.push(call.clone()),
-                    ContentPart::Text { text } => text.shrink_to_fit(),
-                    _ => {}
-                }
-            }
-            turn.append_shared_messages([message]);
+            Items::Retained(items) => self.append_streamed(turn, items.iter().map(Cow::Borrowed)),
         };
-        match messages {
-            Items::Completed(message) => record(Cow::Owned(message)),
-            Items::FollowUp(items) => items.into_iter().for_each(|item| record(Cow::Owned(item))),
-            Items::Retained(items) => items.iter().for_each(|item| record(Cow::Borrowed(item))),
-        }
+        let changed = turn.persistent_messages.len() != before;
         if !calls.is_empty() {
             if !self.had_tools {
                 tools.tool_rounds += 1;

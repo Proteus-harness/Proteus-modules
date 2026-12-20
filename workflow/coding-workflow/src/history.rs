@@ -14,12 +14,17 @@ pub(crate) fn tool_result_message(result: ToolResult) -> CanonicalMessage {
 /// Pinned Codex context_manager/normalize.rs: missing call outputs become
 /// prompt-only "aborted" outputs. This does not assert whether an effect ran.
 /// The journal and durable history retain the original unresolved call.
-pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage>) {
+pub(crate) fn missing_tool_outputs(
+    messages: &[CanonicalMessage],
+) -> Vec<(usize, CanonicalMessage)> {
+    // Opaque Assistant/Tool prefix rows have no parts. Never infer calls or
+    // missing outputs from their role, IDs, or digest. A projected tool may
+    // still carry the ID of an explicitly visible call.
     let parts = messages
         .iter()
         .enumerate()
         .flat_map(|(index, message)| message.parts.iter().map(move |part| (index, part)));
-    let mut results = parts.clone().filter_map(|(_, part)| match &part.payload {
+    let results = parts.clone().filter_map(|(_, part)| match &part.payload {
         ContentPart::ToolResult { result } => Some(&result.call_id),
         _ => None,
     });
@@ -32,8 +37,16 @@ pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage
     // not affect this comparison. Stop at the first mismatch.
     let mut cursor = results.clone();
     let Some(first) = calls.find(|(_, id)| cursor.next() != Some(*id)) else {
-        return;
+        return Vec::new();
     };
+
+    // Keep references out of the ordered fast path: projected pairs have
+    // neither visible part and must not force a full result index.
+    let mut results = results.chain(messages.iter().filter_map(|row| {
+        row.tool_call_id
+            .as_ref()
+            .filter(|_| row.role == MessageRole::Tool && is_history_ref(row))
+    }));
 
     let aborted = |id: &str| {
         let mut output = tool_result_message(ToolResult::error(id.to_owned(), "aborted"));
@@ -45,9 +58,9 @@ pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage
     let Some(second) = calls.next() else {
         let (index, id) = first;
         if !results.any(|result| result == id) {
-            messages.insert(index + 1, aborted(id));
+            return vec![(index + 1, aborted(id))];
         }
-        return;
+        return Vec::new();
     };
 
     let completed: HashSet<_> = results.collect();
@@ -57,37 +70,23 @@ pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage
             inserts.push((index + 1, aborted(id)));
         }
     }
-    insert_ordered(messages, inserts);
+    inserts
 }
 
-/// Positions refer to the original history. Preserve arrival order at equal
-/// positions without shifting the whole remaining conversation for each edit.
-pub(super) fn insert_ordered(
-    messages: &mut Vec<CanonicalMessage>,
-    inserts: Vec<(usize, CanonicalMessage)>,
-) {
-    if inserts.is_empty() {
-        return;
+pub(crate) fn is_history_ref(message: &CanonicalMessage) -> bool {
+    message.parts.is_empty()
+        && matches!(message.role, MessageRole::Assistant | MessageRole::Tool)
+        && message
+            .metadata
+            .get(proteus_contracts::contracts::HISTORY_REF_KEY)
+            .is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage>) {
+    for (index, row) in missing_tool_outputs(messages).into_iter().rev() {
+        messages.insert(index, row);
     }
-    let mut start = inserts[0].0;
-    messages.reserve_exact(inserts.len());
-    if start == messages.len() {
-        messages.extend(inserts.into_iter().map(|(_, row)| row));
-        return;
-    }
-    if inserts.len() <= 4 {
-        for (index, row) in inserts.into_iter().rev() {
-            messages.insert(index, row);
-        }
-        return;
-    }
-    let mut tail = messages.split_off(start).into_iter();
-    for (index, row) in inserts {
-        messages.extend(tail.by_ref().take(index - start));
-        messages.push(row);
-        start = index;
-    }
-    messages.extend(tail);
 }
 
 pub(crate) fn current_user_index(
@@ -97,16 +96,6 @@ pub(crate) fn current_user_index(
     messages
         .iter()
         .position(|message| message.id == current_user_message_id)
-}
-
-pub(crate) fn persistent_messages_from_model_messages(
-    messages: &[CanonicalMessage],
-) -> Vec<CanonicalMessage> {
-    messages
-        .iter()
-        .filter(|message| !is_request_only(message))
-        .cloned()
-        .collect()
 }
 
 /// Only a nonempty message made entirely of request parts is transient.

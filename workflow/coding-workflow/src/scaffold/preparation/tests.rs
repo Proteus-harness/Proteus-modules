@@ -1,9 +1,19 @@
-use super::merge_request_context;
+use super::ModelDelta;
 use proteus_contracts::{
     domain::ContextChunk,
     model_standard::{CanonicalMessage, ContentPart, MessageRole, PartScope},
 };
 use serde_json::json;
+
+fn merge_request_context(
+    mut model: Vec<CanonicalMessage>,
+    canonical: &[CanonicalMessage],
+) -> Vec<CanonicalMessage> {
+    let mut delta = ModelDelta::split(&mut model);
+    delta.rebase(&mut model, canonical);
+    let mut base = canonical.to_vec();
+    delta.with_messages(&mut base, |rows| rows.clone())
+}
 
 fn message(text: &str) -> CanonicalMessage {
     CanonicalMessage::text(MessageRole::User, text)
@@ -93,10 +103,9 @@ fn only_nonempty_all_request_messages_are_retained_as_context() {
         multi.clone(),
     ];
     let canonical = vec![mixed, empty, trace, named];
-    assert_eq!(
-        crate::history::persistent_messages_from_model_messages(&model),
-        canonical
-    );
+    let mut durable = model.clone();
+    ModelDelta::split(&mut durable);
+    assert_eq!(durable, canonical);
     assert_eq!(merge_request_context(model.clone(), &canonical), model);
     assert_eq!(
         merge_request_context(model, &[]),
@@ -220,8 +229,13 @@ fn request_parts_keep_their_original_storage_across_ack() {
     let request_context = context("borrowed by neither output nor ACK");
     let original_parts = request_context.parts.as_ptr();
     let anchor = message("kept");
-    let merged = merge_request_context(vec![request_context, anchor.clone()], &[anchor]);
-    assert_eq!(merged[0].parts.as_ptr(), original_parts);
+    let mut model = vec![request_context, anchor.clone()];
+    let mut delta = ModelDelta::split(&mut model);
+    let mut accepted = vec![anchor];
+    delta.rebase(&mut model, &accepted);
+    delta.with_messages(&mut accepted, |merged| {
+        assert_eq!(merged[0].parts.as_ptr(), original_parts)
+    });
 }
 
 #[test]
@@ -232,10 +246,19 @@ fn unchanged_ack_preserves_anchored_messages_and_extends_only_the_suffix() {
     let extra = context("request only");
     let mut model = Vec::with_capacity(5);
     model.extend([a.clone(), extra.clone(), b.clone()]);
-    let storage = model.as_ptr();
-    let merged = merge_request_context(model, &[a.clone(), b.clone(), next.clone()]);
-    assert_eq!(storage, merged.as_ptr());
-    assert_eq!(merged, [a.clone(), extra.clone(), b.clone(), next.clone()]);
+    let mut delta = ModelDelta::split(&mut model);
+    let mut accepted = Vec::with_capacity(4);
+    accepted.extend([a.clone(), b.clone(), next.clone()]);
+    let storage = accepted.as_ptr();
+    delta.rebase(&mut model, &accepted);
+    delta.with_messages(&mut accepted, |merged| {
+        assert_eq!(storage, merged.as_ptr());
+        assert_eq!(
+            merged.as_slice(),
+            [a.clone(), extra.clone(), b.clone(), next.clone()]
+        );
+    });
+    assert_eq!(accepted, [a.clone(), b.clone(), next.clone()]);
     assert_eq!(
         merge_request_context(
             vec![a.clone(), b.clone(), extra.clone()],

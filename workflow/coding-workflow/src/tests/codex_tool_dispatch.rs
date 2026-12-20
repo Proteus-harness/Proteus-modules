@@ -1,5 +1,34 @@
 use super::*;
 
+#[test]
+fn validated_batch_skips_streamed_calls_and_keeps_remaining_arguments_in_order() {
+    let calls = ["first", "second", "third", "fourth"]
+        .map(|id| ToolCall::new(id, "read_file", json!({"path": id})));
+    let messages: Vec<_> = calls
+        .iter()
+        .map(|call| tool_call_response(call.clone()).messages.remove(0))
+        .collect();
+    let streamed = messages[0].clone();
+    let response =
+        CanonicalModelResponse::from_messages(messages, calls.to_vec(), FinishReason::ToolCalls);
+    let read = test_tool("read_file", "read", ToolSafety::ReadOnly);
+    let mut host =
+        FakeHost::with_responses(vec![response]).with_tools(vec![read.clone()], vec![read]);
+    host.stream_items.lock().unwrap().push_back(
+        proteus_contracts::contracts::WorkflowModelStreamItem::MessageCompleted {
+            message: streamed,
+        },
+    );
+    let output = CodingCodexLoopWorkflow
+        .run(workflow_input("read"), &mut host)
+        .unwrap();
+    assert_eq!(host.executed_calls.lock().unwrap().as_slice(), calls);
+    assert_eq!(output.new_messages.len(), 9);
+    for (row, call) in output.new_messages[4..8].iter().zip(&calls) {
+        assert_eq!(row.tool_call_id.as_ref(), Some(&call.id));
+    }
+}
+
 fn shell_call() -> ToolCall {
     ToolCall::new(
         "patch-call",

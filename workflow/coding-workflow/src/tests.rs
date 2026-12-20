@@ -46,6 +46,8 @@ pub(super) struct FakeHost {
     checkpoints_at_finish: Mutex<Vec<usize>>,
     events: Mutex<Vec<Event>>,
     requests: Mutex<Vec<CanonicalModelRequest>>,
+    // Observe the actual host borrow, before the test recorder clones DTOs.
+    observe_rows: Option<Box<dyn Fn(&str, &[CanonicalMessage]) + Send + Sync>>,
     responses: Mutex<VecDeque<CanonicalModelResponse>>,
     model_failures: Mutex<VecDeque<(usize, ProcessModuleError)>>,
     fail_before_cursor: bool,
@@ -109,6 +111,12 @@ impl WorkflowModuleHost for FakeHost {
         &self,
         checkpoint: &proteus_contracts::contracts::WorkflowHistoryCheckpoint,
     ) -> Result<proteus_contracts::contracts::WorkflowCheckpointAck, ProcessModuleError> {
+        if let Some(observe) = &self.observe_rows {
+            if let Some(prefix) = &checkpoint.history.history_replacement {
+                observe("replacement", prefix);
+            }
+            observe("checkpoint", &checkpoint.history.new_messages);
+        }
         let checkpoint_count = {
             let mut observed = self.checkpoints.lock().unwrap();
             observed.push(checkpoint.clone());
@@ -195,6 +203,9 @@ impl WorkflowModuleHost for FakeHost {
         &self,
         request: &CanonicalModelRequest,
     ) -> Result<CanonicalModelResponse, ProcessModuleError> {
+        if let Some(observe) = &self.observe_rows {
+            observe("model", &request.messages);
+        }
         let call_number = {
             let mut requests = self.requests.lock().expect("requests");
             requests.push(request.clone());
@@ -228,6 +239,9 @@ impl WorkflowModuleHost for FakeHost {
         &self,
         input: &ContextPreparationInput,
     ) -> Result<proteus_contracts::contracts::ContextPreparationResult, ProcessModuleError> {
+        if let Some(observe) = &self.observe_rows {
+            observe("prepare", &input.messages);
+        }
         if let Some(error) = &self.compaction_failure {
             return Err(error.clone());
         }

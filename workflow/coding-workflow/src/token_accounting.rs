@@ -1,4 +1,3 @@
-use proteus_json_byte_count::{ByteCounter, serialized_json_len};
 use proteus_contracts::{
     domain::{TokenUsageCategory, TokenUsageSnapshot, TokenUsageSource, ToolResult},
     model_standard::{
@@ -6,6 +5,7 @@ use proteus_contracts::{
         input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
     },
 };
+use proteus_json_byte_count::{ByteCounter, serialized_json_len};
 use serde_json::Value;
 
 pub(crate) fn request_token_usage_snapshot(
@@ -317,8 +317,18 @@ pub(crate) fn estimate_message_tokens(messages: &[CanonicalMessage]) -> u32 {
 }
 
 fn message_text_bytes(messages: &[CanonicalMessage]) -> usize {
+    row_bytes(messages.iter())
+}
+
+pub(crate) fn estimate_rows<'a>(
+    messages: impl Iterator<Item = &'a CanonicalMessage>,
+    len: usize,
+) -> u32 {
+    tokens_from_message_bytes(row_bytes(messages), len)
+}
+
+fn row_bytes<'a>(messages: impl Iterator<Item = &'a CanonicalMessage>) -> usize {
     messages
-        .iter()
         .flat_map(|message| &message.parts)
         .fold(0usize, |total, part| {
             total.saturating_add(part_text_len(&part.payload))

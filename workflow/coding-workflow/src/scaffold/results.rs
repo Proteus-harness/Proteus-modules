@@ -1,6 +1,6 @@
 //! Acknowledged results retain their host-reserved canonical identities.
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const INDEXED_BATCH: usize = 4;
 // For a short history the join's extra batch lookup costs more than scans.
@@ -68,24 +68,24 @@ impl TurnScaffold {
             -> Result<Option<AcceptedResult<'a>>, ProcessModuleError>,
     ) -> Result<(), ProcessModuleError> {
         for result in results {
-            let call_id = result.call_id.clone();
-            if let Some((message, accepted)) = lookup(&self.persistent_messages, &call_id)? {
+            let call_id = &result.call_id;
+            if let Some((message, accepted)) = lookup(&self.persistent_messages, call_id)? {
                 if !accepted.same_outcome_ignoring_duration(&result) {
                     return Err(ProcessModuleError::new(
                         "joined tool result differs from its accepted checkpoint outcome",
                     ));
                 }
-                if let Some(binding) = self.result_bindings.get(&call_id) {
+                if let Some(binding) = self.result_bindings.get(call_id) {
                     if !binding.matches_message(message, accepted) {
                         return Err(ProcessModuleError::new(
                             "accepted tool result changed its reserved identity",
                         ));
                     }
                 }
-                self.result_bindings.remove(&call_id);
+                self.result_bindings.remove(call_id);
                 continue;
             }
-            let message = match self.result_bindings.remove(&call_id) {
+            let message = match self.result_bindings.remove(call_id) {
                 Some(binding) => binding.message(result),
                 None => crate::history::tool_result_message(result),
             };
@@ -107,22 +107,24 @@ fn joined_positions(
     if results.len() < INDEXED_BATCH || messages.len() < INDEXED_JOIN_MIN_MESSAGES {
         return None;
     }
-    let mut ids = HashSet::with_capacity(results.len());
-    if !results
-        .iter()
-        .all(|result| ids.insert(result.call_id.as_str()))
-    {
+    let mut ids = HashMap::with_capacity(results.len());
+    for (index, result) in results.iter().enumerate() {
         // A duplicate in the batch can observe the message just appended
         // for its first occurrence. Keep those joins sequential.
-        return None;
+        if ids.insert(result.call_id.as_str(), index).is_some() {
+            return None;
+        }
     }
-    let index = index_accepted_results(messages, |id| ids.contains(id));
-    Some(
-        results
-            .iter()
-            .map(|r| index.get(r.call_id.as_str()).copied())
-            .collect(),
-    )
+    // Record positions in join order, without a second ID index. The vector
+    // outlives the read borrow so joins can append to the same history.
+    let mut positions = vec![None; results.len()];
+    for (location, (_, result)) in tool_result_parts(messages) {
+        if let Some(&index) = ids.get(result.call_id.as_str()) {
+            let slot = &mut positions[index];
+            *slot = Some(slot.is_none().then_some(location));
+        }
+    }
+    Some(positions)
 }
 
 fn tool_result_parts(
@@ -202,7 +204,9 @@ mod tests {
 
     fn make_turn(result_bindings: HashMap<String, WorkflowToolResultBinding>) -> TurnScaffold {
         TurnScaffold {
-            model_messages: vec![],
+            model_delta: ModelDelta::default(),
+            checkpoint_tail: Vec::new(),
+            instructions: Vec::new(),
             persistent_messages: vec![],
             current_user_message_id: new_message_id(),
             current_turn_messages_start: 0,
@@ -306,7 +310,7 @@ mod tests {
             turn.persistent_messages.len(),
             INDEXED_JOIN_MIN_MESSAGES + 4
         );
-        assert_eq!(turn.model_messages[0].id, appended_id);
+        turn.with_model(|rows| assert_eq!(rows.last().unwrap().id, appended_id));
         assert_eq!(turn.persistent_messages.last().unwrap().id, appended_id);
         assert_eq!(turn.result_bindings.len(), 2);
         assert!(turn.result_bindings.contains_key("duplicate"));

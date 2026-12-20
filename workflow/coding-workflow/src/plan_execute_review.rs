@@ -97,21 +97,19 @@ fn run_phase(
                 message
             }
         });
-        let start = turn.model_messages.len();
         if run_tools {
             turn.append_shared_messages(messages);
         } else {
-            turn.model_messages.extend(messages);
+            // Private phase output survives ACKs without entering public history.
+            turn.append_private(messages.map(make_private_projection));
         }
         if let Some(usage) = response.usage {
             *last_usage = Some(LastModelUsage {
                 usage,
-                message_count: turn.model_messages.len(),
+                message_count: turn.model_len(),
             });
         }
         if !run_tools {
-            // Both private phases survive durable ACKs without entering public history.
-            make_private_projection(&mut turn.model_messages[start..]);
             return Ok((round, Some(response.finish_reason)));
         }
         turn.checkpoint_tools(host, input, &response.tool_calls, phase)?;
@@ -154,7 +152,7 @@ fn run_loop(
     let metadata = output_metadata_with_extra(
         PLAN_EXECUTE_REVIEW_MODULE_ID,
         input,
-        &turn.model_messages,
+        turn.model_token_estimate(),
         turn.context_chunks,
         turn.context_token_estimate,
         json!({
@@ -171,20 +169,21 @@ fn run_loop(
 
 /// A private phase projection must not reuse the provider's durable identities.
 /// Empty-part messages retain the existing ACK/compaction classification limit.
-fn make_private_projection(messages: &mut [proteus_contracts::model_standard::CanonicalMessage]) {
+fn make_private_projection(
+    mut message: proteus_contracts::model_standard::CanonicalMessage,
+) -> proteus_contracts::model_standard::CanonicalMessage {
     use proteus_contracts::model_standard::{PartProvenance, PartScope};
 
-    for message in messages {
-        let source = message.id;
-        message.id = proteus_contracts::domain::new_message_id();
-        insert_metadata(
-            &mut message.metadata,
-            [("workflow_private_source_message", json!(source))],
-        );
-        for part in &mut message.parts {
-            part.part_id = proteus_contracts::domain::new_part_id();
-            part.provenance = PartProvenance::Runtime;
-            part.scope = PartScope::Request;
-        }
+    let source = message.id;
+    message.id = proteus_contracts::domain::new_message_id();
+    insert_metadata(
+        &mut message.metadata,
+        [("workflow_private_source_message", json!(source))],
+    );
+    for part in &mut message.parts {
+        part.part_id = proteus_contracts::domain::new_part_id();
+        part.provenance = PartProvenance::Runtime;
+        part.scope = PartScope::Request;
     }
+    message
 }

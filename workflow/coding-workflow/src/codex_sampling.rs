@@ -39,13 +39,14 @@ pub(crate) fn complete_sampling_request(
                 model: request.model.clone(),
             },
         )?;
-        let (estimate, cursor) =
-            with_sampling_history(request, &mut turn.model_messages, |request| {
+        let (estimate, cursor) = turn.with_model(|messages| {
+            with_sampling_history(request, messages, |request| {
                 (
                     request_token_usage_snapshot(request, None, "codex_loop"),
                     host.start_model_stream(request),
                 )
-            });
+            })
+        });
         let error = match cursor.and_then(|cursor| {
             crate::codex_stream::sample(host, input, turn, request, tools, cursor)
         }) {

@@ -41,7 +41,7 @@ fn legacy_request_builder_keeps_base_runtime_and_phase_blocks_in_order() {
         let prepared = crate::host::request_from_state(
             &input,
             &host,
-            crate::host::RequestHistory::fresh(&mut input.history.clone()),
+            crate::host::RequestHistory::fresh(&mut input.history.clone(), runtime_blocks.clone()),
             crate::host::RequestStage::Workflow {
                 phase: "execute",
                 system: "workflow system",

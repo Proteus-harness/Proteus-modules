@@ -2,7 +2,7 @@
 //!
 //! Phase selection and history/tool-result ownership remain with the caller.
 use crate::{
-    host::{RequestStage, complete_model, emit_event, request_from_state},
+    host::{RequestStage, complete_model, emit_event},
     output_text::output_text_from_rendered,
     scaffold::{PersistentRepair, TurnScaffold},
     token_accounting::LastModelUsage,
@@ -36,10 +36,10 @@ pub(crate) fn sample_step(
         }
         sample_prepared(host, request, step.phase)
     };
-    let mut prepared = request_from_state(
+    let runtime_blocks = turn.instructions.len();
+    let mut prepared = turn.prepare_request(
         input,
         host,
-        turn.request_history(),
         RequestStage::Workflow {
             phase: step.phase,
             system: step.system_instructions,
@@ -56,22 +56,23 @@ pub(crate) fn sample_step(
         *last_usage = None;
         turn.checkpoint(host, &[])?;
     }
-    with_sampling_history(&mut prepared.request, &mut turn.model_messages, sample)
+    let response =
+        turn.with_model(|messages| with_sampling_history(&mut prepared.request, messages, sample))?;
+    // Workflow stages put their system block before the runtime instructions.
+    turn.instructions = prepared.request.instructions;
+    turn.instructions.truncate(runtime_blocks + 1);
+    turn.instructions.remove(0);
+    Ok(response)
 }
 
-/// Initial Codex requests, accepted replacements and reconnects use the latest
-/// acknowledged history. Otherwise the request owns a validated candidate.
+/// Every sample, including reconnects, borrows the latest acknowledged view.
 /// Stream dispatch only needs controls and tools once startup completes.
 pub(super) fn with_sampling_history<T>(
     request: &mut CanonicalModelRequest,
     messages: &mut Vec<CanonicalMessage>,
     sample: impl FnOnce(&mut CanonicalModelRequest) -> T,
 ) -> T {
-    if !request.messages.is_empty() {
-        let result = sample(request);
-        request.messages = Vec::new();
-        return result;
-    }
+    debug_assert!(request.messages.is_empty());
     request.messages = std::mem::take(messages);
     let loan = HistoryLoan { request, messages };
     sample(loan.request)
@@ -119,12 +120,11 @@ pub(crate) fn checkpoint_output_text(
     response: CanonicalModelResponse,
     rendered: Result<Option<String>, ProcessModuleError>,
 ) -> Result<String, ProcessModuleError> {
-    turn.model_messages
-        .extend(response.messages.iter().cloned());
-    turn.persistent_messages.extend(response.messages);
+    turn.append_shared_messages(response.messages);
     turn.checkpoint(host, &[])?;
-    Ok(output_text_from_rendered(
-        rendered?,
-        &turn.model_messages[turn.current_turn_messages_start..],
-    ))
+    if let Some(text) = rendered? {
+        return Ok(text);
+    }
+    let start = turn.current_turn_messages_start;
+    Ok(turn.with_model(|messages| output_text_from_rendered(None, &messages[start..])))
 }

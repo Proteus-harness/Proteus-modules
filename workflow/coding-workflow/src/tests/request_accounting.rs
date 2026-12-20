@@ -517,7 +517,7 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
         let prepared = request_from_state(
             &input,
             &host,
-            RequestHistory::fresh(&mut vec![checkpoint.clone()]),
+            RequestHistory::fresh(&mut vec![checkpoint.clone()], Vec::new()),
             RequestStage::CodexPreTurn { context_hint: hint },
         )
         .unwrap();
@@ -581,15 +581,15 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
                 .compactions
                 .is_empty()
         );
-        let replay = request_from_state(
-            &resumed,
-            &replay_host,
-            turn.request_history(),
-            RequestStage::CodexFirst {
-                trigger_tokens: None,
-            },
-        )
-        .unwrap();
+        let replay = turn
+            .prepare_request(
+                &resumed,
+                &replay_host,
+                RequestStage::CodexFirst {
+                    trigger_tokens: None,
+                },
+            )
+            .unwrap();
         assert_eq!(
             ModelInputEstimate::from_metadata(&replay.request.metadata),
             Some(estimates.clone())
@@ -598,16 +598,16 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
             replay_host.compactions.lock().unwrap().is_empty(),
             "resume must not repeat preparation"
         );
-        turn.model_messages = input.history.clone();
-        let replay_without_checkpoint = request_from_state(
-            &resumed,
-            &replay_host,
-            turn.request_history(),
-            RequestStage::CodexFirst {
-                trigger_tokens: None,
-            },
-        )
-        .unwrap();
+        turn.persistent_messages = input.history.clone();
+        let replay_without_checkpoint = turn
+            .prepare_request(
+                &resumed,
+                &replay_host,
+                RequestStage::CodexFirst {
+                    trigger_tokens: None,
+                },
+            )
+            .unwrap();
         assert!(
             ModelInputEstimate::from_metadata(&replay_without_checkpoint.request.metadata)
                 .unwrap()
@@ -622,14 +622,14 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
         empty.write_metadata(&mut empty_output.metadata);
         let mut empty_host = FakeHost::default().with_compaction_outputs(vec![empty_output]);
         empty_host.selection_metadata = json!({"selector": "fixture", "hidden": 0});
-        turn.model_messages = vec![checkpoint.clone()];
-        let fresh = request_from_state(
-            &resumed,
-            &empty_host,
-            turn.request_history(),
-            RequestStage::CodexPreTurn { context_hint: hint },
-        )
-        .unwrap();
+        turn.persistent_messages = vec![checkpoint.clone()];
+        let fresh = turn
+            .prepare_request(
+                &resumed,
+                &empty_host,
+                RequestStage::CodexPreTurn { context_hint: hint },
+            )
+            .unwrap();
         assert_eq!(
             ModelInputEstimate::from_metadata(&fresh.request.metadata),
             Some(empty)
@@ -659,7 +659,7 @@ fn fresh_usage_takes_precedence_over_an_older_restored_hint_for_checkpoint_histo
     request_from_state(
         &input,
         &host,
-        RequestHistory::fresh(&mut vec![checkpoint]),
+        RequestHistory::fresh(&mut vec![checkpoint], Vec::new()),
         RequestStage::CodexFollowUp {
             last_usage: Some(&last),
             context_hint: Some(100),
@@ -685,7 +685,7 @@ fn first_sampling_keeps_messages_without_running_preparation() {
     let mut prepared = request_from_state(
         &input,
         &host,
-        RequestHistory::fresh(&mut messages),
+        RequestHistory::fresh(&mut messages, Vec::new()),
         RequestStage::CodexFirst {
             trigger_tokens: Some(4200),
         },
@@ -727,7 +727,7 @@ fn preparation_restores_history_on_host_and_validation_errors() {
         let result = request_from_state(
             &input,
             &host,
-            RequestHistory::fresh(&mut messages),
+            RequestHistory::fresh(&mut messages, Vec::new()),
             RequestStage::CodexPreTurn { context_hint: None },
         );
         assert!(result.is_err());

@@ -13,7 +13,7 @@ use crate::scaffold::TurnScaffold;
 #[derive(Default)]
 pub(crate) struct CodexToolRun {
     pub(crate) tool_rounds: usize,
-    pub(crate) executed_tools: Vec<String>,
+    pub(crate) executed_tools: Vec<Value>,
 }
 
 impl CodexToolRun {
@@ -26,10 +26,14 @@ impl CodexToolRun {
         request_tools: &[ToolSpec],
     ) -> Result<CodexToolBatch, ProcessModuleError> {
         // Keep only the reported names; the dispatch batch owns the argument payloads.
-        let names: Vec<_> = calls.iter().map(|call| call.name.clone()).collect();
+        let start = self.executed_tools.len();
+        self.executed_tools
+            .extend(calls.iter().map(|call| Value::String(call.name.clone())));
         let batch = CodexToolBatch::prepare(calls, request_tools);
-        turn.checkpoint_tools(host, input, &batch.calls, "codex_loop")?;
-        self.executed_tools.extend(names);
+        if let Err(error) = turn.checkpoint_tools(host, input, &batch.calls, "codex_loop") {
+            self.executed_tools.truncate(start);
+            return Err(error);
+        }
         Ok(batch)
     }
 }
@@ -41,13 +45,12 @@ pub(crate) struct CodexToolBatch {
 }
 
 impl CodexToolBatch {
-    pub(crate) fn prepare(calls: Vec<ToolCall>, request_tools: &[ToolSpec]) -> Self {
-        let mut batch = Self {
-            calls: Vec::new(),
-            rejected: Vec::new(),
-        };
-        let count = calls.len();
-        for (index, call) in calls.into_iter().enumerate() {
+    pub(crate) fn prepare(mut calls: Vec<ToolCall>, request_tools: &[ToolSpec]) -> Self {
+        let mut rejected = Vec::new();
+        let mut position = 0;
+        calls.retain_mut(|call| {
+            let index = position;
+            position += 1;
             // Visibility belongs to the original model request. A hidden
             // shell must not become executable through a visible patch tool.
             if !request_tools.iter().any(|spec| spec.name == call.name) {
@@ -56,20 +59,21 @@ impl CodexToolBatch {
                 } else {
                     "call"
                 };
-                batch.rejected.push((
+                rejected.push((
                     index,
-                    ToolResult::error(call.id, format!("unsupported {kind}: {}", call.name)),
+                    ToolResult::error(
+                        std::mem::take(&mut call.id),
+                        format!("unsupported {kind}: {}", call.name),
+                    ),
                 ));
-            } else {
-                if batch.calls.is_empty() {
-                    batch.calls.reserve_exact(count - index);
-                }
-                batch
-                    .calls
-                    .push(intercept_apply_patch_call(&call).unwrap_or(call));
+                return false;
             }
-        }
-        batch
+            if let Some(adapted) = intercept_apply_patch_call(call) {
+                *call = adapted;
+            }
+            true
+        });
+        Self { calls, rejected }
     }
 
     pub(crate) fn permits_parallel(&self, tools: &[ToolSpec]) -> bool {

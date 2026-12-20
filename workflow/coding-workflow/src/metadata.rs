@@ -1,17 +1,14 @@
 use proteus_contracts::{model_standard::CanonicalMessage, process_module::WorkflowModuleInput};
 use serde_json::{Map, Value, json};
 
-use crate::token_accounting::estimate_message_tokens;
-
 pub(crate) fn output_metadata_with_extra(
     module_id: &str,
     input: &WorkflowModuleInput,
-    messages: &[CanonicalMessage],
+    token_estimate: u32,
     context_chunks: usize,
     context_token_estimate: Option<u32>,
     extra: Value,
 ) -> Value {
-    let token_estimate = estimate_message_tokens(messages);
     let mut metadata = json!({
         "session_id": input.runtime.conversation.as_ref().map(|c| c.session_id),
         "thread_id": input.runtime.conversation.as_ref().map(|c| c.thread_id),

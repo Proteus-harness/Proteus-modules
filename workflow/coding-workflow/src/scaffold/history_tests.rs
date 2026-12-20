@@ -4,7 +4,9 @@ use crate::tests::FakeHost;
 fn turn() -> TurnScaffold {
     let current = CanonicalMessage::text(MessageRole::User, "current request");
     TurnScaffold {
-        model_messages: Vec::new(),
+        model_delta: ModelDelta::default(),
+        checkpoint_tail: Vec::new(),
+        instructions: Vec::new(),
         current_user_message_id: current.id,
         persistent_messages: vec![
             CanonicalMessage::text(MessageRole::Assistant, "old answer"),
@@ -22,7 +24,7 @@ fn turn() -> TurnScaffold {
 }
 
 #[test]
-fn ordinary_checkpoint_copies_only_messages_after_current_user() {
+fn ordinary_checkpoint_lends_only_messages_after_current_user() {
     let mut turn = turn();
     assert!(turn.history_update().unwrap().is_none());
     turn.persistent_messages.extend([

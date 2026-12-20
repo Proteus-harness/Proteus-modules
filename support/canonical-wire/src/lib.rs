@@ -163,7 +163,7 @@ pub fn restore_messages(
         .map(|mut message| {
             let parts = mem::take(&mut message.parts);
             let mut value = serde_json::to_value(message)?;
-            restore_parts(&mut value, parts)?;
+            restore_parts(&mut value, parts.into())?;
             Ok(value)
         })
         .collect::<Result<Box<[_]>>>()?

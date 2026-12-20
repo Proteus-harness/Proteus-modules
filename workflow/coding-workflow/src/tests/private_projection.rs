@@ -121,8 +121,13 @@ fn terminal_plan_and_draft_project_every_message_and_part() {
     assert_eq!(ids.len(), 4);
     assert_eq!(part_ids.len(), 6);
     // Exercise the actual rebuild classifier, not a second implementation of it.
-    let durable = crate::history::persistent_messages_from_model_messages(&requests[2].messages);
-    assert!(durable.iter().all(|message| !ids.contains(&message.id)));
+    assert!(
+        requests[2]
+            .messages
+            .iter()
+            .filter(|row| !crate::history::is_request_only(row))
+            .all(|message| !ids.contains(&message.id))
+    );
 }
 
 #[test]

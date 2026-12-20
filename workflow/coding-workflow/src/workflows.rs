@@ -37,6 +37,10 @@ impl WorkflowModule for CodingSingleLoopWorkflow {
 }
 
 impl WorkflowModule for CodingCodexLoopWorkflow {
+    fn supports_history_refs(&self) -> bool {
+        true
+    }
+
     fn run(
         &self,
         input: WorkflowModuleInput,

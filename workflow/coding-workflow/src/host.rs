@@ -13,6 +13,7 @@ use proteus_contracts::{
 
 use super::{
     dynamic_tools,
+    history::is_history_ref,
     metadata::{cache_routing_key, insert_metadata},
     token_accounting::{LastModelUsage, preflight_token_estimate, request_token_usage_snapshot},
 };
@@ -20,13 +21,18 @@ use super::{
 pub(super) struct RequestHistory<'a> {
     pub(super) messages: &'a mut Vec<CanonicalMessage>,
     pub(super) continuation_estimate: Option<&'a ModelInputEstimate>,
+    pub(super) instructions: Vec<InstructionBlock>,
 }
 
 impl<'a> RequestHistory<'a> {
-    pub(super) fn fresh(messages: &'a mut Vec<CanonicalMessage>) -> Self {
+    pub(super) fn fresh(
+        messages: &'a mut Vec<CanonicalMessage>,
+        instructions: Vec<InstructionBlock>,
+    ) -> Self {
         Self {
             messages,
             continuation_estimate: None,
+            instructions,
         }
     }
 }
@@ -67,7 +73,8 @@ pub(super) fn request_from_state(
     history: RequestHistory<'_>,
     stage: RequestStage<'_>,
 ) -> Result<PreparedRequest, ProcessModuleError> {
-    let (phase, mut instructions, developer_instructions) = match stage {
+    let mut instructions = history.instructions;
+    let (phase, developer_instructions) = match stage {
         RequestStage::Workflow {
             phase,
             system,
@@ -75,11 +82,13 @@ pub(super) fn request_from_state(
             ..
         } => {
             // Runtime blocks keep their order between the workflow base and phase instructions.
-            let mut blocks = vec![InstructionBlock::new(InstructionKind::System, system, 100)];
-            blocks.extend(input.runtime.instructions.iter().cloned());
-            (phase, blocks, developer)
+            instructions.insert(
+                0,
+                InstructionBlock::new(InstructionKind::System, system, 100),
+            );
+            (phase, developer)
         }
-        _ => ("codex_loop", input.runtime.instructions.clone(), None),
+        _ => ("codex_loop", None),
     };
     if let Some(text) = super::intents::instructions(input)? {
         instructions.push(InstructionBlock::new(InstructionKind::Developer, text, 95));
@@ -151,17 +160,17 @@ pub(super) fn request_from_state(
     // Advisory estimates travel with the preparation report, never the durable
     // canonical payload. Continuations reuse their recorded report without a new
     // provider callback or another context preparation.
+    let changed = compaction.as_ref().is_some_and(|report| report.changed);
     let estimates = compaction
         .as_ref()
         .and_then(|report| ModelInputEstimate::from_metadata(&report.metadata))
         .or_else(|| history.continuation_estimate.cloned());
     if let Some(mut estimates) = estimates {
         if !estimates.parts.is_empty() {
-            // A resumed Codex request borrows the accepted history at stream startup.
-            estimates.retain_for(if matches!(stage, RequestStage::CodexFirst { .. }) {
-                history.messages
-            } else {
+            estimates.retain_for(if changed {
                 &request.messages
+            } else {
+                history.messages
             });
         }
         estimates.write_metadata(&mut request.metadata);
@@ -186,8 +195,8 @@ pub(super) fn request_from_state(
         last_usage: Some(last),
         ..
     } = stage
-        && !compaction.as_ref().is_some_and(|report| report.changed)
-        && let Some(suffix) = request.messages.get(last.message_count..)
+        && !changed
+        && let Some(suffix) = history.messages.get(last.message_count..)
         && suffix
             .iter()
             .all(|m| m.role == proteus_contracts::model_standard::MessageRole::Tool)
@@ -252,18 +261,28 @@ fn compact_messages(
     request.metadata = original_metadata.clone();
     source.write_metadata(&mut request.metadata);
     request.messages = std::mem::take(messages);
-    let mut compaction_input = ContextPreparationInput::from_request(request)
+    let compaction_input = ContextPreparationInput::from_request(request)
         .with_reason(reason)
         .with_token_estimate(Some(token_estimate))
         .with_window_tokens(input.runtime.max_input_tokens);
     // The input and output must coexist for validation. Lend the original
     // vector only until the report is built, including on host errors.
-    let result = prepare_and_validate(host, &compaction_input);
-    *messages = std::mem::take(&mut compaction_input.messages);
-    let (result, report) = result?;
-    let mut request = compaction_input.request.expect("owned preparation request");
+    let mut loan = PreparationLoan {
+        input: compaction_input,
+        messages,
+    };
+    let (result, report) = prepare_and_validate(host, &loan.input)?;
+    let mut request = loan
+        .input
+        .request
+        .take()
+        .expect("owned preparation request");
     request.metadata = original_metadata;
-    request.messages = result.output.messages;
+    // Validation proved exact equality on unchanged results. Release that
+    // duplicate here, before any metadata processing, checkpoint or sampling.
+    if report.changed {
+        request.messages = result.output.messages;
+    }
     Ok(PreparedRequest {
         request,
         compaction: Some(report),
@@ -271,20 +290,66 @@ fn compact_messages(
     })
 }
 
+struct PreparationLoan<'a> {
+    input: ContextPreparationInput,
+    messages: &'a mut Vec<CanonicalMessage>,
+}
+
+impl Drop for PreparationLoan<'_> {
+    fn drop(&mut self) {
+        *self.messages = std::mem::take(&mut self.input.messages);
+    }
+}
+
 fn prepare_and_validate(
     host: &WorkflowModuleHostMut<'_>,
     compaction_input: &ContextPreparationInput,
 ) -> Result<(ContextPreparationResult, HistoryCompactionReport), ProcessModuleError> {
-    let result = host.prepare_context(compaction_input)?;
-    let output = &result.output;
-    proteus_contracts::contracts::validate_context_preparation_output(compaction_input, output)
+    let mut result = host.prepare_context(compaction_input)?;
+    let output = &mut result.output;
+    // Core has already validated the result against the complete history.
+    // A real compaction may retain a formerly hidden row. Verify its digest
+    // before comparing the candidate with the invocation's private input.
+    let restored;
+    let source = if output.changed && compaction_input.messages.iter().any(is_history_ref) {
+        let mut source = compaction_input.clone();
+        let returned: std::collections::HashMap<_, _> =
+            output.messages.iter().map(|m| (m.id, m)).collect();
+        for row in source.messages.iter_mut().filter(|row| is_history_ref(row)) {
+            if let Some(&original) = returned.get(&row.id) {
+                let digest =
+                    proteus_contracts::contracts::HistoryRowIdentity::from_message(original)
+                        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+                if row.metadata[proteus_contracts::contracts::HISTORY_REF_KEY] != digest.sha256 {
+                    return Err(ProcessModuleError::new(
+                        "compaction changed an archived message",
+                    ));
+                }
+                *row = original.clone();
+            }
+        }
+        restored = source;
+        &restored
+    } else {
+        compaction_input
+    };
+    proteus_contracts::contracts::validate_context_preparation_output(source, output)
         .map_err(|error| ProcessModuleError::new(error.to_string()))?;
     if output.messages.is_empty() && !compaction_input.messages.is_empty() {
         return Err(ProcessModuleError::new(
             "compactor returned empty messages for non-empty history",
         ));
     }
-    let report = HistoryCompactionReport::from_context_preparation_output(compaction_input, output);
+    // The report owns the potentially large summary and diagnostics after
+    // validation. Let the contract derive the counts and estimates as usual.
+    let metadata = std::mem::take(&mut output.metadata);
+    let summary = output.summary.take();
+    let replacements = std::mem::take(&mut output.user_message_replacements);
+    let mut report =
+        HistoryCompactionReport::from_context_preparation_output(compaction_input, output);
+    report.metadata = metadata;
+    report.summary = summary;
+    report.user_message_replacements = replacements;
     Ok((result, report))
 }
 

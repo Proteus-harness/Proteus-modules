@@ -8,31 +8,31 @@ const INTERRUPTED_GUIDANCE: &str = "The user interrupted the previous turn on pu
 
 /// Pinned Codex context/turn_aborted.rs. Core supplies only the cancellation
 /// identity and history anchor; this workflow owns the prompt representation.
-pub(crate) fn prepare_interrupted_turns(
-    messages: &mut Vec<CanonicalMessage>,
+pub(crate) fn interruption_markers(
+    messages: &[CanonicalMessage],
     interruptions: &[WorkflowHistoryInterruption],
-) {
-    if interruptions.len() > 4 {
-        insert_many(messages, interruptions);
-        return;
+) -> Vec<(usize, CanonicalMessage)> {
+    if interruptions.is_empty() {
+        return Vec::new();
     }
-    for interruption in interruptions {
+    if let [interruption] = interruptions {
         let mut positions = messages.iter().enumerate();
         let Some((index, first)) = positions.find(|(_, message)| {
             message.id == interruption.turn_id || message.id == interruption.after_message_id
         }) else {
             // A replacement/compaction has removed this conversation boundary.
-            continue;
+            return Vec::new();
         };
         // An existing marker takes precedence even if it follows the anchor.
         // Everything preceding the matched anchor was already checked.
         if first.id == interruption.turn_id
             || positions.any(|(_, message)| message.id == interruption.turn_id)
         {
-            continue;
+            return Vec::new();
         }
-        messages.insert(index + 1, marker(interruption.turn_id));
+        return vec![(index + 1, marker(interruption.turn_id))];
     }
+    insert_many(messages, interruptions)
 }
 
 fn marker(id: TurnId) -> CanonicalMessage {
@@ -48,9 +48,9 @@ fn marker(id: TurnId) -> CanonicalMessage {
 }
 
 fn insert_many(
-    messages: &mut Vec<CanonicalMessage>,
+    messages: &[CanonicalMessage],
     interruptions: &[WorkflowHistoryInterruption],
-) {
+) -> Vec<(usize, CanonicalMessage)> {
     // Only track IDs named in the interruption log. A new marker may anchor
     // a later interruption, but cannot retroactively anchor an earlier one.
     #[derive(Default)]
@@ -82,7 +82,7 @@ fn insert_many(
         }
     }
     if added == 0 {
-        return;
+        return Vec::new();
     }
     // Each marker is inserted immediately after its anchor. A stack emits
     // siblings newest first and also handles chains without recursion.
@@ -101,14 +101,22 @@ fn insert_many(
             break;
         }
     }
-    drop(anchors);
-    super::history::insert_ordered(messages, inserts);
+    inserts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use proteus_contracts::domain::new_turn_id;
+
+    fn prepare_interrupted_turns(
+        messages: &mut Vec<CanonicalMessage>,
+        facts: &[WorkflowHistoryInterruption],
+    ) {
+        for (index, row) in interruption_markers(messages, facts).into_iter().rev() {
+            messages.insert(index, row);
+        }
+    }
 
     #[test]
     fn interruption_marker_has_stable_identity_and_requires_retained_anchor() {

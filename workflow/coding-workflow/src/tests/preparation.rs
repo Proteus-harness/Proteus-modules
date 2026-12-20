@@ -4,6 +4,110 @@ use proteus_contracts::contracts::{
     ContextPreparationTarget, WorkflowCheckpointAck, WorkflowContinuation, WorkflowHistoryUpdate,
 };
 
+#[test]
+fn host_borrows_one_base_across_context_sampling_results_and_retries() {
+    use proteus_contracts::model_standard::{ModelFailure, ModelFailureKind};
+    for streaming in [true, false] {
+        let mut input = workflow_input("continue");
+        input.history.reserve_exact(12);
+        let old = CanonicalMessage::text(MessageRole::Assistant, "accepted")
+            .with_metadata(json!({"payload": "x".repeat(128 * 1024)}));
+        let metadata = old.metadata["payload"].as_str().unwrap().as_ptr() as usize;
+        input.history.insert(0, old);
+        let base = input.history.as_ptr() as usize;
+        let read = test_tool("read", "read", ToolSafety::ReadOnly);
+        let call = ToolCall::new("read-1", "read", json!({}));
+        let tool = ToolResult::ok(call.id.clone(), "result".repeat(32 * 1024));
+        let payload = tool.output.as_ptr() as usize;
+        let mut host = FakeHost::with_responses(vec![tool_call_response(call)])
+            .with_tools(vec![read.clone()], vec![read])
+            .with_tool_results(vec![tool]);
+        host.observe_rows = Some(Box::new(move |stage, rows| {
+            if stage == "checkpoint" {
+                assert!(rows.iter().all(|row| row.role != MessageRole::User));
+            } else {
+                assert_eq!(rows.as_ptr() as usize, base, "{stage}");
+                let old = rows
+                    .iter()
+                    .find(|row| row.metadata.get("payload").is_some())
+                    .unwrap();
+                assert_eq!(
+                    old.metadata["payload"].as_str().unwrap().as_ptr() as usize,
+                    metadata
+                );
+            }
+            for part in rows.iter().flat_map(|row| &row.parts) {
+                if let ContentPart::ToolResult { result } = &part.payload {
+                    assert_eq!(result.output.as_ptr() as usize, payload, "{stage}");
+                }
+            }
+        }));
+        let output = if streaming {
+            input.config = json!({"stream_max_retries": 1});
+            host = host.with_model_failure(
+                2,
+                ProcessModuleError::from_model_failure(ModelFailure::new(
+                    ModelFailureKind::Retryable {
+                        retry_delay_ms: Some(0),
+                    },
+                    "retry",
+                )),
+            );
+            CodingCodexLoopWorkflow.run(input, &mut host).unwrap()
+        } else {
+            CodingSingleLoopWorkflow::default()
+                .run(input, &mut host)
+                .unwrap()
+        };
+        assert_eq!(
+            host.requests.lock().unwrap().len(),
+            if streaming { 3 } else { 2 }
+        );
+        assert_eq!(output.new_messages.len(), 3);
+        let ContentPart::ToolResult { result } = &output.new_messages[1].parts[0].payload else {
+            panic!("tool result")
+        };
+        assert_eq!(result.output.as_ptr() as usize, payload);
+    }
+}
+
+#[test]
+fn changed_candidate_is_split_in_place_and_rejection_restores_the_original_delta() {
+    let mut input = workflow_input("continue");
+    let (mut messages, report) = candidate(&input);
+    let mut host = FakeHost::default();
+    let mut turn = TurnScaffold::begin(&mut host, &mut input).unwrap();
+    let accepted = turn.model_snapshot();
+    messages.insert(1, accepted[0].clone());
+    let replacement = messages.as_ptr() as usize;
+    host.observe_rows = Some(Box::new(move |stage, rows| {
+        if stage == "replacement" {
+            assert_eq!(rows.as_ptr() as usize, replacement);
+            assert_eq!(rows.len(), 2);
+        }
+    }));
+    turn.apply_compaction_report(
+        Some(report),
+        None,
+        &mut messages,
+        PersistentRepair::ReplaceAfter,
+    )
+    .unwrap();
+    *host.checkpoint_ack.lock().unwrap() = Some(WorkflowCheckpointAck {
+        messages: Vec::new(),
+        revision: Some(3),
+        history: WorkflowHistoryUpdate::new(Vec::new()),
+    });
+    assert!(turn.checkpoint(&host, &[]).is_err());
+    assert_eq!(turn.model_snapshot(), accepted);
+    assert_eq!(turn.persistent_messages, accepted[1..]);
+    assert!(
+        turn.failure(ProcessModuleError::new("cancelled"))
+            .history
+            .is_none()
+    );
+}
+
 fn candidate(
     input: &WorkflowModuleInput,
 ) -> (
@@ -29,12 +133,14 @@ fn candidate(
 
 #[test]
 fn rejected_preparation_never_escapes_through_failure_or_terminal_output() {
-    for repair in [PersistentRepair::Rebuild, PersistentRepair::ReplaceAfter] {
-        assert_rejected_preparation_restores_history(repair);
+    for pending in [true, false] {
+        for repair in [PersistentRepair::Rebuild, PersistentRepair::ReplaceAfter] {
+            assert_rejected_preparation_restores_history(repair, pending);
+        }
     }
 }
 
-fn assert_rejected_preparation_restores_history(repair: PersistentRepair) {
+fn assert_rejected_preparation_restores_history(repair: PersistentRepair, pending: bool) {
     let mut input = workflow_input("continue");
     let (mut messages, report) = candidate(&input);
     let mut host = FakeHost {
@@ -45,8 +151,7 @@ fn assert_rejected_preparation_restores_history(repair: PersistentRepair) {
     let accepted_progress =
         CanonicalMessage::text(MessageRole::Assistant, "prior progress ".repeat(16 * 1024));
     turn.persistent_messages.push(accepted_progress.clone());
-    turn.model_messages.push(accepted_progress.clone());
-    let model_rows = turn.model_messages.as_ptr();
+    let model_rows = turn.with_model(|rows| rows.as_ptr());
     let persistent_rows = turn.persistent_messages.as_ptr();
     let target = ContextPreparationTarget {
         execution_id: input.runtime.execution_id,
@@ -55,20 +160,15 @@ fn assert_rejected_preparation_restores_history(repair: PersistentRepair) {
     turn.apply_compaction_report(Some(report), Some(target.clone()), &mut messages, repair)
         .unwrap();
     assert!(turn.finish(&mut host, "done".into(), json!({})).is_err());
-    let pending_failure = turn.failure(ProcessModuleError::new("cancelled before checkpoint"));
-    assert_eq!(
-        pending_failure.history.as_ref().unwrap().new_messages,
-        vec![accepted_progress.clone()]
-    );
-    assert!(
-        pending_failure
-            .history
-            .unwrap()
-            .history_replacement
-            .is_none()
-    );
+    if pending {
+        let pending_failure = turn.failure(ProcessModuleError::new("cancelled before checkpoint"));
+        let history = pending_failure.history.unwrap();
+        assert_eq!(history.new_messages, vec![accepted_progress]);
+        assert!(history.history_replacement.is_none());
+        return;
+    }
     assert!(turn.checkpoint(&host, &[]).is_err());
-    assert_eq!(turn.model_messages.as_ptr(), model_rows);
+    assert_eq!(turn.with_model(|rows| rows.as_ptr()), model_rows);
     assert_eq!(turn.persistent_messages.as_ptr(), persistent_rows);
     let failure = turn.failure(ProcessModuleError::new("failed"));
     let history = failure.history.unwrap();
@@ -95,7 +195,7 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
     let (mut messages, report) = candidate(&input);
     let mut host = FakeHost::default();
     let mut turn = TurnScaffold::begin(&mut host, &mut input).unwrap();
-    let context = turn.model_messages[0].clone();
+    let context = turn.with_model(|rows| rows[0].clone());
     messages.insert(1, context.clone());
     let target = ContextPreparationTarget {
         execution_id: input.runtime.execution_id,
@@ -125,7 +225,7 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
     .unwrap();
     turn.checkpoint(&host, &[]).unwrap();
     assert_eq!(turn.persistent_messages, accepted);
-    assert_eq!(turn.model_messages, expected_model);
+    assert_eq!(turn.model_snapshot(), expected_model);
     let progress = turn.history_update().unwrap().unwrap();
     assert_eq!(
         progress.history_replacement.as_deref(),
@@ -140,7 +240,6 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
         MessageRole::Assistant,
         vec![ContentPart::ToolCall { call: call.clone() }],
     );
-    turn.model_messages.push(assistant.clone());
     turn.persistent_messages.push(assistant);
     turn.checkpoint(&host, std::slice::from_ref(&call)).unwrap();
     let binding = host
@@ -186,7 +285,7 @@ fn root_acknowledgement_adopts_host_history_and_retains_request_context() {
         "completed ACK binding cannot be declared again"
     );
     turn.finish(&mut host, "done".into(), json!({})).unwrap();
-    assert!(turn.model_messages.is_empty());
+    assert_eq!(turn.model_len(), 0);
 }
 
 #[test]
@@ -209,7 +308,7 @@ fn continuation_adopts_candidate_and_keeps_boundary_after_releasing_duplicate_pa
             history,
         });
         let mut host = FakeHost::default();
-        let turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
+        let mut turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
         let continuation = input.runtime.continuation.as_ref().unwrap();
         assert_eq!(
             continuation.current_user_message_id,
@@ -221,7 +320,7 @@ fn continuation_adopts_candidate_and_keeps_boundary_after_releasing_duplicate_pa
         assert!(continuation.history.history_replacement.is_none());
         assert_eq!(continuation.history.compactions.capacity(), 0);
         assert_eq!(turn.persistent_messages, original);
-        assert_eq!(turn.model_messages, original);
+        assert_eq!(turn.model_snapshot(), original);
 
         let actual = turn.history_update();
         match boundary {
@@ -254,25 +353,27 @@ fn detached_acknowledgement_does_not_replace_full_initial_history_with_partial_p
     let mut turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
     assert!(input.history.is_empty());
     assert_eq!(turn.persistent_messages.as_ptr(), original_storage);
-    assert_ne!(turn.model_messages.as_ptr(), original_storage);
+    assert_eq!(turn.with_model(|rows| rows.as_ptr()), original_storage);
     assert_eq!(turn.persistent_messages, original);
-    assert_eq!(turn.model_messages, original);
+    assert_eq!(turn.model_snapshot(), original);
 
     // A prompt-only change cannot leak into the persistent projection.
     let prompt_only = CanonicalMessage::text(MessageRole::User, "request-only fixture");
-    let old_model = std::mem::replace(&mut turn.model_messages[0], prompt_only);
+    turn.append_private([prompt_only.clone()]);
+    assert_eq!(turn.model_snapshot().last(), Some(&prompt_only));
     assert_eq!(turn.persistent_messages, original);
-    turn.model_messages[0] = old_model;
 
     turn.checkpoint(&host, &[]).unwrap();
     assert!(host.checkpoints.lock().unwrap().is_empty());
     let progress = CanonicalMessage::text(MessageRole::Assistant, "progress");
-    turn.model_messages.push(progress.clone());
     turn.persistent_messages.push(progress.clone());
     let before = turn.persistent_messages.clone();
     turn.checkpoint(&host, &[]).unwrap();
     assert_eq!(turn.persistent_messages, before);
-    assert_eq!(turn.model_messages, before);
+    assert_eq!(
+        turn.model_snapshot(),
+        [original, vec![prompt_only, progress.clone()]].concat()
+    );
     let checkpoints = host.checkpoints.lock().unwrap();
     assert_eq!(checkpoints.len(), 1);
     assert_eq!(
@@ -301,8 +402,8 @@ fn rejected_checkpoint_keeps_reports_for_retry_and_detached_ack() {
         ..FakeHost::default()
     };
     let mut turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
-    let error = turn.checkpoint(&host, &[]).unwrap_err();
-    assert_eq!(turn.failure(error).history.as_ref(), Some(&history));
+    assert!(turn.checkpoint(&host, &[]).is_err());
+    assert_eq!(turn.history_update().unwrap().as_ref(), Some(&history));
     host.checkpoint_failure = None;
     turn.checkpoint(&host, &[]).unwrap();
     assert_eq!(turn.history_update().unwrap().as_ref(), Some(&history));
@@ -328,8 +429,8 @@ fn checkpoint_restores_a_full_replacement_before_retry_and_append() {
     };
     let mut turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
     let original = turn.persistent_messages.as_ptr();
-    let error = turn.checkpoint(&host, &[]).unwrap_err();
-    assert_eq!(turn.failure(error).history.as_ref(), Some(&history));
+    assert!(turn.checkpoint(&host, &[]).is_err());
+    assert_eq!(turn.history_update().unwrap().as_ref(), Some(&history));
     assert_eq!(turn.persistent_messages.as_ptr(), original);
     host.checkpoint_failure = None;
     turn.checkpoint(&host, &[]).unwrap();
@@ -398,15 +499,10 @@ fn root_acknowledgement_moves_context_from_removed_anchor_without_rewriting_its_
     let before_current = make_context("before current");
     let trailing = make_context("trailing");
     let progress = CanonicalMessage::text(MessageRole::Assistant, "accepted progress");
-    turn.model_messages = vec![
-        before_removed.clone(),
-        removed,
-        before_current.clone(),
-        current.clone(),
-        progress.clone(),
-        trailing.clone(),
-    ];
+    turn.insert_model_rows(0, [before_removed.clone()]);
+    turn.insert_model_rows(2, [before_current.clone()]);
     turn.persistent_messages.push(progress.clone());
+    turn.append_private([trailing.clone()]);
     let steering = CanonicalMessage::text(MessageRole::User, "new steering");
     let accepted = vec![current.clone(), progress.clone(), steering.clone()];
     *host.checkpoint_ack.lock().unwrap() = Some(WorkflowCheckpointAck {
@@ -418,7 +514,7 @@ fn root_acknowledgement_moves_context_from_removed_anchor_without_rewriting_its_
     turn.checkpoint(&host, &[]).unwrap();
     assert_eq!(turn.persistent_messages, accepted);
     assert_eq!(
-        turn.model_messages,
+        turn.model_snapshot(),
         vec![
             before_removed,
             before_current,

@@ -527,7 +527,7 @@ pub(super) fn to_openai_input(
         input.extend(blocks.map(run_item));
         if !keep_history {
             // Retire each canonical part buffer as its wire items become authoritative.
-            message.parts = Vec::new();
+            message.parts = Default::default();
             message.metadata = Value::Null;
         }
     }

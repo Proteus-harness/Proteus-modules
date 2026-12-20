@@ -189,13 +189,13 @@ pub(crate) fn select_recent_user_messages(
             replacement.name = message.name.clone();
             replacement.tool_call_id = message.tool_call_id.clone();
             replacement.metadata = message.metadata.clone();
-            replacement.parts = vec![CanonicalPart::new(
+            replacement.parts.push(CanonicalPart::new(
                 PartProvenance::Compactor,
                 PartScope::Conversation,
                 ContentPart::Text {
                     text: truncate_to_tokens(&text, remaining),
                 },
-            )];
+            ));
             replacements.push(CompactionUserMessageReplacement {
                 source_message_id: message.id,
                 replacement_message_id: replacement.id,

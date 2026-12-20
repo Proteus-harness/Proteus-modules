@@ -7,11 +7,11 @@ use proteus_contracts::{
         PROCESS_POLICY_EVALUATE_METHOD, PROCESS_POLICY_VISIBILITY_METHOD,
         PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD, PROCESS_TOOL_TERMINAL_METHOD,
         ProcessComponentExportInitialize, ProcessComponentExportManifest,
-        ProcessContextChunksResponse, ProcessContextInput, ProcessModelOutput, ProcessModelTerminal,
-        ProcessModuleResponse,
-        ProcessPolicyEvaluateInput, ProcessPolicyResponse, ProcessPolicyVisibilityInput,
-        ProcessToolInvokeInput, ProcessToolTerminalInput, ProcessWorkflowInput,
-        ProcessWorkflowResponse, TOOL_TERMINAL_FEATURE, WorkflowOutput,
+        ProcessContextChunksResponse, ProcessContextInput, ProcessModelOutput,
+        ProcessModelTerminal, ProcessModuleResponse, ProcessPolicyEvaluateInput,
+        ProcessPolicyResponse, ProcessPolicyVisibilityInput, ProcessToolInvokeInput,
+        ProcessToolTerminalInput, ProcessWorkflowInput, ProcessWorkflowResponse,
+        TOOL_TERMINAL_FEATURE, WorkflowOutput,
     },
     domain::{ContextBundle, ModuleConfigSchema, ToolResult},
     process_module::{
@@ -168,6 +168,10 @@ impl BoundModule {
                 .iter()
                 .filter(|feature| {
                     (self.binding.slot == "workflow" && feature.as_str() == workflow_tail::FEATURE)
+                        || matches!(&self.selected, BoundExport::Workflow(Some(workflow))
+                            if feature.as_str() == proteus_contracts::standard_process_authority::WORKFLOW_HISTORY_REFS && workflow.supports_history_refs())
+                        || matches!(&self.selected, BoundExport::Hook(Some(hook))
+                            if feature.as_str() == proteus_contracts::contracts::HOOK_INDEXED_HISTORY_FEATURE && hook.indexes_history())
                         || (self.binding.slot == "hook"
                         && matches!(
                             feature.as_str(),
@@ -235,6 +239,24 @@ impl BoundModule {
         params: Value,
         bridge: &HostBridge,
     ) -> Result<Value> {
+        let hook = hook.ok_or_else(|| anyhow!("hook module missing"))?;
+        if params.get("select_history").is_some() || params.get("prime_history").is_some() {
+            ensure!(
+                hook.indexes_history()
+                    && self
+                        .binding
+                        .host_features
+                        .iter()
+                        .any(|f| f == proteus_contracts::contracts::HOOK_INDEXED_HISTORY_FEATURE),
+                "indexed history was not negotiated"
+            );
+            if params.get("prime_history").is_some() {
+                let request: proteus_contracts::contracts::HistoryIndexRequest = decode(params)?;
+                return encode(hook.prime_history(&request.prime_history)?);
+            }
+            let request: proteus_contracts::contracts::HistorySelectionRequest = decode(params)?;
+            return encode(hook.select_history(&request.select_history)?);
+        }
         let input = decode_hook_input(
             params,
             self.binding
@@ -242,8 +264,19 @@ impl BoundModule {
                 .iter()
                 .any(|feature| feature == HOOK_SHARED_CONTEXT_MESSAGES_FEATURE),
         )?;
-        let hook = hook.ok_or_else(|| anyhow!("hook module missing"))?;
         let response = hook.invoke(&input, &mut HookHostBridge(bridge.clone()))?;
+        if matches!(response, HookResponse::RequireHistory) {
+            ensure!(
+                hook.indexes_history()
+                    && self
+                        .binding
+                        .host_features
+                        .iter()
+                        .any(|f| f == proteus_contracts::contracts::HOOK_INDEXED_HISTORY_FEATURE),
+                "unnegotiated history retry"
+            );
+            return encode(proteus_contracts::contracts::ProcessHookResponse { result: response });
+        }
         if let HookResponse::ModelInstructions { instructions } = response {
             let proteus_contracts::contracts::HookEvent::BeforeModel { request, .. } = input.event
             else {

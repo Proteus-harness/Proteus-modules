@@ -82,7 +82,7 @@ fn run_loop(
             let metadata = output_metadata_with_extra(
                 SINGLE_LOOP_MODULE_ID,
                 input,
-                &turn.model_messages,
+                turn.model_token_estimate(),
                 turn.context_chunks,
                 turn.context_token_estimate,
                 extra,
@@ -90,12 +90,11 @@ fn run_loop(
             return turn.finish(host, text, metadata);
         }
 
-        turn.model_messages.extend(response.messages.iter().cloned());
-        turn.persistent_messages.extend(response.messages);
+        turn.append_shared_messages(response.messages);
         if let Some(usage) = response.usage {
             last_usage = Some(LastModelUsage {
                 usage,
-                message_count: turn.model_messages.len(),
+                message_count: turn.model_len(),
             });
         }
         turn.checkpoint_tools(host, input, &response.tool_calls, phase)?;

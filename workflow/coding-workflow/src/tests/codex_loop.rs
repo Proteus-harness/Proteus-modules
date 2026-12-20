@@ -2,6 +2,98 @@ use super::*;
 use proteus_contracts::contracts::ModelContextObservation;
 
 #[test]
+fn compaction_can_retain_only_the_exact_body_of_an_opening_reference() {
+    use proteus_contracts::contracts::{
+        ContextPreparationOutput, HISTORY_REF_KEY, HistoryRowIdentity,
+    };
+    for tamper in [false, true] {
+        let mut input = workflow_input("continue");
+        let mut original = CanonicalMessage::text(MessageRole::Assistant, "restored");
+        let hash = HistoryRowIdentity::from_message(&original).unwrap().sha256;
+        let stub = CanonicalMessage::new(MessageRole::Assistant, vec![])
+            .with_id(original.id)
+            .with_metadata(json!({(HISTORY_REF_KEY): hash}));
+        input.history.insert(0, stub);
+        if tamper {
+            original.parts[0].payload = ContentPart::Text {
+                text: "changed".into(),
+            };
+        }
+        let mut host =
+            FakeHost::default().with_compaction_outputs(vec![ContextPreparationOutput::changed(
+                vec![original.clone()],
+                Some("compacted".into()),
+            )]);
+        let result = CodingCodexLoopWorkflow.run(input, &mut host);
+        if tamper {
+            assert!(result.is_err());
+            assert!(host.checkpoints.lock().unwrap().is_empty());
+            assert!(host.requests.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(result.unwrap().history_replacement.unwrap()[0], original);
+        }
+    }
+}
+
+#[test]
+fn projected_prefix_survives_preparation_steering_and_follow_up_without_entering_checkpoints() {
+    use proteus_contracts::contracts::{
+        HISTORY_REF_KEY, WorkflowCheckpointAck, WorkflowHistoryUpdate,
+    };
+    let mut input = workflow_input("continue");
+    let references = [
+        CanonicalMessage::new(MessageRole::Assistant, vec![])
+            .with_metadata(json!({(HISTORY_REF_KEY): "a".repeat(64)})),
+        CanonicalMessage::new(MessageRole::Tool, vec![])
+            .with_tool_call_id("old-call".to_owned())
+            .with_metadata(json!({(HISTORY_REF_KEY): "b".repeat(64)})),
+    ];
+    input.history.splice(..0, references.clone());
+    let progress = CanonicalMessage::text(MessageRole::Assistant, "in progress");
+    let steering = CanonicalMessage::text(MessageRole::User, "additional instructions");
+    let mut accepted = input.history.clone();
+    accepted.extend([progress.clone(), steering.clone()]);
+    let mut host = FakeHost::with_responses(vec![
+        CanonicalModelResponse::new(progress.clone(), vec![], FinishReason::Stop)
+            .with_end_turn(false),
+    ]);
+    *host.checkpoint_ack.lock().unwrap() = Some(WorkflowCheckpointAck {
+        messages: accepted,
+        revision: Some(2),
+        history: WorkflowHistoryUpdate::new(vec![progress.clone(), steering.clone()]),
+    });
+    let output = CodingCodexLoopWorkflow.run(input, &mut host).unwrap();
+    let requests = host.requests.lock().unwrap();
+    let preparations = host.compactions.lock().unwrap();
+    assert_eq!(preparations.len(), 2);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(preparations[0].messages, references);
+    assert_eq!(requests[0].messages[1..3], references);
+    assert_eq!(requests[0].messages.len(), 4);
+    assert_eq!(preparations[1].messages, requests[1].messages);
+    assert!(requests[1].messages.starts_with(&requests[0].messages));
+    assert_eq!(requests[1].messages[4..], [progress, steering]);
+    assert_eq!(output.new_messages.len(), 3);
+    for checkpoint in host.checkpoints.lock().unwrap().iter() {
+        assert!(checkpoint.history.history_replacement.is_none());
+        assert!(
+            !checkpoint
+                .history
+                .new_messages
+                .iter()
+                .any(crate::history::is_history_ref)
+        );
+    }
+    assert!(output.history_replacement.is_none());
+    assert!(
+        !output
+            .new_messages
+            .iter()
+            .any(crate::history::is_history_ref)
+    );
+}
+
+#[test]
 fn pre_turn_compaction_and_first_sampling_share_one_selected_freeform_tool_surface() {
     let mut input = workflow_input("continue editing");
     input

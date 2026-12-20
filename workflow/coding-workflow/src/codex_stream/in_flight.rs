@@ -16,7 +16,7 @@ use crate::{codex_tools::CodexToolBatch, host::ensure_not_cancelled};
 
 #[derive(Default)]
 pub(super) struct InFlight<'scope> {
-    gate: Arc<Gate>,
+    gate: Option<Arc<Gate>>,
     next_ticket: usize,
     completed: Vec<Result<Vec<ToolResult>, ProcessModuleError>>,
     tasks: Vec<ScopedJoinHandle<'scope, Result<Vec<ToolResult>, ProcessModuleError>>>,
@@ -43,7 +43,7 @@ impl<'scope> InFlight<'scope> {
         }
         let ticket = self.next_ticket;
         self.next_ticket += 1;
-        let gate = self.gate.clone();
+        let gate = self.gate.get_or_insert_with(Arc::default).clone();
         let task = std::thread::Builder::new()
             .name("codex-tool".into())
             .spawn_scoped(scope, move || {
@@ -68,6 +68,7 @@ impl<'scope> InFlight<'scope> {
         });
         for result in self.completed.into_iter().chain(pending) {
             match result {
+                Ok(output) if results.is_empty() => results = output,
                 Ok(output) => results.extend(output),
                 Err(error) => {
                     failure.get_or_insert(error);
