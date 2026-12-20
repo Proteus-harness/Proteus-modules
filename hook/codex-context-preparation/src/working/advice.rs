@@ -65,7 +65,7 @@ impl Previous {
         target: u32,
         projected: u32,
         approx: u32,
-        selectable: usize,
+        selectable_tokens: u32,
     ) -> Advice {
         let window_band = match window {
             Some(n) if n > 0 && approx >= n - n / 5 => match u64::from(approx) * 100 / u64::from(n)
@@ -77,7 +77,7 @@ impl Previous {
             _ => 0,
         };
         let step = (target / 5).max(1);
-        let target_band = if selectable >= step as usize {
+        let target_band = if selectable_tokens >= step {
             projected.saturating_sub(target) / step
         } else {
             0
@@ -96,9 +96,13 @@ impl Previous {
         let notice = if window_band > prev_window {
             Some("Context at least 80% full. Save progress and pending work; exclude settled blocks in one batch if useful.".to_owned())
         } else if target_band > prev_target {
+            // The protected prefix alone can exceed the nominal target. A
+            // second edit just to chase that target can break cache reuse again.
+            let goal = target
+                .saturating_sub(step)
+                .max(projected.saturating_sub(selectable_tokens));
             Some(format!(
-                "Working budget: ~{projected} input tokens. Save progress and prune settled blocks in one batch toward {} tokens if possible. Keep the stable prefix and recent evidence; do not loop if little is removable.",
-                target.saturating_sub(step)
+                "Working budget: ~{projected} input tokens. If useful, save progress and prune settled blocks in one batch toward ~{goal}. Preserve the cached prefix and recent evidence. Do not rewrite notes or prune again just to reach a target."
             ))
         } else {
             None

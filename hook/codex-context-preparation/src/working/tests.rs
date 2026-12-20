@@ -932,3 +932,64 @@ fn budget_hysteresis_is_independent_from_window_warnings() {
         .budget(Some(150000), DEFAULT_TARGET, 121000, 121000, 30000);
     assert!(a.notice.unwrap().contains("80% full"));
 }
+
+#[test]
+fn a_large_pinned_prefix_does_not_trigger_small_cache_breaking_edits() {
+    let session = Session::new();
+    let mut rows = conversation();
+    rows[0] = CanonicalMessage::text(MessageRole::User, "u".repeat(500_000));
+    let send = |rows: &[CanonicalMessage], window| {
+        let mut req = request(rows);
+        req.limits.max_input_tokens = window;
+        measured(&session, &req)
+    };
+    // 24 KiB of settled text is more than 20,000 bytes, but only ~6k tokens.
+    let first = send(&rows, None);
+    let meter = session.json("meter.json");
+    assert!(meter["projectedInputTokens"].as_u64().unwrap() > 120_000);
+    assert!(meter["selectableBytes"].as_u64().unwrap() > 20_000);
+    assert!(meter["estimatedSelectableTokens"].as_u64().unwrap() < 7_000);
+    assert_eq!(meter["targetBand"], 0);
+    assert_eq!(&first[1..], rows.as_slice());
+
+    rows.push(CanonicalMessage::text(
+        MessageRole::Assistant,
+        "x".repeat(84_000),
+    ));
+    rows.push(CanonicalMessage::text(MessageRole::User, "next"));
+    let proposed = send(&rows, None);
+    let notice = serde_json::to_string(proposed.last().unwrap()).unwrap();
+    assert!(notice.contains("Working budget") && !notice.contains("80000"));
+    assert_eq!(send(&rows, None).len(), rows.len() + 1);
+    let index = fs::read_to_string(session.path("index.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(index.lines().last().unwrap()).unwrap();
+    session.edit(|m| m["exclude"] = json!([last["id"]]));
+    let kept = send(&rows, None);
+    assert_eq!(kept.last(), rows.last());
+    assert_eq!(
+        session.json("meter.json")["estimatedSelectableTokens"],
+        meter["estimatedSelectableTokens"]
+    );
+    assert_eq!(session.json("meter.json")["targetBand"], 0);
+    // A real safety crossing always wins, regardless of possible savings.
+    let warning = send(&rows, Some(160_000));
+    assert!(
+        serde_json::to_string(warning.last().unwrap())
+            .unwrap()
+            .contains("80% full")
+    );
+    assert_eq!(session.json("meter.json")["excluded"], 1);
+}
+
+#[test]
+fn soft_goal_never_asks_to_remove_more_than_the_estimated_visible_blocks() {
+    let prior = advice::Previous::default();
+    let warn = |available| {
+        prior
+            .budget(None, DEFAULT_TARGET, 150_000, 150_000, available)
+            .notice
+    };
+    assert!(warn(19_999).is_none());
+    assert!(warn(20_000).unwrap().contains("~130000"));
+    assert!(warn(90_000).unwrap().contains("~80000"));
+}

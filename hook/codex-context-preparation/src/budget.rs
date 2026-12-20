@@ -13,7 +13,7 @@ fn estimate_message_text_lengths(lengths: impl Iterator<Item = usize>) -> u32 {
     u32::try_from(tokens.max(1)).unwrap_or(u32::MAX)
 }
 
-fn estimate_text_bytes(bytes: usize) -> usize {
+pub(crate) fn estimate_text_bytes(bytes: usize) -> usize {
     bytes.saturating_add(3) / 4
 }
 

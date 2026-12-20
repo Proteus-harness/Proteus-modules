@@ -356,12 +356,18 @@ fn project(
     let safety = approx.max(projected);
     let pressure = window.is_some_and(|n| safety >= n.saturating_sub(n / 5));
     let selectable = advice::removable_bytes(blocks, &store.memory.exclude);
-    let advice = previous.budget(window, target, projected, safety, selectable);
+    // Estimate the benefit from the already counted visible block text, not
+    // from the size of the whole prompt. Never hydrate an excluded page to
+    // decide whether to suggest an edit.
+    let selectable_tokens =
+        u32::try_from(crate::budget::estimate_text_bytes(selectable)).unwrap_or(u32::MAX);
+    let advice = previous.budget(window, target, projected, safety, selectable_tokens);
     let meter = json!({
         "model": request.model, "targetTokens":target, "stepMeters":step_count,
         "visibleCount":visible_count,"lastMessageId":last_message_id,
         "projectedInputTokens":projected, "targetBand":advice.target_band,
-        "warningBand":advice.window_band,"selectableBytes":selectable,"repeatedCheck":repeat.is_some(),
+        "warningBand":advice.window_band,"repeatedCheck":repeat.is_some(),
+        "selectableBytes":selectable, "estimatedSelectableTokens":selectable_tokens,
         "atLeast80Percent":pressure,
         "estimatedInputTokens": approx, "windowTokens":window,
         "previousUsage":request.metadata.get("previous_model_usage"),
