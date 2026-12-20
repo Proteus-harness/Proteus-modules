@@ -628,6 +628,40 @@ fn request_preserves_typed_context_rendering_and_ignores_metadata() {
 }
 
 #[test]
+fn compatible_server_can_disable_verbosity_without_losing_the_saved_choice() {
+    let request = CanonicalModelRequest::new(
+        ModelRef::new("custom-api", "local"),
+        vec![CanonicalMessage::text(MessageRole::User, "hello")],
+    );
+    let mut config = json!({
+        "implementation": "openai_compatible",
+        "base_url": "https://example.invalid/v1",
+        "codex_gateway": true,
+        "capabilities": {"supports_image_input": true, "supports_reasoning_config": true},
+        "verbosity": "high",
+        "default_verbosity": "low"
+    });
+    let encoded = |config: &Value| {
+        let profile = OpenAiModelProfile::from_provider_config(config).unwrap();
+        to_openai_request_with_cache(&request, &OpenAiPromptCacheConfig::default(), &profile)
+            .unwrap()
+    };
+    assert!(encoded(&config)["text"].get("verbosity").is_none());
+    config["support_verbosity"] = json!(true);
+    assert_eq!(encoded(&config)["text"]["verbosity"], "high");
+    config["capabilities"]["support_verbosity"] = json!(false);
+    assert!(encoded(&config)["text"].get("verbosity").is_none());
+    config["capabilities"]["support_verbosity"] = json!(true);
+    assert_eq!(encoded(&config)["text"]["verbosity"], "high");
+    config.as_object_mut().unwrap().remove("verbosity");
+    assert_eq!(encoded(&config)["text"]["verbosity"], "low");
+    config["capabilities"]["support_verbosity"] = json!(false);
+    assert!(encoded(&config)["text"].get("verbosity").is_none());
+    config["default_verbosity"] = json!("invalid");
+    assert!(OpenAiModelProfile::from_provider_config(&config).is_err());
+}
+
+#[test]
 fn request_uses_model_profile_responses_controls() {
     let request = CanonicalModelRequest::new(
         ModelRef::new("openai", "gpt-test"),
