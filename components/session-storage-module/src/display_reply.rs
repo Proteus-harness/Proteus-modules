@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use proteus_module_sdk::contracts::{
     contracts::SessionStorageResponse,
-    model_standard::CanonicalPart,
+    model_standard::{CanonicalMessage, CanonicalPart},
     storage::journal::{JournalEntry, JournalRecord, ModelResponseOutcome},
 };
 use serde_json::Value;
@@ -28,6 +28,30 @@ fn reusable_writer_value(value: &Value) -> bool {
         Value::String(text) => text.len() == text.capacity(),
         _ => true,
     }
+}
+
+/// The storage lock has been released; only this invocation pins the read
+/// while constructing the ordinary Value consumed by the transport.
+pub(super) fn writer_history_into_value(
+    response: SessionStorageResponse,
+    history: &[CanonicalMessage],
+) -> Result<Value> {
+    let path: &[&str] = match &response {
+        SessionStorageResponse::Resumed { .. } => &["state", "conversation", "messages"],
+        SessionStorageResponse::CommittedTurn { .. } => &["state", "messages"],
+        SessionStorageResponse::Conversation { .. } => &["conversation", "messages"],
+        _ => anyhow::bail!("not a writer history response"),
+    };
+    let mut wire = serde_json::to_value(response)?;
+    let slot = slot_at(&mut wire, path)
+        .and_then(Value::as_array_mut)
+        .context("serialized writer history omitted its messages array")?;
+    ensure!(slot.is_empty(), "serialized writer history slot changed");
+    *slot = history
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    Ok(wire)
 }
 
 pub(super) fn into_value(mut response: SessionStorageResponse, route: Route) -> Result<Value> {
@@ -69,11 +93,15 @@ pub(super) fn into_value(mut response: SessionStorageResponse, route: Route) -> 
             *slot = payload;
             return Ok(result);
         }
+        // Legacy owned-reply baseline for the wire parity tests. The live
+        // writer routes these two replies through the pinned StorageService path.
+        #[cfg(test)]
         SessionStorageResponse::Resumed { state } => (
             mem::take(&mut state.conversation.messages),
             &["state", "conversation", "messages"],
             "serialized storage resume state omitted its messages array",
         ),
+        #[cfg(test)]
         SessionStorageResponse::CommittedTurn { state } => (
             mem::take(&mut state.messages),
             &["state", "messages"],

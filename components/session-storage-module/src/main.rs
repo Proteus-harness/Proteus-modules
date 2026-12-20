@@ -57,7 +57,17 @@ impl SessionStorageModule for Backend {
         self.0.execute(request)
     }
 }
+const HISTORY_MATCH: &str = "history_match_v1";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryMatch {
+    rows: usize,
+    sha256: String,
+}
+
 struct StorageExport {
+    history_match: bool,
     standard: SessionStorageExport<Backend>,
     backend: Backend,
     projection_negotiated: bool,
@@ -73,6 +83,9 @@ struct StorageExport {
 impl Export for StorageExport {
     fn manifest(&self) -> ProcessComponentExportManifest {
         let mut manifest = self.standard.manifest();
+        if self.history_match {
+            manifest.module_features.push(HISTORY_MATCH.into());
+        }
         if self.compact_commit_ack {
             manifest.module_features.push(commit_reply::FEATURE.into());
         }
@@ -128,7 +141,29 @@ impl Export for StorageExport {
         } else {
             None
         };
+        let expectation = if self.history_match
+            && matches!(
+                params["operation"].as_str(),
+                Some("read_committed_turn" | "read_conversation")
+            ) {
+            params
+                .as_object_mut()
+                .and_then(|p| p.remove("history_match"))
+                .map(serde_json::from_value::<HistoryMatch>)
+                .transpose()?
+        } else {
+            None
+        };
         let mut request = serde_json::from_value(params)?;
+        if let Some(expectation) = expectation {
+            return self.backend.0.with_history_match_reply(
+                request, expectation.rows, &expectation.sha256, &|| host.is_cancelled(),
+                |response, rows| match rows {
+                    Some(rows) => display_reply::writer_history_into_value(response, rows),
+                    None => Ok(serde_json::json!({"result":"history_match", "rows":expectation.rows, "sha256":expectation.sha256, "response":response})),
+                },
+            );
+        }
         if let SessionStorageRequest::Commit { commit } = &request
             && matches!(commit.entry, JournalEntry::ModelRequestSummaryRecorded(_))
         {
@@ -153,6 +188,13 @@ impl Export for StorageExport {
             }
         }
         let service = &self.backend.0;
+        if matches!(
+            &request,
+            SessionStorageRequest::Resume { .. } | SessionStorageRequest::ReadCommittedTurn { .. }
+        ) {
+            return service
+                .with_writer_history_reply(&request, display_reply::writer_history_into_value);
+        }
         let entry_digest = if let Some(prefix) = prefix {
             let Some(digest) =
                 commit_reply::expand(service, &mut request, serde_json::from_value(prefix)?)
@@ -211,6 +253,10 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     }
     let service = StorageService::conversation();
     let backend = Backend(Arc::new(service));
+    let history_match = binding
+        .host_features
+        .iter()
+        .any(|name| name == HISTORY_MATCH);
     let compact_commit_ack = binding
         .host_features
         .iter()
@@ -238,6 +284,7 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         .iter()
         .any(|feature| feature == SESSION_STORAGE_DISPLAY_TAIL_FEATURE);
     Ok(Box::new(StorageExport {
+        history_match,
         standard,
         backend,
         projection_negotiated,

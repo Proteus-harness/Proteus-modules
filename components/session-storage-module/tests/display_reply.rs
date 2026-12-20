@@ -1,9 +1,11 @@
-//! Exact SDK Value bytes and ownership for the installed reply adapter.
+//! Exact SDK Value bytes and ownership for the owned-reply encoder.
+//! Resume and ReadCommittedTurn cover the retained baseline; live writer
+//! replies for those operations are tested at the StorageService boundary.
 #[path = "../src/display_reply.rs"]
 mod display_reply;
 use display_reply::{
     Route::{Cancellable, Writer},
-    into_value,
+    into_value, writer_history_into_value,
 };
 
 use proteus_contracts::{
@@ -1115,5 +1117,40 @@ fn transfers_only_owned_compact_tool_leaves_on_existing_reply_routes() {
     ];
     for ((leaf, moved), original) in leaves.into_iter().zip(addresses) {
         assert_eq!(leaf.as_str().unwrap().as_ptr() == original, moved);
+    }
+}
+
+#[test]
+fn pinned_writer_reply_matches_the_owned_encoder() {
+    for reply in [Reply::Resumed, Reply::Committed, Reply::Conversation] {
+        for count in [0, 1, 16] {
+            let rows = (0..count)
+                .map(|n| {
+                    let mut row = CanonicalMessage::text(MessageRole::User, compact(4096 + n));
+                    row.metadata = serde_json::json!({"nested":[null,{"data":compact(400)}]});
+                    row
+                })
+                .collect();
+            let mut shell = reply.wrap(rows);
+            let expected = into_value(shell.clone(), Writer).unwrap();
+            let rows = match &mut shell {
+                SessionStorageResponse::Resumed { state } => {
+                    std::mem::take(&mut state.conversation.messages)
+                }
+                SessionStorageResponse::CommittedTurn { state } => {
+                    std::mem::take(&mut state.messages)
+                }
+                SessionStorageResponse::Conversation { conversation } => {
+                    std::mem::take(&mut conversation.messages)
+                }
+                _ => unreachable!("writer reply fixture"),
+            };
+            let borrowed = writer_history_into_value(shell, &rows).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&borrowed).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            assert_eq!(reply.messages(&borrowed).as_array().unwrap().len(), count);
+        }
     }
 }

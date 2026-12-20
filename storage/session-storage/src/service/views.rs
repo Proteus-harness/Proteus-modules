@@ -220,6 +220,33 @@ impl State {
         snapshot
     }
 
+    pub(super) fn capture_current_conversation(
+        &mut self,
+        snapshot: StorageSnapshot,
+    ) -> Result<(
+        StorageConversation,
+        (
+            Arc<Vec<CanonicalMessage>>,
+            Arc<crate::fold::history_digest::Prefix>,
+        ),
+    )> {
+        let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        if let Some(fold) =
+            source.resident_conversation_fold(&self.writers, self.admission.as_deref())?
+        {
+            return Ok((
+                fold.conversation_with_messages(Vec::new()),
+                (fold.validation.history_snapshot(), fold.digest.pin()),
+            ));
+        }
+        // A newly admitted turn may have displaced the resident fold. Use
+        // only the pinned snapshot, never the current writer's newer history.
+        let mut conversation = source.conversation_at(StorageHistoryPoint::Current)?;
+        let rows = std::mem::take(&mut conversation.messages);
+        Ok((conversation, (Arc::new(rows), Arc::default())))
+    }
+
     pub(super) fn read_conversation(
         &mut self,
         snapshot: StorageSnapshot,

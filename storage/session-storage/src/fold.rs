@@ -31,10 +31,16 @@ pub(crate) fn remaining_text_bytes(messages: &[CanonicalMessage], mut remaining:
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Fold {
     pub validation: JournalValidationState,
+    // Runtime hint only. A replayed checkpoint always starts without a receipt.
+    #[serde(skip)]
+    pub(crate) digest: HistoryDigest,
     pub model_context: ModelContextProjection,
     pub usage: UsageProjection,
     pub session_seq: u64,
 }
+
+pub(crate) mod history_digest;
+pub(crate) use history_digest::HistoryDigest;
 
 impl Fold {
     /// The owned validator retains plain terminal mutations intact. Snapshot
@@ -169,6 +175,7 @@ impl Fold {
         record: &JournalReadRecord,
     ) -> Result<()> {
         let mut next = self.next_sequence()?;
+        self.digest = HistoryDigest::default();
         self.validation.apply_decoded_ref(id, record, &mut next)?;
         self.session_seq = record.session_seq;
         Ok(())
@@ -180,7 +187,17 @@ impl Fold {
         record: &JournalRecord,
     ) -> Result<()> {
         let mut next = self.next_sequence()?;
+        let revision = self.validation.history_revision();
         self.validation.apply_sequenced(id, record, &mut next)?;
+        // Captured results can be inserted in the middle even without a
+        // HistoryMutated record. Only certified extensions preserve all rows.
+        if self.validation.history_revision() != revision
+            && !matches!(&record.entry, JournalEntry::HistoryMutated(m) if matches!(
+                m.mutation, HistoryMutationKind::Append | HistoryMutationKind::CheckpointSuffix { .. }
+            ))
+        {
+            self.digest = HistoryDigest::default();
+        }
         if MODEL_CONTEXT {
             self.model_context.apply(record);
         }
@@ -197,6 +214,7 @@ impl Fold {
         observe: impl FnOnce(&JournalRecord),
     ) -> Result<()> {
         let mut next = self.next_sequence()?;
+        self.digest = HistoryDigest::default();
         let sequence = record.session_seq;
         // Observe the validated row before its history messages move into the fold.
         self.validation
@@ -230,15 +248,27 @@ impl Fold {
         }
     }
     pub fn conversation(&self) -> StorageConversation {
+        self.conversation_with_messages(self.validation.history().to_vec())
+    }
+
+    pub(crate) fn conversation_with_messages(
+        &self,
+        messages: Vec<CanonicalMessage>,
+    ) -> StorageConversation {
         StorageConversation {
-            messages: self.validation.history().to_vec(),
+            messages,
             revision: self.revision(),
             model_context: self.model_context.snapshot(),
         }
     }
-    pub fn resume(&self, id: SessionId) -> StorageResumeState {
+
+    pub fn resume_with_messages(
+        &self,
+        id: SessionId,
+        messages: Vec<CanonicalMessage>,
+    ) -> StorageResumeState {
         StorageResumeState {
-            conversation: self.conversation(),
+            conversation: self.conversation_with_messages(messages),
             usage: self.usage.snapshot(id),
             last_history_turn: self.validation.last_history_turn(),
             interrupted_turns: self.validation.interrupted_turns(),

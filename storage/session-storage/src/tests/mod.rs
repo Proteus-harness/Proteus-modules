@@ -144,6 +144,7 @@ pub(crate) fn text(value: &str) -> CanonicalMessage {
 }
 
 mod cache;
+mod history_match;
 mod journal;
 mod metadata;
 mod ownership;

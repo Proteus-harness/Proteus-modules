@@ -18,6 +18,7 @@ use proteus_contracts::contracts::session_storage::{
     storage_value_etag,
 };
 use proteus_contracts::domain::SessionId;
+use proteus_contracts::model_standard::CanonicalMessage;
 use proteus_contracts::storage::journal::{
     JOURNAL_SCHEMA_VERSION, JournalEntry, JournalReadRecord, JournalRecord,
 };
@@ -194,6 +195,100 @@ impl StorageService {
     /// and can serve a pinned display while another request validates a journal.
     pub fn execute(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
         self.execute_with_cancellation(request, &|| false)
+    }
+
+    /// Reconcile a host hint with a validated, pinned read. Only an exact
+    /// match can omit rows. On a miss return the rows from this same read.
+    pub fn with_history_match_reply<T>(
+        &self,
+        request: SessionStorageRequest,
+        count: usize,
+        expected: &str,
+        cancelled: &dyn Fn() -> bool,
+        encode: impl FnOnce(SessionStorageResponse, Option<&[CanonicalMessage]>) -> Result<T>,
+    ) -> Result<T> {
+        use proteus_contracts::contracts::StorageHistoryPoint;
+        request.validate()?;
+        let (response, (rows, prefix)) = match request {
+            SessionStorageRequest::ReadConversation {
+                snapshot,
+                point: StorageHistoryPoint::Current,
+            } => {
+                let (conversation, pin) = lock_for_read(&self.state, cancelled)?
+                    .capture_current_conversation(snapshot)?;
+                (SessionStorageResponse::Conversation { conversation }, pin)
+            }
+            SessionStorageRequest::ReadCommittedTurn { .. } => {
+                self.read_writer_history(&request, |fold| {
+                    (
+                        Vec::new(),
+                        (fold.validation.history_snapshot(), fold.digest.pin()),
+                    )
+                })?
+            }
+            _ => bail!("not a matching history read"),
+        };
+        // No service lock across serialization or hashing.
+        ensure!(!cancelled(), "storage read canceled");
+        let matched =
+            count != 0 && rows.len() == count && prefix.digest(&rows, cancelled)? == expected;
+        ensure!(!cancelled(), "storage read canceled");
+        encode(response, (!matched).then_some(rows.as_slice()))
+    }
+
+    /// Present a coherent writer history after releasing the storage lock.
+    /// The response carries all non-message fields; its messages array is
+    /// empty because the accepted messages are borrowed for this callback.
+    pub fn with_writer_history_reply<T>(
+        &self,
+        request: &SessionStorageRequest,
+        encode: impl FnOnce(SessionStorageResponse, &[CanonicalMessage]) -> Result<T>,
+    ) -> Result<T> {
+        let (response, snapshot) = self.capture_writer_history_reply(request)?;
+        encode(response, snapshot.as_slice())
+    }
+
+    fn capture_writer_history_reply(
+        &self,
+        request: &SessionStorageRequest,
+    ) -> Result<(SessionStorageResponse, Arc<Vec<CanonicalMessage>>)> {
+        request.validate()?;
+        self.read_writer_history(request, |fold| {
+            (Vec::new(), fold.validation.history_snapshot())
+        })
+    }
+
+    fn read_writer_history<T>(
+        &self,
+        request: &SessionStorageRequest,
+        messages: impl FnOnce(&Fold) -> (Vec<CanonicalMessage>, T),
+    ) -> Result<(SessionStorageResponse, T)> {
+        use SessionStorageRequest::*;
+        let lease = match request {
+            Resume { lease } | ReadCommittedTurn { lease, .. } => lease,
+            _ => bail!("not a writer history read"),
+        };
+        let mut state = self.lock_state()?;
+        let fold = state.writer_fold(lease)?;
+        let (messages, extra) = messages(fold);
+        let response = match request {
+            Resume { .. } => SessionStorageResponse::Resumed {
+                state: fold.resume_with_messages(lease.session.session_id, messages),
+            },
+            ReadCommittedTurn {
+                thread_id, turn_id, ..
+            } => SessionStorageResponse::CommittedTurn {
+                state: StorageCommittedTurn {
+                    messages,
+                    changed_compactions: fold
+                        .validation
+                        .committed_compactions(*thread_id, *turn_id),
+                    revision: fold.revision(),
+                },
+            },
+            _ => unreachable!("validated writer history read"),
+        };
+        Ok((response, extra))
     }
 
     /// Cancel read-only work without interrupting durable operations.
@@ -397,13 +492,9 @@ impl StorageService {
             ReadConversation { snapshot, point } => Ok(SessionStorageResponse::Conversation {
                 conversation: self.lock_state()?.read_conversation(snapshot, point)?,
             }),
-            Resume { lease } => {
-                let state = self
-                    .lock_state()?
-                    .writer_fold(&lease)?
-                    .resume(lease.session.session_id);
-                Ok(SessionStorageResponse::Resumed { state })
-            }
+            read @ (Resume { .. } | ReadCommittedTurn { .. }) => self
+                .read_writer_history(&read, |fold| (fold.validation.history().to_vec(), ()))
+                .map(|(response, ())| response),
             ReadExecutionState { lease } => {
                 let mut state = self.lock_state()?;
                 let fold = state.writer_fold(&lease)?;
@@ -413,23 +504,6 @@ impl StorageService {
                     explicit_history_prefix_len: self
                         .conversation_only
                         .then(|| fold.validation.explicit_history_prefix_len()),
-                })
-            }
-            ReadCommittedTurn {
-                lease,
-                thread_id,
-                turn_id,
-            } => {
-                let mut state = self.lock_state()?;
-                let fold = state.writer_fold(&lease)?;
-                let (messages, changed_compactions) =
-                    fold.validation.committed_history(thread_id, turn_id);
-                Ok(SessionStorageResponse::CommittedTurn {
-                    state: StorageCommittedTurn {
-                        messages,
-                        changed_compactions,
-                        revision: fold.revision(),
-                    },
                 })
             }
             ReadModelContextBeforeTurn { snapshot, turn_id } => {
@@ -936,3 +1010,189 @@ mod tests {
 
 #[cfg(all(unix, feature = "private-conversation"))]
 pub use conversation::repack::{RepackReport, export_repacked};
+
+#[cfg(test)]
+mod writer_history_reply_tests {
+    use super::*;
+    use crate::tests::{Fixture, backends, text};
+    use proteus_contracts::{
+        domain::{
+            AgentTask, HistoryCompactionReport, new_execution_id, new_record_id, new_thread_id,
+            new_turn_id,
+        },
+        storage::journal::{HistoryMutationKind, TurnOpened},
+    };
+
+    fn projected(
+        service: &StorageService,
+        request: &SessionStorageRequest,
+    ) -> Result<SessionStorageResponse> {
+        service.with_writer_history_reply(request, |mut response, history| {
+            let messages = match &mut response {
+                SessionStorageResponse::Resumed { state } => &mut state.conversation.messages,
+                SessionStorageResponse::CommittedTurn { state } => &mut state.messages,
+                _ => unreachable!("writer history response"),
+            };
+            assert!(messages.is_empty());
+            messages.extend_from_slice(history);
+            Ok(response)
+        })
+    }
+
+    #[test]
+    fn writer_history_projection_pins_the_fold_and_revalidates_every_read() {
+        for kind in backends() {
+            let mut f = Fixture::new(kind);
+            let mut seed = text("before \"escape\"\n 🦀");
+            seed.metadata = serde_json::json!({"provider":{"value":[null,["nested",3]]}});
+            f.append(vec![seed.clone()]);
+
+            let resume = SessionStorageRequest::Resume {
+                lease: f.lease.clone(),
+            };
+            let thread_id = new_thread_id();
+            let turn_id = new_turn_id();
+            let committed = SessionStorageRequest::ReadCommittedTurn {
+                lease: f.lease.clone(),
+                thread_id,
+                turn_id,
+            };
+            let check = |f: &Fixture, request: &SessionStorageRequest| {
+                let expected = f.service.execute(request.clone()).unwrap();
+                let actual = projected(&f.service, request).unwrap();
+                assert_eq!(actual, expected);
+            };
+            check(&f, &resume);
+            check(&f, &committed);
+            for request in [&resume, &committed] {
+                f.service
+                    .with_writer_history_reply(request, |_, history| {
+                        assert_eq!(history, std::slice::from_ref(&seed));
+                        let _writer = f
+                            .service
+                            .state
+                            .try_lock()
+                            .expect("encoding must not hold the storage mutex");
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+
+            let (resumed, resume_pin) = f.service.capture_writer_history_reply(&resume).unwrap();
+            let (settled, committed_pin) =
+                f.service.capture_writer_history_reply(&committed).unwrap();
+            assert!(Arc::ptr_eq(&resume_pin, &committed_pin));
+            let SessionStorageResponse::Resumed { state } = resumed else {
+                panic!()
+            };
+            let SessionStorageResponse::CommittedTurn { state: turn } = settled else {
+                panic!()
+            };
+            assert_eq!(state.conversation.revision, turn.revision);
+            assert_eq!(turn.changed_compactions, 0);
+            assert!(state.conversation.messages.is_empty() && turn.messages.is_empty());
+
+            let appended = text("append");
+            let mut replacement = f.append(vec![appended.clone()]);
+            let SessionStorageResponse::ExecutionState { revision, .. } = f
+                .service
+                .execute(SessionStorageRequest::ReadExecutionState {
+                    lease: f.lease.clone(),
+                })
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(resume_pin.as_slice(), &[seed.clone()]);
+            assert_eq!(committed_pin.as_slice(), &[seed]);
+            check(&f, &resume);
+            check(&f, &committed);
+            let (_, append_pin) = f.service.capture_writer_history_reply(&resume).unwrap();
+            assert_eq!(append_pin.len(), 2);
+            assert_eq!(append_pin[1], appended);
+
+            let mut opening = replacement.clone();
+            opening.expected = revision;
+            opening.operation_id = new_record_id();
+            opening.attribution.execution_id = Some(new_execution_id());
+            opening.attribution.thread_id = Some(thread_id);
+            opening.attribution.turn_id = Some(turn_id);
+            opening.entry = JournalEntry::TurnOpened(TurnOpened {
+                task: AgentTask::new(
+                    "synthetic append and replacement",
+                    f.descriptor.workspace_path.clone(),
+                ),
+                intent: None,
+                base_history_revision: revision.history_revision,
+                module_epoch: 0,
+                config_snapshot: serde_json::json!({}),
+            });
+            let SessionStorageResponse::Committed { ack } = f
+                .service
+                .execute(SessionStorageRequest::Commit { commit: opening })
+                .unwrap()
+            else {
+                panic!()
+            };
+            replacement.expected = ack.revision;
+            replacement.operation_id = new_record_id();
+            replacement.attribution.thread_id = Some(thread_id);
+            replacement.attribution.turn_id = Some(turn_id);
+            let JournalEntry::HistoryMutated(mutation) = &mut replacement.entry else {
+                panic!()
+            };
+            let newest = text("replacement");
+            mutation.messages = vec![newest.clone()];
+            mutation.mutation = HistoryMutationKind::Replace;
+            mutation.previous_revision = revision.history_revision;
+            mutation.new_revision = revision.history_revision + 1;
+            let mut compaction = HistoryCompactionReport::unchanged(2, None);
+            compaction.changed = true;
+            mutation.compaction = Some(compaction);
+            f.service
+                .execute(SessionStorageRequest::Commit {
+                    commit: replacement,
+                })
+                .unwrap();
+            assert_eq!(append_pin.len(), 2);
+            check(&f, &resume);
+            check(&f, &committed);
+            let (_, replaced_pin) = f.service.capture_writer_history_reply(&resume).unwrap();
+            assert_eq!(replaced_pin.as_slice(), &[newest]);
+
+            let SessionStorageResponse::CommittedTurn { state } =
+                projected(&f.service, &committed).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(state.changed_compactions, 1);
+            let foreign = SessionStorageRequest::ReadCommittedTurn {
+                lease: f.lease.clone(),
+                thread_id: new_thread_id(),
+                turn_id,
+            };
+            check(&f, &foreign);
+            let SessionStorageResponse::CommittedTurn { state } =
+                projected(&f.service, &foreign).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(state.changed_compactions, 0);
+
+            f.service
+                .execute(SessionStorageRequest::ReleaseWriter {
+                    lease: f.lease.clone(),
+                })
+                .unwrap();
+            for request in [resume, committed] {
+                let expected = f.service.execute(request.clone()).unwrap_err();
+                let actual = projected(&f.service, &request).unwrap_err();
+                assert_eq!(actual.to_string(), expected.to_string());
+                assert!(matches!(
+                    actual.downcast_ref::<SessionStorageFailure>(),
+                    Some(SessionStorageFailure::InvalidWriterLease)
+                ));
+            }
+        }
+    }
+}
