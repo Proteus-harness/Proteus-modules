@@ -31,6 +31,10 @@ pub(crate) struct Fold {
     pub(crate) digest: HistoryDigest,
     #[serde(skip)]
     pub(crate) residency: residency::Residency,
+    // The old disposable projection predates response-to-step links. Do not
+    // accept a missing index as an empty one: either generation must replay
+    // the canonical journal once when crossing this checkpoint boundary.
+    #[serde(rename = "model_context_v2")]
     pub model_context: ModelContextProjection,
     pub usage: UsageProjection,
     pub session_seq: u64,
@@ -327,6 +331,21 @@ impl std::io::Write for CheckpointBuffer<'_> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.bytes.flush()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pre_step_checkpoints_are_cache_misses_not_empty_usage_indexes() {
+    let mut value = serde_json::to_value(Fold::default()).unwrap();
+    let restored: Fold = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(
+        restored.model_context.steps_for(&[]),
+        Some(Default::default())
+    );
+    let object = value.as_object_mut().unwrap();
+    let previous = object.remove("model_context_v2").unwrap();
+    object.insert("model_context".into(), previous);
+    assert!(serde_json::from_value::<Fold>(value).is_err());
 }
 
 #[cfg(test)]
