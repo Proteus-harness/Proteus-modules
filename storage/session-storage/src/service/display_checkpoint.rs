@@ -73,10 +73,12 @@ impl State {
             hint,
             None,
         );
-        let summary = catalog::SessionListFacts::from_history(fold.validation.history())
-            .with_descriptor(descriptor);
+        let summary = catalog::SessionListFacts::from_writer(&fold).with_descriptor(descriptor);
         // The exact same durable catalog is used by the startup/cache readers.
         catalog::durable::save(self.kind, &dir, &summary, &prefix, &head.blobs);
+        if fold.payload_at_least(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES) {
+            return;
+        }
         save(
             &dir,
             session,

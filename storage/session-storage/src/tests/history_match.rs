@@ -82,6 +82,36 @@ fn exact_append_and_replace_fall_back_to_the_same_authoritative_read() {
 }
 
 #[test]
+fn cold_history_receipt_survives_append_and_rejects_a_same_length_replacement() {
+    for backend in backends() {
+        let mut f = Fixture::new(backend);
+        let mut rows = vec![CanonicalMessage::text(
+            MessageRole::User,
+            "z".repeat(3 << 20),
+        )];
+        f.append_owned(rows.clone());
+        compare(&f, committed(&f), &rows, true);
+        let tail = text("tail");
+        f.append_owned(vec![tail.clone()]);
+        rows.push(tail);
+        compare(&f, committed(&f), &rows, true);
+        f.service
+            .with_writer_history_reply(&committed(&f), |_, messages| {
+                assert!(messages[0].parts.is_cold());
+                Ok(())
+            })
+            .unwrap();
+        let mut replace = f.append_record(vec![text("different prefix"), rows[1].clone()]);
+        let JournalEntry::HistoryMutated(change) = &mut replace.entry else {
+            panic!()
+        };
+        change.mutation = HistoryMutationKind::Replace;
+        f.submit_append(replace);
+        compare(&f, committed(&f), &rows, false);
+    }
+}
+
+#[test]
 fn stale_lease_invalid_snapshot_and_cancellation_never_get_a_receipt() {
     for backend in backends() {
         let mut f = Fixture::new(backend);

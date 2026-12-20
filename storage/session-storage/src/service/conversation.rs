@@ -98,6 +98,7 @@ pub(super) fn validated_snapshot(
     owner: &ConversationOwner,
     id: SessionId,
     admission: Option<&mut Option<Box<Admission>>>,
+    observed: Option<&cache::SourceFiles>,
 ) -> Result<(Box<dyn RecordSnapshot>, StorageRevision, bool)> {
     let mut full = Fold::default();
     let mut batches = None;
@@ -115,7 +116,7 @@ pub(super) fn validated_snapshot(
             if remaining > 0
                 && let JournalEntry::HistoryMutated(change) = &record.entry
             {
-                remaining = crate::fold::remaining_text_bytes(&change.messages, remaining);
+                remaining = crate::fold::remaining_payload_bytes(&change.messages, remaining);
             }
             revision = StorageRevision {
                 session_seq: record.session_seq,
@@ -141,11 +142,7 @@ pub(super) fn validated_snapshot(
         }
         Ok(revision)
     })?;
-    let large = remaining == 0
-        || crate::fold::history_text_at_least(
-            full.validation.history(),
-            SESSION_STORAGE_PAGE_BYTE_BUDGET,
-        );
+    let large = remaining == 0 || full.payload_at_least(SESSION_STORAGE_PAGE_BYTE_BUDGET);
     let mut snapshot = ConversationSnapshot::new(prefix, tail, id, hash);
     // The pure history-batch path admits only history mutations, so its
     // untouched UsageProjection is also the exact answer.
@@ -154,7 +151,7 @@ pub(super) fn validated_snapshot(
         && batches.is_none()
         && revision.session_seq >= 128
     {
-        *slot = snapshot.stage_writer(owner, &full);
+        *slot = snapshot.stage_writer(owner, &mut full, observed);
     }
     if large {
         snapshot.release_scan_caches();
@@ -531,12 +528,14 @@ impl RecordSnapshot for ConversationSnapshot {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         for seq in 1..=self.prefix.rows {
             Self::visit_row(&self.prefix, &self.tail, seq, |_, body| {
+                crate::diagnostics::fingerprint(body.len());
                 hash.update(body);
                 Ok(())
             })?;
         }
         let mut matches = false;
         self.tail.visit_after(self.prefix.rows, |row| {
+            crate::diagnostics::fingerprint(row.body.len());
             hash.update(row.body);
             if row.receipt.current.session_seq == cut {
                 matches = revision(row.receipt.current) == prefix.revision
@@ -662,13 +661,21 @@ fn activity_handle(root: &Path) -> std::io::Result<std::fs::File> {
     Ok(fd.into())
 }
 
-// A display replay can hand off one bounded, anonymous fold. The writer
+// A display replay can hand off one checkpoint or a paged fold. The writer
 // rechecks the sealed base and the complete physical tail under its lease.
 enum SavedFold {
     Replayed(Box<Fold>),
     Anonymous(suspended::StagedFold),
+    // A verified, oversized replay cannot be staged as checkpoint JSON. Keep
+    // the same single admission slot and recheck the source before reuse.
+    Paged(Box<Fold>, cache::SourceFiles, Arc<VerifiedPrefix>),
     // A detached copy has no SQLite boundary until the writer repairs it.
-    Working(Box<Fold>, cache::SourceFiles, Option<StorageRevision>),
+    Working(
+        Box<Fold>,
+        cache::SourceFiles,
+        Option<StorageRevision>,
+        Option<Arc<VerifiedPrefix>>,
+    ),
 }
 
 pub(super) struct Admission {
@@ -679,9 +686,53 @@ pub(super) struct Admission {
 }
 
 impl Admission {
+    pub(super) fn oversized_display(&self, owner: &ConversationOwner) -> bool {
+        use proteus_contracts::contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES;
+        matches!(&self.fold, SavedFold::Paged(fold, ..) | SavedFold::Working(fold, ..)
+            if fold.payload_at_least(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES))
+            && self.snapshot(owner).is_some()
+    }
+
+    pub(super) fn snapshot(&self, owner: &ConversationOwner) -> Option<ConversationSnapshot> {
+        let (fold, files, prefix) = match &self.fold {
+            SavedFold::Paged(fold, files, prefix)
+            | SavedFold::Working(fold, files, _, Some(prefix)) => (fold, files, prefix),
+            _ => return None,
+        };
+        if self.owner != *owner || cache::SourceFiles::observe(owner).as_ref() != Some(files) {
+            return None;
+        }
+        let tail = open_tail(owner).ok()?;
+        if revision(tail.head()) != fold.revision()
+            || cache::SourceFiles::observe(owner).as_ref() != Some(files)
+        {
+            return None;
+        }
+        Some(ConversationSnapshot::new(
+            prefix.clone(),
+            tail,
+            owner.launch.binding.session_id,
+            self.hash.clone(),
+        ))
+    }
+
+    pub(super) fn page_history(&mut self, snapshot: &mut ConversationSnapshot) {
+        if let SavedFold::Replayed(fold) | SavedFold::Working(fold, ..) = &mut self.fold {
+            fold.evict_history();
+        }
+        if let SavedFold::Working(fold, _, _, pin) = &mut self.fold
+            && fold.can_keep_paged()
+        {
+            snapshot.release_scan_caches();
+            *pin = Some(snapshot.prefix.clone());
+        }
+    }
+
     pub(super) fn matching_fold(&self, snapshot: &StorageSnapshot) -> Option<&Fold> {
         let fold = match &self.fold {
-            SavedFold::Replayed(fold) | SavedFold::Working(fold, ..) => fold,
+            SavedFold::Replayed(fold)
+            | SavedFold::Working(fold, ..)
+            | SavedFold::Paged(fold, ..) => fold,
             SavedFold::Anonymous(_) => return None,
         };
         (self.owner.launch.binding.session_id == snapshot.session.session_id
@@ -698,18 +749,41 @@ impl Admission {
 
 impl ConversationSnapshot {
     pub(super) fn stage_writer(
-        &self,
+        &mut self,
         owner: &ConversationOwner,
-        fold: &Fold,
+        fold: &mut Fold,
+        observed: Option<&cache::SourceFiles>,
     ) -> Option<Box<Admission>> {
+        use proteus_contracts::contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES;
+        // Only consume the fold when the display path also refused its state.
+        let oversized = suspended::CONVERSATION_BYTES.max(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES);
+        let (fold, proof) = if fold.payload_at_least(oversized) {
+            fold.evict_history();
+            if !fold.can_keep_paged() {
+                return None;
+            }
+            let files = cache::SourceFiles::observe(owner)?;
+            if Some(&files) != observed {
+                return None;
+            }
+            let proof = self.tail.verified_tail().ok()?;
+            self.release_scan_caches();
+            (
+                SavedFold::Paged(Box::new(std::mem::take(fold)), files, self.prefix.clone()),
+                proof,
+            )
+        } else {
+            let staged = suspended::StagedFold::capture_conversation(&owner.root, fold)?;
+            (
+                SavedFold::Anonymous(staged),
+                self.tail.verified_tail().ok()?,
+            )
+        };
         Some(Box::new(Admission {
             owner: owner.clone(),
-            fold: SavedFold::Anonymous(suspended::StagedFold::capture_conversation(
-                &owner.root,
-                fold,
-            )?),
+            fold,
             hash: self.hash.clone(),
-            proof: self.tail.verified_tail().ok()?,
+            proof,
         }))
     }
 }
@@ -717,12 +791,12 @@ impl ConversationSnapshot {
 pub(super) fn working_catalog(owner: &ConversationOwner) -> Option<catalog::SessionListFacts> {
     let (_, saved) = load_checkpoint(owner)?;
     let fold = match saved.fold {
-        SavedFold::Replayed(fold) | SavedFold::Working(fold, ..) => fold,
+        SavedFold::Replayed(fold) | SavedFold::Working(fold, ..) | SavedFold::Paged(fold, ..) => {
+            fold
+        }
         SavedFold::Anonymous(_) => return None,
     };
-    Some(catalog::SessionListFacts::from_history(
-        fold.validation.history(),
-    ))
+    Some(catalog::SessionListFacts::from_writer(&fold))
 }
 
 pub(super) fn load_checkpoint(
@@ -747,6 +821,7 @@ pub(super) struct WriterTip {
     revision: StorageRevision,
     hash: HashContext,
     files: Option<cache::SourceFiles>,
+    last_snapshot: Option<(StorageRevision, String)>,
 }
 
 impl WriterTip {
@@ -802,7 +877,7 @@ impl WriterBackend {
         let candidate = slot
             .take_if(|saved| saved.owner == owner)
             .filter(|saved| match &saved.fold {
-                SavedFold::Working(_, files, _) => {
+                SavedFold::Working(_, files, ..) | SavedFold::Paged(_, files, _) => {
                     cache::SourceFiles::observe(&owner).as_ref() == Some(files)
                 }
                 _ => true,
@@ -830,8 +905,8 @@ impl WriterBackend {
             // only after a miss (legacy/full replay) or the normal interval.
             let replace_backup = !matches!(saved.fold, SavedFold::Working(..));
             let fold = match saved.fold {
-                SavedFold::Replayed(fold) => *fold,
-                SavedFold::Working(fold, files, at) => {
+                SavedFold::Replayed(fold) | SavedFold::Paged(fold, ..) => *fold,
+                SavedFold::Working(fold, files, at, _) => {
                     if cache::SourceFiles::observe(&backend.owner).as_ref() != Some(&files) {
                         return None;
                     }
@@ -847,6 +922,7 @@ impl WriterBackend {
                 revision: fold.revision(),
                 hash: saved.hash,
                 files: cache::SourceFiles::observe(&backend.owner),
+                last_snapshot: None,
             });
             if !backend.restore_checkpoint(tip, &fold) {
                 return None;
@@ -881,6 +957,24 @@ impl WriterBackend {
         self.verified
             .as_ref()
             .is_some_and(|(_, tip)| tip.verified_files(&self.owner))
+    }
+
+    pub(super) fn verified_owner(&self, owner: &ConversationOwner) -> bool {
+        self.owner == *owner && self.verified_files()
+    }
+
+    // A verified, uninterrupted append lineage already authenticated this
+    // cut. Never derive it from a caller's old handle or a cache descriptor.
+    pub(super) fn remember_snapshot(&mut self, digest: &str) -> Option<(StorageRevision, String)> {
+        let (_, tip) = self.verified.as_mut()?;
+        if tip
+            .last_snapshot
+            .as_ref()
+            .is_some_and(|(at, _)| *at == tip.revision)
+        {
+            return None;
+        }
+        tip.last_snapshot.replace((tip.revision, digest.to_owned()))
     }
 
     pub(super) fn matches_tip(&self, source: &StorageSnapshot) -> bool {
@@ -937,13 +1031,13 @@ impl WriterBackend {
                 tip.hash.clone(),
             )));
         }
-        Ok(validated_snapshot(&self.owner, id, None)?.0)
+        Ok(validated_snapshot(&self.owner, id, None, None)?.0)
     }
 
     pub(super) fn restore_fold(&mut self, id: SessionId) -> Result<Fold> {
         self.working_at = None;
         if let Ok((snapshot, saved)) = checkpoint::working(&self.owner)
-            && let SavedFold::Working(fold, files, at) = saved.fold
+            && let SavedFold::Working(fold, files, at, _) = saved.fold
             && position(fold.revision()) == self.writer.head()?
         {
             self.working_at = at;
@@ -953,6 +1047,7 @@ impl WriterBackend {
                     revision: fold.revision(),
                     hash: saved.hash,
                     files: Some(files),
+                    last_snapshot: None,
                 }),
             ));
             return Ok(*fold);
@@ -970,6 +1065,7 @@ impl WriterBackend {
                 revision: fold.revision(),
                 hash,
                 files,
+                last_snapshot: None,
             }),
         ));
         Ok(fold)

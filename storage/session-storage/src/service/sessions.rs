@@ -246,6 +246,9 @@ impl State {
             backend,
             fold,
         };
+        if let Some(fold) = &mut writer.fold {
+            fold.evict_history();
+        }
         // Keep ownership through recovery, but never admit a failed writer.
         let key = session.clone();
         let response = writer.issue_lease(session, self.kind, &mut self.suspended)?;

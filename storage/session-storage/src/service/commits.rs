@@ -33,9 +33,29 @@ fn commit_ack(revision: StorageRevision, record: JournalRecord) -> StorageCommit
 }
 
 impl StorageService {
+    /// Encode after releasing the writer lock. The compact response can drop
+    /// the original large entry before returning freed pages to the allocator.
+    pub fn with_commit_reply<T>(
+        &self,
+        request: SessionStorageRequest,
+        encode: impl FnOnce(SessionStorageResponse, bool) -> Result<T>,
+    ) -> Result<T> {
+        let _release = ReleaseEvicted;
+        let (response, unchanged) = self.execute_commit(request)?;
+        encode(response, unchanged)
+    }
+
     /// True only when the fresh durable row owns the submitted entry without
     /// any transformation. A replay must compare its original bytes separately.
     pub fn commit_with_identity(
+        &self,
+        request: SessionStorageRequest,
+    ) -> Result<(SessionStorageResponse, bool)> {
+        let _release = ReleaseEvicted;
+        self.execute_commit(request)
+    }
+
+    fn execute_commit(
         &self,
         request: SessionStorageRequest,
     ) -> Result<(SessionStorageResponse, bool)> {
@@ -121,6 +141,7 @@ impl State {
             writer.fold = None;
             return Err(error);
         }
+        fold.evict_history();
         Ok((
             SessionStorageResponse::Committed {
                 ack: commit_ack(fold.revision(), record),

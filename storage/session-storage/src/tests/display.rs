@@ -288,6 +288,7 @@ fn conversation_prefix_checks_the_authenticated_cut_without_decoding_old_message
     assert!(!check(changed));
     assert!(check(prefix));
     assert_eq!(crate::diagnostics::get().decoded, 0);
+    assert_eq!(crate::diagnostics::get().fingerprint_bytes, 0);
 }
 
 #[cfg(all(unix, feature = "private-conversation"))]
@@ -1137,7 +1138,9 @@ fn trimmed_conversation_preview_releases_the_full_mutation_buffer() {
     assert_eq!(change.messages, expected);
     assert_eq!(change.messages.capacity(), 100);
     assert_eq!(
-        f.conversation(f.snapshot(), StorageHistoryPoint::Current).messages.len(),
+        f.conversation(f.snapshot(), StorageHistoryPoint::Current)
+            .messages
+            .len(),
         4096
     );
 }

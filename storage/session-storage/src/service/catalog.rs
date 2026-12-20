@@ -2,6 +2,7 @@
 use super::*;
 use crate::backend::PrefixHint;
 use hashlink::LinkedHashMap;
+#[cfg(test)]
 use proteus_contracts::model_standard::CanonicalMessage;
 use std::{borrow::Cow, collections::hash_map::RandomState, fs::Metadata, time::UNIX_EPOCH};
 pub(super) mod durable;
@@ -123,6 +124,14 @@ pub(super) struct SessionListFacts {
 }
 
 impl SessionListFacts {
+    pub(super) fn from_writer(fold: &Fold) -> Self {
+        Self {
+            message_count: fold.validation.history().len(),
+            preview: fold.preview(),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn from_history(messages: &[CanonicalMessage]) -> Self {
         Self {
             message_count: messages.len(),
@@ -395,7 +404,7 @@ impl CatalogRead {
         };
         check_cancelled(cancelled)?;
         Ok((
-            SessionListFacts::from_history(fold.validation.history()),
+            SessionListFacts::from_writer(&fold),
             PrefixCache::from_observation(Arc::clone(&self.stamps), fold.revision(), hint, blobs),
         ))
     }
@@ -464,6 +473,14 @@ impl StorageService {
                     SessionListFacts::from_cached(&cached.summary).with_descriptor(descriptor)
                 );
             }
+            if !audit
+                && let Some(writer) = state.writers.get(&descriptor.session)
+                && let Some(fold) = &writer.fold
+                && let WriterSource::Conversation(source) = &writer.backend
+                && source.verified_owner(&owner)
+            {
+                return Ok(SessionListFacts::from_writer(fold).with_descriptor(descriptor));
+            }
             drop(state);
             let id = descriptor.session.session_id;
             let facts = if !audit && let Some(facts) = conversation::working_catalog(&owner) {
@@ -472,7 +489,7 @@ impl StorageService {
                 let fold = conversation::replay_fold(&owner, id, cancelled, |fold, record| {
                     fold.apply_validated_owned(id, record)
                 })?;
-                SessionListFacts::from_history(fold.validation.history())
+                SessionListFacts::from_writer(&fold)
             };
             // The full validated history need not wait for the writer lock.
             let mut state = lock_for_read(&self.state, cancelled)?;

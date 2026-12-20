@@ -1,5 +1,5 @@
-//! A worker-owned file keeps the last verified writer fold across idle turns.
-//! It has no durable name and cannot be loaded by a different worker.
+//! One worker-private checkpoint across idle turns, backed by an anonymous
+//! file or the writer's existing pages for an oversized Conversation.
 use super::{catalog::durable::matches_source_and_blobs, *};
 use std::{
     fs::File,
@@ -13,13 +13,14 @@ pub(super) const CONVERSATION_BYTES: usize = 32 * 1024 * 1024;
 pub(super) struct SuspendedWriter {
     session: SessionLocator,
     head: SavedHead,
-    file: File,
 }
 
 enum SavedHead {
-    Journal(Box<catalog::WriterHead>),
+    Journal(Box<catalog::WriterHead>, File),
     #[cfg(all(unix, feature = "private-conversation"))]
-    Conversation(Box<conversation::WriterTip>),
+    Conversation(Box<conversation::WriterTip>, StagedFold),
+    #[cfg(all(unix, feature = "private-conversation"))]
+    Paged(Box<conversation::WriterTip>, Box<Fold>),
 }
 
 impl SuspendedWriter {
@@ -28,14 +29,22 @@ impl SuspendedWriter {
     }
 
     #[cfg(all(unix, feature = "private-conversation"))]
+    pub(super) fn paged_for(&self, session: &SessionLocator) -> bool {
+        &self.session == session && matches!(self.head, SavedHead::Paged(..))
+    }
+
+    #[cfg(all(unix, feature = "private-conversation"))]
     pub(super) fn restore_conversation(
         self,
         source: &mut conversation::WriterBackend,
     ) -> Option<Fold> {
-        let SavedHead::Conversation(tip) = self.head else {
-            return None;
+        let (tip, fold) = match self.head {
+            SavedHead::Conversation(tip, staged) => {
+                (tip, serde_json::from_reader(BufReader::new(staged.0)).ok()?)
+            }
+            SavedHead::Paged(tip, fold) => (tip, *fold),
+            SavedHead::Journal(..) => return None,
         };
-        let fold = serde_json::from_reader(BufReader::new(self.file)).ok()?;
         source.restore_checkpoint(tip, &fold).then_some(fold)
     }
 
@@ -44,10 +53,10 @@ impl SuspendedWriter {
         dir: &Path,
         kind: BackendKind,
     ) -> Option<(Box<catalog::WriterHead>, Fold)> {
-        let head = match self.head {
-            SavedHead::Journal(head) => head,
+        let (head, file) = match self.head {
+            SavedHead::Journal(head, file) => (head, file),
             #[cfg(all(unix, feature = "private-conversation"))]
-            SavedHead::Conversation(_) => return None,
+            SavedHead::Conversation(..) | SavedHead::Paged(..) => return None,
         };
         let unchanged = match catalog::source_stamp(dir, kind) {
             Ok(observed) if &observed == head.stamps.as_ref() => true,
@@ -56,7 +65,7 @@ impl SuspendedWriter {
             Ok(observed) if !can_extend(kind, &head.stamps, &observed) => return None,
             _ => false,
         };
-        let fold = serde_json::from_reader(BufReader::new(self.file)).ok()?;
+        let fold = serde_json::from_reader(BufReader::new(file)).ok()?;
         if unchanged
             && catalog::durable::matches_blob_stamps(dir, &head.blobs) == Some(true)
             && head.matches_source(dir, kind)
@@ -138,13 +147,7 @@ impl StagedFold {
     }
 
     fn capture_bounded(dir: &Path, fold: &Fold, limit: usize) -> Option<Self> {
-        // Raw text alone can rule out capture without serializing. For a
-        // larger estimate that also counts JSON fields, confirm the refusal
-        // with the actual bounded writer before skipping the temporary file.
-        if fold.history_json_exceeds_limit(limit)
-            && (crate::fold::history_text_at_least(fold.validation.history(), limit)
-                || Self::write_snapshot(std::io::sink(), fold, limit).is_none())
-        {
+        if fold.payload_at_least(limit) {
             return None;
         }
         let mut file = tempfile::tempfile_in(dir).ok()?;
@@ -168,8 +171,7 @@ impl StagedFold {
     ) -> SuspendedWriter {
         SuspendedWriter {
             session,
-            head: SavedHead::Journal(head),
-            file: self.0,
+            head: SavedHead::Journal(head, self.0),
         }
     }
 }
@@ -197,6 +199,21 @@ impl State {
             WriterSource::Journal { head, .. } => head.take(),
             #[cfg(all(unix, feature = "private-conversation"))]
             WriterSource::Conversation(source) => {
+                // A paged history larger than the checkpoint budget would
+                // otherwise require a complete replay on every wakeup. Keep
+                // just this worker's one slot, fenced by restore_checkpoint.
+                if fold.as_ref().is_some_and(|fold| {
+                    fold.payload_at_least(CONVERSATION_BYTES) && fold.can_keep_paged()
+                }) && source.verified_files()
+                {
+                    if let (Some(tip), Some(fold)) = (source.suspend(), fold) {
+                        self.suspended = Some(SuspendedWriter {
+                            session: lease.session.clone(),
+                            head: SavedHead::Paged(tip, Box::new(fold)),
+                        });
+                    }
+                    return Ok(had_fold);
+                }
                 let staged = fold
                     .as_ref()
                     .filter(|_| !source.has_working_state() && source.verified_files())
@@ -209,8 +226,7 @@ impl State {
                 if let (Some(tip), Some(staged)) = (source.suspend(), staged) {
                     self.suspended = Some(SuspendedWriter {
                         session: lease.session.clone(),
-                        head: SavedHead::Conversation(tip),
-                        file: staged.0,
+                        head: SavedHead::Conversation(tip, staged),
                     });
                 }
                 return Ok(had_fold);

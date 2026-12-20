@@ -89,13 +89,14 @@ impl StorageService {
                     !state.writers.contains_key(&session)
                 }
                 && let Some(files) = cache::SourceFiles::observe(&owner)
-                && let Some((snapshot, saved)) = conversation::load_checkpoint(&owner)
+                && let Some((mut snapshot, mut saved)) = conversation::load_checkpoint(&owner)
                 && snapshot.revision() == candidate.revision
                 && crate::backend::RecordSnapshot::fingerprint(&snapshot)
                     == candidate.content_sha256
                 // Renew the hint only if the files stayed stable throughout verification.
                 && files.verified(candidate, &owner).is_some()
             {
+                saved.page_history(&mut snapshot);
                 lock_for_read(&self.state, cancelled)?.admission = Some(saved);
                 return publish((vec![], true), None);
             }

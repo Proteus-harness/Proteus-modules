@@ -3,7 +3,6 @@ use super::{catalog::durable::matches_source_and_blobs, *};
 #[cfg(all(unix, feature = "private-conversation"))]
 use crate::backend::RecordSnapshot;
 use crate::display::{DisplayWriter, MAX_STAGING_BYTES, state_fits};
-use crate::fold::history_text_at_least;
 use proteus_contracts::contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES;
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
@@ -57,6 +56,30 @@ impl StorageService {
         let (descriptor, cut, budget, prepare_writer) = {
             let mut state = lock_for_read(&self.state, cancelled)?;
             let descriptor = state.describe(&session)?;
+            // A large live Conversation will use canonical pages. Do not
+            // replay and stage its entire journal just to refuse the display
+            // envelope. An external change still requires the strict pass.
+            #[cfg(all(unix, feature = "private-conversation"))]
+            if let Some(writer) = state.writers.get(&session)
+                && let Some(fold) = &writer.fold
+                && let WriterSource::Conversation(source) = &writer.backend
+                && fold.payload_at_least(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES)
+                && let Some(dir) = descriptor.local_path.as_deref()
+                && let Some(owner) = conversation::owner(dir)?
+                && source.verified_owner(&owner)
+            {
+                check_cancelled(cancelled)?;
+                return state.publish_display(None);
+            }
+            #[cfg(all(unix, feature = "private-conversation"))]
+            if let Some(saved) = &state.admission
+                && let Some(dir) = descriptor.local_path.as_deref()
+                && let Some(owner) = conversation::owner(dir)?
+                && saved.oversized_display(&owner)
+            {
+                check_cancelled(cancelled)?;
+                return state.publish_display(None);
+            }
             let cut = state
                 .prefixes
                 .get(&session)
@@ -201,8 +224,8 @@ impl StorageService {
         let head = blobs.map(|blobs| {
             let prefix =
                 catalog::PrefixCache::replayed(stamps, identity.revision, source.as_ref(), &blobs);
-            let summary = catalog::SessionListFacts::from_history(state.validation.history())
-                .with_descriptor(descriptor);
+            let summary =
+                catalog::SessionListFacts::from_writer(&state).with_descriptor(descriptor);
             (prefix, summary, blobs)
         });
         let suspended = if prepare_writer && head.is_some() {
@@ -216,12 +239,7 @@ impl StorageService {
             else {
                 return Ok(None);
             };
-            if display.bytes >= SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64
-                && history_text_at_least(
-                    state.validation.history(),
-                    SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES + 1,
-                )
-            {
+            if state.payload_at_least(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES) {
                 return Ok(None);
             }
             let state = state.into_resume(session.session_id);
@@ -270,7 +288,7 @@ impl StorageService {
         let id = session.session_id;
         let mut display = DisplayWriter::new(budget, None);
         let observed = cache::SourceFiles::observe(owner);
-        let (mut source, fold) =
+        let (mut source, mut fold) =
             conversation::replay(owner, id, cancelled, |fold, record, head| {
                 // A display-only fold is consumed by into_resume. As with
                 // JSONL, skip copying all observations at each TurnOpened.
@@ -284,10 +302,15 @@ impl StorageService {
                 })
             })?;
         let revision = fold.revision();
+        // An oversized replay can move into the admission slot instead of
+        // producing a display state. Decide before handing off that fold.
+        if fold.payload_at_least(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES) {
+            display = None;
+        }
         // A display can exceed its staging budget while the verified working
         // state still fits. Preserve admission independently of display paging.
         let admission = prepare_writer
-            .then(|| source.stage_writer(owner, &fold))
+            .then(|| source.stage_writer(owner, &mut fold, observed.as_ref()))
             .flatten();
         let prepared = display
             .and_then(|writer| writer.finish_projection(revision))

@@ -48,8 +48,20 @@ impl Inventory {
     }
 
     fn messages(&mut self, messages: &[CanonicalMessage], root: Root) -> Result<()> {
-        for image in messages.iter().flat_map(CanonicalMessage::image_refs) {
-            self.image(&image.id)?.roots.insert(root);
+        for message in messages {
+            if message.parts.stored_plain_body_bytes().is_some() {
+                continue;
+            }
+            message.parts.with_parts(|parts| -> Result<()> {
+                for part in parts {
+                    if let proteus_contracts::model_standard::ContentPart::Image { image } =
+                        &part.payload
+                    {
+                        self.image(&image.id)?.roots.insert(root);
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }

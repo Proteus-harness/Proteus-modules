@@ -86,19 +86,46 @@ impl State {
         if let Some(owner) = conversation::owner(dir)? {
             let id = session.session_id;
             let mut observed = None;
+            let mut previous_boundary = None;
+            // A hibernated oversized writer has no complete JSON checkpoint.
+            // Restore its verified in-process pin before trying a cold replay.
+            if self
+                .suspended
+                .as_ref()
+                .is_some_and(|s| s.paged_for(session))
+                && let Some(writer) = self.writers.get_mut(session)
+                && writer.fold.is_none()
+            {
+                writer.recovered_fold(session, self.kind, &mut self.suspended)?;
+            }
             let (source, revision, large) = if let Some(writer) = self.writers.get_mut(session)
                 && let Some(fold) = &writer.fold
                 && let WriterSource::Conversation(source) = &mut writer.backend
             {
                 let pinned = source.snapshot(id)?;
-                if source.verified_files() {
+                if source.verified_owner(&owner) {
                     observed = cache::SourceFiles::observe(&owner);
+                    previous_boundary = source.remember_snapshot(pinned.fingerprint());
                 }
                 (pinned, fold.revision(), false)
             } else {
                 observed = cache::SourceFiles::observe(&owner);
-                if let Some((snapshot, saved)) = conversation::load_checkpoint(&owner) {
+                if let Some(snapshot) = self
+                    .admission
+                    .as_ref()
+                    .and_then(|saved| saved.snapshot(&owner))
+                {
                     let revision = snapshot.revision();
+                    (
+                        Box::new(snapshot) as Box<dyn crate::backend::RecordSnapshot>,
+                        revision,
+                        false,
+                    )
+                } else if let Some((mut snapshot, mut saved)) =
+                    conversation::load_checkpoint(&owner)
+                {
+                    let revision = snapshot.revision();
+                    saved.page_history(&mut snapshot);
                     self.admission = Some(saved);
                     (
                         Box::new(snapshot) as Box<dyn crate::backend::RecordSnapshot>,
@@ -107,14 +134,17 @@ impl State {
                     )
                 } else {
                     let slot = (!self.writers.contains_key(session)).then_some(&mut self.admission);
-                    conversation::validated_snapshot(&owner, id, slot)?
+                    conversation::validated_snapshot(&owner, id, slot, observed.as_ref())?
                 }
             };
             let issue = reserve_snapshot(revision, source.fingerprint());
             input.checked()?;
             let identity = issue(input.into_session());
             self.cache_source = observed.and_then(|files| files.verified(&identity, &owner));
-            return Ok((SnapshotState::new(identity, source, true, None)?, large));
+            return Ok((
+                SnapshotState::new(identity, source, true, previous_boundary)?,
+                large,
+            ));
         }
         let stamps = catalog::source_stamp(dir, self.kind)?;
         let cached = self
@@ -149,8 +179,7 @@ impl State {
                 head.prefix_hint(),
                 Some(&head.blobs),
             );
-            let summary = catalog::SessionListFacts::from_history(fold.validation.history())
-                .with_descriptor(descriptor);
+            let summary = catalog::SessionListFacts::from_writer(fold).with_descriptor(descriptor);
             catalog::durable::save(kind, dir, &summary, &prefix, &head.blobs);
             verified = true;
             remember_and_warm(self, summary, prefix)?
@@ -187,8 +216,8 @@ impl State {
             // The canonical reader is already pinned. Only the bounded preview
             // and count are needed while rechecking and publishing its catalog.
             let catalog = blobs.map(|blobs| {
-                let summary = catalog::SessionListFacts::from_history(state.validation.history())
-                    .with_descriptor(descriptor);
+                let summary =
+                    catalog::SessionListFacts::from_writer(&state).with_descriptor(descriptor);
                 (blobs, summary)
             });
             drop(state);

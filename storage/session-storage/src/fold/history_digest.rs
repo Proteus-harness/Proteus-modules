@@ -11,6 +11,17 @@ pub(crate) struct HistoryDigest(OnceLock<Arc<Prefix>>);
 pub(crate) struct Prefix(Mutex<Option<(usize, Context)>>);
 
 impl HistoryDigest {
+    pub(super) fn retain_prefix(&mut self, len: usize) {
+        // A reader may still be extending the old receipt outside the service
+        // lock. Fork rather than let that older pin publish into this lineage.
+        if let Some(old) = self.0.take()
+            && len != 0
+            && let Some(cache) = old.0.lock().unwrap().as_ref().filter(|(n, _)| *n <= len)
+        {
+            self.0 = OnceLock::from(Arc::new(Prefix(Mutex::new(Some(cache.clone())))));
+        }
+    }
+
     pub(crate) fn pin(&self) -> Arc<Prefix> {
         self.0.get_or_init(Arc::default).clone()
     }

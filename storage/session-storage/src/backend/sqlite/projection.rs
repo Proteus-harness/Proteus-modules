@@ -329,10 +329,10 @@ pub(super) fn stage_display(
         if sole_candidate
             && at_end
             && let JournalEntry::HistoryMutated(change) = &record.entry
-            && crate::fold::history_text_at_least(
+            && crate::fold::remaining_payload_bytes(
                 &change.messages,
                 SESSION_STORAGE_PAGE_BYTE_BUDGET,
-            )
+            ) == 0
         {
             stage = None;
         } else if let Some(writer) = &mut stage {

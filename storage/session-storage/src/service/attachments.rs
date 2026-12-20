@@ -61,7 +61,7 @@ macro_rules! entry_messages {
                             HookStepOutcome::Accepted { response } => match response {
                                 HookResponse::ModelContext { messages, .. } => visit(Root::HookTrace, messages)?,
                                 HookResponse::ContextPreparation { output } => visit(Root::HookTrace, &$($access)? output.messages)?,
-                                HookResponse::Continue | HookResponse::ToolSelection { .. }
+                                HookResponse::Continue | HookResponse::RequireHistory | HookResponse::ToolSelection { .. }
                                 | HookResponse::ContextPreparationDiagnostics { .. }
                                 | HookResponse::ModelInstructions { .. } | HookResponse::ToolArguments { .. }
                                 | HookResponse::ContinueTurn { .. } | HookResponse::BlockTool { .. }
@@ -82,7 +82,6 @@ macro_rules! entry_messages {
 }
 
 entry_messages!(visit_messages, from_ref);
-#[cfg(all(unix, feature = "private-conversation"))]
 entry_messages!(visit_messages_mut, from_mut, mut);
 
 pub(super) fn object_path(dir: &Path, sha256: &str, bytes: u64) -> Result<PathBuf> {

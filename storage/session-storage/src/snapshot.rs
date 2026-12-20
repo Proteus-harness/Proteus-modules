@@ -360,7 +360,7 @@ impl SnapshotState {
         let mut line = Vec::new();
         while records.len() < limit as usize {
             let cursor = (!sole_snapshot && !records.is_empty()).then(|| self.source.page_cursor());
-            let (record, known_bytes) = match self.pending.take() {
+            let (mut record, known_bytes) = match self.pending.take() {
                 Some(pending) => {
                     let record = match pending.record {
                         Some(record) => record,
@@ -399,6 +399,9 @@ impl SnapshotState {
             );
             if !records.is_empty() && bytes + record_bytes > SESSION_STORAGE_PAGE_BYTE_BUDGET {
                 let record = if sole_snapshot || record_bytes <= SHARED_BOUNDARY_BYTES {
+                    if record_bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET {
+                        crate::service::page_lookahead(&mut record);
+                    }
                     Some(record)
                 } else {
                     self.source
@@ -485,9 +488,13 @@ impl SnapshotState {
                 }
                 if let StorageHistoryPoint::BeforeReplacement { part_id } = point {
                     let contains = |messages: &[CanonicalMessage]| {
-                        messages
-                            .iter()
-                            .any(|m| m.parts.iter().any(|p| p.part_id == part_id))
+                        messages.iter().any(|message| {
+                            let mut found = false;
+                            message
+                                .parts
+                                .for_each_binding(|id, _, _| found |= id == part_id);
+                            found
+                        })
                     };
                     if compacted
                         && contains(&mutation.messages)

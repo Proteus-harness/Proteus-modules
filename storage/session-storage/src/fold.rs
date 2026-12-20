@@ -1,4 +1,4 @@
-//! Journal validation and projections, independent of storage and paging.
+//! Journal validation, projections and process-local history residency.
 use anyhow::Result;
 use proteus_contracts::contracts::session_storage::{
     SESSION_STORAGE_PAGE_BYTE_BUDGET, StorageConversation, StorageResumeState, StorageRevision,
@@ -10,19 +10,14 @@ use proteus_contracts::storage::journal::{
 };
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
 
-// Raw UTF-8 bytes provide a lower bound, not an estimate of the full JSON:
-// escaping can only add bytes, and non-text fields are not counted here.
-pub(crate) fn history_text_at_least(messages: &[CanonicalMessage], min_bytes: usize) -> bool {
-    remaining_text_bytes(messages, min_bytes) == 0
-}
-
-pub(crate) fn remaining_text_bytes(messages: &[CanonicalMessage], mut remaining: usize) -> usize {
-    for part in messages.iter().flat_map(|message| &message.parts) {
-        if let ContentPart::Text { text } = &part.payload {
-            remaining = remaining.saturating_sub(text.len());
-            if remaining == 0 {
-                break;
-            }
+pub(crate) fn remaining_payload_bytes(
+    messages: &[CanonicalMessage],
+    mut remaining: usize,
+) -> usize {
+    for row in messages {
+        remaining = remaining.saturating_sub(residency::payload_bytes(row));
+        if remaining == 0 {
+            break;
         }
     }
     remaining
@@ -34,15 +29,54 @@ pub(crate) struct Fold {
     // Runtime hint only. A replayed checkpoint always starts without a receipt.
     #[serde(skip)]
     pub(crate) digest: HistoryDigest,
+    #[serde(skip)]
+    pub(crate) residency: residency::Residency,
     pub model_context: ModelContextProjection,
     pub usage: UsageProjection,
     pub session_seq: u64,
 }
 
 pub(crate) mod history_digest;
+mod residency;
 pub(crate) use history_digest::HistoryDigest;
 
 impl Fold {
+    fn history_change(record: &JournalRecord) -> Option<HistoryMutationKind> {
+        match &record.entry {
+            JournalEntry::HistoryMutated(change) => Some(change.mutation),
+            _ => None,
+        }
+    }
+
+    fn after_history_change(
+        &mut self,
+        previous: usize,
+        mutation: Option<HistoryMutationKind>,
+        replay: bool,
+    ) {
+        let current = self.validation.history().len();
+        // Even without a HistoryMutated record a capture can insert results
+        // before other pending calls. The explicit prefix survives insertion.
+        let prefix = match mutation {
+            Some(HistoryMutationKind::Append | HistoryMutationKind::CheckpointSuffix { .. }) => {
+                previous
+            }
+            Some(HistoryMutationKind::CheckpointRebase { prefix_len }) => prefix_len,
+            Some(HistoryMutationKind::Replace | HistoryMutationKind::Checkpoint) => 0,
+            None if current == previous => return,
+            None => self.validation.explicit_history_prefix_len(),
+        };
+        self.residency.retain_prefix(prefix);
+        if prefix < previous {
+            self.digest.retain_prefix(prefix);
+        }
+        // A legacy full checkpoint may replace the whole history on the next
+        // row. Defer paging it until an incremental mutation or publication.
+        if replay && !mutation.is_some_and(HistoryMutationKind::is_full_history) {
+            self.page_replay();
+        }
+    }
+
     /// The owned validator retains plain terminal mutations intact. Snapshot
     /// pages can recover an appended suffix; an ACK requires the whole history.
     pub(crate) fn terminal_history_envelope(
@@ -63,7 +97,7 @@ impl Fold {
         };
         if row.compaction.is_some()
             || !row.tool_results.is_empty()
-            || !history_text_at_least(&row.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET)
+            || remaining_payload_bytes(&row.messages, SESSION_STORAGE_PAGE_BYTE_BUDGET) != 0
         {
             return None;
         }
@@ -91,29 +125,6 @@ impl Fold {
         }
     }
 
-    // The current compact JSON has at least 124 bytes per message (UUID,
-    // shortest role, null phase, empty parts/name/call ID, one-byte metadata)
-    // and 117 more per Text part (UUID, User, Trace, empty string). UTF-8
-    // escaping only adds bytes. Ignore all other parts and fold fields.
-    // This bound selects a writer only; the serializer still decides what fits.
-    pub(crate) fn history_json_exceeds_limit(&self, limit: usize) -> bool {
-        const MESSAGE_MIN: usize = 124;
-        const TEXT_PART_MIN: usize = 117;
-        let history = self.validation.history();
-        let mut size = history.len().saturating_mul(MESSAGE_MIN);
-        for part in history.iter().flat_map(|message| &message.parts) {
-            if let ContentPart::Text { text } = &part.payload {
-                size = size
-                    .saturating_add(TEXT_PART_MIN)
-                    .saturating_add(text.len());
-                if size > limit {
-                    return true;
-                }
-            }
-        }
-        size > limit
-    }
-
     // SQLite stores a bare fold. Conversation prepends an owner and a
     // digest, but applies its size limit to the same JSON payload alone.
     pub(crate) fn checkpoint_json(
@@ -121,11 +132,7 @@ impl Fold {
         mut bytes: Vec<u8>,
         limit: usize,
     ) -> Result<Option<Vec<u8>>> {
-        // The estimate only selects the writer. Let Serde confirm a refusal
-        // so a future shorter encoding can still store its actual bytes.
-        if self.history_json_exceeds_limit(limit)
-            && !self.write_checkpoint(std::io::sink(), limit)?
-        {
+        if self.payload_at_least(limit) {
             return Ok(None);
         }
         let maximum = bytes.len().saturating_add(limit);
@@ -133,7 +140,13 @@ impl Fold {
             bytes: &mut bytes,
             maximum,
         };
-        Ok(self.write_checkpoint(out, limit)?.then_some(bytes))
+        let fits = self.write_checkpoint(out, limit)?;
+        // This temporary buffer is consumed by the backend before the
+        // request exits, including when a late field exceeded the budget.
+        if bytes.len() >= SESSION_STORAGE_PAGE_BYTE_BUDGET {
+            crate::service::note_eviction(bytes.len());
+        }
+        Ok(fits.then_some(bytes))
     }
 
     fn write_checkpoint(&self, out: impl std::io::Write, limit: usize) -> Result<bool> {
@@ -175,8 +188,9 @@ impl Fold {
         record: &JournalReadRecord,
     ) -> Result<()> {
         let mut next = self.next_sequence()?;
-        self.digest = HistoryDigest::default();
+        let previous = self.validation.history().len();
         self.validation.apply_decoded_ref(id, record, &mut next)?;
+        self.after_history_change(previous, Self::history_change(record), true);
         self.session_seq = record.session_seq;
         Ok(())
     }
@@ -187,17 +201,9 @@ impl Fold {
         record: &JournalRecord,
     ) -> Result<()> {
         let mut next = self.next_sequence()?;
-        let revision = self.validation.history_revision();
+        let previous = self.validation.history().len();
         self.validation.apply_sequenced(id, record, &mut next)?;
-        // Captured results can be inserted in the middle even without a
-        // HistoryMutated record. Only certified extensions preserve all rows.
-        if self.validation.history_revision() != revision
-            && !matches!(&record.entry, JournalEntry::HistoryMutated(m) if matches!(
-                m.mutation, HistoryMutationKind::Append | HistoryMutationKind::CheckpointSuffix { .. }
-            ))
-        {
-            self.digest = HistoryDigest::default();
-        }
+        self.after_history_change(previous, Self::history_change(record), false);
         if MODEL_CONTEXT {
             self.model_context.apply(record);
         }
@@ -214,7 +220,8 @@ impl Fold {
         observe: impl FnOnce(&JournalRecord),
     ) -> Result<()> {
         let mut next = self.next_sequence()?;
-        self.digest = HistoryDigest::default();
+        let previous = self.validation.history().len();
+        let mutation = Self::history_change(&record);
         let sequence = record.session_seq;
         // Observe the validated row before its history messages move into the fold.
         self.validation
@@ -227,6 +234,7 @@ impl Fold {
                 }
                 observe(record);
             })?;
+        self.after_history_change(previous, mutation, true);
         self.session_seq = sequence;
         Ok(())
     }

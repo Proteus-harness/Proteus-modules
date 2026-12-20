@@ -203,7 +203,7 @@ impl RecordPayload {
                 })
             }
             JournalEntry::ModelMessageRecorded(recorded) => {
-                Self::Parts(mem::take(&mut recorded.message.parts))
+                Self::Parts(mem::take(&mut recorded.message.parts).into())
             }
             JournalEntry::ToolCallRecorded(recorded) => {
                 Self::Call(ToolCallPayload::take(&mut recorded.call)?)

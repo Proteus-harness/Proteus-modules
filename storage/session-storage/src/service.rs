@@ -47,6 +47,7 @@ mod display_checkpoint;
 mod display_tail;
 mod locator;
 mod objects;
+mod paged_resume;
 #[cfg(all(unix, feature = "private-conversation"))]
 mod prepared;
 #[cfg(all(unix, feature = "private-conversation"))]
@@ -207,6 +208,7 @@ impl StorageService {
         cancelled: &dyn Fn() -> bool,
         encode: impl FnOnce(SessionStorageResponse, Option<&[CanonicalMessage]>) -> Result<T>,
     ) -> Result<T> {
+        let _release = ReleaseEvicted;
         use proteus_contracts::contracts::StorageHistoryPoint;
         request.validate()?;
         let (response, (rows, prefix)) = match request {
@@ -244,6 +246,7 @@ impl StorageService {
         request: &SessionStorageRequest,
         encode: impl FnOnce(SessionStorageResponse, &[CanonicalMessage]) -> Result<T>,
     ) -> Result<T> {
+        let _release = ReleaseEvicted;
         let (response, snapshot) = self.capture_writer_history_reply(request)?;
         encode(response, snapshot.as_slice())
     }
@@ -298,6 +301,7 @@ impl StorageService {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionStorageResponse> {
         use SessionStorageRequest::*;
+        let _release = ReleaseEvicted;
         request.validate()?;
         let display_page = matches!(&request, ReadDisplayRecords { .. });
         match request {
@@ -645,7 +649,36 @@ fn publish_derived(
         })
 }
 
+thread_local! {
+    static EVICTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn note_eviction(bytes: usize) {
+    EVICTED.set(EVICTED.get().saturating_add(bytes));
+}
+
+pub(crate) fn page_lookahead(record: &mut JournalRecord) {
+    let pages = proteus_contracts::model_standard::HistoryPages::default();
+    let _ = attachments::visit_messages_mut(&mut record.entry, |_, messages| {
+        note_eviction(pages.evict(messages)?);
+        Ok(())
+    });
+}
+
+// Reclaim only after the request drops the service lock, replay buffers and
+// (on the compact ACK path) the last hot copy of the input record.
+struct ReleaseEvicted;
+
+impl Drop for ReleaseEvicted {
+    fn drop(&mut self) {
+        if EVICTED.get() >= SESSION_STORAGE_PAGE_BYTE_BUDGET {
+            release_allocator_pages();
+        }
+    }
+}
+
 fn release_allocator_pages() {
+    EVICTED.set(0);
     #[cfg(test)]
     crate::diagnostics::allocator_release();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -736,13 +769,14 @@ impl Writer {
             #[cfg(all(unix, feature = "private-conversation"))]
             WriterSource::Conversation(source) => {
                 let saved = suspended.take_if(|saved| saved.session() == session);
-                let fold = match saved
+                let mut fold = match saved
                     .filter(|_| !self.tokens.is_empty())
                     .and_then(|saved| saved.restore_conversation(source))
                 {
                     Some(fold) => fold,
                     None => source.restore_fold(id)?,
                 };
+                fold.evict_history();
                 return Ok(self.fold.insert(fold));
             }
             WriterSource::Journal { journal, head } => (journal, head),
@@ -752,22 +786,24 @@ impl Writer {
             .is_some_and(|saved| saved.session() == session)
         {
             journal.recover(dir, id)?;
-            if let Some((saved, fold)) = suspended
+            if let Some((saved, mut fold)) = suspended
                 .take()
                 .and_then(|saved| saved.restore_journal(dir, kind))
             {
                 *head = Some(saved);
+                fold.evict_history();
                 return Ok(self.fold.insert(fold));
             }
         }
         journal.recover(dir, id)?;
-        if let Some(fold) = journal.restore_fold(id)? {
+        if let Some(mut fold) = journal.restore_fold(id)? {
             *head = None;
+            fold.evict_history();
             return Ok(self.fold.insert(fold));
         }
         let stamps = catalog::source_stamp(dir, kind)?;
         let blobs = catalog::durable::blob_stamps(dir);
-        let (source, fold) = kind.replay_projected::<Fold, false>(
+        let (source, mut fold) = kind.replay_projected::<Fold, false>(
             dir,
             id,
             None,
@@ -795,6 +831,7 @@ impl Writer {
             // derived tables after confirming the same canonical digest.
             *head.stamps = catalog::source_stamp(dir, kind)?;
         }
+        fold.evict_history();
         Ok(self.fold.insert(fold))
     }
 }

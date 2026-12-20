@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 use display_reply::Route::{Cancellable, Writer};
+use proteus_contracts::standard_process_authority::SESSION_STORAGE_PAGED_RESUME_FEATURE;
 use proteus_module_sdk::{
     Export,
     contracts::contracts::{
@@ -21,6 +22,7 @@ use session_storage::StorageService;
 
 mod commit_reply;
 mod display_reply;
+mod paged_resume;
 #[cfg(all(unix, feature = "private-conversation"))]
 mod private_conversation;
 #[cfg(feature = "private-record-store")]
@@ -68,6 +70,7 @@ struct HistoryMatch {
 
 struct StorageExport {
     history_match: bool,
+    paged_resume: bool,
     standard: SessionStorageExport<Backend>,
     backend: Backend,
     projection_negotiated: bool,
@@ -85,6 +88,11 @@ impl Export for StorageExport {
         let mut manifest = self.standard.manifest();
         if self.history_match {
             manifest.module_features.push(HISTORY_MATCH.into());
+        }
+        if self.paged_resume {
+            manifest
+                .module_features
+                .push(SESSION_STORAGE_PAGED_RESUME_FEATURE.into());
         }
         if self.compact_commit_ack {
             manifest.module_features.push(commit_reply::FEATURE.into());
@@ -108,6 +116,15 @@ impl Export for StorageExport {
     fn invoke(&self, method: &str, mut params: Value, host: &HostBridge) -> Result<Value> {
         if method != PROCESS_SESSION_STORAGE_EXECUTE_METHOD {
             return self.standard.invoke(method, params, host);
+        }
+        if let Some(page) = params.as_object_mut().and_then(|p| p.remove("resume_page")) {
+            ensure!(self.paged_resume, "paged resume was not negotiated");
+            return paged_resume::read(
+                &self.backend.0,
+                serde_json::from_value(params)?,
+                serde_json::from_value(page)?,
+                &|| host.is_cancelled(),
+            );
         }
         let route = match params.get("operation").and_then(Value::as_str) {
             Some(
@@ -207,19 +224,17 @@ impl Export for StorageExport {
                 .then(|| commit_reply::request_digest(&request))
                 .flatten()
         };
-        let mut response = if let Some(digest) = entry_digest {
-            let (response, unchanged) = service.commit_with_identity(request)?;
-            if let Some(reply) = commit_reply::compact(&response, digest, unchanged) {
-                return Ok(reply);
-            }
-            response
-        } else {
-            match route {
-                Writer => service.execute(request)?,
-                Cancellable => {
-                    service.execute_with_cancellation(request, &|| host.is_cancelled())?
+        if let Some(digest) = entry_digest {
+            return service.with_commit_reply(request, |response, unchanged| {
+                if let Some(reply) = commit_reply::compact(&response, digest, unchanged) {
+                    return Ok(reply);
                 }
-            }
+                display_reply::into_value(response, route)
+            });
+        }
+        let mut response = match route {
+            Writer => service.execute(request)?,
+            Cancellable => service.execute_with_cancellation(request, &|| host.is_cancelled())?,
         };
         if !self.checkpoint_suffix
             && let SessionStorageResponse::ExecutionState {
@@ -257,6 +272,10 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         .host_features
         .iter()
         .any(|name| name == HISTORY_MATCH);
+    let paged_resume = binding
+        .host_features
+        .iter()
+        .any(|name| name == SESSION_STORAGE_PAGED_RESUME_FEATURE);
     let compact_commit_ack = binding
         .host_features
         .iter()
@@ -285,6 +304,7 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         .any(|feature| feature == SESSION_STORAGE_DISPLAY_TAIL_FEATURE);
     Ok(Box::new(StorageExport {
         history_match,
+        paged_resume,
         standard,
         backend,
         projection_negotiated,

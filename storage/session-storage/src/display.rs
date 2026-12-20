@@ -112,7 +112,8 @@ impl DisplayWriter {
         // bound for the last line; earlier bytes include the line endings.
         let staged = self.budget - self.writer.remaining;
         let missing = (SESSION_STORAGE_PAGE_BYTE_BUDGET as u64).saturating_sub(staged);
-        missing == 0 || crate::fold::history_text_at_least(&change.messages, missing as usize)
+        missing == 0
+            || crate::fold::remaining_payload_bytes(&change.messages, missing as usize) == 0
     }
 
     pub fn push(&mut self, record: &JournalRecord, at_end: bool) -> Result<()> {
@@ -133,10 +134,10 @@ impl DisplayWriter {
         self.writer.remaining > SESSION_STORAGE_MAX_RECORD_BYTES as u64
             && record.session_seq.checked_sub(1) == Some(self.append_records)
             && change.mutation == HistoryMutationKind::Append
-            && crate::fold::history_text_at_least(
+            && crate::fold::remaining_payload_bytes(
                 &change.messages,
                 SESSION_STORAGE_PAGE_BYTE_BUDGET,
-            )
+            ) == 0
     }
 
     /// Indexed SQLite and warm JSONL scans own their display rows. Preserve
@@ -232,8 +233,9 @@ impl DisplayWriter {
         {
             self.append_records += 1;
         }
-        // The aggregate staging budget caps the number of these hints.
-        if record_bytes > SESSION_STORAGE_PAGE_BYTE_BUDGET as u64 {
+        // The aggregate staging budget caps the number of these hints. Keep
+        // the size of a large boundary row, not a decoded look-ahead per pin.
+        if record_bytes >= DISPLAY_SEEK_STRIDE {
             self.large_lines
                 .push((self.budget - before, record_bytes as usize + 1));
         }
@@ -694,8 +696,7 @@ impl DisplayRecords {
         }
     }
 
-    // Only rows larger than an entire page are recorded here. Offsets come
-    // from this immutable private stage, never from the canonical journal.
+    // Offsets come from this immutable private stage, never the canonical journal.
     fn large_line_at_cursor(&self) -> Option<(u64, usize)> {
         let lines = self.large_lines.as_ref()?;
         let start = lines.offset;
@@ -794,11 +795,12 @@ impl DisplayRecords {
         let mut bytes = 0;
         let mut finished = false;
         while records.len() < limit as usize {
-            // This row must occupy a page on its own. Leave it on the stage
-            // instead of decoding and keeping it alive while the caller is idle.
+            // A measured large row cannot fit. Leave it on the stage instead
+            // of keeping it alive while the caller is idle. Length includes LF.
             if !records.is_empty()
                 && self.pending.is_none()
-                && self.large_line_at_cursor().is_some()
+                && let Some((_, len)) = self.large_line_at_cursor()
+                && bytes + len - 1 > SESSION_STORAGE_PAGE_BYTE_BUDGET
             {
                 break;
             }
@@ -879,6 +881,18 @@ fn stage_with_hidden_rows(rows: u64, text_bytes: usize) -> DisplayRecords {
             history_revision: rows,
         })
         .unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn large_display_boundary_waits_on_the_stage_instead_of_pinning_a_decoded_row() {
+    let mut stage = stage_with_hidden_rows(3, SESSION_STORAGE_PAGE_BYTE_BUDGET / 2);
+    for (after, expected) in [(0, 2), (2, 4), (4, 6), (0, 2)] {
+        let (page, _) = stage.page(7, after, 3).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].session_seq, expected);
+        assert!(stage.pending.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -983,6 +997,11 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
     // Force each row across a read boundary to exercise the unchanged fallback.
     reader.reader = BufReader::with_capacity(64, reader.reader.into_inner());
     reader.reader.rewind().unwrap();
+    // This test moves the reader manually, outside page()'s seek path. Reset
+    // the byte cursor as well so row one cannot inherit row three's capacity.
+    if let Some(lines) = &mut reader.large_lines {
+        lines.offset = 0;
+    }
     let mut small_capacity = None;
     for expected in 1..=4 {
         let (record, bytes) = reader.next(&mut scratch).unwrap().unwrap();

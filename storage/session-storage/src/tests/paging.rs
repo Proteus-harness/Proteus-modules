@@ -60,6 +60,15 @@ fn lone_snapshot_can_continue_an_oversized_boundary_without_another_decode() {
         crate::diagnostics::reset();
         let next = read(1, 1);
         assert_eq!(next.records[0].session_seq, 2);
+        let JournalEntry::HistoryMutated(row) = &next.records[0].entry else {
+            panic!("expected a history row");
+        };
+        assert!(row.messages[0].parts.is_cold());
+        assert_eq!(
+            row.messages[0].display_text().len(),
+            SESSION_STORAGE_PAGE_BYTE_BUDGET
+        );
+        assert!(row.messages[0].parts.is_cold());
         assert_eq!(next.next_after_seq, None);
         assert_eq!(crate::diagnostics::get().decoded, 0);
     }

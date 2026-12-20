@@ -416,7 +416,7 @@ fn restore(
             owner: owner.clone(),
             hash,
             proof,
-            fold: SavedFold::Working(Box::new(fold), files, (!detached).then_some(at)),
+            fold: SavedFold::Working(Box::new(fold), files, (!detached).then_some(at), None),
         }),
     ))
 }

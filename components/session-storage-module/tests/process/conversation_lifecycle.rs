@@ -2,6 +2,9 @@ use super::*;
 use proteus_contracts::{domain::ImageRef, model_standard::ContentPart};
 use std::{fs, path::Path};
 
+#[path = "paged_resume.rs"]
+mod paged_resume;
+
 /// Two real 1x1 PNGs (black and white). Paths are exercised by opening the
 /// files, just as a model adapter does, in addition to both blob RPCs.
 const BLACK: (&str, &str) = (
