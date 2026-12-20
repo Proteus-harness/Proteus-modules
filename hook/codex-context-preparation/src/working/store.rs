@@ -18,6 +18,7 @@ const MAX_BLOCKS: usize = 16_384;
 const DRAFT: &str = "work/memory.json";
 const GOOD: &str = "last-good.json";
 const INDEX: &str = "index.jsonl";
+const NOTES_POSITION: &str = "notes-position";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -305,6 +306,16 @@ impl Store {
             if encoded.len() as u64 > MEMORY_LIMIT {
                 return Err(io::Error::other("accepted memory exceeds size limit"));
             }
+            // Empty notes skip note_boundary. Drop any pre-clear pin before
+            // publishing GOOD so a retry cannot reuse it for identical text.
+            // If publication fails, the accepted notes are still empty.
+            if self.memory.notes.is_empty()
+                && !next.notes.is_empty()
+                && let Err(err) = std::fs::remove_file(self.path.join(NOTES_POSITION))
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(err);
+            }
             replace(&self.path.join(GOOD), &encoded)?;
             replace(&self.path.join(DRAFT), &encoded)?;
             self.memory = next;
@@ -340,7 +351,7 @@ impl Store {
     // Pin the note to a complete group, not a mutable array offset. A stale
     // hint after restoring a checkpoint may only choose a new safe boundary.
     pub fn note_boundary(&self, blocks: &[Block]) -> io::Result<usize> {
-        let path = self.path.join("notes-position");
+        let path = self.path.join(NOTES_POSITION);
         // A change to exclusions alone must not move unchanged notes. The
         // hint is disposable: a partial or stale file cannot poison a turn.
         let key = hex::encode(ring::digest::digest(
@@ -420,5 +431,59 @@ impl Store {
             std::fs::remove_file(self.path.join("edit-rejected"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proteus_contracts::{
+        domain::{ToolCall, ToolResult},
+        model_standard::{ContentPart, MessageRole},
+    };
+    use serde_json::json;
+
+    #[test]
+    fn readding_cleared_notes_pins_at_the_latest_settled_exchange() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("work")).unwrap();
+        let mut rows = vec![CanonicalMessage::text(MessageRole::User, "check progress")];
+        let mut step = |id: &str, notes: Option<&str>| {
+            rows.push(CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::ToolCall {
+                    call: ToolCall::new(id, "exec_command", json!({"cmd":"check"})),
+                }],
+            ));
+            rows.push(
+                CanonicalMessage::new(
+                    MessageRole::Tool,
+                    vec![ContentPart::ToolResult {
+                        result: ToolResult::ok(id.into(), "done"),
+                    }],
+                )
+                .with_tool_call_id(id.into()),
+            );
+            let blocks = blocks::scan(&rows);
+            let mut store = Store::open(dir.path().to_owned(), "session").unwrap();
+            if let Some(text) = notes {
+                let mut draft = store.memory.clone();
+                draft.notes = text.to_owned();
+                let encoded = serde_json::to_vec(&draft).unwrap();
+                replace(&store.path().join(DRAFT), &encoded).unwrap();
+            }
+            let edit = store.plan(&blocks, true).unwrap();
+            store.commit(edit, &blocks, &rows, |_| Ok(None)).unwrap();
+            assert!(!store.rejected);
+            (!store.memory.notes.is_empty()).then(|| store.note_boundary(&blocks).unwrap())
+        };
+
+        // The newest exchange is not selectable yet. An uninterrupted note
+        // stays pinned even as more exchanges become available.
+        assert_eq!(step("a", Some("ready")), Some(0));
+        assert_eq!(step("b", None), Some(0));
+        assert_eq!(step("c", Some("")), None);
+        assert_eq!(step("d", Some("ready")), Some(7)); // user + three settled pairs
+        assert_eq!(step("e", None), Some(7));
     }
 }

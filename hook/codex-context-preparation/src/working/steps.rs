@@ -19,6 +19,11 @@ impl Reading {
         self.input > 0 && self.cached.is_none_or(|n| n <= self.input)
     }
 
+    pub(super) fn high_cache(self) -> bool {
+        self.cached
+            .is_some_and(|n| u64::from(n) * 10 >= u64::from(self.input) * 9)
+    }
+
     pub(super) fn current(request: &CanonicalModelRequest) -> Option<(MessageId, Self)> {
         let usage = request.metadata.get("previous_model_usage")?;
         let id = request.messages.last()?.id;

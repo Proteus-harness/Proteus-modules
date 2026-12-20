@@ -11,17 +11,29 @@ use proteus_contracts::domain::{MessageId, ModelRef};
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Previous {
     model: Option<ModelRef>,
-    revision: u64,
+    revision: Option<u64>,
     window_tokens: Option<u32>,
     target_tokens: u32,
     estimated_input_tokens: u32,
+    projected_input_tokens: u32,
+    estimated_growth_tokens: Option<u32>,
+    soft_batch_tokens: u32,
     visible_count: usize,
     last_message_id: Option<MessageId>,
     warning_band: u32,
     target_band: u32,
 }
 
+pub(super) enum Baseline {
+    Cold,
+    Retry,
+    Measured { input: u32, high_cache: bool },
+}
+
 pub(super) struct Advice {
+    pub projected: u32,
+    pub growth: Option<u32>,
+    pub batch: u32,
     pub notice: Option<String>,
     pub window_band: u32,
     pub target_band: u32,
@@ -42,19 +54,35 @@ impl Previous {
         messages: &[CanonicalMessage],
         revision: u64,
         reading: Option<(MessageId, steps::Reading)>,
-    ) -> Option<(u32, u32)> {
-        let (_, reading) = reading?;
+    ) -> Baseline {
         if self.model.as_ref() != Some(&request.model)
-            || self.revision != revision
+            || self.revision != Some(revision)
             || self.estimated_input_tokens == 0
             || self.window_tokens != request.limits.max_input_tokens
             || self.visible_count == 0
-            || self.visible_count >= messages.len()
+            || self.visible_count > messages.len()
             || Some(messages[self.visible_count - 1].id) != self.last_message_id
         {
-            return None;
+            return Baseline::Cold;
         }
-        Some((reading.input, self.estimated_input_tokens))
+        let suffix = &messages[self.visible_count..];
+        if suffix.is_empty() {
+            return Baseline::Retry;
+        }
+        let Some((_, reading)) = reading else {
+            return Baseline::Cold;
+        };
+        // A valid receipt covers the final group, not a gap of several
+        // exchanges or a new user turn since the last published meter.
+        let single_step = suffix[0].role == MessageRole::Assistant
+            && suffix
+                .iter()
+                .skip_while(|m| m.role == MessageRole::Assistant)
+                .all(|m| m.role == MessageRole::Tool);
+        Baseline::Measured {
+            input: reading.input,
+            high_cache: single_step && reading.high_cache(),
+        }
     }
 
     /// Separate high-water marks: a soft reminder must not suppress 80/85/90%
@@ -63,12 +91,41 @@ impl Previous {
         &self,
         window: Option<u32>,
         target: u32,
-        projected: u32,
+        baseline: Baseline,
         approx: u32,
         selectable_tokens: u32,
     ) -> Advice {
+        let step = (target / 5).max(1);
+        let (projected, growth, wide) = match baseline {
+            Baseline::Measured { input, high_cache } => {
+                // Compare like estimates, not the provider's input with a byte
+                // estimate. Cached tokens still occupy the full context window.
+                let delta = approx.checked_sub(self.estimated_input_tokens);
+                let slow = delta.is_some_and(|n| n > 0 && n <= step / 4);
+                (
+                    input.saturating_add(delta.unwrap_or(0)),
+                    delta,
+                    self.target_tokens == target && high_cache && slow,
+                )
+            }
+            // No new step: neither infer another cache hit nor trigger a
+            // deferred reminder simply because the receipt was consumed.
+            Baseline::Retry
+                if self.estimated_input_tokens == approx
+                    && self.target_tokens == target
+                    && self.projected_input_tokens > 0 =>
+            {
+                (
+                    self.projected_input_tokens,
+                    self.estimated_growth_tokens,
+                    self.soft_batch_tokens == step * 2,
+                )
+            }
+            _ => (approx, None, false),
+        };
+        let safety = approx.max(projected);
         let window_band = match window {
-            Some(n) if n > 0 && approx >= n - n / 5 => match u64::from(approx) * 100 / u64::from(n)
+            Some(n) if n > 0 && safety >= n - n / 5 => match u64::from(safety) * 100 / u64::from(n)
             {
                 90.. => 3,
                 85.. => 2,
@@ -76,8 +133,11 @@ impl Previous {
             },
             _ => 0,
         };
-        let step = (target / 5).max(1);
-        let target_band = if selectable_tokens >= step {
+        // Always store bands in base steps. A change of pace must not
+        // renumber past reminders or consume a crossing that was deferred.
+        let stride = if wide { 2 } else { 1 };
+        let batch = step * stride;
+        let band = if selectable_tokens >= step {
             projected.saturating_sub(target) / step
         } else {
             0
@@ -88,29 +148,38 @@ impl Previous {
         } else {
             0
         };
-        let prev_target = if same_window && self.target_tokens == target && target_band > 0 {
+        let prev_target = if same_window && self.target_tokens == target && band > 0 {
             self.target_band
         } else {
             0
         };
+        // Equivalently, the first reminder needs a full batch above both
+        // the target and the irreducible floor. Never lower the goal below it.
+        let due = band.saturating_sub(prev_target) >= stride && selectable_tokens >= batch;
         let notice = if window_band > prev_window {
             Some("Context at least 80% full. Save progress and pending work; exclude settled blocks in one batch if useful.".to_owned())
-        } else if target_band > prev_target {
-            // The protected prefix alone can exceed the nominal target. A
-            // second edit just to chase that target can break cache reuse again.
-            let goal = target
-                .saturating_sub(step)
-                .max(projected.saturating_sub(selectable_tokens));
+        } else if due {
+            let floor = projected.saturating_sub(selectable_tokens);
+            let goal = target.saturating_sub(step).max(floor);
             Some(format!(
-                "Working budget: ~{projected} input tokens. If useful, save progress and prune settled blocks in one batch toward ~{goal}. Preserve the cached prefix and recent evidence. Do not rewrite notes or prune again just to reach a target."
+                "Working budget: ~{projected} input tokens. If worthwhile, prune settled blocks in one batch toward ~{goal}. Preserve the cached prefix and recent evidence. Leave notes unchanged unless important progress would be lost. Do not edit just to reach a target."
             ))
         } else {
             None
         };
         Advice {
-            notice,
+            projected,
+            growth,
+            batch,
             window_band: prev_window.max(window_band),
-            target_band: prev_target.max(target_band),
+            // A safety alert already covered this band. Do not follow it
+            // with a soft reminder at the same size if the cache turns cold.
+            target_band: if notice.is_some() {
+                prev_target.max(band)
+            } else {
+                prev_target
+            },
+            notice,
         }
     }
 }

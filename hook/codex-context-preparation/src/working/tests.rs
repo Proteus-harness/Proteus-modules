@@ -1,4 +1,5 @@
 use super::*;
+use advice::Baseline::Cold;
 use proteus_contracts::{
     contracts::{ContextPreparationInput, ContextPreparationOutput},
     domain::{ModelRef, ToolCall, ToolResult},
@@ -8,6 +9,7 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::{fs, os::unix::fs::PermissionsExt};
 
+mod adaptive;
 mod indexed;
 
 struct Session(tempfile::TempDir);
@@ -632,7 +634,7 @@ fn pressure_uses_crossings_not_the_number_of_model_calls() {
     ] {
         let a = store
             .last_meter()
-            .budget(Some(1000), DEFAULT_TARGET, tokens, tokens, 0);
+            .budget(Some(1000), DEFAULT_TARGET, Cold, tokens, 0);
         assert_eq!(a.notice.is_some(), warn, "{tokens}");
         store
             .publish(
@@ -644,14 +646,14 @@ fn pressure_uses_crossings_not_the_number_of_model_calls() {
     assert!(
         store
             .last_meter()
-            .budget(None, DEFAULT_TARGET, 1_000_000, 1_000_000, 0)
+            .budget(None, DEFAULT_TARGET, Cold, 1_000_000, 0)
             .notice
             .is_none()
     );
     assert!(
         store
             .last_meter()
-            .budget(None, DEFAULT_TARGET, 100, 100, 262144)
+            .budget(None, DEFAULT_TARGET, Cold, 100, 262144)
             .notice
             .is_none()
     );
@@ -923,13 +925,13 @@ fn budget_hysteresis_is_independent_from_window_warnings() {
     ] {
         let a = store
             .last_meter()
-            .budget(None, DEFAULT_TARGET, projected, projected, 30_000);
+            .budget(None, DEFAULT_TARGET, Cold, projected, 30_000);
         assert_eq!(a.notice.is_some(), expected, "{projected}");
         store.publish(&[],&json!({"windowTokens":null,"targetTokens":DEFAULT_TARGET,"targetBand":a.target_band})).unwrap();
     }
     let a = store
         .last_meter()
-        .budget(Some(150000), DEFAULT_TARGET, 121000, 121000, 30000);
+        .budget(Some(150000), DEFAULT_TARGET, Cold, 121000, 30000);
     assert!(a.notice.unwrap().contains("80% full"));
 }
 
@@ -986,7 +988,7 @@ fn soft_goal_never_asks_to_remove_more_than_the_estimated_visible_blocks() {
     let prior = advice::Previous::default();
     let warn = |available| {
         prior
-            .budget(None, DEFAULT_TARGET, 150_000, 150_000, available)
+            .budget(None, DEFAULT_TARGET, Cold, 150_000, available)
             .notice
     };
     assert!(warn(19_999).is_none());

@@ -153,7 +153,7 @@ fn same_projection(a: HookResponse, b: HookResponse) {
     }
 }
 
-fn exchange(id: &str, body: &str) -> [CanonicalMessage; 2] {
+pub(super) fn exchange(id: &str, body: &str) -> [CanonicalMessage; 2] {
     [
         CanonicalMessage::new(
             MessageRole::Assistant,
@@ -447,4 +447,47 @@ fn accepted_exclusions_prime_many_small_rows_and_large_bodies_without_archiving_
             0
         );
     }
+}
+
+#[test]
+fn cold_pages_keep_the_same_cache_advice_and_count_only_visible_savings() {
+    let plain = Session::new();
+    let indexed = Session::new();
+    let mut rows = vec![
+        CanonicalMessage::text(MessageRole::User, "start"),
+        CanonicalMessage::text(MessageRole::Assistant, "hidden".repeat(40_000)),
+        CanonicalMessage::text(MessageRole::Assistant, "v".repeat(96_000)),
+        CanonicalMessage::text(MessageRole::User, "next"),
+    ];
+    let id = blocks::scan(&rows)[0].id.clone();
+    for session in [&plain, &indexed] {
+        seed(session, std::slice::from_ref(&id), true);
+        let mut req = request(&rows);
+        req.limits.max_input_tokens = None;
+        measured(session, &req);
+    }
+    // Core primes the admitted user turn, never a partial sampling history.
+    // The following exchange lands in both views after the opening projection.
+    let cache = index::Cache::default();
+    let plan = cold(&indexed, &cache, &rows, 1);
+    rows.extend(exchange("new", "ok"));
+    let run = |session: &Session, rows: &[CanonicalMessage], cache: &index::Cache| {
+        let mut req = request(rows);
+        req.limits.max_input_tokens = None;
+        req.metadata = json!({"previous_model_usage": {
+            "resultId": rows.last().unwrap().id, "inputTokens": 150_000, "cachedInputTokens": 148_000
+        }});
+        let mut store = Store::open(session.path(""), "abc").unwrap();
+        project(&req, &mut store, DEFAULT_TARGET, cache).unwrap()
+    };
+    same_projection(
+        run(&plain, &rows, &index::Cache::default()),
+        run(&indexed, &refs(&rows, &plan), &cache),
+    );
+    let meter = indexed.json("meter.json");
+    assert_eq!(meter, plain.json("meter.json"));
+    assert_eq!(meter["excluded"], 1);
+    assert_eq!(meter["softBatchTokens"], 40_000);
+    assert!((24_000..25_000).contains(&meter["estimatedSelectableTokens"].as_u64().unwrap()));
+    assert_eq!(meter["targetBand"], 0);
 }
