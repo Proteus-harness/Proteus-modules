@@ -122,6 +122,47 @@ fn copy_body(db: &Connection, limit: usize, mut out: impl Write) -> Result<()> {
     Ok(())
 }
 
+// An indexed last-page lookup sizes a single allocation. This is only a
+// hint: copy_body still verifies every page, its order and the byte limit.
+fn read_body(db: &Connection, limit: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let budget = limit.min(MAX_BODY);
+    if let Ok((page, bytes)) = db.query_row(
+        "SELECT page,length(body) FROM conversation_working WHERE page>0 ORDER BY page DESC LIMIT 1",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    ) && (1..=budget.div_ceil(PAGE) as i64).contains(&page)
+        && (1..=PAGE as i64).contains(&bytes)
+    {
+        let hint = (page as usize - 1) * PAGE + bytes as usize;
+        if hint <= budget {
+            let _ = body.try_reserve_exact(hint);
+        }
+    }
+    copy_body(db, limit, &mut body)?;
+    Ok(body)
+}
+
+#[cfg(test)]
+#[test]
+fn working_body_reserves_exact_pages_but_still_rejects_gaps_and_oversize() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.execute(
+        "INSERT INTO conversation_working VALUES(1,zeroblob(?1)),(2,zeroblob(?1)),(3,zeroblob(19))",
+        [PAGE as i64],
+    )
+    .unwrap();
+    let size = 2 * PAGE + 19;
+    let body = read_body(&db, size).unwrap();
+    assert_eq!(body.len(), size);
+    assert_eq!(body.capacity(), size);
+    assert!(read_body(&db, size - 1).is_err());
+    db.execute("DELETE FROM conversation_working WHERE page=2", [])
+        .unwrap();
+    assert!(read_body(&db, size).is_err());
+}
+
 // The external file is disposable once authenticated. Pin the actual anchor
 // and every subsequent logical receipt instead of depending on SQLite page 0.
 pub(super) fn recovery_witness(
@@ -234,13 +275,13 @@ impl CanonicalSnapshot {
         let detached = backup.is_some();
         let (at, mut state) = {
             let stored_header;
-            let mut stored_body = Vec::new();
+            let stored_body;
             let (header, bytes) = if let Some(copy) = backup.as_deref() {
                 copy.split_at_checked(META)
                     .context("missing recovery header")?
             } else {
                 stored_header = meta(&self.db)?;
-                copy_body(&self.db, limit, &mut stored_body)?;
+                stored_body = read_body(&self.db, limit)?;
                 (stored_header.as_slice(), stored_body.as_slice())
             };
             ensure!(

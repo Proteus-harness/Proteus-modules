@@ -108,6 +108,38 @@ impl Fold {
         size > limit
     }
 
+    // SQLite stores a bare fold. Conversation prepends an owner and a
+    // digest, but applies its size limit to the same JSON payload alone.
+    pub(crate) fn checkpoint_json(
+        &self,
+        mut bytes: Vec<u8>,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        // The estimate only selects the writer. Let Serde confirm a refusal
+        // so a future shorter encoding can still store its actual bytes.
+        if self.history_json_exceeds_limit(limit)
+            && !self.write_checkpoint(std::io::sink(), limit)?
+        {
+            return Ok(None);
+        }
+        let maximum = bytes.len().saturating_add(limit);
+        let out = CheckpointBuffer {
+            bytes: &mut bytes,
+            maximum,
+        };
+        Ok(self.write_checkpoint(out, limit)?.then_some(bytes))
+    }
+
+    fn write_checkpoint(&self, out: impl std::io::Write, limit: usize) -> Result<bool> {
+        let out =
+            crate::io::limited_writer(out, limit, "writer checkpoint exceeds its byte budget");
+        match serde_json::to_writer(out, self) {
+            Ok(()) => Ok(true),
+            Err(error) if error.is_io() => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn apply(&mut self, id: SessionId, record: &JournalRecord) -> Result<()> {
         self.apply_projected::<true, true>(id, record)
     }
@@ -226,6 +258,47 @@ impl Fold {
             last_history_turn,
             interrupted_turns,
         }
+    }
+}
+
+// A large string can leave a non-power-of-two capacity just below the
+// limit. A closing quote must not double it. The outer limited_writer
+// has checked the whole incoming chunk against the remaining payload.
+struct CheckpointBuffer<'a> {
+    bytes: &'a mut Vec<u8>,
+    maximum: usize,
+}
+
+impl std::io::Write for CheckpointBuffer<'_> {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        let capacity = self.bytes.capacity();
+        if chunk.len() > capacity - self.bytes.len() && capacity > self.maximum / 2 {
+            self.bytes.reserve_exact(self.maximum - self.bytes.len());
+        }
+        self.bytes.write(chunk)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.bytes.flush()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn checkpoint_limit_excludes_header_and_avoids_doubling_the_buffer() {
+    let fold = Fold::default();
+    let json = serde_json::to_vec(&fold).unwrap();
+    for prefix in [0, 160] {
+        let header = vec![42; prefix];
+        let limit = json.len();
+        let encoded = fold
+            .checkpoint_json(header.clone(), limit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&encoded[..prefix], header);
+        assert_eq!(&encoded[prefix..], json);
+        assert!(encoded.capacity() <= prefix + limit);
+        assert!(fold.checkpoint_json(header, limit - 1).unwrap().is_none());
     }
 }
 

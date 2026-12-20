@@ -201,13 +201,24 @@ fn publish(owner: &ConversationOwner, tag: &hmac::Tag, body: &[u8], replace: boo
     Ok(())
 }
 
+fn read_checkpoint(path: &Path) -> Result<Vec<u8>> {
+    prepared::check_regular(path)?;
+    let (mut file, size) = open_checkpoint(path)?;
+    // Both files are published by rename. A header can push a fold just
+    // past 32 MiB, so read exactly the opened file's size and check EOF.
+    let mut bytes = vec![0; size];
+    file.read_exact(&mut bytes)?;
+    ensure!(file.read(&mut [0])? == 0, "checkpoint file grew");
+    Ok(bytes)
+}
+
 pub(super) fn load(owner: &ConversationOwner) -> Result<(ConversationSnapshot, Box<Admission>)> {
     let path = owner
         .root
         .parent()
         .context("missing session directory")?
         .join(FILE);
-    let bytes = prepared::read_regular(&path, LIMIT)?;
+    let bytes = read_checkpoint(&path)?;
     let (tag, body) = bytes
         .split_at_checked(TAG)
         .context("missing checkpoint tag")?;
@@ -226,6 +237,7 @@ pub(super) fn load(owner: &ConversationOwner) -> Result<(ConversationSnapshot, B
     let hash = HashContext::deserialize(&state.try_into()?)
         .map_err(|_| anyhow::anyhow!("invalid digest"))?;
     let fold: Fold = serde_json::from_slice(data)?;
+    drop(bytes);
     ensure!(
         position(fold.revision()) == tail.head(),
         "stale checkpoint revision"
@@ -273,18 +285,13 @@ pub(super) fn working_bytes(
     let mut body = Vec::new();
     body.extend_from_slice(identity(owner)?.as_ref());
     body.extend_from_slice(&hash.serialize());
-    let mut writer = crate::io::limited_writer(
-        &mut body,
-        suspended::CONVERSATION_BYTES,
-        "working state exceeds its budget",
-    );
-    serde_json::to_writer(&mut writer, fold)?;
+    let body = fold
+        .checkpoint_json(body, suspended::CONVERSATION_BYTES)?
+        .context("working state exceeds its budget")?;
     Ok((key(true)?, body))
 }
 
-// Read only a scheduling hint on the ordinary path. The signature, owner,
-// revision, anchor and suffix are always checked when the copy is consumed.
-fn open_recovery(path: &Path) -> Result<std::fs::File> {
+fn open_checkpoint(path: &Path) -> Result<(std::fs::File, usize)> {
     use rustix::fs::{Mode, OFlags, open};
     let file = std::fs::File::from(open(
         path,
@@ -294,14 +301,17 @@ fn open_recovery(path: &Path) -> Result<std::fs::File> {
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= LIMIT as u64,
-        "invalid recovery file"
+        "invalid checkpoint file"
     );
-    Ok(file)
+    Ok((file, meta.len() as usize))
 }
 
+// Read only a scheduling hint on the ordinary path. The signature, owner,
+// revision, anchor and suffix are always checked when the copy is consumed.
 fn recovery_sequence(path: &Path) -> Result<u64> {
     let mut bytes = [0; 8];
-    open_recovery(path)?.read_exact(&mut bytes)?;
+    let (mut file, _) = open_checkpoint(path)?;
+    file.read_exact(&mut bytes)?;
     Ok(u64::from_be_bytes(bytes))
 }
 
@@ -340,12 +350,7 @@ pub(super) fn backup(backend: &WriterBackend, replace: bool) -> Result<()> {
 pub(super) fn working(owner: &ConversationOwner) -> Result<(ConversationSnapshot, Box<Admission>)> {
     restore(owner, None).or_else(|_| {
         let dir = owner.root.parent().context("missing session directory")?;
-        let mut file = open_recovery(&dir.join(RECOVERY))?;
-        let size = usize::try_from(file.metadata()?.len())?;
-        ensure!(size <= LIMIT, "oversized recovery file");
-        let mut bytes = vec![0; size];
-        file.read_exact(&mut bytes)?;
-        ensure!(file.read(&mut [0])? == 0, "recovery file grew");
+        let bytes = read_checkpoint(&dir.join(RECOVERY))?;
         restore(owner, Some(bytes))
     })
 }
@@ -414,6 +419,26 @@ fn restore(
             fold: SavedFold::Working(Box::new(fold), files, (!detached).then_some(at)),
         }),
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn checkpoint_read_reserves_the_observed_size_and_rejects_links_and_oversize() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE);
+    let data = vec![42; 128 * 1024 + 160];
+    std::fs::write(&path, &data).unwrap();
+    let bytes = read_checkpoint(&path).unwrap();
+    assert_eq!(bytes, data);
+    assert_eq!(bytes.capacity(), data.len());
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(read_checkpoint(&link).is_err());
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(LIMIT as u64 + 1)
+        .unwrap();
+    assert!(read_checkpoint(&path).is_err());
 }
 
 #[cfg(test)]

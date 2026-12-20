@@ -156,6 +156,9 @@ pub(super) fn validated_snapshot(
     {
         *slot = snapshot.stage_writer(owner, &full);
     }
+    if large {
+        snapshot.release_scan_caches();
+    }
     Ok((Box::new(snapshot), revision, large))
 }
 
@@ -461,9 +464,11 @@ impl ConversationSnapshot {
         revision(self.tail.head())
     }
 
-    pub(super) fn release_exclusive_stage_cache(&mut self) {
+    pub(super) fn release_scan_caches(&mut self) {
+        // Each snapshot owns its tail transaction independently of the base.
+        self.tail.release_read_cache();
         // A writer can lend its verified prefix to canonical snapshots. Never
-        // evict the cache of a shared prefix on behalf of one display handle.
+        // evict the cache of a shared prefix on behalf of one handle.
         if let Some(prefix) = Arc::get_mut(&mut self.prefix)
             && let Ok(stage) = prefix.stage.get_mut()
         {
