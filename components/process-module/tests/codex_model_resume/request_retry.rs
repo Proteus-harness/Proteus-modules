@@ -250,7 +250,7 @@ async fn check(mode: Mode) {
     }
     let at_settlement = requests.lock().unwrap().len();
     if mode.interrupted() || matches!(mode, Mode::PartialSse) {
-        // Longer than the largest default backoff (1760 ms): no worker
+        // Longer than the largest fixture backoff (1760 ms): no worker
         // request may outlive the operation which owned its retries.
         tokio::time::sleep(Duration::from_millis(1_800)).await;
         assert_eq!(requests.lock().unwrap().len(), at_settlement);

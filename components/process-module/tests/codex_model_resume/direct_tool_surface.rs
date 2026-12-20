@@ -190,6 +190,8 @@ pub(super) async fn fixture_config(endpoint: &str) -> AppConfig {
             "implementation": "openai",
             "api_key": "local-fixture-only",
             "base_url": endpoint,
+            // The recovery servers exhaust five HTTP attempts inside a 5 s model deadline.
+            "request_max_retries": 4,
             "http1_only": true,
             "max_input_tokens": 400000,
             "support_verbosity": true,
