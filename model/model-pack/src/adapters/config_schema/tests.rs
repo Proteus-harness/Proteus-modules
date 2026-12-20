@@ -361,7 +361,7 @@ fn custom_server_keeps_active_key_and_address_sources_and_advanced_options() {
         assert_eq!(option.section.as_ref().unwrap().id, section);
     }
     assert_eq!(field(fields, "prompt_cache").default, Some(json!(true)));
-    assert_eq!(field(fields, "request_max_retries").default, Some(json!(4)));
+    assert_eq!(field(fields, "request_max_retries").default, Some(json!(5)));
     let key = field(fields, "prompt_cache_key");
     assert!(key.default.is_none() && key.description.contains("ключ из запроса, когда он есть"));
     assert!(matches!(

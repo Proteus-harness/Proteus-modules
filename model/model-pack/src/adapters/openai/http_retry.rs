@@ -59,7 +59,9 @@ impl RequestRetry {
 }
 
 fn backoff(attempt: u64) -> Duration {
-    let raw = 200u64.saturating_mul(2u64.saturating_pow(attempt as u32 - 1));
+    // A configured retry budget of up to 100 must not turn a single
+    // sleep into hours of apparent inactivity. Keep jitter at the cap.
+    let raw = (200u64 << attempt.saturating_sub(1).min(7)).min(15_000);
     let jitter: f64 = rand::rng().random_range(0.9..1.1);
     Duration::from_millis((raw as f64 * jitter) as u64)
 }

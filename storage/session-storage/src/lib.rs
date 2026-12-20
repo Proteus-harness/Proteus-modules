@@ -20,6 +20,7 @@ mod workspace_dir;
 
 pub use backend::BackendKind;
 pub use service::StorageService;
+
 #[cfg(all(unix, feature = "private-conversation"))]
 pub use service::conversation_migration::rollback_conversation;
 #[cfg(all(unix, feature = "private-conversation"))]

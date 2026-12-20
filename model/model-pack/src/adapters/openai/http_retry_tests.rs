@@ -12,7 +12,7 @@ use tokio::{
 #[test]
 fn request_retry_config_matches_codex_limits_and_rejects_invalid_values() {
     for (config, expected) in [
-        (json!({}), 4),
+        (json!({}), 5),
         (json!({"request_max_retries": 0}), 0),
         (json!({"request_max_retries": 2}), 2),
         (json!({"request_max_retries": 101}), 100),
@@ -25,6 +25,36 @@ fn request_retry_config_matches_codex_limits_and_rejects_invalid_values() {
     for value in [json!(-1), json!(1.5), json!("4"), json!(true), Value::Null] {
         assert!(RequestRetry::from_config(&json!({"request_max_retries": value})).is_err());
     }
+}
+
+#[test]
+fn retry_delay_stays_bounded_even_at_the_maximum_budget() {
+    for attempt in 1..=100 {
+        let delay = backoff(attempt);
+        assert!((Duration::from_millis(180)..=Duration::from_millis(16_500)).contains(&delay));
+    }
+}
+
+// A proxy refusing CONNECT fails before the Responses stream exists. Count
+// actual tunnel attempts, not builder invocations (the upload is reused).
+#[tokio::test(start_paused = true)]
+async fn a_failed_proxy_tunnel_uses_the_configured_request_budget() {
+    let (url, count, server) = http_fixture(vec![502]).await;
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::https(url).unwrap())
+        .build()
+        .unwrap();
+    let result = RequestRetry::from_config(&json!({}))
+        .unwrap()
+        .send(|| {
+            client
+                .post("https://example.invalid/responses")
+                .json(&json!({}))
+        })
+        .await;
+    assert!(result.unwrap_err().is_connect());
+    assert_eq!(count.load(Ordering::SeqCst), 6);
+    server.abort();
 }
 
 async fn http_fixture(

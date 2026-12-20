@@ -84,7 +84,7 @@ pub(super) struct TransportCount {
 
 pub(super) const REQUEST_MAX_RETRIES: TransportCount = TransportCount {
     key: "request_max_retries",
-    default: 4,
+    default: 5,
 };
 pub(super) const STREAM_IDLE_TIMEOUT_MS: TransportCount = TransportCount {
     key: "stream_idle_timeout_ms",
