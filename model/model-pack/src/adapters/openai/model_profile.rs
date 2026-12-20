@@ -37,9 +37,17 @@ impl OpenAiModelProfile {
         let support_verbosity = supports("support_verbosity")?;
         let verbosity = verbosity_setting(config, "verbosity")?;
         let default_verbosity = verbosity_setting(config, "default_verbosity")?;
-        if (verbosity.is_some() || default_verbosity.is_some()) && !support_verbosity {
-            bail!("openai verbosity/default_verbosity requires support_verbosity = true");
-        }
+        // Custom connections expose the preference and the capability as separate
+        // settings. Keep the form available when support is switched off, without
+        // sending an unsupported field or losing the saved preference.
+        let verbosity = match verbosity.or(default_verbosity) {
+            value if support_verbosity => value,
+            None => None,
+            Some(_) if config["implementation"] == "openai_compatible" => None,
+            Some(_) => {
+                bail!("openai verbosity/default_verbosity requires support_verbosity = true")
+            }
+        };
 
         let store = optional_bool(config, "store")?.unwrap_or(false);
         let item_ids_enabled = optional_bool(config, "item_ids_enabled")?.unwrap_or(false);
@@ -70,7 +78,7 @@ impl OpenAiModelProfile {
             codex_gateway: config["implementation"] == "openai_compatible"
                 && !super::is_public_api(base_url)
                 && optional_bool(config, "codex_gateway")?.unwrap_or(false),
-            verbosity: verbosity.or(default_verbosity),
+            verbosity,
             service_tier: optional_non_empty_string(config, "service_tier")?.map(str::to_owned),
             client_metadata: take_string_map(config, "client_metadata")?,
             hosted_tools,
