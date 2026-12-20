@@ -8,6 +8,8 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::{fs, os::unix::fs::PermissionsExt};
 
+mod indexed;
+
 struct Session(tempfile::TempDir);
 
 impl Session {
@@ -64,6 +66,7 @@ impl Session {
             "abc",
             host,
             DEFAULT_TARGET,
+            &index::Cache::default(),
         )
         .unwrap()
     }
@@ -279,7 +282,15 @@ fn an_archive_failure_cannot_commit_an_exclusion() {
     s.edit(|m| m["exclude"] = json!([id]));
     fs::remove_dir(s.path("archive/blocks")).unwrap();
     let mut store = Store::open(s.path(""), "abc").unwrap();
-    assert!(project(&request(&history), &mut store, DEFAULT_TARGET).is_err());
+    assert!(
+        project(
+            &request(&history),
+            &mut store,
+            DEFAULT_TARGET,
+            &index::Cache::default()
+        )
+        .is_err()
+    );
     assert_eq!(s.json("last-good.json")["exclude"], json!([]));
 }
 
@@ -300,9 +311,13 @@ fn a_large_index_stays_on_disk_and_only_counters_and_notes_reach_the_request() {
         "inputTokens": 512, "outputTokens": 25, "cachedInputTokens": 300
     }});
     let mut store = Store::open(session.path(""), "abc").unwrap();
-    let HookResponse::ModelContext { messages, .. } =
-        project(&request, &mut store, DEFAULT_TARGET).unwrap()
-    else {
+    let HookResponse::ModelContext { messages, .. } = project(
+        &request,
+        &mut store,
+        DEFAULT_TARGET,
+        &index::Cache::default(),
+    )
+    .unwrap() else {
         panic!()
     };
     let meter = session.json("meter.json");
@@ -551,7 +566,7 @@ fn long_turn_prunes_a_batch_without_an_orphan_or_a_meter_poll() {
         req.limits.max_input_tokens = None;
         let mut store = Store::open(session.path(""), "abc").unwrap();
         let HookResponse::ModelContext { messages, .. } =
-            project(&req, &mut store, DEFAULT_TARGET).unwrap()
+            project(&req, &mut store, DEFAULT_TARGET, &index::Cache::default()).unwrap()
         else {
             panic!()
         };
@@ -702,7 +717,7 @@ fn a_lost_binding_is_selectable_across_preflight_and_resume_not_a_completion() {
     let send = || {
         let mut store = Store::open(session.path(""), "abc").unwrap();
         let HookResponse::ModelContext { messages, .. } =
-            project(&req, &mut store, DEFAULT_TARGET).unwrap()
+            project(&req, &mut store, DEFAULT_TARGET, &index::Cache::default()).unwrap()
         else {
             panic!()
         };
@@ -728,6 +743,7 @@ fn a_lost_binding_is_selectable_across_preflight_and_resume_not_a_completion() {
         "abc",
         &mut Host::default(),
         DEFAULT_TARGET,
+        &index::Cache::default(),
     )
     .unwrap();
     assert!(matches!(
@@ -769,7 +785,8 @@ fn working_target_is_optional_positive_and_not_a_provider_limit() {
     let mut store = Store::open(s.path(""), "abc").unwrap();
     let mut req = request(&conversation());
     req.limits.max_input_tokens = None;
-    let HookResponse::ModelContext { messages, .. } = project(&req, &mut store, 4_000).unwrap()
+    let HookResponse::ModelContext { messages, .. } =
+        project(&req, &mut store, 4_000, &index::Cache::default()).unwrap()
     else {
         panic!()
     };
@@ -792,7 +809,7 @@ fn working_target_is_optional_positive_and_not_a_provider_limit() {
 fn measured(s: &Session, req: &CanonicalModelRequest) -> Vec<CanonicalMessage> {
     let mut store = Store::open(s.path(""), "abc").unwrap();
     let HookResponse::ModelContext { messages, .. } =
-        project(req, &mut store, DEFAULT_TARGET).unwrap()
+        project(req, &mut store, DEFAULT_TARGET, &index::Cache::default()).unwrap()
     else {
         panic!()
     };

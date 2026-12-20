@@ -14,9 +14,12 @@ use proteus_contracts::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Block {
     pub id: String,
+    // The visible fields' digest, before applying the occurrence ordinal.
+    // Replaying the ordinal is required when the input contains gaps.
+    key: [u8; 32],
     pub range: Range<usize>,
     retired: bool,
     pub unbound: bool,
@@ -25,15 +28,51 @@ pub(super) struct Block {
     pub bytes: usize,
 }
 
+#[derive(Default)]
+pub(super) struct Occurrences(HashMap<[u8; 32], u64>);
+
+impl Occurrences {
+    fn next(&mut self, key: [u8; 32]) -> String {
+        let ordinal = self.0.entry(key).or_default();
+        let digest = Sha256::new()
+            .chain_update(key)
+            .chain_update(ordinal.to_be_bytes())
+            .finalize();
+        *ordinal += 1;
+        hex::encode(&digest[..12])
+    }
+
+    pub(super) fn replay(&mut self, block: &Block) -> String {
+        self.next(block.key)
+    }
+}
+
+impl Block {
+    /// A later receipt can complete (or invalidate) a process or agent, and
+    /// availability can change without altering a single canonical row. Keep
+    /// those exchanges in the normal scan, including the final exit receipt.
+    pub(super) fn independent(&self, group: &[CanonicalMessage]) -> bool {
+        !self.retired
+            && !group.iter().flat_map(|m| &m.parts).any(|p| {
+                matches!(&p.payload, ContentPart::ToolResult { result }
+                    if !result.metadata["exec_generation"].is_null())
+            })
+    }
+}
+
 #[cfg(test)]
 pub(super) fn scan(messages: &[CanonicalMessage]) -> Vec<Block> {
     scan_request(messages, &HashSet::new())
 }
 
 pub(super) fn scan_request(messages: &[CanonicalMessage], unbound: &HashSet<String>) -> Vec<Block> {
+    collect(messages, request_boundary(messages).unwrap_or(0), unbound)
+}
+
+pub(super) fn request_boundary(messages: &[CanonicalMessage]) -> Option<usize> {
     // A request may end with injected context. It doesn't prove the model has
     // seen the last tool output or moved on from the last answer.
-    let boundary = messages.iter().rposition(|message| {
+    messages.iter().rposition(|message| {
         message.parts.iter().any(|part| {
             if part.scope != PartScope::Conversation {
                 return false;
@@ -49,8 +88,7 @@ pub(super) fn scan_request(messages: &[CanonicalMessage], unbound: &HashSet<Stri
                 _ => false,
             }
         })
-    });
-    collect(messages, boundary.unwrap_or(0), unbound)
+    })
 }
 
 #[cfg(test)]
@@ -106,6 +144,30 @@ fn prelude(message: &CanonicalMessage) -> bool {
         })
 }
 
+/// A removed block starts with an assistant and ends with a complete result
+/// or text. Joining its neighbours must not form a larger parallel exchange,
+/// attach a reasoning prelude to a different owner or change singleton checks.
+pub(super) fn safe_join(messages: &[CanonicalMessage], at: usize) -> bool {
+    !at.checked_sub(1)
+        .and_then(|i| messages.get(i))
+        .is_some_and(|m| has_calls(m) || prelude(m))
+        && !messages
+            .get(at)
+            .is_some_and(|m| m.role == MessageRole::Tool)
+}
+
+/// A page may end inside the prelude, parallel launches or result drain.
+pub(super) fn continues(previous: &CanonicalMessage, next: &CanonicalMessage) -> bool {
+    (prelude(previous) && next.role == MessageRole::Assistant)
+        || (has_calls(previous) && has_calls(next))
+        || (next.role == MessageRole::Tool
+            && (has_calls(previous) || previous.role == MessageRole::Tool))
+}
+
+pub(super) fn standalone(message: &CanonicalMessage) -> bool {
+    !prelude(message) && !has_calls(message) && message.role != MessageRole::Tool
+}
+
 fn collect(
     messages: &[CanonicalMessage],
     boundary: usize,
@@ -125,7 +187,7 @@ fn collect(
 
     let completed = completed::completed(&messages[..boundary], &counts);
     let mut blocks = Vec::new();
-    let mut occurrences = HashMap::<[u8; 32], u64>::new();
+    let mut occurrences = Occurrences::default();
     let mut cursor = 0;
     while cursor < boundary {
         let start = cursor;
@@ -194,13 +256,7 @@ fn collect(
             continue;
         };
         let key: [u8; 32] = hash.finish().as_ref().try_into().expect("SHA256");
-        let ordinal = occurrences.entry(key).or_default();
-        let digest = Sha256::new()
-            .chain_update(key)
-            .chain_update(ordinal.to_be_bytes())
-            .finalize();
-        *ordinal += 1;
-        let id = hex::encode(&digest[..12]);
+        let id = occurrences.next(key);
         // The range can grow; the visible digest, archive, and occurrence
         // order must not. Existing selections keep their original IDs.
         let mut range = range;
@@ -209,6 +265,7 @@ fn collect(
         }
         blocks.push(Block {
             id,
+            key,
             range,
             retired,
             unbound: detached.is_some(),
@@ -222,23 +279,34 @@ fn collect(
 
 const UNAVAILABLE: &str = "[terminal unavailable; command outcome unknown]\n";
 
-pub(super) fn archive(block: &Block, messages: &[CanonicalMessage]) -> String {
-    let Some(group) = messages.get(block.range.clone()) else {
-        return String::new();
-    };
-    let mut text = String::with_capacity(block.bytes);
+pub(super) fn write_archive(
+    block: &Block,
+    messages: &[CanonicalMessage],
+    mut out: impl std::io::Write,
+) -> std::io::Result<()> {
+    let unavailable = || std::io::Error::other("unavailable context block");
+    let group = messages.get(block.range.clone()).ok_or_else(unavailable)?;
     if block.unbound {
-        text.push_str(UNAVAILABLE);
+        out.write_all(UNAVAILABLE.as_bytes())?;
     }
-    if project(group, block.retired, |field| {
-        text.push_str(field);
-        text.push('\n');
+    let mut written = Ok(());
+    project(group, block.retired, |field| {
+        if written.is_ok() {
+            written = out
+                .write_all(field.as_bytes())
+                .and_then(|_| out.write_all(b"\n"));
+        }
     })
-    .is_none()
-    {
-        text.clear();
-    }
-    text
+    .ok_or_else(unavailable)?;
+    written?;
+    out.flush()
+}
+
+#[cfg(test)]
+fn archive(block: &Block, messages: &[CanonicalMessage]) -> String {
+    let mut bytes = Vec::new();
+    write_archive(block, messages, &mut bytes).unwrap();
+    String::from_utf8(bytes).unwrap()
 }
 
 fn project(

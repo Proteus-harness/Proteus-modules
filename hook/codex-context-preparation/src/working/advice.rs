@@ -111,15 +111,80 @@ impl Previous {
     }
 }
 
+// Keep just the equality and classification facts for an omitted singleton.
+// Hash JSON by Value's Eq/Hash semantics, not by its object iteration order.
+#[derive(Clone, Copy)]
+pub(super) struct Probe {
+    signature: [u8; 32],
+    check: bool,
+}
+
+pub(super) fn probe(a: &CanonicalMessage, b: &CanonicalMessage) -> Option<Probe> {
+    use std::hash::{Hash, Hasher};
+    let ([x], [y]) = (a.parts.as_slice(), b.parts.as_slice()) else {
+        return None;
+    };
+    let (ContentPart::ToolCall { call }, ContentPart::ToolResult { result }) =
+        (&x.payload, &y.payload)
+    else {
+        return None;
+    };
+    if a.role != MessageRole::Assistant
+        || b.role != MessageRole::Tool
+        || x.provenance != PartProvenance::Model
+        || y.provenance != PartProvenance::Tool
+        || x.scope != PartScope::Conversation
+        || y.scope != PartScope::Conversation
+        || !matches!(call.name.as_str(), "exec_command" | "shell")
+        || call.id != result.call_id
+        || b.tool_call_id.as_ref().is_some_and(|id| id != &call.id)
+        || !result.ok
+        || result.metadata["exited"] == false
+        || !result.metadata["session_id"].is_null()
+    {
+        return None;
+    }
+    let cmd = call.args["cmd"]
+        .as_str()
+        .or_else(|| call.args["command"].as_str())?;
+    if cmd.contains("PROTEUS_MEMORY") {
+        return None;
+    }
+    struct Signature(ring::digest::Context);
+    impl Hasher for Signature {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+        fn finish(&self) -> u64 {
+            u64::from_be_bytes(self.0.clone().finish().as_ref()[..8].try_into().unwrap())
+        }
+    }
+    let mut signature = Signature(ring::digest::Context::new(&ring::digest::SHA256));
+    (&call.name, &call.args).hash(&mut signature);
+    Some(Probe {
+        signature: signature.0.finish().as_ref().try_into().unwrap(),
+        check: cmd.contains("PROTEUS_CONTEXT")
+            && (cmd.contains("meter.json") || cmd.contains("index.jsonl")),
+    })
+}
+
+#[cfg(test)]
+pub(super) fn repetition(messages: &[CanonicalMessage]) -> Option<&'static str> {
+    repetition_with(messages, |_| None)
+}
+
 /// Only look at singleton, settled calls in the current user turn. Three
 /// consecutive probes (even as part of different compound commands) or the
 /// same call three times are a cue to reconsider, not proof of a loop.
-pub(super) fn repetition(messages: &[CanonicalMessage]) -> Option<&'static str> {
+pub(super) fn repetition_with(
+    messages: &[CanonicalMessage],
+    indexed: impl Fn(usize) -> Option<Probe>,
+) -> Option<&'static str> {
     let mut latest = None;
     let mut identical = 0;
     let mut probes = 0;
     let mut seen = 0;
-    for pair in messages.windows(2).rev().take(32) {
+    for (i, pair) in messages.windows(2).enumerate().rev().take(32) {
         let [a, b] = pair else { unreachable!() };
         if b.role == MessageRole::User
             && b.parts.iter().any(|part| {
@@ -131,45 +196,14 @@ pub(super) fn repetition(messages: &[CanonicalMessage]) -> Option<&'static str> 
         if b.role != MessageRole::Tool {
             continue;
         }
-        let ([x], [y]) = (a.parts.as_slice(), b.parts.as_slice()) else {
+        let Some(current) = indexed(i + 1).or_else(|| probe(a, b)) else {
             break;
         };
-        let (ContentPart::ToolCall { call }, ContentPart::ToolResult { result }) =
-            (&x.payload, &y.payload)
-        else {
-            break;
-        };
-        if a.role != MessageRole::Assistant
-            || x.provenance != PartProvenance::Model
-            || y.provenance != PartProvenance::Tool
-            || x.scope != PartScope::Conversation
-            || y.scope != PartScope::Conversation
-            || !matches!(call.name.as_str(), "exec_command" | "shell")
-            || call.id != result.call_id
-            || b.tool_call_id.as_ref().is_some_and(|id| id != &call.id)
-            || !result.ok
-            || result.metadata["exited"] == false
-            || !result.metadata["session_id"].is_null()
-        {
-            break;
-        }
-        let Some(cmd) = call.args["cmd"]
-            .as_str()
-            .or_else(|| call.args["command"].as_str())
-        else {
-            break;
-        };
-        if cmd.contains("PROTEUS_MEMORY") {
-            break;
-        }
-        let first = *latest.get_or_insert(call);
-        if identical == seen && first.name == call.name && first.args == call.args {
+        let first = *latest.get_or_insert(current.signature);
+        if identical == seen && first == current.signature {
             identical += 1;
         }
-        if probes == seen
-            && cmd.contains("PROTEUS_CONTEXT")
-            && (cmd.contains("meter.json") || cmd.contains("index.jsonl"))
-        {
+        if probes == seen && current.check {
             probes += 1;
         }
         seen += 1;

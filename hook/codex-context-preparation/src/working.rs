@@ -3,13 +3,17 @@
 //! original provider's compaction implementation.
 mod advice;
 mod blocks;
+mod index;
 mod steps;
 mod store;
 
 use crate::{compaction, config, error, remote_history::estimate_messages_with_estimates};
 use blocks::Block;
 use proteus_contracts::{
-    contracts::{HookEvent, HookInput, HookResponse, ModelCallOrigin},
+    contracts::{
+        HistoryIndexPage, HistorySelection, HistorySelectionQuery, HookEvent, HookInput,
+        HookResponse, ModelCallOrigin,
+    },
     domain::ContextChunk,
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, MessageRole, ModelOperation,
@@ -26,6 +30,7 @@ pub(crate) const DEFAULT_TARGET: u32 = 100_000;
 
 pub(crate) struct WorkingContext {
     target: u32,
+    cache: index::Cache,
 }
 
 impl WorkingContext {
@@ -45,11 +50,41 @@ impl WorkingContext {
         let settings = Settings::deserialize(value).map_err(error)?;
         Ok(Self {
             target: settings.target_tokens.get(),
+            cache: index::Cache::default(),
         })
     }
 }
 
 impl HookModule for WorkingContext {
+    fn indexes_history(&self) -> bool {
+        true
+    }
+
+    fn select_history(
+        &self,
+        query: &HistorySelectionQuery,
+    ) -> Result<Option<HistorySelection>, ProcessModuleError> {
+        let Some(agent) = query.attribution.agent else {
+            return Ok(None);
+        };
+        let session = agent.session_id.to_string();
+        let Ok(path) = proteus_working_context::session_dir(&query.cwd, &session) else {
+            return Ok(None);
+        };
+        Ok(self.cache.select(&path, &session, query))
+    }
+
+    fn prime_history(&self, page: &HistoryIndexPage) -> Result<bool, ProcessModuleError> {
+        let Some(agent) = page.attribution.agent else {
+            return Ok(false);
+        };
+        let session = agent.session_id.to_string();
+        let Ok(path) = proteus_working_context::session_dir(&page.cwd, &session) else {
+            return Ok(false);
+        };
+        Ok(self.cache.prime(&path, page))
+    }
+
     fn projects_model_context(&self) -> bool {
         true
     }
@@ -67,7 +102,7 @@ impl HookModule for WorkingContext {
         };
         let session = agent.session_id.to_string();
         let path = proteus_working_context::session_dir(&input.cwd, &session).map_err(error)?;
-        invoke(&input.event, path, &session, host, self.target)
+        invoke(&input.event, path, &session, host, self.target, &self.cache)
     }
 
     fn invoke_json(
@@ -109,14 +144,20 @@ fn invoke(
     session: &str,
     host: &mut dyn HookModuleHost,
     target: u32,
+    cache: &index::Cache,
 ) -> Result<HookResponse, ProcessModuleError> {
     match event {
         HookEvent::BeforeModel {
             origin: ModelCallOrigin::Direct,
             request,
         } if request.operation == ModelOperation::Complete => {
-            let mut store = Store::open(path, session).map_err(error)?;
-            project(request, &mut store, target)
+            let Some(mut store) =
+                Store::open_for(path, session, index::has_refs(&request.messages))
+                    .map_err(error)?
+            else {
+                return Ok(HookResponse::RequireHistory);
+            };
+            project(request, &mut store, target, cache)
         }
         HookEvent::BeforeContext {
             input,
@@ -124,26 +165,39 @@ fn invoke(
             model_capabilities,
             ..
         } => {
+            let indexed = index::has_refs(&output.messages);
+            if indexed && (output.changed || input.reason.as_deref() == Some("manual")) {
+                return Ok(HookResponse::RequireHistory);
+            }
             let mut input = crate::preparation_controls(input);
             let mut projection = Some(output.messages.as_slice());
             let unbound = input.request.as_mut().map(take_unbound).unwrap_or_default();
-            let mut store = Store::open(path, session).map_err(error)?;
+            let Some(mut store) = Store::open_for(path, session, indexed).map_err(error)? else {
+                return Ok(HookResponse::RequireHistory);
+            };
             // The pre-turn view omits the new user message. Use the complete
             // settled tail, but validate new edits against the *published* index.
-            let hidden = if store.requires_projection() {
-                let blocks = blocks::settled(&output.messages, &unbound);
-                store
-                    .update(&blocks, &output.messages, false)
-                    .map_err(error)?;
-                if store.memory.exclude.is_empty() {
+            let mut pending = None;
+            let hidden = if indexed || store.requires_projection() {
+                let Some(scan) =
+                    index::Scan::read(cache, &store, &output.messages, &unbound, false)
+                else {
+                    return Ok(HookResponse::RequireHistory);
+                };
+                let Some(edit) = scan.plan(&store, false).map_err(error)? else {
+                    return Ok(HookResponse::RequireHistory);
+                };
+                let count = if edit.memory.exclude.is_empty() {
                     0
                 } else {
                     projection = None;
                     let (messages, count, _) =
-                        visible(&output.messages, &blocks, &store.memory.exclude, 0);
+                        visible(&output.messages, &scan.blocks, &edit.memory.exclude, 0);
                     input.messages = messages;
                     count
-                }
+                };
+                pending = Some((scan, edit));
+                count
             } else {
                 0
             };
@@ -165,6 +219,23 @@ fn invoke(
             let remote = model_capabilities
                 .as_ref()
                 .is_some_and(|c| c.supports_compaction);
+            if indexed
+                && (crate::budget::resolve_trigger_tokens(&input, &config)
+                    .is_some_and(|limit| input.token_estimate.is_none_or(|n| n >= limit))
+                    || (remote
+                        && input
+                            .messages
+                            .iter()
+                            .flat_map(|m| &m.parts)
+                            .any(|p| matches!(p.payload, ContentPart::Opaque { .. }))))
+            {
+                return Ok(HookResponse::RequireHistory);
+            }
+            if let Some((scan, edit)) = pending {
+                scan.commit(&mut store, edit, &output.messages)
+                    .map_err(error)?;
+                cache.remember(&store, &output.messages, &scan);
+            }
             let prepared = compaction::compact_with_archive(
                 input,
                 projection,
@@ -224,26 +295,32 @@ fn project(
     request: &CanonicalModelRequest,
     store: &mut Store,
     target: u32,
+    cache: &index::Cache,
 ) -> Result<HookResponse, ProcessModuleError> {
-    let repeat = advice::repetition(&request.messages);
     // Only instructions and messages leave this branch, never request metadata.
     let unbound =
         HashSet::deserialize(&request.metadata["proteus/unbound_terminals_v1"]).unwrap_or_default();
-    let blocks = blocks::scan_request(&request.messages, &unbound);
-    store
-        .update(&blocks, &request.messages, true)
-        .map_err(error)?;
+    let Some(scan) = index::Scan::read(cache, store, &request.messages, &unbound, true) else {
+        return Ok(HookResponse::RequireHistory);
+    };
+    let Some(edit) = scan.plan(store, true).map_err(error)? else {
+        return Ok(HookResponse::RequireHistory);
+    };
+    scan.commit(store, edit, &request.messages).map_err(error)?;
+    cache.remember(store, &request.messages, &scan);
+    let repeat = scan.repetition(&request.messages);
+    let blocks = &scan.blocks;
     let estimates = ModelInputEstimate::from_metadata(&request.metadata).unwrap_or_default();
     let estimate =
         |messages: &[CanonicalMessage]| estimate_messages_with_estimates(messages, &estimates);
-    let original = estimate(&request.messages);
+    let original = scan.original_tokens(estimate(&request.messages));
     let note_at = if store.memory.notes.is_empty() {
         0
     } else {
-        store.note_boundary(&blocks).map_err(error)?
+        store.note_boundary(blocks).map_err(error)?
     };
     let (mut messages, hidden, note_at) =
-        visible(&request.messages, &blocks, &store.memory.exclude, note_at);
+        visible(&request.messages, blocks, &store.memory.exclude, note_at);
     let visible_count = messages.len();
     let last_message_id = messages.last().map(|message| message.id);
     let kept = if hidden == 0 {
@@ -278,7 +355,7 @@ fn project(
     });
     let safety = approx.max(projected);
     let pressure = window.is_some_and(|n| safety >= n.saturating_sub(n / 5));
-    let selectable = advice::removable_bytes(&blocks, &store.memory.exclude);
+    let selectable = advice::removable_bytes(blocks, &store.memory.exclude);
     let advice = previous.budget(window, target, projected, safety, selectable);
     let meter = json!({
         "model": request.model, "targetTokens":target, "stepMeters":step_count,
@@ -292,7 +369,7 @@ fn project(
         "notesBytes":store.memory.notes.len(), "blocks":blocks.len(), "excluded":hidden,
         "revision":store.memory.revision, "editRejected":store.rejected
     });
-    store.publish(&blocks, &meter).map_err(error)?;
+    store.publish(blocks, &meter).map_err(error)?;
     // This marker remains byte-stable through changes to exclusions, notes
     // and pressure. It never contains the changing size of the working set.
     let end = messages.len();
