@@ -177,7 +177,7 @@ pub struct OpenAiResponsesClient {
     endpoint: Endpoint,
     #[cfg(test)]
     client_lifetime: Arc<()>,
-    base_url: String,
+    pub(crate) base_url: String,
     /// Включает SSE-стрим на `/responses`. Управляется через поле
     /// `stream` в provider config. Provider profiles по умолчанию включают
     /// streaming; `stream = false` оставляет non-stream fallback.

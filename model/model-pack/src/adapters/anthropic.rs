@@ -61,7 +61,7 @@ fn text_part<'a>(raw: impl Into<std::borrow::Cow<'a, str>>) -> Option<ContentPar
 pub struct AnthropicMessagesClient {
     http: reqwest::Client,
     secret_config: Value,
-    base_url: String,
+    pub(crate) base_url: String,
     api_version: String,
     auth: AnthropicAuth,
     /// Включает SSE-стрим через `"stream": true` в body. Управляется

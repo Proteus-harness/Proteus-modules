@@ -23,6 +23,8 @@ use crate::{
     fake::FakeModelClient,
 };
 
+mod reasoning;
+
 struct ProviderModule {
     runtime: tokio::runtime::Runtime,
     provider: Provider,
@@ -183,15 +185,17 @@ impl ModelModule for ProviderModule {
 
     fn stream(
         &self,
-        input: ProcessModelInput,
+        mut input: ProcessModelInput,
         host: &dyn ModelModuleHost,
     ) -> ProcessModuleResult<ProcessModelOutput> {
         self.runtime.block_on(async {
             let mut count = 0;
-            let terminal = tokio::select! {
+            let origin = reasoning::Origin::new(&self.provider, &input.request.model);
+            let mut terminal = tokio::select! {
                 biased;
                 _ = wait_for_cancellation(host) => return Err(ProcessModuleError::new("model invocation canceled")),
                 result = async {
+                    origin.prepare(&mut input.request.messages);
                     let mut stream = match self.provider.stream(input).await {
                         Ok(stream) => stream,
                         Err(err) => return Ok(ProcessModelTerminal::RequestError { failure: ModelFailure::from_error(&err) }),
@@ -201,7 +205,10 @@ impl ModelModule for ProviderModule {
                             Ok(ModelStreamEvent::Response { response }) => return Ok(ProcessModelTerminal::Response { response }),
                             Ok(ModelStreamEvent::Error { failure }) => return Ok(ProcessModelTerminal::StreamError { failure }),
                             Err(err) => return Ok(ProcessModelTerminal::RequestError { failure: ModelFailure::from_error(&err) }),
-                            Ok(event) => {
+                            Ok(mut event) => {
+                                if let ModelStreamEvent::MessageCompleted { message } = &mut event {
+                                    origin.record(message);
+                                }
                                 host.emit(ProcessModelEvent { sequence: count, event })?;
                                 count = count.checked_add(1).ok_or_else(|| ProcessModuleError::new("model event sequence overflow"))?;
                             }
@@ -212,6 +219,7 @@ impl ModelModule for ProviderModule {
                     })
                 } => result?,
             };
+            origin.record_terminal(&mut terminal);
             Ok(ProcessModelOutput { event_count: count, terminal })
         })
     }

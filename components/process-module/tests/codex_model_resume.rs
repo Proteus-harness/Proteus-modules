@@ -292,6 +292,64 @@ fn use_subscription(config: &mut AppConfig, root: &Path) {
     model["auth_file"] = json!(auth_file);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_switch_keeps_the_visible_turn_and_tool_pair_but_not_foreign_reasoning() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("probe.txt"), "fixture-file-content\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = config(&format!("http://{}", listener.local_addr().unwrap()), true);
+    let server = tokio::spawn(serve(listener, true));
+    let path = root.path().join("config.json");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    CHILD.run(root.path()).await;
+
+    // Even an unchanged model alias, name and URL can now use another adapter.
+    use_subscription(&mut config, root.path());
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    CHILD.run(root.path()).await;
+    let requests = server.await.unwrap();
+    assert!(
+        requests[1]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["encrypted_content"] == "opaque-first+/=")
+    );
+    let input = requests[2]["input"].as_array().unwrap();
+    assert!(input.iter().all(|item| item["type"] != "reasoning"));
+    assert!(input.windows(2).any(|pair| {
+        pair[0]["type"] == "function_call"
+            && pair[0]["call_id"] == "call_read"
+            && pair[1]["type"] == "function_call_output"
+            && pair[1]["call_id"] == "call_read"
+            && pair[1]["output"]
+                .as_str()
+                .is_some_and(|s| s.contains("fixture-file-content"))
+    }));
+    assert!(
+        input
+            .iter()
+            .any(|item| item["content"][0]["text"] == "Готово.")
+    );
+    let note: Value =
+        serde_json::from_slice(&std::fs::read(root.path().join("resume.json")).unwrap()).unwrap();
+    let store =
+        crate::session_storage::open(PathBuf::from(note["session_dir"].as_str().unwrap())).unwrap();
+    let projection = store.load_projection().unwrap();
+    let signatures = projection
+        .history
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match &p.payload {
+            ContentPart::Reasoning { signature, .. } => signature.as_deref(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(signatures, ["opaque-first+/=", "opaque-second+/="]);
+}
+
 async fn check_resume(streaming: bool, subscription: bool) {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("workspace")).unwrap();
