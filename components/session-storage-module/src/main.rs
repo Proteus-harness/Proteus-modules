@@ -7,9 +7,10 @@ use proteus_module_sdk::{
     contracts::contracts::{
         PROCESS_SESSION_STORAGE_EXECUTE_METHOD, ProcessComponentExportInitialize,
         ProcessComponentExportManifest, SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
-        SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE, SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
-        SESSION_STORAGE_DISPLAY_TAIL_FEATURE, SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
-        SessionStorageRequest, SessionStorageResponse,
+        SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE, SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
+        SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+        SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE, SessionStorageRequest,
+        SessionStorageResponse,
     },
     contracts::storage::journal::{HistoryMutationKind, JournalEntry},
     hosts::HostBridge,
@@ -65,6 +66,7 @@ struct StorageExport {
     compact_commit_ack: bool,
     commit_prefix: bool,
     checkpoint_suffix: bool,
+    checkpoint_rebase: bool,
     model_request_summary: bool,
 }
 
@@ -81,6 +83,11 @@ impl Export for StorageExport {
             manifest
                 .module_features
                 .push(SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE.into());
+        }
+        if self.checkpoint_rebase {
+            manifest
+                .module_features
+                .push(SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE.into());
         }
         manifest
     }
@@ -132,15 +139,18 @@ impl Export for StorageExport {
         }
         if let SessionStorageRequest::Commit { commit } = &request
             && let JournalEntry::HistoryMutated(mutation) = &commit.entry
-            && matches!(
-                mutation.mutation,
-                HistoryMutationKind::CheckpointSuffix { .. }
-            )
         {
-            ensure!(
-                self.checkpoint_suffix,
-                "checkpoint suffix was not negotiated"
-            );
+            match mutation.mutation {
+                HistoryMutationKind::CheckpointSuffix { .. } => ensure!(
+                    self.checkpoint_suffix,
+                    "checkpoint suffix was not negotiated"
+                ),
+                HistoryMutationKind::CheckpointRebase { .. } => ensure!(
+                    self.checkpoint_rebase,
+                    "checkpoint rebase was not negotiated"
+                ),
+                _ => {}
+            }
         }
         let service = &self.backend.0;
         let entry_digest = if let Some(prefix) = prefix {
@@ -214,6 +224,11 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         .host_features
         .iter()
         .any(|feature| feature == SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE);
+    let checkpoint_rebase = checkpoint_suffix
+        && binding
+            .host_features
+            .iter()
+            .any(|feature| feature == SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE);
     let standard = SessionStorageExport::new(binding, backend.clone())?;
     let features = standard.manifest().module_features;
     let projection_negotiated = features
@@ -230,6 +245,7 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         compact_commit_ack,
         commit_prefix,
         checkpoint_suffix,
+        checkpoint_rebase,
         model_request_summary: features
             .iter()
             .any(|feature| feature == SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE),
