@@ -219,14 +219,12 @@ fn handle_search(
         .filter(|tool| safety_matches(tool, safety))
         .enumerate()
         .map(|(ordinal, tool)| (lexical_score(tool, &query_terms, [5.0, 1.5, 0.5]), ordinal, tool))
-        .filter(|(score, _, _)| *score > 0.0)
-        .collect::<Vec<_>>();
-
-    drop(query_terms);
+        .filter(|(score, _, _)| *score > 0.0);
     let matches = top_search_matches(ranked, limit, |tool| tool.name.as_str())
         .into_iter()
         .map(|(score, _, tool)| take_search_match(tool, score))
         .collect();
+    drop(query_terms);
     let searched = tools.len();
     // Only the compact matches are needed while encoding the reply.
     drop(tools);
@@ -241,10 +239,10 @@ fn handle_search(
 }
 
 // The original stable sort retained discovery order for equal names and
-// scores. Include that ordinal before partitioning, so ties at the cutoff
+// scores. Include that ordinal in the ranking so ties at the cutoff
 // select exactly the same entries.
 fn top_search_matches<T>(
-    mut ranked: Vec<(f32, usize, T)>,
+    ranked: impl IntoIterator<Item = (f32, usize, T)>,
     limit: usize,
     name: impl Fn(&T) -> &str,
 ) -> Vec<(f32, usize, T)> {
@@ -254,12 +252,24 @@ fn top_search_matches<T>(
             .then_with(|| name(&left.2).cmp(name(&right.2)))
             .then_with(|| left.1.cmp(&right.1))
     };
-    if ranked.len() > limit {
-        ranked.select_nth_unstable_by(limit, &compare);
-        ranked.truncate(limit);
+    // The public limit is 1..=20. Maintain just that sorted prefix; most
+    // candidates after warmup need a single comparison with the last item.
+    let mut best = std::collections::VecDeque::with_capacity(limit);
+    for row in ranked {
+        if best.len() == limit {
+            if best.back().is_none_or(|tail| !compare(&row, tail).is_lt()) {
+                continue;
+            }
+            best.pop_back();
+        }
+        if best.front().is_some_and(|head| compare(&row, head).is_lt()) {
+            best.push_front(row);
+        } else {
+            let at = best.partition_point(|item| !compare(item, &row).is_gt());
+            best.insert(at, row);
+        }
     }
-    ranked.sort_unstable_by(compare);
-    ranked
+    best.into()
 }
 
 fn handle_describe(
@@ -464,7 +474,12 @@ fn search_cutoff_matches_stable_full_sort() {
     sorted.sort_by(|left, right| {
         right.0.partial_cmp(&left.0).unwrap().then_with(|| left.2.cmp(right.2))
     });
-    for count in 1..=20 {
-        assert_eq!(top_search_matches(rows.clone(), count, |name| name), sorted[..count]);
+    for count in 0..=20 {
+        for prefix in [0, 1, 8, 20, rows.len()] {
+            let expected: Vec<_> = sorted.iter().filter(|row| row.1 < prefix)
+                .take(count).copied().collect();
+            let best = top_search_matches(rows[..prefix].iter().copied(), count, |name| name);
+            assert_eq!(best, expected);
+        }
     }
 }

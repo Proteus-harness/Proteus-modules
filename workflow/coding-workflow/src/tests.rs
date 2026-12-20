@@ -48,6 +48,7 @@ pub(super) struct FakeHost {
     requests: Mutex<Vec<CanonicalModelRequest>>,
     responses: Mutex<VecDeque<CanonicalModelResponse>>,
     model_failures: Mutex<VecDeque<(usize, ProcessModuleError)>>,
+    fail_before_cursor: bool,
     context_text: Mutex<Option<String>>,
     context_builds: Mutex<Vec<AgentTask>>,
     visible_tools: Mutex<Vec<ToolSpec>>,
@@ -171,6 +172,7 @@ impl WorkflowModuleHost for FakeHost {
         use proteus_contracts::contracts::WorkflowModelStreamItem;
         let item = match self.complete_model(request) {
             Ok(response) => WorkflowModelStreamItem::Response { response },
+            Err(error) if self.fail_before_cursor => return Err(error),
             Err(error) => match error.model_failure {
                 Some(failure) => WorkflowModelStreamItem::Error { failure },
                 None => return Err(error),

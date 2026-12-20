@@ -15,6 +15,7 @@ use crate::{
     codex_tools::CodexToolRun,
     config::CodexLoopConfig,
     host::{emit_event, ensure_not_cancelled},
+    sampling::with_sampling_history,
     scaffold::TurnScaffold,
     token_accounting::{finish_usage, request_token_usage_snapshot},
 };
@@ -38,8 +39,16 @@ pub(crate) fn complete_sampling_request(
                 model: request.model.clone(),
             },
         )?;
-        let estimate = request_token_usage_snapshot(request, None, "codex_loop");
-        let error = match crate::codex_stream::sample(host, input, turn, request, tools) {
+        let (estimate, cursor) =
+            with_sampling_history(request, &mut turn.model_messages, |request| {
+                (
+                    request_token_usage_snapshot(request, None, "codex_loop"),
+                    host.start_model_stream(request),
+                )
+            });
+        let error = match cursor.and_then(|cursor| {
+            crate::codex_stream::sample(host, input, turn, request, tools, cursor)
+        }) {
             Ok(response) => {
                 emit_event(
                     host,
@@ -59,10 +68,7 @@ pub(crate) fn complete_sampling_request(
         if !config.allows_retry(retries) {
             return Err(error);
         }
-        // The turn already owns accepted progress. Keep only the reusable slots
-        // of the failed request during checkpoint I/O and backoff.
         drop(error);
-        request.messages.clear();
         // Persist accepted progress before waiting: a canceled reconnect must
         // leave the same completed history available to a cold reader.
         turn.checkpoint(host, &[])?;
@@ -71,6 +77,5 @@ pub(crate) fn complete_sampling_request(
             .map(Duration::from_millis)
             .unwrap_or_else(|| retry_delay(retries));
         wait_for_retry(delay, || ensure_not_cancelled(host))?;
-        request.messages.clone_from(&turn.model_messages);
     }
 }

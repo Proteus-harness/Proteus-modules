@@ -104,9 +104,9 @@ impl TurnScaffold {
         self.checkpoint_projected(host, execution_calls)
     }
 
-    pub(crate) fn request_history(&self) -> crate::host::RequestHistory<'_> {
+    pub(crate) fn request_history(&mut self) -> crate::host::RequestHistory<'_> {
         crate::host::RequestHistory {
-            messages: &self.model_messages,
+            messages: &mut self.model_messages,
             continuation_estimate: self.continuation_estimate.as_ref(),
         }
     }

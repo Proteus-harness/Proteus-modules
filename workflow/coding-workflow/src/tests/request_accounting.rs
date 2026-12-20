@@ -517,7 +517,7 @@ fn preparation_sources_and_recorded_estimates_survive_request_building_and_resum
         let prepared = request_from_state(
             &input,
             &host,
-            RequestHistory::fresh(&[checkpoint.clone()]),
+            RequestHistory::fresh(&mut vec![checkpoint.clone()]),
             RequestStage::CodexPreTurn { context_hint: hint },
         )
         .unwrap();
@@ -659,7 +659,7 @@ fn fresh_usage_takes_precedence_over_an_older_restored_hint_for_checkpoint_histo
     request_from_state(
         &input,
         &host,
-        RequestHistory::fresh(&[checkpoint]),
+        RequestHistory::fresh(&mut vec![checkpoint]),
         RequestStage::CodexFollowUp {
             last_usage: Some(&last),
             context_hint: Some(100),
@@ -676,23 +676,62 @@ fn fresh_usage_takes_precedence_over_an_older_restored_hint_for_checkpoint_histo
 fn first_sampling_keeps_messages_without_running_preparation() {
     let input = workflow_input("continue the note");
     let host = FakeHost::default();
-    let messages = [
+    let mut messages = vec![
         CanonicalMessage::text(MessageRole::Assistant, "previous\nзаметка 🦀"),
         input.history[0].clone(),
     ];
-    let prepared = request_from_state(
+    let original = messages.clone();
+    let ptr = messages.as_ptr();
+    let mut prepared = request_from_state(
         &input,
         &host,
-        RequestHistory::fresh(&messages),
+        RequestHistory::fresh(&mut messages),
         RequestStage::CodexFirst {
             trigger_tokens: Some(4200),
         },
     )
     .expect("first sampling request");
-    assert_eq!(prepared.request.messages, messages);
+    let result =
+        crate::sampling::with_sampling_history(&mut prepared.request, &mut messages, |request| {
+            assert_eq!(request.messages, original);
+            assert_eq!(request.messages.as_ptr(), ptr);
+            Err::<(), _>("stream disconnected")
+        });
+    assert!(result.is_err());
+    assert_eq!(messages.as_ptr(), ptr);
+    assert_eq!(messages, original);
+    assert!(prepared.request.messages.is_empty());
     assert_eq!(prepared.request.metadata["compaction_trigger_tokens"], 4200);
     assert!(prepared.compaction.is_none());
     assert!(prepared.preparation_target.is_none());
     assert!(host.compactions.lock().unwrap().is_empty());
     assert_eq!(host.tool_selections.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn preparation_restores_history_on_host_and_validation_errors() {
+    let input = workflow_input("current");
+    for fail_on_host in [true, false] {
+        let host = if fail_on_host {
+            FakeHost {
+                compaction_failure: Some(ProcessModuleError::new("unavailable")),
+                ..Default::default()
+            }
+        } else {
+            FakeHost::default().with_compaction_outputs(vec![
+                proteus_contracts::contracts::ContextPreparationOutput::unchanged(Vec::new()),
+            ])
+        };
+        let mut messages = input.history.clone();
+        let original = messages.as_ptr();
+        let result = request_from_state(
+            &input,
+            &host,
+            RequestHistory::fresh(&mut messages),
+            RequestStage::CodexPreTurn { context_hint: None },
+        );
+        assert!(result.is_err());
+        assert_eq!(messages, input.history);
+        assert_eq!(messages.as_ptr(), original);
+    }
 }

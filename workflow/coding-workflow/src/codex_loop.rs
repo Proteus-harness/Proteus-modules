@@ -76,12 +76,16 @@ fn run_loop(
         } else {
             RequestStage::CodexPreTurn { context_hint }
         };
-        let mut prepared = request_from_state(
+        // Exclude the current user and any later rows without cloning the prefix.
+        let current = turn.model_messages.split_off(current_user_position);
+        let prepared = request_from_state(
             input,
             host,
-            crate::host::RequestHistory::fresh(&turn.model_messages[..current_user_position]),
+            crate::host::RequestHistory::fresh(&mut turn.model_messages),
             stage,
-        )?;
+        );
+        turn.model_messages.extend(current);
+        let mut prepared = prepared?;
         let mut compacted = std::mem::take(&mut prepared.request.messages);
         if prepared
             .compaction
@@ -128,8 +132,7 @@ fn run_loop(
     loop {
         let mut prepared = if first_sampling {
             first_sampling = false;
-            if let Some(mut request) = first_request.take() {
-                request.messages = turn.model_messages.clone();
+            if let Some(request) = first_request.take() {
                 PreparedRequest {
                     request,
                     compaction: None,
@@ -165,7 +168,7 @@ fn run_loop(
             last_usage = None;
             context_hint = None;
             turn.checkpoint(host, &[])?;
-            prepared.request.messages = turn.model_messages.clone();
+            // Stream startup will borrow the acknowledged projection.
         }
         let mut request = prepared.request;
         let response =

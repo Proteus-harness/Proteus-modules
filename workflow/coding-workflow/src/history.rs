@@ -57,9 +57,37 @@ pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage
             inserts.push((index + 1, aborted(id)));
         }
     }
-    for (index, output) in inserts.into_iter().rev() {
-        messages.insert(index, output);
+    insert_ordered(messages, inserts);
+}
+
+/// Positions refer to the original history. Preserve arrival order at equal
+/// positions without shifting the whole remaining conversation for each edit.
+pub(super) fn insert_ordered(
+    messages: &mut Vec<CanonicalMessage>,
+    inserts: Vec<(usize, CanonicalMessage)>,
+) {
+    if inserts.is_empty() {
+        return;
     }
+    let mut start = inserts[0].0;
+    messages.reserve_exact(inserts.len());
+    if start == messages.len() {
+        messages.extend(inserts.into_iter().map(|(_, row)| row));
+        return;
+    }
+    if inserts.len() <= 4 {
+        for (index, row) in inserts.into_iter().rev() {
+            messages.insert(index, row);
+        }
+        return;
+    }
+    let mut tail = messages.split_off(start).into_iter();
+    for (index, row) in inserts {
+        messages.extend(tail.by_ref().take(index - start));
+        messages.push(row);
+        start = index;
+    }
+    messages.extend(tail);
 }
 
 pub(crate) fn current_user_index(

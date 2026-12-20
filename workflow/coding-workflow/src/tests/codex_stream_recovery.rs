@@ -171,3 +171,35 @@ fn completed_tools_are_drained_before_terminal_model_failure() {
         assert_eq!(host.requests.lock().unwrap().len(), 1);
     }
 }
+
+#[test]
+fn reconnect_before_cursor_restores_initial_and_follow_up_history() {
+    let mut input = workflow_input("read once");
+    input.config = json!({"stream_max_retries": 1});
+    let call = ToolCall::new(new_call_id(), "read_file", json!({"path": "src/lib.rs"}));
+    let read = test_tool("read_file", "Read file", ToolSafety::ReadOnly);
+    let mut host = FakeHost::with_responses(vec![tool_call_response(call.clone())])
+        .with_tools(vec![read.clone()], vec![read]);
+    host.fail_before_cursor = true;
+    let error = ProcessModuleError::from_model_failure(ModelFailure::new(
+        ModelFailureKind::Retryable {
+            retry_delay_ms: Some(0),
+        },
+        "stream unavailable",
+    ));
+    *host.model_failures.lock().unwrap() = VecDeque::from([(1, error.clone()), (3, error)]);
+    let output = CodingCodexLoopWorkflow.run(input, &mut host).unwrap();
+    let requests = host.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[2], requests[3]);
+    assert_eq!(host.executed_calls.lock().unwrap().as_slice(), &[call]);
+    let results = |rows: &[CanonicalMessage]| {
+        rows.iter()
+            .flat_map(|m| &m.parts)
+            .filter(|part| matches!(&part.payload, ContentPart::ToolResult { .. }))
+            .count()
+    };
+    assert_eq!(results(&requests[3].messages), 1);
+    assert_eq!(results(&output.new_messages), 1);
+}

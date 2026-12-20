@@ -1,4 +1,4 @@
-//! Shared sampling lifecycle for the non-streaming reference workflows.
+//! Shared history loans and the lifecycle of non-streaming reference workflows.
 //!
 //! Phase selection and history/tool-result ownership remain with the caller.
 use crate::{
@@ -55,20 +55,30 @@ pub(crate) fn sample_step(
     )? {
         *last_usage = None;
         turn.checkpoint(host, &[])?;
-        // Non-streaming sampling cannot update the turn during this call.
-        // Lend the acknowledged projection, not the pre-checkpoint candidate.
-        let mut loan = HistoryLoan {
-            request: prepared.request,
-            messages: &mut turn.model_messages,
-        };
-        loan.request.messages = std::mem::take(loan.messages);
-        return sample(&mut loan.request);
     }
-    sample(&mut prepared.request)
+    with_sampling_history(&mut prepared.request, &mut turn.model_messages, sample)
+}
+
+/// Initial Codex requests, accepted replacements and reconnects use the latest
+/// acknowledged history. Otherwise the request owns a validated candidate.
+/// Stream dispatch only needs controls and tools once startup completes.
+pub(super) fn with_sampling_history<T>(
+    request: &mut CanonicalModelRequest,
+    messages: &mut Vec<CanonicalMessage>,
+    sample: impl FnOnce(&mut CanonicalModelRequest) -> T,
+) -> T {
+    if !request.messages.is_empty() {
+        let result = sample(request);
+        request.messages = Vec::new();
+        return result;
+    }
+    request.messages = std::mem::take(messages);
+    let loan = HistoryLoan { request, messages };
+    sample(loan.request)
 }
 
 struct HistoryLoan<'a> {
-    request: CanonicalModelRequest,
+    request: &'a mut CanonicalModelRequest,
     messages: &'a mut Vec<CanonicalMessage>,
 }
 
@@ -109,7 +119,8 @@ pub(crate) fn checkpoint_output_text(
     response: CanonicalModelResponse,
     rendered: Result<Option<String>, ProcessModuleError>,
 ) -> Result<String, ProcessModuleError> {
-    turn.model_messages.extend(response.messages.iter().cloned());
+    turn.model_messages
+        .extend(response.messages.iter().cloned());
     turn.persistent_messages.extend(response.messages);
     turn.checkpoint(host, &[])?;
     Ok(output_text_from_rendered(
