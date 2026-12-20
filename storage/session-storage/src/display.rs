@@ -16,7 +16,7 @@ use proteus_contracts::{
 use serde::Serialize;
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Seek, Write},
+    io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
 };
 
 /// A full history mutation ends a backwards tail scan; an append does not.
@@ -28,6 +28,9 @@ pub(crate) fn tail_history_is_baseline(entry: &JournalEntry) -> Option<bool> {
 }
 
 pub(crate) const MAX_STAGING_BYTES: u64 = 512 * 1024 * 1024;
+// One (last visible sequence, next line offset) per 64 KiB or more.
+// The shared staging budget bounds the complete index payload at 128 KiB.
+const DISPLAY_SEEK_STRIDE: u64 = 64 * 1024;
 // Keep at most one small scratch buffer per request, not per open snapshot.
 const MAX_REUSABLE_LINE_CAPACITY: usize = 8 * 1024;
 // Crossing the baseline limit would stage every subsequent full checkpoint
@@ -39,6 +42,7 @@ pub(crate) struct DisplayWriter {
     budget: u64,
     append_records: u64,
     last_staged_seq: u64,
+    seek_points: Vec<(u64, u64)>,
     checkpoint: Option<CheckpointBaseline>,
     // These are capacity hints from bytes successfully staged, not an index
     // of record identities or trusted read sizes.
@@ -85,6 +89,7 @@ impl DisplayWriter {
             budget,
             append_records: 0,
             last_staged_seq: 0,
+            seek_points: Vec::new(),
             checkpoint: None,
             large_lines: Vec::new(),
         })
@@ -219,6 +224,10 @@ impl DisplayWriter {
         );
         self.writer.write_all(b"\n")?;
         self.last_staged_seq = record.session_seq;
+        let offset = self.budget - self.writer.remaining;
+        if offset - self.seek_points.last().map_or(0, |point| point.1) >= DISPLAY_SEEK_STRIDE {
+            self.seek_points.push((record.session_seq, offset));
+        }
         if matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.mutation == HistoryMutationKind::Append)
         {
             self.append_records += 1;
@@ -307,6 +316,7 @@ impl DisplayWriter {
             bytes,
             after: None,
             pending: None,
+            seek_points: self.seek_points.into_boxed_slice(),
             large_lines: (!self.large_lines.is_empty()).then(|| {
                 Box::new(LargeStageLines {
                     lengths: self.large_lines,
@@ -672,6 +682,7 @@ pub(crate) struct DisplayRecords {
     pub(crate) bytes: u64,
     after: Option<u64>,
     pending: Option<(JournalRecord, usize)>,
+    seek_points: Box<[(u64, u64)]>,
     last_staged_seq: u64,
     large_lines: Option<Box<LargeStageLines>>,
 }
@@ -763,19 +774,21 @@ impl DisplayRecords {
             after <= final_seq,
             "display cursor is past the snapshot prefix"
         );
-        // The stage is immutable and ordered. A later cursor can skip from
-        // here, including any pending lookahead; only a backward seek or
-        // an unpositioned reader needs to start over.
-        if self.after.is_none_or(|previous| after < previous) {
-            self.reader.rewind()?;
-            self.pending = None;
-            if let Some(lines) = &mut self.large_lines {
-                lines.offset = 0;
+        // Keep the sequential fast path, including its pending lookahead.
+        // On a jump skip only complete rows from this immutable private stage.
+        // Invalidate the cursor before any fallible seek or read.
+        let previous = self.after.take();
+        if previous != Some(after) {
+            let end = self.seek_points.partition_point(|&(seq, _)| seq <= after);
+            let (anchor, offset) = self.seek_points[..end].last().copied().unwrap_or_default();
+            if previous.is_none_or(|seq| after < seq || anchor > seq) {
+                self.reader.seek(SeekFrom::Start(offset))?;
+                self.pending = None;
+                if let Some(lines) = &mut self.large_lines {
+                    lines.offset = offset;
+                }
             }
         }
-        // Until a complete page succeeds, any error (including a partial
-        // read) forces the next request to rewind both the stage and its hints.
-        self.after = None;
         let mut records = Vec::new();
         let mut line = Vec::new();
         let mut bytes = 0;
@@ -824,6 +837,97 @@ pub(crate) fn state_fits(state: &StorageResumeState) -> bool {
         "display state exceeds byte budget",
     );
     serde_json::to_writer(out, state).is_ok()
+}
+
+#[cfg(test)]
+fn stage_with_hidden_rows(rows: u64, text_bytes: usize) -> DisplayRecords {
+    use proteus_contracts::{
+        domain::*,
+        model_standard::MessageRole,
+        storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION},
+    };
+
+    let mut writer = DisplayWriter::new(MAX_STAGING_BYTES, None).unwrap();
+    let id = new_session_id();
+    for n in 1..=rows {
+        let record = JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_id: id,
+            session_seq: 2 * n,
+            timestamp_ms: 23,
+            execution_id: None,
+            thread_id: None,
+            turn_id: None,
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: n - 1,
+                new_revision: n,
+                mutation: HistoryMutationKind::Append,
+                messages: vec![CanonicalMessage::text(
+                    MessageRole::User,
+                    "x".repeat(text_bytes),
+                )],
+                compaction: None,
+                tool_results: vec![],
+            }),
+        };
+        writer.push(&record, false).unwrap();
+    }
+    writer
+        .finish_projection(StorageRevision {
+            session_seq: 2 * rows + 1,
+            history_revision: rows,
+        })
+        .unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_display_seeks_respect_hidden_rows_and_page_boundaries() {
+    let mut stage = stage_with_hidden_rows(100, 4096);
+    assert!(stage.seek_points.len() >= 5);
+    assert!(stage.seek_points.len() as u64 <= stage.bytes / DISPLAY_SEEK_STRIDE);
+    let anchor = stage.seek_points[3].0;
+    for after in [anchor, anchor + 6, 3, anchor - 1, 191, 200, 201, 0] {
+        let (page, next) = stage.page(201, after, 3).unwrap();
+        let expected: Vec<_> = (1..=100)
+            .map(|n| 2 * n)
+            .filter(|&seq| seq > after)
+            .take(3)
+            .collect();
+        assert_eq!(
+            page.iter().map(|row| row.session_seq).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(next, expected.last().copied().filter(|&seq| seq < 200));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "manual comparison of deep page seeks on the same 50k-row stage"]
+fn measure_sparse_display_seeks() {
+    let mut stage = stage_with_hidden_rows(50_000, 128);
+    let mut index = Box::default();
+    eprintln!(
+        "stage_bytes={} index_bytes={}",
+        stage.bytes,
+        std::mem::size_of_val(&*stage.seek_points)
+    );
+    for _ in 0..4 {
+        for indexed in [true, false] {
+            assert_eq!(stage.page(100_001, 0, 1).unwrap().0[0].session_seq, 2);
+            let start = std::time::Instant::now();
+            let (page, next) = stage.page(100_001, 99_872, 64).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(page.len(), 64);
+            assert_eq!(page[0].session_seq, 99_874);
+            assert_eq!(page.last().unwrap().session_seq, 100_000);
+            assert_eq!(next, None);
+            eprintln!("indexed={indexed} time={elapsed:?}");
+            std::mem::swap(&mut index, &mut stage.seek_points);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -356,7 +356,8 @@ fn visit_tail(
 ) -> Result<()> {
     use std::sync::mpsc::sync_channel;
     const BLOCK: usize = 512 * 1024;
-    const BLOCKS: usize = 24;
+    const BLOCKS: usize = 8;
+    const BATCH: usize = 64 * 1024;
     let Some(hash) = fingerprint else {
         return tail.visit_after(after, visit);
     };
@@ -376,17 +377,32 @@ fn visit_tail(
                 }
             }
         })?;
+        // Digest boundaries are independent of journal rows. Batch short
+        // records in order instead of waking the worker for each one.
+        let acquire = || pool.recv().context("Conversation fingerprint stopped");
+        let send = |buf| {
+            submit
+                .send(buf)
+                .map_err(|_| anyhow::anyhow!("Conversation fingerprint stopped"))
+        };
+        let mut buf = acquire()?;
         let result = tail.visit_after(after, |row| {
             for part in row.body.chunks(BLOCK) {
-                let mut buf = pool.recv().context("Conversation fingerprint stopped")?;
-                buf.reserve_exact(part.len());
+                if buf.len() + part.len() > BLOCK {
+                    send(std::mem::take(&mut buf))?;
+                    buf = acquire()?;
+                }
+                let capacity = (buf.len() + part.len()).max(BATCH);
+                buf.reserve_exact(capacity - buf.len());
                 buf.extend_from_slice(part);
-                submit
-                    .send(buf)
-                    .map_err(|_| anyhow::anyhow!("Conversation fingerprint stopped"))?;
+                if buf.len() >= BATCH {
+                    send(std::mem::take(&mut buf))?;
+                    buf = acquire()?;
+                }
             }
             visit(row)
         });
+        let result = result.and_then(|()| if buf.is_empty() { Ok(()) } else { send(buf) });
         drop(submit);
         worker
             .join()
@@ -1006,6 +1022,51 @@ impl WriterBackend {
         let _ = checkpoint::backup(self, false);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn batched_tail_preserves_the_fingerprint_across_record_boundaries() {
+    use crate::tests::Fixture;
+
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    f.append(vec![crate::tests::text("base")]);
+    let path = f.descriptor.local_path.as_ref().unwrap();
+    let id = f.descriptor.session.session_id;
+    f.service
+        .execute(SessionStorageRequest::ReleaseWriter { lease: f.lease })
+        .unwrap();
+    activate_conversation(path, id).unwrap();
+    let owner = owner(path).unwrap().unwrap();
+    let binding = prepared::carrier(&owner.launch);
+    let mut previous = position(owner.source_revision);
+    let base = previous.session_seq;
+    let mut writer = CanonicalWriter::open(&owner.root, &binding, base).unwrap();
+    let mut expected = HashContext::new();
+    expected.update(b"prefix");
+    for size in [17, 5, 64 * 1024, 7, 1024 * 1024 + 3, 19] {
+        let body = vec![size as u8; size];
+        expected.update(&body);
+        let current = CanonicalRevision {
+            session_seq: previous.session_seq + 1,
+            ..previous
+        };
+        writer
+            .append(CanonicalAppend {
+                previous,
+                current,
+                record_id: Uuid::new_v4(),
+                body: &body,
+            })
+            .unwrap();
+        previous = current;
+    }
+    drop(writer);
+    let mut actual = HashContext::new();
+    actual.update(b"prefix");
+    let tail = open_tail(&owner).unwrap();
+    visit_tail(&tail, base, Some(&mut actual), |_| Ok(())).unwrap();
+    assert_eq!(actual.finalize(), expected.finalize());
 }
 
 #[cfg(test)]
