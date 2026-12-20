@@ -149,12 +149,16 @@ impl Fold {
     /// The new tail may still be hot during a transactional checkpoint.
     /// Do not read the preceding pages merely to refuse an oversized write.
     pub(crate) fn payload_at_least(&self, minimum: usize) -> bool {
-        let remaining = minimum.saturating_sub(self.residency.measured());
-        remaining == 0
-            || remaining_payload_bytes(
-                &self.validation.history()[self.residency.sizes.len()..],
-                remaining,
-            ) == 0
+        self.payload_bytes_up_to(minimum) == minimum
+    }
+
+    pub(super) fn payload_bytes_up_to(&self, limit: usize) -> usize {
+        let remaining = limit.saturating_sub(self.residency.measured());
+        if remaining == 0 {
+            return limit;
+        }
+        let tail = &self.validation.history()[self.residency.sizes.len()..];
+        limit - remaining_payload_bytes(tail, remaining)
     }
 }
 

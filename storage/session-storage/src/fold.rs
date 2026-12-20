@@ -132,8 +132,16 @@ impl Fold {
         mut bytes: Vec<u8>,
         limit: usize,
     ) -> Result<Option<Vec<u8>>> {
-        if self.payload_at_least(limit) {
+        let payload = self.payload_bytes_up_to(limit);
+        if payload == limit {
             return Ok(None);
+        }
+        // Reuse the admission count, including the unpaged tail. Growing from
+        // the first string can copy the entire checkpoint for a final field.
+        // Allow a little room for JSON and projections without a sizing pass
+        // over cold pages. The limited writer still checks the actual bytes.
+        if payload >= SESSION_STORAGE_PAGE_BYTE_BUDGET / 2 {
+            bytes.reserve_exact(payload.saturating_add(payload / 16).min(limit));
         }
         let maximum = bytes.len().saturating_add(limit);
         let out = CheckpointBuffer {
@@ -338,6 +346,59 @@ fn checkpoint_limit_excludes_header_and_avoids_doubling_the_buffer() {
         assert!(encoded.capacity() <= prefix + limit);
         assert!(fold.checkpoint_json(header, limit - 1).unwrap().is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn large_checkpoint_sizes_from_both_paged_rows_and_the_unmeasured_tail() {
+    use proteus_contracts::{
+        domain::{new_record_id, new_session_id, new_thread_id},
+        model_standard::MessageRole,
+        storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION},
+    };
+    let id = new_session_id();
+    let thread_id = Some(new_thread_id());
+    let append = |previous_revision, messages| JournalRecord {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        record_id: new_record_id(),
+        session_seq: previous_revision + 1,
+        timestamp_ms: 17,
+        session_id: id,
+        execution_id: None,
+        thread_id,
+        turn_id: None,
+        entry: JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision,
+            new_revision: previous_revision + 1,
+            mutation: HistoryMutationKind::Append,
+            messages,
+            compaction: None,
+            tool_results: vec![],
+        }),
+    };
+    let row = || CanonicalMessage::text(MessageRole::Assistant, "x".repeat(256 * 1024));
+    let mut fold = Fold::default();
+    fold.apply(id, &append(0, (0..12).map(|_| row()).collect()))
+        .unwrap();
+    fold.evict_history();
+    assert!(fold.validation.history()[0].parts.is_cold());
+    fold.apply(id, &append(1, vec![row()])).unwrap();
+
+    let header = vec![42; 160];
+    let json = serde_json::to_vec(&fold).unwrap();
+    let encoded = fold
+        .checkpoint_json(header.clone(), 4 * SESSION_STORAGE_PAGE_BYTE_BUDGET)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&encoded[..header.len()], header);
+    assert_eq!(&encoded[header.len()..], json);
+    assert!(encoded.capacity() <= encoded.len() + encoded.len() / 16);
+    assert!(fold.validation.history()[0].parts.is_cold());
+    assert!(
+        fold.checkpoint_json(header, json.len() - 1)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[cfg(test)]
