@@ -19,7 +19,7 @@ use tokio_tungstenite::{
     tungstenite::{
         Message,
         handshake::{client::generate_key, derive_accept_key},
-        protocol::Role,
+        protocol::{Role, frame::coding::CloseCode},
     },
 };
 
@@ -41,8 +41,47 @@ impl Scope {
 #[derive(Default)]
 pub(super) struct Pool {
     idle: Mutex<Option<Parked>>,
-    retry_after: Mutex<Option<Instant>>,
+    cooldown: Mutex<Cooldown>,
 }
+
+// A gateway may accept the upgrade, then return Try Again Later on every
+// response.create. HTTP success does not prove that WebSocket has recovered.
+#[derive(Default)]
+struct Cooldown {
+    until: Option<Instant>,
+    overload_delay: Duration,
+}
+
+impl Cooldown {
+    fn active(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    fn defer(&mut self, now: Instant, overloaded: bool) {
+        const BASE: Duration = Duration::from_secs(300);
+        const LIMIT: Duration = Duration::from_secs(3600);
+        let delay = if overloaded {
+            self.overload_delay = (self.overload_delay * 2).clamp(BASE, LIMIT);
+            self.overload_delay
+        } else {
+            BASE
+        };
+        // A concurrent failure must not shorten an existing cooldown.
+        self.until = self.until.max(Some(now + delay));
+    }
+
+    fn completed(&mut self, now: Instant) {
+        if !self.active(now) {
+            *self = Self::default();
+        }
+    }
+}
+
+enum Disconnect {
+    Closed(CloseCode),
+    Other(&'static str),
+}
+
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ResponsesPool")
@@ -118,14 +157,18 @@ impl Socket {
 }
 
 impl Pool {
-    fn cool_down(&self) {
-        *self.retry_after.lock().unwrap() = Some(Instant::now() + Duration::from_secs(300));
-    }
-
     // A write may have reached the server. Let the workflow decide whether
     // to retry from its checkpoint; only change transport for future calls.
-    fn disconnected(&self, detail: &str) -> ModelFailure {
-        self.cool_down();
+    fn disconnected(&self, reason: Disconnect) -> ModelFailure {
+        let overloaded = matches!(reason, Disconnect::Closed(CloseCode::Again));
+        self.cooldown
+            .lock()
+            .unwrap()
+            .defer(Instant::now(), overloaded);
+        let detail = match reason {
+            Disconnect::Closed(code) => format!("close code {}", u16::from(code)),
+            Disconnect::Other(detail) => detail.to_owned(),
+        };
         ModelFailure::new(
             ModelFailureKind::StreamDisconnected,
             format!("Responses WebSocket disconnected ({detail})"),
@@ -139,12 +182,7 @@ impl Pool {
         auth: &HeaderMap,
         identity: &HeaderMap,
     ) -> Option<Socket> {
-        if self
-            .retry_after
-            .lock()
-            .unwrap()
-            .is_some_and(|t| t > Instant::now())
-        {
+        if self.cooldown.lock().unwrap().active(Instant::now()) {
             return None;
         }
         let mut headers = auth.clone();
@@ -168,7 +206,7 @@ impl Pool {
         let Ok(Ok(wire)) =
             tokio::time::timeout(Duration::from_secs(3), connect(&client.base_url, &headers)).await
         else {
-            self.cool_down();
+            self.cooldown.lock().unwrap().defer(Instant::now(), false);
             return None;
         };
         Some(Socket {
@@ -218,18 +256,20 @@ async fn connect(base: &str, headers: &HeaderMap) -> Result<Wire> {
     Ok(WebSocketStream::from_raw_socket(response.upgrade().await?, Role::Client, None).await)
 }
 
-async fn read(wire: &mut Wire) -> Result<String, String> {
+async fn read(wire: &mut Wire) -> Result<String, Disconnect> {
     loop {
         match wire.next().await {
             Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             // Report the code without exposing arbitrary peer-supplied text.
             Some(Ok(Message::Close(Some(frame)))) => {
-                return Err(format!("close code {}", u16::from(frame.code)));
+                return Err(Disconnect::Closed(frame.code));
             }
-            Some(Ok(Message::Close(None))) | None => return Err("closed without code".into()),
-            Some(Err(_)) => return Err("read failed".into()),
-            Some(Ok(_)) => return Err("unexpected frame".into()),
+            Some(Ok(Message::Close(None))) | None => {
+                return Err(Disconnect::Other("closed without code"));
+            }
+            Some(Err(_)) => return Err(Disconnect::Other("read failed")),
+            Some(Ok(_)) => return Err(Disconnect::Other("unexpected frame")),
         }
     }
 }
@@ -248,7 +288,7 @@ impl Socket {
         self.wire
             .send(Message::Text(send.into()))
             .await
-            .map_err(|_| pool.disconnected("send failed"))?;
+            .map_err(|_| pool.disconnected(Disconnect::Other("send failed")))?;
         // Keep the original only until we know the server recognized the reference.
         let mut full = delta.map(|_| body);
         let events = async_stream::stream! {
@@ -257,11 +297,11 @@ impl Socket {
                 let frame = match tokio::time::timeout(idle, read(&mut self.wire)).await {
                     Ok(Ok(frame)) => frame,
                     Ok(Err(detail)) => {
-                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected(&detail) });
+                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected(detail) });
                         break;
                     }
                     Err(_) => {
-                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected("idle timeout") });
+                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected(Disconnect::Other("idle timeout")) });
                         break;
                     }
                 };
@@ -269,7 +309,7 @@ impl Socket {
                     let retry = serde_json::to_string(&original).expect("JSON value");
                     drop(original);
                     if self.wire.send(Message::Text(retry.into())).await.is_err() {
-                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected("send failed") });
+                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected(Disconnect::Other("send failed")) });
                         break;
                     }
                     continue;
@@ -279,6 +319,7 @@ impl Socket {
                     ModelStreamEvent::Response { response } => {
                         self.prefix = prefix.completed(response);
                         self.touched = Instant::now();
+                        pool.cooldown.lock().unwrap().completed(self.touched);
                         *pool.idle.lock().unwrap() = Some(Parked::new(self));
                         yield Ok(event);
                         break;

@@ -305,3 +305,95 @@ async fn between_turns_answers_ping_and_probes_before_reusing_an_old_connection(
     advance(&c, &mut req).await;
     server.await.unwrap();
 }
+
+#[test]
+fn overloaded_gateway_backs_off_until_websocket_success_without_blocking_http() {
+    let mut now = Instant::now();
+    let mut cooldown = Cooldown::default();
+    for minutes in [5, 10, 20, 40, 60, 60] {
+        assert!(!cooldown.active(now));
+        cooldown.defer(now, true);
+        let deadline = now + Duration::from_secs(minutes * 60);
+        // Another in-flight socket can end while the cooldown is active.
+        cooldown.completed(now);
+        cooldown.defer(now, false);
+        assert!(cooldown.active(deadline - Duration::from_millis(1)));
+        assert!(!cooldown.active(deadline));
+        now = deadline;
+    }
+    cooldown.completed(now);
+    cooldown.defer(now, true);
+    assert_eq!(cooldown.until, Some(now + Duration::from_secs(300)));
+}
+
+#[tokio::test]
+async fn try_again_later_defers_probes_but_never_replays_a_sent_request() {
+    tokio::time::timeout(Duration::from_secs(10), overloaded_gateway())
+        .await
+        .unwrap();
+}
+
+async fn overloaded_gateway() {
+    use crate::adapters::test_http;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = client(&listener);
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert_eq!(
+                next(&mut socket).await["input"][0]["content"][0]["text"],
+                "websocket"
+            );
+            socket
+                .close(Some(CloseFrame {
+                    code: CloseCode::Again,
+                    reason: "not public".into(),
+                }))
+                .await
+                .unwrap();
+            drop(socket);
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let http = test_http::read(&mut tcp).await;
+            assert!(http.target.starts_with("POST /responses "));
+            let body: Value = serde_json::from_str(&http.body).unwrap();
+            assert_eq!(body["input"][0]["content"][0]["text"], "next HTTP");
+            let (status, kind, body) = test_http::sse(json!({"status":"completed","output":[]}));
+            test_http::reply(&mut tcp, status, kind, &body).await;
+        }
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        next(&mut socket).await;
+        finish(&mut socket, "recovered").await;
+    });
+    let pool = client.websocket.as_ref().unwrap();
+    let mut req = request();
+    for minutes in [5, 10] {
+        req.messages = vec![CanonicalMessage::text(MessageRole::User, "websocket")];
+        let start = Instant::now();
+        let mut stream = client.stream(req.clone()).await.unwrap();
+        let Some(Ok(ModelStreamEvent::Error { failure })) = stream.next().await else {
+            panic!("the workflow owns recovery after sending");
+        };
+        assert_eq!(failure.kind, ModelFailureKind::StreamDisconnected);
+        assert_eq!(
+            failure.message,
+            "Responses WebSocket disconnected (close code 1013)"
+        );
+        assert!(stream.next().await.is_none());
+        let end = Instant::now();
+        let delay = Duration::from_secs(minutes * 60);
+        let until = pool.cooldown.lock().unwrap().until.unwrap();
+        assert!((start + delay..=end + delay).contains(&until));
+        req.messages = vec![CanonicalMessage::text(MessageRole::User, "next HTTP")];
+        advance(&client, &mut req).await;
+        // Move only the test deadline, not the consecutive overload count.
+        pool.cooldown.lock().unwrap().until = Some(Instant::now());
+    }
+    advance(&client, &mut req).await;
+    server.await.unwrap();
+    assert_eq!(pool.cooldown.lock().unwrap().overload_delay, Duration::ZERO);
+}
