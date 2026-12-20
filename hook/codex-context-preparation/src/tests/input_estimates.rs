@@ -204,6 +204,13 @@ fn preceding_changed_hook_invalidates_observed_floor_and_preserves_map() {
         .invoke_json(serde_json::to_string(&input).unwrap(), &mut host)
         .unwrap();
     let response: HookResponse = serde_json::from_str(&response).unwrap();
+    let mut typed_host = TestHost {
+        estimate_tokens: Some(433),
+        ..TestHost::default()
+    };
+    assert_eq!(module.invoke(&input, &mut typed_host).unwrap(), response);
+    assert_eq!(typed_host.estimate_requests.lock().unwrap().len(), 1);
+    assert!(typed_host.requests.lock().unwrap().is_empty());
     assert!(matches!(
         response,
         HookResponse::ContextPreparationDiagnostics { .. }

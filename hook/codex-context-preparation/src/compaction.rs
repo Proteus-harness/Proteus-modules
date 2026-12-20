@@ -1,5 +1,5 @@
 use proteus_contracts::model_standard::{
-    ContentPart,
+    CanonicalMessage, ContentPart,
     input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
 };
 use proteus_contracts::{
@@ -19,39 +19,40 @@ pub(crate) fn compact(
     remote: bool,
     host: &mut dyn HookModuleHost,
 ) -> Result<ContextPreparationOutput, ProcessModuleError> {
-    compact_with_archive(input, config, remote, host, |_| Ok(()))
+    compact_with_archive(input, None, config, remote, host, |_| Ok(()))
 }
 
 /// Allow an opt-in working set to archive visible blocks just before a
 /// checkpoint. Ordinary codex_compact profiles never touch the filesystem.
+///
+/// For a borrowed projection the caller only consumes diagnostics if unchanged.
+/// Acquire an owned history only after crossing the actual compaction threshold.
 pub(crate) fn compact_with_archive(
     mut input: ContextPreparationInput,
+    projection: Option<&[CanonicalMessage]>,
     config: &crate::config::CompactorConfig,
     remote: bool,
     host: &mut dyn HookModuleHost,
-    archive: impl FnOnce(
-        &[proteus_contracts::model_standard::CanonicalMessage],
-    ) -> Result<(), ProcessModuleError>,
+    archive: impl FnOnce(&[CanonicalMessage]) -> Result<(), ProcessModuleError>,
 ) -> Result<ContextPreparationOutput, ProcessModuleError> {
+    debug_assert!(projection.is_none() || input.messages.is_empty());
+    let messages = projection.unwrap_or(&input.messages);
     let estimates = if remote {
         match input.request.as_ref() {
-            Some(request) => {
-                crate::input_estimates::for_messages(&request.model, &input.messages, host)?
-            }
+            Some(request) => crate::input_estimates::for_messages(&request.model, messages, host)?,
             None => ModelInputEstimate::default(),
         }
     } else {
         ModelInputEstimate::default()
     };
     let has_remote_opaque = remote
-        && input
-            .messages
+        && messages
             .iter()
             .flat_map(|message| &message.parts)
             .any(|part| matches!(part.payload, ContentPart::Opaque { .. }));
     let token_estimate = if has_remote_opaque {
         let fallback =
-            || crate::remote_history::estimate_messages_with_estimates(&input.messages, &estimates);
+            || crate::remote_history::estimate_messages_with_estimates(messages, &estimates);
         match input
             .request
             .as_ref()
@@ -66,7 +67,7 @@ pub(crate) fn compact_with_archive(
     } else {
         input
             .token_estimate
-            .unwrap_or_else(|| estimate_messages_tokens(&input.messages))
+            .unwrap_or_else(|| estimate_messages_tokens(messages))
     };
     let skipped = |messages, trigger_tokens, reason: &str| {
         let mut output = ContextPreparationOutput::unchanged(messages);
@@ -82,7 +83,7 @@ pub(crate) fn compact_with_archive(
     let Some(trigger_tokens) = resolve_trigger_tokens(&input, config) else {
         return Ok(skipped(input.messages, None, "no_trigger_threshold"));
     };
-    if input.messages.is_empty() {
+    if messages.is_empty() {
         return Ok(skipped(
             input.messages,
             Some(trigger_tokens),
@@ -97,8 +98,11 @@ pub(crate) fn compact_with_archive(
         ));
     }
 
-    archive(&input.messages)?;
-    let history = split_history(std::mem::take(&mut input.messages));
+    archive(messages)?;
+    let history = split_history(match projection {
+        Some(rows) => rows.to_vec(),
+        None => std::mem::take(&mut input.messages),
+    });
     if history.compactable_message_count == 0 {
         return Ok(skipped(
             history.summary_history,

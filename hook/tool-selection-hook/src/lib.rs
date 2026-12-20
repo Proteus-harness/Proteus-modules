@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use proteus_contracts::{
-    contracts::{HookEvent, HookInput, HookResponse, ToolSelectionInput, ToolSelectionOutput},
+    contracts::{HookEvent, HookInput, HookResponse, ToolSelectionOutput, ToolSelectionRequest},
     domain::{ToolSafety, ToolSpec, ToolSurface},
     process_module::{HookModule, HookModuleHost, ModuleRegistry, ProcessModuleError},
 };
@@ -63,6 +63,25 @@ pub struct DynamicToolSelectionHook {
 }
 
 impl HookModule for DynamicToolSelectionHook {
+    fn needs_conversation(&self) -> bool {
+        false
+    }
+
+    fn invoke(
+        &self,
+        hook: &HookInput,
+        _host: &mut dyn HookModuleHost,
+    ) -> Result<HookResponse, ProcessModuleError> {
+        // Rank only the preceding policy-visible candidate. The immutable
+        // catalog and the conversation are not inputs to this heuristic.
+        Ok(match &hook.event {
+            HookEvent::BeforeToolSelection { input, output } => HookResponse::ToolSelection {
+                output: select_tools(&input.request, &output.tools, &self.config),
+            },
+            _ => HookResponse::Continue,
+        })
+    }
+
     fn invoke_json(
         &self,
         input_json: String,
@@ -74,11 +93,10 @@ impl HookModule for DynamicToolSelectionHook {
             .event;
         drop(input_json);
         let response = match event {
-            HookEvent::BeforeToolSelection { mut input, output } => {
-                // Narrow only the validated preceding candidate, never restore tools.
-                input.candidates = output.tools;
+            HookEvent::BeforeToolSelection { input, output } => {
+                drop(input.candidates);
                 HookResponse::ToolSelection {
-                    output: select_tools(input, &self.config),
+                    output: select_tools(&input.request, &output.tools, &self.config),
                 }
             }
             _ => HookResponse::Continue,
@@ -87,22 +105,24 @@ impl HookModule for DynamicToolSelectionHook {
     }
 }
 
-fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> ToolSelectionOutput {
-    let candidate_count = input.candidates.len();
-    // Release the task and request context before inspecting the tool catalog.
-    let (query, phase, configured_max_tools) = {
-        let request = input.request;
-        let limit = request.max_tools.unwrap_or(config.max_hot_tools).max(1);
-        (request.query, request.phase, limit)
-    };
-    let query = query
+fn select_tools(
+    request: &ToolSelectionRequest,
+    tools: &[ToolSpec],
+    config: &DynamicSelectionConfig,
+) -> ToolSelectionOutput {
+    let candidate_count = tools.len();
+    let configured_max_tools = request.max_tools.unwrap_or(config.max_hot_tools).max(1);
+    let phase = request.phase.clone();
+    let query = request
+        .query
+        .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
     let mut omitted_tokens = 0;
-    let candidates = input
-        .candidates
-        .into_iter()
-        .filter(|tool| {
+    let candidates = tools
+        .iter()
+        .filter(|&tool| {
             let allowed = phase_allows(tool, phase.as_deref());
             if !allowed {
                 omitted_tokens += estimate_tool_schema_tokens([tool]);
@@ -118,7 +138,7 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
             .map(|tool| (tool.name.clone(), Value::from("all_candidates_fit")))
             .collect();
         return output(
-            candidates,
+            candidates.into_iter().cloned().collect(),
             candidate_count,
             max_tools,
             query,
@@ -183,11 +203,14 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
             .filter(|(score, _, _)| *score > 0.0)
             .collect::<Vec<_>>();
 
-        ranked.sort_by(|(left_score, _, left), (right_score, _, right)| {
+        // The original ordinal preserves the stable order of equal names
+        // and scores without an auxiliary buffer for the ranked list.
+        ranked.sort_unstable_by(|(left_score, _, left), (right_score, _, right)| {
             right_score
                 .partial_cmp(left_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| candidates[*left].name.cmp(&candidates[*right].name))
+                .then_with(|| left.cmp(right))
         });
 
         // Ranked rows may share a name. Keep both rows and the last reason.
@@ -197,14 +220,18 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
         }
     }
 
-    // Keep the ranking read-only, then move the chosen schemas in rank order.
+    // Clone only the schemas selected for the new response.
     let mut slots = candidates.into_iter().map(Some).collect::<Vec<_>>();
     let selected = selected_indices
         .into_iter()
-        .map(|index| slots[index].take().expect("candidate selected only once"))
+        .map(|index| {
+            slots[index]
+                .take()
+                .expect("candidate selected only once")
+                .clone()
+        })
         .collect();
-    omitted_tokens += estimate_tool_schema_tokens(slots.iter().flatten());
-    drop(slots);
+    omitted_tokens += estimate_tool_schema_tokens(slots.into_iter().flatten());
 
     output(
         selected,
@@ -218,7 +245,7 @@ fn select_tools(input: ToolSelectionInput, config: &DynamicSelectionConfig) -> T
 }
 
 fn selection_limit(
-    candidates: &[ToolSpec],
+    candidates: &[&ToolSpec],
     configured_max_tools: usize,
     always_include: &[String],
 ) -> usize {

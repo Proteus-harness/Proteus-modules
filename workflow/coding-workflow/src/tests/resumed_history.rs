@@ -248,3 +248,43 @@ fn canonical_ack_retains_request_result_without_persisting_it() {
     let persisted = checkpoints[0].history.history_replacement.as_ref().unwrap();
     assert!(results_for(persisted, "old-call").is_empty());
 }
+
+#[test]
+fn batched_recovery_keeps_multiple_outputs_per_row_in_order() {
+    let mut messages: Vec<_> = (0..4)
+        .map(|index| {
+            CanonicalMessage::new(
+                MessageRole::Assistant,
+                ["a", "b", "c"]
+                    .map(|name| ContentPart::ToolCall {
+                        call: ToolCall::new(format!("{index}-{name}"), "fixture_tool", json!({})),
+                    })
+                    .to_vec(),
+            )
+        })
+        .collect();
+    messages.push(crate::history::tool_result_message(ToolResult::ok(
+        "1-b".into(),
+        "real",
+    )));
+    messages.push(CanonicalMessage::text(MessageRole::User, "tail"));
+    let original = messages.clone();
+    normalize_missing_tool_outputs(&mut messages);
+    let mut rows = messages.iter();
+    for (index, call) in original[..4].iter().enumerate() {
+        assert_eq!(rows.next(), Some(call));
+        for name in ["a", "b", "c"] {
+            let id = format!("{index}-{name}");
+            if id == "1-b" {
+                continue;
+            }
+            let row = rows.next().unwrap();
+            assert_eq!(row.parts[0].scope, PartScope::Request);
+            assert_eq!(results_for(std::slice::from_ref(row), &id).len(), 1);
+        }
+    }
+    assert_eq!(rows.as_slice(), &original[4..]);
+    let once = messages.clone();
+    normalize_missing_tool_outputs(&mut messages);
+    assert_eq!(messages, once);
+}

@@ -1,7 +1,7 @@
 use proteus_contracts::{
     contracts::{
-        ContextPreparationInput, ContextPreparationTarget, ToolSelectionOutput,
-        ToolSelectionRequest,
+        ContextPreparationInput, ContextPreparationResult, ContextPreparationTarget,
+        ToolSelectionOutput, ToolSelectionRequest,
     },
     domain::{CacheHints, ContextBundle, Event, HistoryCompactionReport, ToolCall, ToolResult},
     model_standard::{
@@ -18,12 +18,12 @@ use super::{
 };
 
 pub(super) struct RequestHistory<'a> {
-    pub(super) messages: &'a [CanonicalMessage],
+    pub(super) messages: &'a mut Vec<CanonicalMessage>,
     pub(super) continuation_estimate: Option<&'a ModelInputEstimate>,
 }
 
 impl<'a> RequestHistory<'a> {
-    pub(super) fn fresh(messages: &'a [CanonicalMessage]) -> Self {
+    pub(super) fn fresh(messages: &'a mut Vec<CanonicalMessage>) -> Self {
         Self {
             messages,
             continuation_estimate: None,
@@ -105,7 +105,7 @@ pub(super) fn request_from_state(
             .model_ref
             .clone()
             .ok_or_else(|| ProcessModuleError::new("this workflow requires a model"))?,
-        history.messages.to_vec(),
+        Vec::new(),
     )
     .with_instructions(instructions)
     .with_tools(selection.tools)
@@ -115,19 +115,28 @@ pub(super) fn request_from_state(
     // TokenUsageUpdated нёс max_input_tokens (хост-шейпер правит свою копию
     // уже после того, как module собрал снимок, поэтому делаем это здесь).
     request.limits.max_input_tokens = input.runtime.max_input_tokens;
+    let mut prepare = |request, reason, last_usage, hint| {
+        compact_messages(
+            input,
+            host,
+            request,
+            history.messages,
+            reason,
+            last_usage,
+            hint,
+        )
+    };
     let PreparedRequest {
         mut request,
         compaction,
         preparation_target,
     } = match stage {
-        RequestStage::Workflow { last_usage, .. } => {
-            compact_messages(input, host, request, phase, last_usage, None)?
-        }
+        RequestStage::Workflow { last_usage, .. } => prepare(request, phase, last_usage, None)?,
         RequestStage::CodexPreTurn { context_hint } => {
-            compact_messages(input, host, request, "codex_pre_turn", None, context_hint)?
+            prepare(request, "codex_pre_turn", None, context_hint)?
         }
         RequestStage::ManualCompact { context_hint } => {
-            compact_messages(input, host, request, "manual", None, context_hint)?
+            prepare(request, "manual", None, context_hint)?
         }
         RequestStage::CodexFirst { .. } => PreparedRequest {
             request,
@@ -137,7 +146,7 @@ pub(super) fn request_from_state(
         RequestStage::CodexFollowUp {
             last_usage,
             context_hint,
-        } => compact_messages(input, host, request, phase, last_usage, context_hint)?,
+        } => prepare(request, phase, last_usage, context_hint)?,
     };
     // Advisory estimates travel with the preparation report, never the durable
     // canonical payload. Continuations reuse their recorded report without a new
@@ -148,7 +157,12 @@ pub(super) fn request_from_state(
         .or_else(|| history.continuation_estimate.cloned());
     if let Some(mut estimates) = estimates {
         if !estimates.parts.is_empty() {
-            estimates.retain_for(&request.messages);
+            // A resumed Codex request borrows the accepted history at stream startup.
+            estimates.retain_for(if matches!(stage, RequestStage::CodexFirst { .. }) {
+                history.messages
+            } else {
+                &request.messages
+            });
         }
         estimates.write_metadata(&mut request.metadata);
     }
@@ -225,41 +239,53 @@ fn compact_messages(
     input: &WorkflowModuleInput,
     host: &WorkflowModuleHostMut<'_>,
     mut request: CanonicalModelRequest,
+    messages: &mut Vec<CanonicalMessage>,
     reason: &str,
     last_usage: Option<&LastModelUsage>,
     context_hint: Option<u32>,
 ) -> Result<PreparedRequest, ProcessModuleError> {
     ensure_not_cancelled(host)?;
-    let (token_estimate, source) =
-        preflight_token_estimate(&request.messages, last_usage, context_hint);
+    let (token_estimate, source) = preflight_token_estimate(messages, last_usage, context_hint);
     // Move the model controls through preparation. Only metadata needs a copy
     // because the estimate source is private to the preparation request.
     let original_metadata = std::mem::take(&mut request.metadata);
     request.metadata = original_metadata.clone();
     source.write_metadata(&mut request.metadata);
-    let compaction_input = ContextPreparationInput::from_request(request)
+    request.messages = std::mem::take(messages);
+    let mut compaction_input = ContextPreparationInput::from_request(request)
         .with_reason(reason)
         .with_token_estimate(Some(token_estimate))
         .with_window_tokens(input.runtime.max_input_tokens);
-    let result = host.prepare_context(&compaction_input)?;
-    let output = result.output;
-    proteus_contracts::contracts::validate_context_preparation_output(&compaction_input, &output)
+    // The input and output must coexist for validation. Lend the original
+    // vector only until the report is built, including on host errors.
+    let result = prepare_and_validate(host, &compaction_input);
+    *messages = std::mem::take(&mut compaction_input.messages);
+    let (result, report) = result?;
+    let mut request = compaction_input.request.expect("owned preparation request");
+    request.metadata = original_metadata;
+    request.messages = result.output.messages;
+    Ok(PreparedRequest {
+        request,
+        compaction: Some(report),
+        preparation_target: result.target,
+    })
+}
+
+fn prepare_and_validate(
+    host: &WorkflowModuleHostMut<'_>,
+    compaction_input: &ContextPreparationInput,
+) -> Result<(ContextPreparationResult, HistoryCompactionReport), ProcessModuleError> {
+    let result = host.prepare_context(compaction_input)?;
+    let output = &result.output;
+    proteus_contracts::contracts::validate_context_preparation_output(compaction_input, output)
         .map_err(|error| ProcessModuleError::new(error.to_string()))?;
     if output.messages.is_empty() && !compaction_input.messages.is_empty() {
         return Err(ProcessModuleError::new(
             "compactor returned empty messages for non-empty history",
         ));
     }
-    let report =
-        HistoryCompactionReport::from_context_preparation_output(&compaction_input, &output);
-    let mut request = compaction_input.request.expect("owned preparation request");
-    request.metadata = original_metadata;
-    request.messages = output.messages;
-    Ok(PreparedRequest {
-        request,
-        compaction: Some(report),
-        preparation_target: result.target,
-    })
+    let report = HistoryCompactionReport::from_context_preparation_output(compaction_input, output);
+    Ok((result, report))
 }
 
 pub(super) fn build_context(

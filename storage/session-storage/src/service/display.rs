@@ -272,6 +272,13 @@ impl StorageService {
         let observed = cache::SourceFiles::observe(owner);
         let (mut source, fold) =
             conversation::replay(owner, id, cancelled, |fold, record, head| {
+                // A display-only fold is consumed by into_resume. As with
+                // JSONL, skip copying all observations at each TurnOpened.
+                // Writer admission must still support before-turn reads.
+                if record.session_seq == 1 && !prepare_writer {
+                    fold.model_context =
+                        proteus_session_semantics::ModelContextProjection::current_only();
+                }
                 fold.apply_replayed(id, record.into(), |record| {
                     stage_display(&mut display, record, record.session_seq == head.session_seq)
                 })
@@ -289,9 +296,10 @@ impl StorageService {
                 if !state_fits(&state) {
                     return None;
                 }
-                // Display paging now uses its own stage, not the sealed SQLite base.
+                // Display paging now uses its own stage. Both SQLite read
+                // transactions stay pinned for canonical reads.
                 if display.bytes >= SESSION_STORAGE_PAGE_BYTE_BUDGET as u64 {
-                    source.release_exclusive_stage_cache();
+                    source.release_scan_caches();
                 }
                 Some((source, state, display))
             });

@@ -625,6 +625,9 @@ fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix()
         })
         .unwrap();
     assert_eq!(observed, [first_receipt.clone()]);
+    // Reclaiming scan pages must retain the original snapshot even after
+    // the writer has committed another row.
+    pinned.release_read_cache();
     assert_eq!(
         pinned
             .read_bounded(base + 1, first_body.len() - 1, |_| -> Result<()> {

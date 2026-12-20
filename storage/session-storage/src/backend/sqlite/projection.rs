@@ -190,7 +190,9 @@ fn save_head(
 fn save_checkpoint(conn: &Connection, id: SessionId, fold: &Fold) -> Result<()> {
     // Leave a usage report and current attempt boundary even when the writer
     // is too large to checkpoint. Other commits can still use the indexes.
-    let bytes = bounded_json(fold)?.unwrap_or_default();
+    let bytes = fold
+        .checkpoint_json(Vec::new(), FOLD_LIMIT)?
+        .unwrap_or_default();
     let usage = serde_json::to_vec(&fold.usage.snapshot(id))?;
     conn.execute(
         "INSERT OR REPLACE INTO storage_checkpoint VALUES (1,?1,?2,?3,?4,?5)",
@@ -225,49 +227,6 @@ fn decode_checkpoint<T: serde::de::DeserializeOwned>(
         return Ok(None);
     }
     Ok(serde_json::from_slice(bytes).ok())
-}
-
-fn bounded_json(fold: &Fold) -> Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::new();
-    // A fold that cannot possibly fit still goes through the same serializer
-    // and limit. Preserve prior field errors without buffering doomed bytes.
-    // A shorter future encoding can still fall through and store its real bytes.
-    if fold.history_json_exceeds_limit(FOLD_LIMIT) && !write_bounded_fold(std::io::sink(), fold)? {
-        return Ok(None);
-    }
-    Ok(write_bounded_fold(CheckpointBuffer(&mut bytes), fold)?.then_some(bytes))
-}
-
-// A large string can set a non-power-of-two capacity just below the
-// checkpoint limit. A closing quote must not double that buffer. The
-// outer limited_writer has already checked the entire incoming chunk.
-struct CheckpointBuffer<'a>(&'a mut Vec<u8>);
-
-impl std::io::Write for CheckpointBuffer<'_> {
-    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
-        let capacity = self.0.capacity();
-        if chunk.len() > capacity - self.0.len() && capacity > FOLD_LIMIT / 2 {
-            self.0.reserve_exact(FOLD_LIMIT - self.0.len());
-        }
-        self.0.write(chunk)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
-}
-
-fn write_bounded_fold(writer: impl std::io::Write, fold: &Fold) -> Result<bool> {
-    let out = crate::io::limited_writer(
-        writer,
-        FOLD_LIMIT,
-        "SQLite writer checkpoint exceeds its byte budget",
-    );
-    match serde_json::to_writer(out, fold) {
-        Ok(()) => Ok(true),
-        Err(error) if error.is_io() => Ok(false),
-        Err(error) => Err(error.into()),
-    }
 }
 
 pub(super) fn restore(conn: &Connection, id: SessionId, head: &Head) -> Result<Option<Fold>> {

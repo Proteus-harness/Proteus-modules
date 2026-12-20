@@ -1,5 +1,6 @@
 use proteus_contracts::{
     contracts::WorkflowHistoryInterruption,
+    domain::TurnId,
     model_standard::{CanonicalMessage, MessageRole, PartProvenance, PartScope},
 };
 
@@ -11,6 +12,10 @@ pub(crate) fn prepare_interrupted_turns(
     messages: &mut Vec<CanonicalMessage>,
     interruptions: &[WorkflowHistoryInterruption],
 ) {
+    if interruptions.len() > 4 {
+        insert_many(messages, interruptions);
+        return;
+    }
     for interruption in interruptions {
         let mut positions = messages.iter().enumerate();
         let Some((index, first)) = positions.find(|(_, message)| {
@@ -26,17 +31,78 @@ pub(crate) fn prepare_interrupted_turns(
         {
             continue;
         }
-        let mut marker = CanonicalMessage::text(
-            MessageRole::User,
-            format!("<turn_aborted>\n{INTERRUPTED_GUIDANCE}\n</turn_aborted>"),
-        );
-        // Identity is derived from the durable canceled turn, including replay.
-        marker.id = interruption.turn_id;
-        marker.parts[0].part_id = interruption.turn_id;
-        marker.parts[0].provenance = PartProvenance::Runtime;
-        marker.parts[0].scope = PartScope::Request;
-        messages.insert(index + 1, marker);
+        messages.insert(index + 1, marker(interruption.turn_id));
     }
+}
+
+fn marker(id: TurnId) -> CanonicalMessage {
+    let mut marker = CanonicalMessage::text(
+        MessageRole::User,
+        format!("<turn_aborted>\n{INTERRUPTED_GUIDANCE}\n</turn_aborted>"),
+    );
+    marker.id = id;
+    marker.parts[0].part_id = id;
+    marker.parts[0].provenance = PartProvenance::Runtime;
+    marker.parts[0].scope = PartScope::Request;
+    marker
+}
+
+fn insert_many(
+    messages: &mut Vec<CanonicalMessage>,
+    interruptions: &[WorkflowHistoryInterruption],
+) {
+    // Only track IDs named in the interruption log. A new marker may anchor
+    // a later interruption, but cannot retroactively anchor an earlier one.
+    #[derive(Default)]
+    struct Anchor {
+        present: bool,
+        children: Vec<TurnId>,
+    }
+    let mut anchors = std::collections::HashMap::new();
+    for fact in interruptions {
+        for id in [fact.after_message_id, fact.turn_id] {
+            anchors.entry(id).or_insert_with(Anchor::default);
+        }
+    }
+    for row in messages.iter() {
+        if let Some(anchor) = anchors.get_mut(&row.id) {
+            anchor.present = true;
+        }
+    }
+    let mut added = 0;
+    for fact in interruptions {
+        if anchors[&fact.after_message_id].present && !anchors[&fact.turn_id].present {
+            anchors.get_mut(&fact.turn_id).unwrap().present = true;
+            anchors
+                .get_mut(&fact.after_message_id)
+                .unwrap()
+                .children
+                .push(fact.turn_id);
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return;
+    }
+    // Each marker is inserted immediately after its anchor. A stack emits
+    // siblings newest first and also handles chains without recursion.
+    let mut inserts = Vec::with_capacity(added);
+    let mut pending = Vec::new();
+    for (index, row) in messages.iter().enumerate() {
+        let Some(anchor) = anchors.remove(&row.id) else {
+            continue;
+        };
+        pending.extend(anchor.children);
+        while let Some(id) = pending.pop() {
+            inserts.push((index + 1, marker(id)));
+            pending.extend(anchors.remove(&id).unwrap().children);
+        }
+        if inserts.len() == added {
+            break;
+        }
+    }
+    drop(anchors);
+    super::history::insert_ordered(messages, inserts);
 }
 
 #[cfg(test)]
@@ -102,5 +168,52 @@ mod tests {
         assert_eq!(messages[1].id, first.turn_id);
         assert_eq!(messages[2].id, second.turn_id);
         assert_eq!(messages[3..], [anchor, current, late]);
+    }
+
+    #[test]
+    fn batched_markers_match_sequential_replay_with_repeated_and_late_anchors() {
+        let mut original: Vec<_> = (0..10)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "a"))
+            .collect();
+        original.push(original[0].clone());
+        let ids: Vec<_> = original
+            .iter()
+            .map(|row| row.id)
+            .chain((0..20).map(|_| new_turn_id()))
+            .collect();
+        let facts: Vec<_> = [
+            (11, 0),
+            (12, 11),
+            (13, 12),
+            (14, 0),
+            (15, 7),
+            (16, 19),
+            (17, 7),
+            (19, 17),
+            (13, 6),
+            (1, 4),
+            (20, 14),
+            (21, 0),
+            (22, 8),
+            (23, 10),
+        ]
+        .into_iter()
+        .map(|(turn, anchor)| WorkflowHistoryInterruption {
+            turn_id: ids[turn],
+            after_message_id: ids[anchor],
+        })
+        .collect();
+        let mut expected = original.clone();
+        for fact in &facts {
+            prepare_interrupted_turns(&mut expected, std::slice::from_ref(fact));
+        }
+        prepare_interrupted_turns(&mut original, &facts);
+        assert_eq!(original, expected);
+        prepare_interrupted_turns(&mut original, &facts);
+        prepare_interrupted_turns(&mut expected, &facts[..4]);
+        for fact in &facts[4..] {
+            prepare_interrupted_turns(&mut expected, std::slice::from_ref(fact));
+        }
+        assert_eq!(original, expected);
     }
 }

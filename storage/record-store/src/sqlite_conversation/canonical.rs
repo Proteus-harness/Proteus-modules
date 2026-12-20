@@ -344,6 +344,11 @@ impl CanonicalSnapshot {
         self.head
     }
 
+    /// Drop evictable scan pages without ending the pinned read transaction.
+    pub fn release_read_cache(&self) {
+        let _ = self.db.release_memory();
+    }
+
     fn ordinal(&self, session_seq: u64) -> Result<i64> {
         ensure!(
             session_seq > self.base_session_seq && session_seq <= self.head.session_seq,

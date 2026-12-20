@@ -2,7 +2,7 @@ use super::*;
 mod schema_token_count;
 
 use proteus_contracts::{
-    contracts::ToolSelectionRequest,
+    contracts::{ToolSelectionInput, ToolSelectionRequest},
     domain::{
         AgentTask, HostedToolConfig, ToolSafety, ToolSpec, ToolSurface, WebSearchHostedToolConfig,
     },
@@ -85,7 +85,10 @@ fn select_with_preceding(
     let output_json = module
         .invoke_json(serde_json::to_string(&hook).unwrap(), &mut Host)
         .unwrap();
-    match serde_json::from_str(&output_json).unwrap() {
+    assert!(!module.needs_conversation());
+    let typed = module.invoke(&hook, &mut Host).unwrap();
+    assert_eq!(typed, serde_json::from_str(&output_json).unwrap());
+    match typed {
         HookResponse::ToolSelection { output } => output,
         other => panic!("unexpected selection hook response: {other:?}"),
     }
