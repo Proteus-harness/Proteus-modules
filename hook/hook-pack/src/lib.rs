@@ -117,6 +117,10 @@ fn plain_tool_input(input: &HookInput) -> bool {
 }
 
 impl HookModule for OutputBudget {
+    fn needs_conversation(&self) -> bool {
+        false
+    }
+
     fn invoke_json(
         &self,
         input_json: String,
@@ -262,6 +266,7 @@ mod tests {
                 max_bytes,
                 head_bytes,
             });
+            assert!(!budget.needs_conversation());
             let wire = budget
                 .invoke_json(serde_json::to_string(&input).unwrap(), &mut NoHost)
                 .unwrap();

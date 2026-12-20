@@ -96,34 +96,33 @@ fn invoke(
             model_capabilities,
             ..
         } => {
-            // Only the accepted output is visible to this handler. Do not
-            // clone a second full history just to overwrite it.
-            let mut prepared_input = proteus_contracts::contracts::ContextPreparationInput::new(
-                output.messages.clone(),
-                input.request.clone(),
-            )
-            .with_token_estimate(input.token_estimate)
-            .with_window_tokens(input.window_tokens);
-            prepared_input.reason = input.reason.clone();
-            let mut input = prepared_input;
+            let mut input = crate::preparation_controls(input);
+            let mut projection = Some(output.messages.as_slice());
             let unbound = input.request.as_mut().map(take_unbound).unwrap_or_default();
             let mut store = Store::open(path, session).map_err(error)?;
             // The pre-turn view omits the new user message. Use the complete
             // settled tail, but validate new edits against the *published* index.
             let hidden = if store.requires_projection() {
-                let blocks = blocks::settled(&input.messages, &unbound);
+                let blocks = blocks::settled(&output.messages, &unbound);
                 store
-                    .update(&blocks, &input.messages, false)
+                    .update(&blocks, &output.messages, false)
                     .map_err(error)?;
-                remove(&mut input.messages, &blocks, &store.memory.exclude, 0).0
+                if store.memory.exclude.is_empty() {
+                    0
+                } else {
+                    projection = None;
+                    input.messages = output.messages.clone();
+                    remove(&mut input.messages, &blocks, &store.memory.exclude, 0).0
+                }
             } else {
                 0
             };
             if hidden > 0 || output.changed {
                 // The host hint may describe the unfiltered journal or an
                 // earlier projection. Never subtract exclusions twice.
-                input.token_estimate =
-                    Some(crate::remote_history::estimate_messages(&input.messages));
+                input.token_estimate = Some(crate::remote_history::estimate_messages(
+                    projection.unwrap_or(&input.messages),
+                ));
                 if let Some(request) = input.request.as_mut() {
                     ContextTokenEstimateSource::Estimated.write_metadata(&mut request.metadata);
                 }
@@ -136,13 +135,19 @@ fn invoke(
             let remote = model_capabilities
                 .as_ref()
                 .is_some_and(|c| c.supports_compaction);
-            let prepared =
-                compaction::compact_with_archive(input, &config, remote, host, move |messages| {
+            let prepared = compaction::compact_with_archive(
+                input,
+                projection,
+                &config,
+                remote,
+                host,
+                move |messages| {
                     for block in blocks::settled(messages, &unbound) {
                         store.archive(&block, messages).map_err(error)?;
                     }
                     Ok(())
-                })?;
+                },
+            )?;
             // Only the provider checkpoint is allowed to rewrite history.
             if prepared.changed {
                 Ok(HookResponse::ContextPreparation { output: prepared })

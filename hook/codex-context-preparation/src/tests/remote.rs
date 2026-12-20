@@ -94,6 +94,7 @@ fn native_capability_selects_remote_and_unsupported_models_keep_local_summary() 
                 FinishReason::Stop,
             )
         };
+        let mut typed_host = TestHost::with_model_response(model_response.clone());
         let mut host = TestHost::with_model_response(model_response);
         let input = input(vec![user.clone()], 500).preparation();
         let hook = HookInput {
@@ -119,6 +120,21 @@ fn native_capability_selects_remote_and_unsupported_models_keep_local_summary() 
         else {
             panic!("expected preparation")
         };
+        let HookResponse::ContextPreparation { output: typed } =
+            module.invoke(&hook, &mut typed_host).unwrap()
+        else {
+            panic!("expected native preparation")
+        };
+        assert!(typed.changed);
+        assert_eq!(typed.summary, output.summary);
+        assert_eq!(typed.diagnostics(), output.diagnostics());
+        let typed_requests = typed_host.requests.lock().unwrap();
+        assert_eq!(typed_requests.len(), 1);
+        assert_eq!(
+            typed_requests[0].operation == ModelOperation::Compact,
+            supported
+        );
+        assert_eq!(typed_requests[0].messages[0], user);
         assert!(output.changed);
         let requests = host.requests.lock().unwrap();
         assert_eq!(requests[0].operation == ModelOperation::Compact, supported);
