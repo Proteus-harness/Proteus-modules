@@ -60,6 +60,7 @@ impl Reading {
 /// A retry must reproduce the same prefix even if its usage hint differs.
 pub(super) fn annotate(
     rows: &mut Vec<CanonicalMessage>,
+    original: &[CanonicalMessage],
     store: &Store,
     boundary: usize,
     current: Option<(MessageId, Reading)>,
@@ -97,8 +98,27 @@ pub(super) fn annotate(
         }
     }
     *rows = output;
-    if changed || visible.len() != old_len {
-        store.save_readings(&visible);
+    let count = visible.len();
+    let mut retained = visible;
+    // Exclusion is reversible. An explicit restore should put back exactly
+    // the same receipt, not just the call/result pair. Prefer visible rows,
+    // then recent hidden receipts within the same cap. References preserve
+    // the result ID and role; never load a body or retain a removed row.
+    let limit = readings.len().min(MAX_STEPS);
+    if count < limit && !store.memory.exclude.is_empty() {
+        for row in original.iter().rev() {
+            if row.role == MessageRole::Tool
+                && let Some(reading) = readings.get(&row.id).filter(|r| r.valid())
+            {
+                retained.insert(row.id, *reading);
+                if retained.len() == limit {
+                    break;
+                }
+            }
+        }
     }
-    (shifted, visible.len(), bytes)
+    if changed || retained.len() != old_len {
+        store.save_readings(&retained);
+    }
+    (shifted, count, bytes)
 }

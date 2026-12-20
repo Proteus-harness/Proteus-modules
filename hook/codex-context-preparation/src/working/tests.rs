@@ -860,6 +860,13 @@ fn usage_receipt_is_stable_across_retries_and_leaves_with_its_result() {
     assert_eq!(pruned.len(), 4);
     assert_eq!(&pruned[2..], &rows[3..]);
     assert_eq!(s.json("meter.json")["stepMeters"], 0);
+    assert_eq!(s.json("step-usage.json").as_object().unwrap().len(), 1);
+    s.edit(|m| m["exclude"] = json!([]));
+    let restored = s.send(&rows);
+    assert_eq!(restored[4].parts[0].payload, marker.payload);
+    assert_eq!(&restored[5..], &rows[3..]);
+    // A real history replacement has no matching result: retire the hint.
+    s.send(&rows[3..]);
     assert_eq!(s.json("step-usage.json"), json!({}));
     assert!(
         !fs::read_to_string(s.path(&format!("archive/blocks/{}.txt", id.as_str().unwrap())))

@@ -344,7 +344,7 @@ fn project(
     // readings merely because this host cannot represent the extra annotations.
     let (note_at, step_count, step_bytes) =
         if request.metadata["proteus/per_result_projection_v1"] == true {
-            steps::annotate(&mut messages, store, note_at, reading)
+            steps::annotate(&mut messages, &request.messages, store, note_at, reading)
         } else {
             (note_at, 0, 0)
         };
