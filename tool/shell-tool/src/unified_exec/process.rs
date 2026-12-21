@@ -31,6 +31,7 @@ pub(super) fn spawn_session(
     sandbox: Option<SandboxKind>,
     owner: ExecSessionOwner,
     capture: Option<PreparedCapture>,
+    publish_terminal: bool,
 ) -> Result<(i64, Arc<ExecSession>)> {
     ensure_session_janitor()?;
     let (program, args) = match sandbox.as_ref() {
@@ -42,7 +43,11 @@ pub(super) fn spawn_session(
     };
     let mut sessions = lock(sessions());
     register_session(&mut sessions, || {
-        let terminal = super::terminal::Admission::prepare(owner.clone(), tty, command)?;
+        // Only publication gives the host a handle for subsequent reads.
+        // The model session and optional source capture have separate owners.
+        let terminal = publish_terminal
+            .then(|| super::terminal::Admission::prepare(owner.clone(), tty, command))
+            .transpose()?;
         let session = spawn_process(
             tty,
             Launch {
@@ -53,10 +58,12 @@ pub(super) fn spawn_session(
                 context: shell.context,
                 owner,
                 capture,
-                terminal: terminal.record(),
+                terminal: terminal.as_ref().map(|admission| admission.record()),
             },
         )?;
-        terminal.commit(&session);
+        if let Some(terminal) = terminal {
+            terminal.commit(&session);
+        }
         Ok(session)
     })
 }
@@ -71,7 +78,7 @@ struct Launch {
     context: Option<ManagedContext>,
     owner: ExecSessionOwner,
     capture: Option<PreparedCapture>,
-    terminal: Arc<super::terminal::TerminalRecord>,
+    terminal: Option<Arc<super::terminal::TerminalRecord>>,
 }
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);

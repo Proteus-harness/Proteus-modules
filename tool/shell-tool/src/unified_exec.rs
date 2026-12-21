@@ -149,10 +149,11 @@ fn execute_command(
             sandbox,
             owner,
             prepared,
+            host.supports_terminal_publish(),
         )
     })?;
-    if host.supports_terminal_publish()
-        && let Err(error) = host.publish_terminal(session.terminal.descriptor())
+    if let Some(terminal) = &session.terminal
+        && let Err(error) = host.publish_terminal(terminal.descriptor())
     {
         terminate_session(session_id, &session);
         return Err(anyhow!("failed to publish terminal: {error}"));

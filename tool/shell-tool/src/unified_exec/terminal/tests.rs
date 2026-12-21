@@ -58,6 +58,35 @@ fn record(context: &ToolModuleInvocationContext, tty: bool) -> TerminalRecord {
         "fixture",
     )
 }
+
+#[test]
+fn host_without_terminal_support_receives_model_output_without_retaining_a_record() {
+    struct ModelOnly;
+    impl ToolModuleHost for ModelOnly {
+        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+            Ok(false)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let context = invocation_context(dir.path());
+    let owner = ExecSessionOwner::from_context(&context, context.cwd.to_str().unwrap());
+    let _cleanup = Cleanup(owner.clone());
+    for tty in [false, true] {
+        let result = super::super::exec_command_impl(
+            &json!({"id":"unpublished","name":"exec_command","args":{
+                "cmd":"printf model-output", "tty":tty,
+                "with_escalated_permissions":true, "yield_time_ms":5000
+            }})
+            .to_string(),
+            &serde_json::to_string(&context).unwrap(),
+            None,
+            &mut ModelOnly,
+        )
+        .unwrap();
+        assert!(result.contains("model-output"), "{result}");
+        assert!(!lock(records()).values().any(|record| record.owner == owner));
+    }
+}
 #[test]
 fn cursor_ring_preserves_binary_bytes_and_reports_dropped_prefix() {
     let dir = tempfile::tempdir().unwrap();
@@ -106,7 +135,8 @@ fn terminal_reads_preserve_single_padding_across_the_ring_seam() {
         }
         for offset in 0..=bytes.len() {
             for requested in [0, 1, 2, 3, 4, 5, 9, 24, u32::MAX] {
-                let end = (offset + requested.clamp(1, READ_LIMIT as u32) as usize).min(bytes.len());
+                let end =
+                    (offset + requested.clamp(1, READ_LIMIT as u32) as usize).min(bytes.len());
                 let response = control(
                     ToolTerminalRequest {
                         handle: record.handle.clone(),
@@ -390,19 +420,21 @@ fn finished_requires_exit_and_reader_completion_and_does_not_consume_model_bytes
     }
     let dir = tempfile::tempdir().unwrap();
     let context = invocation_context(dir.path());
+    let terminal = Arc::new(record(&context, false));
     let session = ExecSession::new(
         Box::new(NoControl),
         false,
         None,
         ExecSessionOwner::from_context(&context, context.cwd.to_str().unwrap()),
-    );
+    )
+    .with_terminal(Some(terminal.clone()));
     session.push_output(b"head");
     session.mark_exited(Some(0));
     session.mark_reader_ended(super::super::reader::ReaderEnd::Eof);
-    assert!(!session.terminal.read(None, 100, 0).unwrap().finished);
+    assert!(!terminal.read(None, 100, 0).unwrap().finished);
     session.push_output(b"tail");
     session.mark_reader_ended(super::super::reader::ReaderEnd::Eof);
-    let snapshot = session.terminal.read(None, 100, 0).unwrap();
+    let snapshot = terminal.read(None, 100, 0).unwrap();
     assert!(snapshot.finished);
     assert_eq!(STANDARD.decode(snapshot.data_base64).unwrap(), b"headtail");
     assert_eq!(
