@@ -7,7 +7,7 @@ mod prime;
 use super::{Block, Store, advice, blocks, store};
 use crate::remote_history::estimate_messages;
 use proteus_contracts::{
-    contracts::{ExecutionAttribution, HISTORY_REF_KEY, HistorySelection, HistorySelectionQuery},
+    contracts::{ExecutionAttribution, HistorySelection, HistorySelectionQuery},
     domain::MessageId,
     model_standard::{CanonicalMessage, ContentPart, MessageRole, history_message_sha256},
 };
@@ -238,7 +238,7 @@ impl Cache {
 pub(super) fn has_refs(messages: &[CanonicalMessage]) -> bool {
     messages
         .iter()
-        .any(|m| m.metadata.get(HISTORY_REF_KEY).is_some())
+        .any(|m| m.metadata.is_history_ref())
 }
 
 pub(super) struct Scan {
@@ -281,7 +281,7 @@ impl Scan {
         let mut start = 0;
         while start < messages.len() {
             let message = &messages[start];
-            if message.metadata.get(HISTORY_REF_KEY).is_none() {
+            if !message.metadata.is_history_ref() {
                 if !seen.insert(message.id) {
                     return None;
                 }
@@ -302,8 +302,7 @@ impl Scan {
                     || stub.id != row.id
                     || stub.role != row.role
                     || !stub.parts.is_empty()
-                    || stub.metadata.as_object()?.len() != 1
-                    || !matches_digest(stub.metadata[HISTORY_REF_KEY].as_str()?, &row.digest)
+                    || stub.metadata.history_ref_digest() != Some(&row.digest)
                 {
                     return None;
                 }

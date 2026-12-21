@@ -98,7 +98,7 @@ fn parse_message(item: &Value, phase: ItemPhase) -> Result<CanonicalMessage> {
     }
     let mut message = CanonicalMessage::new(MessageRole::Assistant, parts);
     if !refusal_parts.is_empty() {
-        message.metadata = json!({"refusal_part_indices": refusal_parts});
+        message.metadata = json!({"refusal_part_indices": refusal_parts}).into();
     }
     message.phase = match phase {
         ItemPhase::FromMessage => parse_message_phase(item)?,

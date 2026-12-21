@@ -341,7 +341,7 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     }))
 }
 fn main() {
-    proteus_module_sdk::process_memory::initialize_history();
+    proteus_module_runtime::initialize_process();
     if let Err(error) = run() {
         eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));
         std::process::exit(1);

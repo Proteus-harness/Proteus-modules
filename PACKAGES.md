@@ -109,7 +109,13 @@ model export не включает workflow, tools, context или compactor Ope
 `model.catalog.v1`, без списка aliases в конфиге. Авторизация, пример подключения,
 ограничения и Node-тесты — в [OpenCode Native Adapters](workflow/opencode-runtime/README.md).
 
-На Linux/glibc каждый worker до запуска потоков ограничивает malloc
+На Linux x86_64 с glibc Rust-код каждого worker использует jemalloc: крупные
+временные JSON-деревья и мелкие долгоживущие записи лежат на разных страницах,
+поэтому освобождённые страницы возвращаются системе. Настройки заданы в
+`components/module-runtime/src/lib.rs`, для замеров их можно переопределить через
+`_RJEM_MALLOC_CONF`. Для сборки нужны make и компилятор C.
+
+На остальных Linux/glibc каждый worker до запуска потоков ограничивает malloc
 двумя аренами, чтобы уменьшить удержание свободной памяти при множестве
 компонентов. Явные `MALLOC_ARENA_MAX` и `GLIBC_TUNABLES` с
 `glibc.malloc.arena_max` имеют приоритет; process-host environment policy

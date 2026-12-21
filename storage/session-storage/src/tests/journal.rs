@@ -758,7 +758,7 @@ fn compact_ack_can_reuse_only_a_fresh_unchanged_entry() {
 
         let f = Fixture::new(kind);
         let mut message = text("sensitive");
-        message.metadata = serde_json::json!({"api_key":"do not persist"});
+        message.metadata = serde_json::json!({"api_key":"do not persist"}).into();
         let request = SessionStorageRequest::Commit {
             commit: f.append_record(vec![message]),
         };

@@ -76,10 +76,7 @@ pub(crate) fn missing_tool_outputs(
 pub(crate) fn is_history_ref(message: &CanonicalMessage) -> bool {
     message.parts.is_empty()
         && matches!(message.role, MessageRole::Assistant | MessageRole::Tool)
-        && message
-            .metadata
-            .get(proteus_contracts::contracts::HISTORY_REF_KEY)
-            .is_some()
+        && message.metadata.is_history_ref()
 }
 
 #[cfg(test)]

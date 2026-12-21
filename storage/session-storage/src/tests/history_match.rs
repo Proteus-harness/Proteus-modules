@@ -54,7 +54,7 @@ fn exact_append_and_replace_fall_back_to_the_same_authoritative_read() {
         f.append(rows.clone());
         compare(&f, committed(&f), &rows, true);
         let mut wrong = rows.clone();
-        wrong[0].metadata = serde_json::json!({"not":"the same row"});
+        wrong[0].metadata = serde_json::json!({"not":"the same row"}).into();
         compare(&f, committed(&f), &wrong, false);
         let snapshot = f.snapshot();
         let read = Request::ReadConversation {

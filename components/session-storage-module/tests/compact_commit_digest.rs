@@ -61,7 +61,7 @@ fn observe<T>(operation: impl FnOnce() -> T) -> (T, usize, u128) {
 
 fn request(text: String) -> SessionStorageRequest {
     let mut row = CanonicalMessage::text(MessageRole::User, text);
-    row.metadata = serde_json::json!({"fixture": [null, 3.25, "é🦀", {"escaped": "\n"}]});
+    row.metadata = serde_json::json!({"fixture": [null, 3.25, "é🦀", {"escaped": "\n"}]}).into();
     SessionStorageRequest::Commit {
         commit: StorageCommit {
             lease: StorageWriterLease {

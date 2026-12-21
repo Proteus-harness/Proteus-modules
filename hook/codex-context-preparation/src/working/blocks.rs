@@ -132,8 +132,8 @@ fn has_calls(message: &CanonicalMessage) -> bool {
 fn prelude(message: &CanonicalMessage) -> bool {
     message.role == MessageRole::Assistant
         && message.tool_call_id.is_none()
-        && !protected(&message.metadata)
         && !message.parts.is_empty()
+        && !protected(&message.metadata)
         && message.parts.iter().all(|part| {
             part.scope == PartScope::Conversation
                 && part.provenance == PartProvenance::Model

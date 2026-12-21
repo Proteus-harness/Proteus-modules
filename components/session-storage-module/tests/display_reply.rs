@@ -1127,7 +1127,7 @@ fn pinned_writer_reply_matches_the_owned_encoder() {
             let rows = (0..count)
                 .map(|n| {
                     let mut row = CanonicalMessage::text(MessageRole::User, compact(4096 + n));
-                    row.metadata = serde_json::json!({"nested":[null,{"data":compact(400)}]});
+                    row.metadata = serde_json::json!({"nested":[null,{"data":compact(400)}]}).into();
                     row
                 })
                 .collect();

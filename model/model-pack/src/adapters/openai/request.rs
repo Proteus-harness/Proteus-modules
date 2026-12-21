@@ -528,7 +528,7 @@ pub(super) fn to_openai_input(
         if !keep_history {
             // Retire each canonical part buffer as its wire items become authoritative.
             message.parts = Default::default();
-            message.metadata = Value::Null;
+            message.metadata = Value::Null.into();
         }
     }
     Ok(input)

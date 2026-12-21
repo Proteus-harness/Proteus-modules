@@ -38,7 +38,7 @@ fn only_the_last_call_of_a_complete_batch_drives_the_marker_and_budget() {
     assert_eq!(meter["softBatchTokens"], 40000);
     assert!(!s.path("step-usage.json").exists());
 
-    req.messages[4].metadata = json!({"running":true});
+    req.messages[4].metadata = json!({"running":true}).into();
     assert_eq!(measured(&s, &req).len(), 6);
     // Rolling back a result invalidates the whole batch, even with its receipt.
     req.messages.pop();

@@ -46,7 +46,7 @@ fn refs(rows: &[CanonicalMessage], plan: &HistorySelection) -> Vec<CanonicalMess
         for row in &mut result[range.clone()] {
             let hash = hex::encode(history_message_sha256(row).unwrap());
             row.parts = Default::default();
-            row.metadata = json!({ (HISTORY_REF_KEY): hash });
+            row.metadata = json!({ (HISTORY_REF_KEY): hash }).into();
         }
     }
     result
@@ -332,7 +332,7 @@ fn page_stream_is_bound_to_query_and_late_duplicate_invalidates_earlier_pair() {
     assert!(!cache.prime(&path, &stale));
     start();
     let mut changed = page(&q, 0, &rows[..1]);
-    changed.messages[0].metadata = json!({"running":true});
+    changed.messages[0].metadata = json!({"running":true}).into();
     assert!(!cache.prime(&path, &changed));
     start();
     assert!(cache.prime(&path, &page(&q, 0, &rows[..4])));

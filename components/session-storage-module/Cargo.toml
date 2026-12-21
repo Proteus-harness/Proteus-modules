@@ -33,6 +33,7 @@ rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled
 uuid = { version = "1", optional = true }
 # Keep this revision in sync with the other Core dependencies in the workspace.
 proteus-module-sdk = { workspace = true }
+proteus-module-runtime = { path = "../module-runtime" }
 proteus-contracts = { workspace = true }
 proteus-canonical-wire = { workspace = true, optional = true }
 session-storage = { path = "../../storage/session-storage" }

@@ -91,7 +91,7 @@ fn repeated_blocks_survive_new_transport_ids_context_and_more_turns() {
     let mut replay = history("new-a", "new-b");
     assert_ne!(initial[0].id, replay[0].id);
     assert_ne!(initial[0].parts[0].part_id, replay[0].parts[0].part_id);
-    replay[1].metadata = json!({"duration_ms": 90});
+    replay[1].metadata = json!({"duration_ms": 90}).into();
     let mut injection = text("dynamic request");
     injection.parts[0].scope = PartScope::Request;
     replay.insert(0, injection);

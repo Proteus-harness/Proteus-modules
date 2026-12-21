@@ -55,7 +55,7 @@ fn context_follows_retained_anchors_and_preserves_each_groups_order() {
     accepted_b.parts[0].payload = ContentPart::Text {
         text: "accepted b".into(),
     };
-    accepted_b.metadata = json!({"accepted": true});
+    accepted_b.metadata = json!({"accepted": true}).into();
     let canonical = vec![steering.clone(), accepted_b.clone(), a.clone()];
     assert_eq!(
         merge_request_context(model.clone(), &canonical),

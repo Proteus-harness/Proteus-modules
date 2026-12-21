@@ -1347,7 +1347,7 @@ mod writer_history_reply_tests {
         for kind in backends() {
             let mut f = Fixture::new(kind);
             let mut seed = text("before \"escape\"\n 🦀");
-            seed.metadata = serde_json::json!({"provider":{"value":[null,["nested",3]]}});
+            seed.metadata = serde_json::json!({"provider":{"value":[null,["nested",3]]}}).into();
             f.append(vec![seed.clone()]);
 
             let resume = SessionStorageRequest::Resume {

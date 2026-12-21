@@ -132,7 +132,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -143,7 +143,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -825,7 +825,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2242,7 +2242,7 @@ dependencies = [
 [[package]]
 name = "proteus-content-types"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "proteus-kernel-contracts",
  "serde",
@@ -2260,7 +2260,7 @@ dependencies = [
 [[package]]
 name = "proteus-contracts"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2285,7 +2285,7 @@ dependencies = [
 [[package]]
 name = "proteus-core"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2313,6 +2313,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tikv-jemallocator",
  "tokio",
  "toml",
  "toml_edit",
@@ -2362,7 +2363,7 @@ dependencies = [
 [[package]]
 name = "proteus-kernel"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "proteus-kernel-contracts",
  "tokio",
@@ -2371,7 +2372,7 @@ dependencies = [
 [[package]]
 name = "proteus-kernel-contracts"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2389,7 +2390,7 @@ dependencies = [
 [[package]]
 name = "proteus-model-contracts"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "serde",
 ]
@@ -2407,7 +2408,7 @@ dependencies = [
 [[package]]
 name = "proteus-module-protocol"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "anyhow",
  "proteus-kernel-contracts",
@@ -2429,12 +2430,13 @@ dependencies = [
  "proteus-module-sdk",
  "serde",
  "serde_json",
+ "tikv-jemallocator",
 ]
 
 [[package]]
 name = "proteus-module-sdk"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "anyhow",
  "proteus-contracts",
@@ -2465,7 +2467,7 @@ dependencies = [
 [[package]]
 name = "proteus-process-host"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "anyhow",
  "libc",
@@ -2531,7 +2533,7 @@ dependencies = [
 [[package]]
 name = "proteus-session-semantics"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "anyhow",
  "im",
@@ -2549,6 +2551,7 @@ dependencies = [
  "anyhow",
  "proteus-canonical-wire",
  "proteus-contracts",
+ "proteus-module-runtime",
  "proteus-module-sdk",
  "record-store",
  "rusqlite",
@@ -2610,7 +2613,7 @@ dependencies = [
 [[package]]
 name = "proteus-tui"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=4fc81fbc090d434ebc2f1def14b14bc47cadb911#4fc81fbc090d434ebc2f1def14b14bc47cadb911"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=bd809a3054f7675b58b5a3b3a4ec472b90c512f3#bd809a3054f7675b58b5a3b3a4ec472b90c512f3"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3053,7 +3056,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3433,7 +3436,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3564,7 +3567,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3614,6 +3617,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0252802f9e9ec5523cf1d5c0c961757c30782f53f96f5828c874690ec93f1a05"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "380809168633d1a59f03cb1f0a11bffc0223cfb5ae827cb8f0e8379a62238bb0"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]

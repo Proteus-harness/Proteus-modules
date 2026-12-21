@@ -1,11 +1,35 @@
 //! Shared wiring for independently linked implementations. Wire, authority and
 //! callbacks remain owned by the pinned Core SDK; this crate selects no modules.
+// Every request builds and drops large JSON trees next to small rows that live
+// for the whole chat. glibc cannot return a page while one such row remains on
+// it; jemalloc keeps sizes on separate pages, and its background thread
+// releases the free ones. One arena suits these mostly sequential processes.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+mod allocator {
+    #[global_allocator]
+    static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+    // jemalloc reads this C string pointer before main.
+    #[allow(non_upper_case_globals)]
+    #[unsafe(export_name = "_rjem_malloc_conf")]
+    pub static malloc_conf: Option<&'static std::ffi::c_char> = Some(unsafe {
+        &*c"narenas:1,lg_tcache_max:8,dirty_decay_ms:200,muzzy_decay_ms:0,background_thread:true"
+            .as_ptr()
+    });
+}
+
 mod exports;
 mod registry;
 
 pub use exports::ModuleExport;
 pub use proteus_contracts as contracts;
-pub use proteus_module_sdk::process_memory::initialize as initialize_process;
+
+/// Process-wide allocator defaults where this crate installs no allocator.
+/// Call in main before spawning threads.
+pub fn initialize_process() {
+    #[cfg(not(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")))]
+    proteus_module_sdk::process_memory::initialize_history();
+}
 
 use anyhow::{Result, bail};
 use proteus_contracts::{
