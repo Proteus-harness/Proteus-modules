@@ -3342,6 +3342,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "libc",
+ "miniz_oxide",
  "portable-pty",
  "proteus-child-exit-wake",
  "proteus-contracts",

@@ -1,6 +1,9 @@
 //! Независимый от выдачи модели ограниченный журнал живого терминала.
+mod archive;
+
 use super::session::{ExecSession, ExecSessionOwner, lock};
 use anyhow::{Result, bail};
+use archive::Archive;
 use base64::{Engine, engine::general_purpose::STANDARD, write::EncoderStringWriter};
 use proteus_contracts::{
     contracts::{
@@ -33,7 +36,7 @@ pub(super) struct TerminalRecord {
     session: Mutex<Weak<ExecSession>>,
 }
 struct State {
-    bytes: VecDeque<u8>,
+    bytes: Tail,
     end: u64,
     finished: bool,
     exit_code: Option<i32>,
@@ -41,6 +44,32 @@ struct State {
     columns: u16,
     rows: u16,
 }
+
+enum Tail {
+    Ring(VecDeque<u8>),
+    // Remains readable while packing, and permanently for incompressible data.
+    Plain(Arc<Vec<u8>>),
+    Packed(Archive),
+}
+
+impl Tail {
+    fn len(&self) -> usize {
+        match self {
+            Self::Ring(bytes) => bytes.len(),
+            Self::Plain(bytes) => bytes.len(),
+            Self::Packed(archive) => archive.len,
+        }
+    }
+
+    fn encode(&self, offset: usize, count: usize) -> Result<String> {
+        match self {
+            Self::Ring(bytes) => Ok(encode_terminal_range(bytes, offset, count)),
+            Self::Plain(bytes) => Ok(STANDARD.encode(&bytes[offset..offset + count])),
+            Self::Packed(archive) => archive.encode(offset, count),
+        }
+    }
+}
+
 impl TerminalRecord {
     pub(super) fn new(owner: ExecSessionOwner, tty: bool, title: &str) -> Self {
         Self {
@@ -50,7 +79,7 @@ impl TerminalRecord {
             tty,
             created: Instant::now(),
             state: Mutex::new(State {
-                bytes: VecDeque::new(),
+                bytes: Tail::Ring(VecDeque::new()),
                 end: 0,
                 finished: false,
                 exit_code: None,
@@ -76,13 +105,16 @@ impl TerminalRecord {
     pub(super) fn append(&self, chunk: &[u8]) {
         let mut state = lock(&self.state);
         state.end = state.end.saturating_add(chunk.len() as u64);
+        let Tail::Ring(bytes) = &mut state.bytes else {
+            unreachable!("terminal output can only be sealed after all readers have closed");
+        };
         if chunk.len() >= BYTE_LIMIT {
-            state.bytes.clear();
-            state.bytes.extend(&chunk[chunk.len() - BYTE_LIMIT..]);
+            bytes.clear();
+            bytes.extend(&chunk[chunk.len() - BYTE_LIMIT..]);
         } else {
-            let excess = (state.bytes.len() + chunk.len()).saturating_sub(BYTE_LIMIT);
-            state.bytes.drain(..excess);
-            state.bytes.extend(chunk);
+            let excess = (bytes.len() + chunk.len()).saturating_sub(BYTE_LIMIT);
+            bytes.drain(..excess);
+            bytes.extend(chunk);
         }
         drop(state);
         self.changed.notify_all();
@@ -97,6 +129,33 @@ impl TerminalRecord {
         drop(state);
         self.changed.notify_all();
     }
+
+    /// Called after both the process and its output readers have finished.
+    /// Keep the original tail available to clients without holding a lock
+    /// during compression. No history is written to a temporary file.
+    pub(super) fn compact(&self) {
+        let source = {
+            let mut state = lock(&self.state);
+            if !state.finished {
+                return;
+            }
+            let Tail::Ring(bytes) = &mut state.bytes else {
+                return;
+            };
+            if bytes.len() < READ_LIMIT {
+                return;
+            }
+            let mut source = Vec::from(std::mem::take(bytes));
+            source.shrink_to_fit();
+            let source = Arc::new(source);
+            state.bytes = Tail::Plain(source.clone());
+            source
+        };
+        if let Some(archive) = Archive::pack(&source) {
+            lock(&self.state).bytes = Tail::Packed(archive);
+        }
+    }
+
     fn read(
         &self,
         cursor: Option<u64>,
@@ -130,11 +189,9 @@ impl TerminalRecord {
             start_cursor: start,
             next_cursor: start + count as u64,
             end_cursor: state.end,
-            data_base64: encode_terminal_range(
-                &state.bytes,
-                (start - available_start) as usize,
-                count,
-            ),
+            data_base64: state
+                .bytes
+                .encode((start - available_start) as usize, count)?,
             gap: requested < available_start || (cursor.is_none() && available_start > 0),
             finished: state.finished,
             exit_code: state.exit_code,
@@ -160,18 +217,28 @@ fn encode_terminal_range(bytes: &VecDeque<u8>, offset: usize, count: usize) -> S
     let tail = front.get(offset..).unwrap_or_default();
     let first = &tail[..tail.len().min(count)];
     let second = &back[back_offset..][..count - first.len()];
+    encode_parts(first, second)
+}
+
+fn encode_parts(first: &[u8], second: &[u8]) -> String {
     if first.is_empty() {
         return STANDARD.encode(second);
     }
     if second.is_empty() {
         return STANDARD.encode(first);
     }
-    let capacity = base64::encoded_len(count, true).expect("bounded terminal read");
-    let mut encoder = EncoderStringWriter::from_consumer(String::with_capacity(capacity), &STANDARD);
+    let capacity =
+        base64::encoded_len(first.len() + second.len(), true).expect("bounded terminal read");
+    let mut encoder =
+        EncoderStringWriter::from_consumer(String::with_capacity(capacity), &STANDARD);
     // Keep incomplete triples in the same encoder so crossing the seam
     // cannot introduce padding in the middle of the reply.
-    encoder.write_all(first).expect("writing to a String cannot fail");
-    encoder.write_all(second).expect("writing to a String cannot fail");
+    encoder
+        .write_all(first)
+        .expect("writing to a String cannot fail");
+    encoder
+        .write_all(second)
+        .expect("writing to a String cannot fail");
     encoder.into_inner()
 }
 

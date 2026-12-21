@@ -107,6 +107,81 @@ fn cursor_ring_preserves_binary_bytes_and_reports_dropped_prefix() {
     );
     assert!(record.read(Some(snapshot.end_cursor + 1), 10, 0).is_err());
 }
+
+#[test]
+fn closing_a_wrapped_terminal_preserves_cursors_and_bytes_across_archive_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = invocation_context(dir.path());
+    let record = record(&context, true);
+    let data: Vec<_> = (0..BYTE_LIMIT + 71)
+        .map(|n| ((n ^ (n >> 16)) & 255) as u8)
+        .collect();
+    record.append(&data[..BYTE_LIMIT]);
+    record.compact();
+    assert!(matches!(lock(&record.state).bytes, Tail::Ring(_)));
+    record.append(&data[BYTE_LIMIT..]);
+    record.lifecycle(true, Some(3));
+
+    let read = |cursor| record.read(cursor, u32::MAX, 0).unwrap();
+    let cursors = [
+        None,
+        Some(0),
+        Some(71),
+        Some(72),
+        Some(71 + READ_LIMIT as u64 - 2),
+        Some(71 + READ_LIMIT as u64 - 1),
+        Some(71 + READ_LIMIT as u64),
+        Some(data.len() as u64 - 1),
+        Some(data.len() as u64),
+    ];
+    let before = cursors.map(read);
+    record.compact();
+    record.compact();
+    assert!(matches!(lock(&record.state).bytes, Tail::Packed(_)));
+    for (cursor, expected) in cursors.into_iter().zip(before) {
+        let snapshot = read(cursor);
+        assert!(snapshot == expected);
+        assert_eq!(snapshot.exit_code, Some(3));
+        assert!(snapshot.finished);
+        assert_eq!(
+            STANDARD.decode(snapshot.data_base64).unwrap(),
+            &data[snapshot.start_cursor as usize..snapshot.next_cursor as usize]
+        );
+    }
+}
+
+#[test]
+fn terminal_packing_handles_partial_blocks_and_keeps_incompressible_data_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = invocation_context(dir.path());
+    for compressible in [false, true] {
+        let record = record(&context, false);
+        let mut seed = 3117u32;
+        let bytes: Vec<_> = (0..READ_LIMIT + 103)
+            .map(|n| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                if compressible { n as u8 } else { seed as u8 }
+            })
+            .collect();
+        record.append(&bytes);
+        record.lifecycle(true, Some(0));
+        record.compact();
+        assert!(matches!(
+            (&lock(&record.state).bytes, compressible),
+            (Tail::Packed(_), true) | (Tail::Plain(_), false)
+        ));
+        for offset in [0, 99, READ_LIMIT - 1, READ_LIMIT, bytes.len()] {
+            let snapshot = record.read(Some(offset as u64), u32::MAX, 0).unwrap();
+            assert_eq!(
+                STANDARD.decode(snapshot.data_base64).unwrap(),
+                &bytes[offset..bytes.len().min(offset + READ_LIMIT)]
+            );
+        }
+    }
+}
+
 #[test]
 fn terminal_reads_preserve_single_padding_across_the_ring_seam() {
     let dir = tempfile::tempdir().unwrap();
@@ -118,20 +193,21 @@ fn terminal_reads_preserve_single_padding_across_the_ring_seam() {
     for shift in [0, 1, 2, 3, 13, 29] {
         {
             let mut state = lock(&record.state);
-            state.bytes = VecDeque::with_capacity(bytes.len());
-            let capacity = state.bytes.capacity();
-            state.bytes.extend(std::iter::repeat_n(0, capacity));
-            state.bytes.drain(..shift);
+            let mut ring = VecDeque::with_capacity(bytes.len());
+            let capacity = ring.capacity();
+            ring.extend(std::iter::repeat_n(0, capacity));
+            ring.drain(..shift);
             // Refill after advancing the head to create both physical slices.
-            state.bytes.extend(std::iter::repeat_n(0, shift));
-            for (index, value) in state.bytes.iter_mut().enumerate() {
+            ring.extend(std::iter::repeat_n(0, shift));
+            for (index, value) in ring.iter_mut().enumerate() {
                 *value = bytes[index % bytes.len()];
             }
-            state.bytes.truncate(bytes.len());
+            ring.truncate(bytes.len());
             state.end = 100 + bytes.len() as u64;
             if shift != 0 && capacity == bytes.len() {
-                assert!(!state.bytes.as_slices().1.is_empty());
+                assert!(!ring.as_slices().1.is_empty());
             }
+            state.bytes = Tail::Ring(ring);
         }
         for offset in 0..=bytes.len() {
             for requested in [0, 1, 2, 3, 4, 5, 9, 24, u32::MAX] {

@@ -193,17 +193,10 @@ impl ExecSession {
     pub(super) fn mark_reader_ended(&self, end: ReaderEnd) {
         let mut output = lock(&self.output);
         output.readers.record(end);
-        if let Some(terminal) = &self.terminal {
-            terminal.lifecycle(
-                output.exited && output.readers.is_closed(),
-                output.exit_code,
-            );
-        }
         if let Some(capture) = &self.capture {
             capture.ended(end);
         }
-        drop(output);
-        self.output_cond.notify_all();
+        self.publish_lifecycle(output);
     }
 
     pub(super) fn mark_exited(&self, exit_code: Option<i32>) {
@@ -211,11 +204,20 @@ impl ExecSession {
         output.exited = true;
         output.exited_at = Some(Instant::now());
         output.exit_code = exit_code;
+        self.publish_lifecycle(output);
+    }
+
+    fn publish_lifecycle(&self, output: MutexGuard<'_, SessionOutput>) {
+        let finished = output.exited && output.readers.is_closed();
         if let Some(terminal) = &self.terminal {
-            terminal.lifecycle(output.readers.is_closed(), exit_code);
+            terminal.lifecycle(finished, output.exit_code);
         }
         drop(output);
         self.output_cond.notify_all();
+        // The waiting model can collect its output before archival work starts.
+        if finished && let Some(terminal) = &self.terminal {
+            terminal.compact();
+        }
     }
 
     pub(super) fn drain_expired(&self) -> bool {
