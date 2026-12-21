@@ -42,7 +42,7 @@ pub(super) struct ExecSession {
     pub(super) sandbox: Option<SandboxKind>,
     pub(super) owner: ExecSessionOwner,
     pub(super) capture: Option<CaptureTap>,
-    pub(super) terminal: Arc<super::terminal::TerminalRecord>,
+    pub(super) terminal: Option<Arc<super::terminal::TerminalRecord>>,
     /// Для LRU-prune: обновляется при каждом обращении к сессии.
     pub(super) last_used: Mutex<Instant>,
 }
@@ -130,18 +130,17 @@ impl ExecSession {
             control,
             tty,
             sandbox,
-            terminal: Arc::new(super::terminal::TerminalRecord::new(
-                owner.clone(),
-                tty,
-                "command",
-            )),
+            terminal: None,
             owner,
             capture: None,
             last_used: Mutex::new(Instant::now()),
         }
     }
 
-    pub(super) fn with_terminal(mut self, terminal: Arc<super::terminal::TerminalRecord>) -> Self {
+    pub(super) fn with_terminal(
+        mut self,
+        terminal: Option<Arc<super::terminal::TerminalRecord>>,
+    ) -> Self {
         self.terminal = terminal;
         self
     }
@@ -183,7 +182,9 @@ impl ExecSession {
         if let Some(capture) = &self.capture {
             capture.observe(chunk);
         }
-        self.terminal.append(chunk);
+        if let Some(terminal) = &self.terminal {
+            terminal.append(chunk);
+        }
         output.buffer.push(chunk);
         drop(output);
         self.output_cond.notify_all();
@@ -192,15 +193,10 @@ impl ExecSession {
     pub(super) fn mark_reader_ended(&self, end: ReaderEnd) {
         let mut output = lock(&self.output);
         output.readers.record(end);
-        self.terminal.lifecycle(
-            output.exited && output.readers.is_closed(),
-            output.exit_code,
-        );
         if let Some(capture) = &self.capture {
             capture.ended(end);
         }
-        drop(output);
-        self.output_cond.notify_all();
+        self.publish_lifecycle(output);
     }
 
     pub(super) fn mark_exited(&self, exit_code: Option<i32>) {
@@ -208,10 +204,20 @@ impl ExecSession {
         output.exited = true;
         output.exited_at = Some(Instant::now());
         output.exit_code = exit_code;
-        self.terminal
-            .lifecycle(output.readers.is_closed(), exit_code);
+        self.publish_lifecycle(output);
+    }
+
+    fn publish_lifecycle(&self, output: MutexGuard<'_, SessionOutput>) {
+        let finished = output.exited && output.readers.is_closed();
+        if let Some(terminal) = &self.terminal {
+            terminal.lifecycle(finished, output.exit_code);
+        }
         drop(output);
         self.output_cond.notify_all();
+        // The waiting model can collect its output before archival work starts.
+        if finished && let Some(terminal) = &self.terminal {
+            terminal.compact();
+        }
     }
 
     pub(super) fn drain_expired(&self) -> bool {

@@ -11,6 +11,7 @@ proteus-working-context = { path = "../../support/working-context" }
 anyhow = "1"
 base64 = "0.22"
 libc = "0.2"
+miniz_oxide = "0.8"
 portable-pty = "0.9"
 serde_json = "1"
 tempfile = "3"

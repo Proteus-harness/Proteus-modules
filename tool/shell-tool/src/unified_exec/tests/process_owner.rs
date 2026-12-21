@@ -28,11 +28,7 @@ fn startup_receiver_loss_terminates_and_reaps_both_process_backends() {
             workdir: root.path().to_string_lossy().into_owned(),
             sandbox: None,
             capture: None,
-            terminal: Arc::new(super::super::terminal::TerminalRecord::new(
-                owner.clone(),
-                tty,
-                "test",
-            )),
+            terminal: None,
             owner,
         };
         let (ready, receiver) = mpsc::sync_channel(0);
