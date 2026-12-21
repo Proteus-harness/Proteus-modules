@@ -67,9 +67,11 @@ pub(super) fn read(
         "invalid resume page cursor"
     );
     match cursor.revision {
-        None => service.with_writer_history_reply(&request, |response, rows| {
-            cursor.encode(lease, response, rows, cancelled)
-        }),
+        None => {
+            service.with_cancellable_writer_history_reply(&request, cancelled, |response, rows| {
+                cursor.encode(lease, response, rows, cancelled)
+            })
+        }
         Some(revision) => service.with_pinned_resume_history(lease, revision, cancelled, |rows| {
             let response = Response::Conversation {
                 conversation: StorageConversation {

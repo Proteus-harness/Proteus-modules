@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     env, fs,
-    io::{self, Read},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -286,18 +286,27 @@ fn parse_skill_file(
         *bytes = Vec::new();
     }
     bytes.clear();
-    file.by_ref()
-        .take(MAX_SKILL_FILE_BYTES + 1)
-        .read_to_end(bytes)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > MAX_SKILL_FILE_BYTES {
+    let mut limited = file.by_ref().take(MAX_SKILL_FILE_BYTES + 1);
+    // A successful document's name must equal its directory name. Only
+    // that selected document needs to retain the instruction body.
+    let keep_body = body_mode.includes(directory_name);
+    let (bytes_read, tail_utf8) = if keep_body {
+        limited.read_to_end(bytes).map(|count| (count, true))
+    } else {
+        read_skill_metadata(BufReader::new(limited), bytes)
+    }
+    .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    if bytes_read as u64 > MAX_SKILL_FILE_BYTES {
         return Err(format!(
             "skill file exceeds {MAX_SKILL_FILE_BYTES} bytes: {}",
             path.display()
         ));
     }
-    let content = std::str::from_utf8(bytes)
-        .map_err(|_| format!("skill file is not UTF-8: {}", path.display()))?;
+    let invalid_utf8 = || format!("skill file is not UTF-8: {}", path.display());
+    if !tail_utf8 {
+        return Err(invalid_utf8());
+    }
+    let content = std::str::from_utf8(bytes).map_err(|_| invalid_utf8())?;
     let (yaml, body) = split_frontmatter(content)
         .map_err(|error| format!("invalid {}: {error}", path.display()))?;
     let frontmatter: SkillFrontmatter = serde_yaml::from_str(yaml)
@@ -331,9 +340,7 @@ fn parse_skill_file(
             path.display()
         ));
     }
-    // Every mode still reads and validates the entire file. Only the owned
-    // body can be omitted; size, UTF-8 and frontmatter errors stay observable.
-    let body = if body_mode.includes(&frontmatter.name) {
+    let body = if keep_body {
         body.trim().to_owned()
     } else {
         String::new()
@@ -353,6 +360,71 @@ fn parse_skill_file(
     })
 }
 
+/// Keep the header but validate the whole file, including an omitted body.
+fn read_skill_metadata(
+    mut reader: impl BufRead,
+    header: &mut Vec<u8>,
+) -> io::Result<(usize, bool)> {
+    reader.read_until(b'\n', header)?;
+    if header.as_slice() != b"---\n" && header.as_slice() != b"---\r\n" {
+        // Let the shared parser diagnose malformed frontmatter after the
+        // original whole-file size and UTF-8 checks.
+        reader.read_to_end(header)?;
+        return Ok((header.len(), true));
+    }
+    loop {
+        let start = header.len();
+        if reader.read_until(b'\n', header)? == 0 {
+            // Preserve the legacy closing-marker-at-EOF fallback.
+            return Ok((header.len(), true));
+        }
+        if closes_frontmatter(&header[start..]) {
+            let (tail_len, tail_utf8) = read_utf8_tail(reader)?;
+            return Ok((header.len() + tail_len, tail_utf8));
+        }
+    }
+}
+
+fn closes_frontmatter(line: &[u8]) -> bool {
+    let end = line
+        .iter()
+        .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+        .map_or(0, |index| index + 1);
+    &line[..end] == b"---"
+}
+
+fn read_utf8_tail(mut reader: impl Read) -> io::Result<(usize, bool)> {
+    let mut buffer = [0; 8192 + 3];
+    let mut carry = 0;
+    let mut count = 0;
+    let mut valid = true;
+    loop {
+        let read = match reader.read(&mut buffer[carry..]) {
+            Ok(0) => return Ok((count, valid && carry == 0)),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        count += read;
+        // Keep reading even past invalid UTF-8, so overflow/I/O errors
+        // still take precedence over the UTF-8 diagnostic.
+        if !valid {
+            continue;
+        }
+        let end = carry + read;
+        carry = 0;
+        if let Err(error) = std::str::from_utf8(&buffer[..end]) {
+            if error.error_len().is_some() {
+                valid = false;
+            } else {
+                let start = error.valid_up_to();
+                buffer.copy_within(start..end, 0);
+                carry = end - start;
+            }
+        }
+    }
+}
+
 fn split_frontmatter(content: &str) -> Result<(&str, &str), &'static str> {
     let opening_len = if content.starts_with("---\n") {
         4
@@ -364,8 +436,7 @@ fn split_frontmatter(content: &str) -> Result<(&str, &str), &'static str> {
     let remainder = &content[opening_len..];
     let mut offset = opening_len;
     for line in remainder.split_inclusive('\n') {
-        let line_without_ending = line.trim_end_matches(['\r', '\n']);
-        if line_without_ending == "---" {
+        if closes_frontmatter(line.as_bytes()) {
             let yaml = &content[opening_len..offset];
             let body = &content[offset + line.len()..];
             return Ok((yaml, body));
@@ -546,6 +617,76 @@ mod tests {
     }
 
     #[test]
+    fn catalog_keeps_only_frontmatter_scratch_for_a_large_valid_body() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("SKILL.md");
+        let header = "---\r\nname: review\r\ndescription: Review\r\n---\r\r\n";
+        let body = format!("  {} after 🦀\r\n", "🙂".repeat(50_000));
+        fs::write(&path, format!("{header}{body}")).unwrap();
+        let mut scratch = Vec::new();
+        let catalog = parse_skill_file(
+            path.clone(),
+            "review",
+            SkillSource::Project,
+            BodyMode::Omit,
+            &mut scratch,
+        )
+        .unwrap();
+        let metadata_capacity = scratch.capacity();
+        assert!(catalog.body.is_empty());
+        let mut selected = parse_skill_file(
+            path,
+            "review",
+            SkillSource::Project,
+            BodyMode::Selected("review"),
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(selected.body, body.trim());
+        selected.body.clear();
+        assert_eq!(catalog, selected);
+        println!(
+            "unselected long skill body: catalog retained scratch capacity {metadata_capacity} bytes"
+        );
+        assert!(
+            metadata_capacity <= 1024,
+            "catalog scratch grew with a body it does not retain"
+        );
+    }
+    #[test]
+    fn body_validator_carries_scalars_and_keeps_counting_after_invalid_utf8() {
+        struct Chunks<'a> {
+            left: &'a [u8],
+            size: usize,
+        }
+        impl Read for Chunks<'_> {
+            fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+                let count = self.left.len().min(self.size).min(to.len());
+                to[..count].copy_from_slice(&self.left[..count]);
+                self.left = &self.left[count..];
+                Ok(count)
+            }
+        }
+        for input in [
+            "heading	Пример 🦀 é
+"
+            .as_bytes(),
+            "🦀
+"
+            .as_bytes(),
+            &b"invalid\xff still counts"[..],
+            &b"incomplete \xf0\x9f"[..],
+            &b"\xc3invalid sequence"[..],
+            &b""[..],
+        ] {
+            for size in 1..=12 {
+                let result = read_utf8_tail(Chunks { left: input, size }).unwrap();
+                assert_eq!(result, (input.len(), std::str::from_utf8(input).is_ok()));
+            }
+        }
+    }
+
+    #[test]
     fn metadata_mode_preserves_full_file_validation_errors() {
         let root = tempfile::tempdir().expect("root");
         let path = root.path().join("SKILL.md");
@@ -554,7 +695,10 @@ mod tests {
         invalid_utf8.push(0xff);
         let mut oversized = valid_header.as_bytes().to_vec();
         oversized.resize(MAX_SKILL_FILE_BYTES as usize + 1, b'x');
+        let mut oversized_and_invalid = oversized.clone();
+        oversized_and_invalid[valid_header.len()] = 0xff;
         let cases = [
+            (oversized_and_invalid, "exceeds"),
             (invalid_utf8, "not UTF-8"),
             (oversized, "exceeds"),
             (b"---\nname: [\n---\nBody".to_vec(), "invalid YAML"),

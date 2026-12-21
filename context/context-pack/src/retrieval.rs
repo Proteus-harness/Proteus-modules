@@ -146,13 +146,16 @@ fn provider_chunks(
     provider_id: &str,
     query: Value,
 ) -> anyhow::Result<Vec<ContextChunk>> {
+    check_context_cancelled(host)?;
     let request = ProcessContextProviderInput {
         provider_id: provider_id.to_owned(),
         task: task.clone(),
         metadata: query,
     };
-    host.context_provider_chunks(request)
-        .map_err(|error| anyhow::anyhow!("{}", error.message))
+    let result = host.context_provider_chunks(request);
+    // The worker may have stopped while waiting for a provider result.
+    check_context_cancelled(host)?;
+    result.map_err(|error| anyhow::anyhow!("{}", error.message))
 }
 
 pub(super) fn search_best_effort(
@@ -166,18 +169,23 @@ pub(super) fn search_best_effort(
     let query = SearchQuery::new(text, task.cwd.clone(), max_results).with_use_case(use_case);
     match provider_chunks(task, host, provider_id, serde_json::to_value(query)?) {
         Ok(chunks) => Ok(chunks),
-        Err(error) => Ok(vec![
-            ContextChunk::new(
-                format!("{use_case}:search_error"),
-                format!("Workspace search was skipped: {error}"),
-            )
-            .with_score(0.05)
-            .with_metadata(metadata(
-                "search",
-                "search backend error; turn should continue without search context",
-                json!({"error": error.to_string()}),
-            )),
-        ]),
+        Err(error) => {
+            // A normal provider failure stays best-effort. Don't turn Stop
+            // into another chunk and keep issuing the remaining searches.
+            check_context_cancelled(host)?;
+            Ok(vec![
+                ContextChunk::new(
+                    format!("{use_case}:search_error"),
+                    format!("Workspace search was skipped: {error}"),
+                )
+                .with_score(0.05)
+                .with_metadata(metadata(
+                    "search",
+                    "search backend error; turn should continue without search context",
+                    json!({"error": error.to_string()}),
+                )),
+            ])
+        }
     }
 }
 

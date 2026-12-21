@@ -111,20 +111,19 @@ pub struct Page {
 
 impl Page {
     pub fn render(source: Url, mime: String, bytes: Vec<u8>, request: &Arguments) -> Result<Self> {
-        let raw =
+        let mut owned =
             String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("expected a UTF-8 document"))?;
-        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let raw = owned.strip_prefix('\u{feff}').unwrap_or(&owned);
         ensure!(
             !raw.chars()
                 .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n' | '\u{000c}')),
             "binary response rejected"
         );
-        let converted;
         let document = if request.format != Format::Html
             && matches!(mime.as_str(), "text/html" | "application/xhtml+xml")
         {
-            converted = convert(raw, request.format)?;
-            converted.as_str()
+            owned = convert(raw, request.format)?;
+            owned.as_str()
         } else {
             raw
         };
@@ -140,8 +139,17 @@ impl Page {
                 "offset is beyond the end of the document"
             );
         }
-        let text: String = chars.by_ref().take(request.limit).collect();
-        let next = (!chars.as_str().is_empty()).then_some(request.offset + request.limit);
+        // Bound the page by Unicode characters, then copy its bytes once.
+        // A complete page can take the validated buffer without copying at all.
+        let suffix = chars.as_str();
+        let (text, next) = match suffix.char_indices().nth(request.limit) {
+            Some((end, _)) => (
+                suffix[..end].to_owned(),
+                Some(request.offset + request.limit),
+            ),
+            None if suffix.len() == owned.len() => (owned, None),
+            None => (suffix.to_owned(), None),
+        };
         debug_assert!(text.len() <= MAX_LIMIT * 4);
         Ok(Self {
             source,
@@ -172,3 +180,6 @@ impl Page {
         }))
     }
 }
+
+#[cfg(test)]
+mod page_allocations;

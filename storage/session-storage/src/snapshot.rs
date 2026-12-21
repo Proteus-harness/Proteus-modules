@@ -447,10 +447,14 @@ impl SnapshotState {
         }
         Ok(page)
     }
-    pub fn conversation_at(&mut self, point: StorageHistoryPoint) -> Result<StorageConversation> {
+    pub fn conversation_at(
+        &mut self,
+        point: StorageHistoryPoint,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<StorageConversation> {
         if point == StorageHistoryPoint::Current {
             // The pinned conversation response needs model context, not usage.
-            let state = self.fold_rows(false, &|| false, |state, id, record, _| {
+            let state = self.fold_rows(false, cancelled, |state, id, record, _| {
                 state.apply_context(id, record)
             })?;
             return Ok(StorageConversation {
@@ -476,7 +480,7 @@ impl SnapshotState {
         // Revision zero already has its empty answer. A reset can discard it
         // but cannot return to it; validated revisions never decrease.
         let mut context_finalized = selected.is_some();
-        let state = self.fold_rows(false, &|| false, |state, id, record, _| {
+        let state = self.fold_rows(false, cancelled, |state, id, record, _| {
             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
                 let compacted = mutation
                     .compaction

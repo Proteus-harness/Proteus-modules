@@ -11,7 +11,7 @@
 ///  • `pattern.len() > lines.len()` → returns `None` (cannot match, avoids
 ///    out‑of‑bounds panic that occurred pre‑2025‑04‑12)
 pub(crate) fn seek_sequence(
-    lines: &[String],
+    lines: &[&str],
     pattern: &[String],
     start: usize,
     eof: bool,
@@ -94,7 +94,7 @@ pub(crate) fn seek_sequence(
     for i in search_start..=lines.len().saturating_sub(pattern.len()) {
         let mut ok = true;
         for (p_idx, pat) in pattern.iter().enumerate() {
-            if !normalise(&lines[i + p_idx]).eq(normalise(pat)) {
+            if !normalise(lines[i + p_idx]).eq(normalise(pat)) {
                 ok = false;
                 break;
             }

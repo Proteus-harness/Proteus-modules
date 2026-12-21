@@ -141,3 +141,80 @@ fn stale_lease_invalid_snapshot_and_cancellation_never_get_a_receipt() {
         }
     }
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+fn private_pinned_history() -> (Fixture, StorageSnapshot, Vec<CanonicalMessage>) {
+    let mut fixture = Fixture::with_service(StorageService::conversation());
+    let rows: Vec<_> = (0..64)
+        .map(|index| text(&format!("{index} {}", "conversation text ".repeat(128))))
+        .collect();
+    for row in rows.iter().cloned() {
+        fixture.append_owned(vec![row]);
+    }
+    let pinned = fixture.snapshot();
+    fixture.append_owned(vec![text("a newer view must not leak through the old pin")]);
+    (fixture, pinned, rows)
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn canceled_conversation_reconstruction_stops_decoding_and_keeps_its_pin() {
+    let (mut f, pinned, rows) = private_pinned_history();
+    for (point, expected) in [
+        (StorageHistoryPoint::Current, rows.as_slice()),
+        (
+            StorageHistoryPoint::Revision {
+                history_revision: pinned.revision.history_revision / 2,
+            },
+            &rows[..32],
+        ),
+    ] {
+        let request = Request::ReadConversation {
+            snapshot: pinned.clone(),
+            point: point.clone(),
+        };
+        crate::diagnostics::reset();
+        let result = f
+            .service
+            .execute_with_cancellation(request.clone(), &|| crate::diagnostics::get().decoded >= 2);
+        let decoded = crate::diagnostics::get().decoded;
+        eprintln!("ordinary point {point:?}: {decoded} decoded records");
+        assert_eq!(decoded, 2, "canceled reconstruction replayed past its cut");
+        assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
+        f.append_owned(vec![text("a writer can make progress after cancellation")]);
+        let Response::Conversation { conversation } = f.service.execute(request).unwrap() else {
+            panic!("a canceled read invalidated its pinned handle");
+        };
+        assert_eq!(conversation.messages, expected);
+        assert_eq!(
+            conversation.revision.history_revision,
+            match point {
+                StorageHistoryPoint::Revision { history_revision } => history_revision,
+                _ => pinned.revision.history_revision,
+            }
+        );
+    }
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn canceled_hint_reconstruction_stops_before_producing_a_receipt() {
+    let (f, pinned, rows) = private_pinned_history();
+    let request = Request::ReadConversation {
+        snapshot: pinned,
+        point: StorageHistoryPoint::Current,
+    };
+    crate::diagnostics::reset();
+    let result = f.service.with_history_match_reply::<()>(
+        request.clone(),
+        rows.len(),
+        &fingerprint(&rows),
+        &|| crate::diagnostics::get().decoded >= 2,
+        |_, _| panic!("canceled history hint produced a receipt"),
+    );
+    let decoded = crate::diagnostics::get().decoded;
+    eprintln!("negotiated hint: {decoded} decoded records");
+    assert_eq!(decoded, 2, "canceled hint replayed past its cut");
+    assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
+    compare(&f, request, &rows, true);
+}

@@ -105,7 +105,28 @@ enum RealUserMessage<'a> {
     Text(Cow<'a, str>),
 }
 
+const TURN_ABORTED_TAG: &str = "<turn_aborted>";
+
 pub(crate) fn is_real_user_message(message: &CanonicalMessage) -> bool {
+    if let Some(CanonicalPart {
+        payload: ContentPart::Text { text },
+        ..
+    }) = message.parts.first()
+    {
+        let text = text.trim_start();
+        // An ordinary leading text already rules out generated messages.
+        // Do not join later pieces (which may include entire attached files)
+        // merely to classify a retained user anchor. Defer ambiguous prefixes
+        // to the original renderer, including markers split across pieces.
+        if !text.is_empty()
+            && [TURN_ABORTED_TAG, SUMMARY_PREFIX]
+                .into_iter()
+                .all(|marker| !text.starts_with(marker) && !marker.starts_with(text))
+        {
+            return message.role == MessageRole::User
+                && !is_structured_ephemeral_context_message(message);
+        }
+    }
     classify_user_message(message).is_some()
 }
 
@@ -135,7 +156,7 @@ fn classify_user_message(message: &CanonicalMessage) -> Option<RealUserMessage<'
 }
 
 fn is_generated_user_message(text: &str) -> bool {
-    text.starts_with("<turn_aborted>") || is_summary_message(text)
+    text.starts_with(TURN_ABORTED_TAG) || is_summary_message(text)
 }
 
 fn is_summary_message(text: &str) -> bool {

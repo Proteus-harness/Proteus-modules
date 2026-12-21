@@ -9,16 +9,30 @@ use super::{Hunk, HunkLine, PatchOperation};
 
 mod commit;
 
-#[derive(Clone)]
 pub(super) struct FileVersion {
     content: String,
     permissions: Option<fs::Permissions>,
 }
 
-#[derive(Clone)]
 pub(super) struct PlannedPath {
     original: Option<FileVersion>,
-    current: Option<FileVersion>,
+    current: CurrentVersion,
+}
+
+enum CurrentVersion {
+    Original,
+    Written(FileVersion),
+    Removed,
+}
+
+impl PlannedPath {
+    fn current(&self) -> Option<&FileVersion> {
+        match &self.current {
+            CurrentVersion::Original => self.original.as_ref(),
+            CurrentVersion::Written(version) => Some(version),
+            CurrentVersion::Removed => None,
+        }
+    }
 }
 
 struct PatchPlan {
@@ -76,10 +90,13 @@ impl PatchPlan {
                 no_newline_at_eof,
             } => {
                 let source = self.resolve(&path)?;
-                let mut updated = self
+                let current = self
                     .current(&source)?
                     .ok_or_else(|| format!("cannot update missing file: {}", path.display()))?;
-                updated.content = apply_hunks(&updated.content, &hunks, no_newline_at_eof)?;
+                let updated = FileVersion {
+                    content: apply_hunks(&current.content, &hunks, no_newline_at_eof)?,
+                    permissions: current.permissions.clone(),
+                };
 
                 if let Some(move_to) = move_to {
                     let destination = self.resolve(&move_to)?;
@@ -122,7 +139,7 @@ impl PatchPlan {
             self.paths.insert(
                 target.clone(),
                 PlannedPath {
-                    current: original.clone(),
+                    current: CurrentVersion::Original,
                     original,
                 },
             );
@@ -130,18 +147,22 @@ impl PatchPlan {
         Ok(target)
     }
 
-    fn current(&self, target: &Path) -> Result<Option<FileVersion>, String> {
+    fn current(&self, target: &Path) -> Result<Option<&FileVersion>, String> {
         self.paths
             .get(target)
-            .map(|state| state.current.clone())
+            .map(PlannedPath::current)
             .ok_or_else(|| format!("unresolved patch path: {}", target.display()))
     }
 
     fn set_current(&mut self, target: PathBuf, current: Option<FileVersion>) {
+        let version = match current {
+            Some(file) => CurrentVersion::Written(file),
+            None => CurrentVersion::Removed,
+        };
         self.paths
             .get_mut(&target)
             .expect("patch path is resolved before mutation")
-            .current = current;
+            .current = version;
     }
 
     fn commit(&self) -> Result<(), String> {

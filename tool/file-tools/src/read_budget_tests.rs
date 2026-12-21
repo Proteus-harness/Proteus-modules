@@ -107,7 +107,7 @@ fn full_read_rechecks_the_actual_bytes_instead_of_trusting_old_metadata() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("grown");
     std::fs::write(&path, vec![b'x'; MAX_READ_FILE_BYTES as usize + 1]).unwrap();
-    assert!(read_full(&path).unwrap_err().contains("budget"));
+    assert!(read_full(&path, 1).unwrap_err().contains("budget"));
 }
 
 #[test]
@@ -132,4 +132,76 @@ fn numbered_ranges_count_wider_prefixes_before_appending() {
         assert_eq!(metadata["returned_lines"], if spare == 5 { 10 } else { 9 });
         assert_eq!(metadata["truncation_reason"], "output_budget");
     }
+}
+
+#[test]
+fn long_skipped_lines_do_not_size_the_selected_line_scratch() {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        io::Write,
+    };
+
+    struct ProbeAlloc;
+    thread_local! {
+        static LARGEST: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+    #[global_allocator]
+    static ALLOCATOR: ProbeAlloc = ProbeAlloc;
+    fn record(size: usize) {
+        let _ = LARGEST.try_with(|largest| {
+            if let Some(previous) = largest.get() {
+                largest.set(Some(previous.max(size)));
+            }
+        });
+    }
+    unsafe impl GlobalAlloc for ProbeAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) };
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            record(size);
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("events.log");
+    let mut file = File::create(&path).unwrap();
+    let mut skipped_bytes = 0;
+    let row = vec![b'x'; 1024 * 1024];
+    for end in [b"\n" as &[u8], b"\r\n", b"\n"] {
+        file.write_all(&row).unwrap();
+        file.write_all(end).unwrap();
+        skipped_bytes += row.len() + end.len();
+    }
+    let target = "выбранный сегмент 🦀\r\n";
+    file.write_all(target.as_bytes()).unwrap();
+    drop(file);
+
+    LARGEST.set(Some(0));
+    let result = render_read_output_streaming(
+        &path,
+        ReadOptions {
+            start_line: Some(4),
+            limit: Some(1),
+            line_numbers: true,
+        },
+    );
+    let peak_request = LARGEST.replace(None).unwrap();
+    let (output, metadata) = result.unwrap();
+    assert_eq!(output, "4\tвыбранный сегмент 🦀");
+    assert_eq!(metadata["scanned_bytes"], skipped_bytes + target.len());
+    assert_eq!(metadata["returned_lines"], 1);
+    assert_eq!(metadata["truncation_reason"], "line_limit");
+    println!(
+        "largest temporary allocation request in ranged regular-file read: {peak_request} bytes"
+    );
+    assert!(
+        peak_request <= 32 * 1024,
+        "skipped log content required a large allocation"
+    );
 }

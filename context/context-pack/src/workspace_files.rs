@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -129,20 +130,25 @@ fn append_tree_directory(
         return Ok(());
     }
 
-    let mut children = match std::fs::read_dir(current) {
-        Ok(children) => children.collect::<Result<Vec<_>, _>>()?,
+    let entries = match std::fs::read_dir(current) {
+        Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    // DirEntry::file_name allocates; cache keys only for the stable sort.
-    children.sort_by_cached_key(|entry| entry.file_name());
-
-    for child in children {
-        if tree.count >= max_entries {
-            break;
+    let capacity = max_entries - tree.count;
+    let mut children: BTreeMap<_, _> = BTreeMap::new();
+    for (index, child) in entries.enumerate() {
+        let child = child?;
+        let name = child.file_name();
+        // Every admitted child consumes at least one row. A larger key
+        // cannot enter the remaining output, even before descending.
+        if children.len() == capacity
+            && children
+                .last_key_value()
+                .is_some_and(|((last, _), _)| &name >= last)
+        {
+            continue;
         }
-        let file_name = child.file_name();
-        let file_name = file_name.to_string_lossy();
         let path = child.path();
         let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
         let relative = if relative.contains('\\') {
@@ -150,13 +156,30 @@ fn append_tree_directory(
         } else {
             relative
         };
-        if should_skip_tree_entry(skip_entries, file_name.as_ref(), &relative) {
+        if should_skip_tree_entry(skip_entries, &name.to_string_lossy(), &relative) {
             continue;
         }
-        let file_type = child.file_type()?;
-        if !file_type.is_dir() && !file_type.is_file() {
+        let file_type = child.file_type();
+        if file_type
+            .as_ref()
+            .is_ok_and(|kind| !kind.is_dir() && !kind.is_file())
+        {
             continue;
         }
+        // Keep any file_type error in lexical order: do not return it unless
+        // this child is still needed after emitting earlier descendants.
+        let relative = relative.into_owned();
+        children.insert((name, index), (path, relative, file_type));
+        if children.len() > capacity {
+            children.pop_last();
+        }
+    }
+
+    for (_, (path, relative, file_type)) in children {
+        if tree.count >= max_entries {
+            break;
+        }
+        let file_type = file_type?;
         // Entries are visited in final output order; emit them without
         // holding a second copy of each line for a later join.
         if tree.count > 0 {

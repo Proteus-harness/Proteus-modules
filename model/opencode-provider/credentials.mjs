@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { Schema } from "../../workflow/opencode-runtime/node_modules/effect/dist/index.js";
 import { Value } from "../../workflow/opencode-runtime/node_modules/@opencode/core/dist/credential.js";
 
@@ -31,6 +32,29 @@ function decodeCredential(value) {
     return credential;
 }
 
+// A native client can briefly lock the schema while opening/migrating the
+// store. Release our read-only handle before yielding to the writer.
+const LOCK_RETRY_MS = [10, 20, 40];
+async function readStoredCredential(path, providerID, signal) {
+    for (let attempt = 0; ; attempt++) {
+        signal?.throwIfAborted();
+        try {
+            const db = new DatabaseSync(path, { readOnly: true });
+            try {
+                return db.prepare("SELECT value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1").get(providerID);
+            } finally { db.close(); }
+        } catch (error) {
+            // SQLITE_BUSY and SQLITE_LOCKED may be returned as extended results.
+            const code = error?.code === "ERR_SQLITE_ERROR" ? error.errcode & 0xff : 0;
+            const delay = LOCK_RETRY_MS[attempt];
+            if ((code !== 5 && code !== 6) || delay === undefined)
+                throw new Error("OpenCode credential database could not be read");
+            try { await sleep(delay, undefined, { signal }); }
+            catch (error) { signal?.throwIfAborted(); throw error; }
+        }
+    }
+}
+
 /** Native precedence: saved active/latest credential first, provider environment second. */
 export function createCredentialReader({
     providerID, databasePath, apiKey, envNames: staticEnvNames = [], resolveEnvNames, environment = process.env,
@@ -52,13 +76,7 @@ export function createCredentialReader({
         }
         signal?.throwIfAborted();
         if (present) {
-            let db;
-            let row;
-            try {
-                db = new DatabaseSync(path, { readOnly: true });
-                row = db.prepare("SELECT value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1").get(providerID);
-            } catch { throw new Error("OpenCode credential database could not be read"); }
-            finally { db?.close(); }
+            const row = await readStoredCredential(path, providerID, signal);
             signal?.throwIfAborted();
             if (row) return decodeCredential(row.value);
         }

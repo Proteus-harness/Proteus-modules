@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createCredentialFixture } from "../../../tests/fixtures/opencode-credential-db.mjs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import fs, { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { credentialDatabasePath, createCredentialReader } from "../credentials.mjs";
@@ -99,4 +100,63 @@ test("an explicit connection key is isolated and never edits the native credenti
     for (const apiKey of [null, false, "", " "]) assert.throws(() => createCredentialReader({ providerID: "route", apiKey }), /nonempty text/);
     const controller = new AbortController(); controller.abort(new Error("cancel override"));
     await assert.rejects(override(controller.signal), /cancel override/);
+}));
+
+async function withExclusiveLock(path, db, fn) {
+    const entered = Promise.withResolvers();
+    const original = fs.access;
+    let locked = false;
+    const release = () => {
+        if (locked) { db.exec("COMMIT"); locked = false; }
+    };
+    try {
+        db.exec("BEGIN EXCLUSIVE");
+        locked = true;
+        fs.access = async (file, ...args) => {
+            const result = await original(file, ...args);
+            if (file === path) entered.resolve();
+            return result;
+        };
+        syncBuiltinESMExports();
+        return await fn(entered.promise, release);
+    } finally {
+        fs.access = original;
+        syncBuiltinESMExports();
+        release();
+    }
+}
+
+test("a briefly locked native credential store is read after the writer releases it", () => fixture(async ({ db, path, insert }) => {
+    insert("go", "opencode-go", { type: "key", key: "synthetic-only" }, 1, 1);
+    const read = createCredentialReader({ providerID: "opencode-go", databasePath: path, environment: {} });
+    await withExclusiveLock(path, db, async (entered, release) => {
+        const settled = read(signal()).then(value => ({ value }), failure => ({ failure }));
+        await entered;
+        await new Promise(setImmediate);
+        release();
+        const outcome = await settled;
+        assert.ifError(outcome.failure);
+        assert.ok(outcome.value?.key === "synthetic-only", "expected saved fixture credential");
+    });
+}));
+
+test("aborting a locked credential read preserves the exact cancellation reason", () => fixture(async ({ db, path }) => {
+    const read = createCredentialReader({ providerID: "opencode-go", databasePath: path, environment: {} });
+    const owner = new AbortController(), reason = new Error("synthetic cancel during storage wait");
+    await withExclusiveLock(path, db, async (entered) => {
+        const rejected = assert.rejects(read(owner.signal), error => error === reason);
+        const settled = rejected.then(() => null, error => error);
+        await entered;
+        await new Promise(setImmediate);
+        owner.abort(reason);
+        assert.ifError(await settled);
+    });
+}));
+
+test("a lock that outlives the retry budget does not fall back to an environment key", () => fixture(async ({ db, path }) => {
+    const read = createCredentialReader({ providerID: "opencode-go", databasePath: path, envNames: ["KEY"],
+        environment: { get KEY() { assert.fail("must not fall back"); } } });
+    await withExclusiveLock(path, db, async () => {
+        await assert.rejects(read(AbortSignal.timeout(1500)), /database could not be read/);
+    });
 }));

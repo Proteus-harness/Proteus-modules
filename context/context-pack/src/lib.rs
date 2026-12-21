@@ -12,6 +12,8 @@ mod retrieval;
 mod search_queries;
 mod workspace_files;
 
+use budget::ContextCandidates;
+#[cfg(test)]
 use budget::apply_byte_budget;
 use config::{CodexContextConfig, RepoAwareContextConfig, SimpleContextConfig};
 use proteus_contracts::{
@@ -56,6 +58,16 @@ impl ContextBuilderModule for ContextBuilder {
             Self::Codex => build_json(input_json, host, build_codex_context),
         }
     }
+}
+
+fn check_context_cancelled(host: &ContextBuilderModuleHostMut<'_>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !host
+            .invocation()
+            .is_some_and(|invocation| invocation.is_cancelled()),
+        "context build was canceled"
+    );
+    Ok(())
 }
 
 fn build_simple_context(
@@ -131,53 +143,53 @@ fn build_ordered_context(
         };
     }
 
-    let mut chunks = Vec::new();
+    let mut candidates = ContextCandidates::new(*setting!(max_context_bytes));
     let providers = setting!(providers);
     let cwd = &task.cwd;
     for provider in providers {
-        let start = chunks.len();
+        let start = candidates.chunks.len();
         match (provider.as_str(), profile) {
-            ("project_instructions", _) => chunks.extend(project_instruction_chunks(
+            ("project_instructions", _) => candidates.extend(project_instruction_chunks(
                 cwd,
                 profile,
                 project_instruction_root,
             )?),
-            ("environment", Repo(_)) => chunks.push(environment_chunk(cwd)),
-            ("environment", Codex(_)) => {
-                chunks.push(environment_chunk(cwd).with_render_mode(ContextRenderMode::Verbatim))
-            }
+            ("environment", Repo(_)) => candidates.push(environment_chunk(cwd)),
+            ("environment", Codex(_)) => candidates
+                .push(environment_chunk(cwd).with_render_mode(ContextRenderMode::Verbatim)),
             // In repo_aware, git_diff remains an external provider.
-            ("git_diff", Codex(config)) => chunks.extend(codex::git_diff_chunks(cwd, config)?),
-            ("manifest", _) => chunks.extend(manifest_chunks(
+            ("git_diff", Codex(config)) => candidates.extend(codex::git_diff_chunks(cwd, config)?),
+            ("manifest", _) => candidates.extend(manifest_chunks(
                 cwd,
                 setting!(manifest_files),
                 *setting!(max_bytes_per_file),
             )?),
-            ("git_status", _) => chunks.extend(git_status_chunks(cwd)?),
-            ("repo_tree", _) => chunks.extend(repo_tree_chunks(
+            ("git_status", _) => candidates.extend(git_status_chunks(cwd)?),
+            ("repo_tree", _) => candidates.extend(repo_tree_chunks(
                 cwd,
                 *setting!(repo_tree_max_entries),
                 *setting!(repo_tree_max_depth),
                 setting!(repo_tree_skip_entries),
             )?),
-            ("memory", _) => chunks.extend(memory_chunks(
+            ("memory", _) => candidates.extend(memory_chunks(
                 &task,
                 host,
                 setting!(memory_provider).as_deref(),
                 *setting!(memory_limit),
             )?),
-            ("search", _) => chunks.extend(search_chunks(
+            ("search", _) => candidates.extend(search_chunks(
                 &task,
                 host,
                 setting!(search_provider).as_deref(),
                 *setting!(max_search_results),
             )?),
-            (external, _) => chunks.extend(external_provider_chunks(&task, host, external)?),
+            (external, _) => candidates.extend(external_provider_chunks(&task, host, external)?),
         }
+        check_context_cancelled(host)?;
         if let Codex(_) = profile {
             // Discard overwritten metadata before asking for the next provider.
             retag_context_chunks(
-                &mut chunks[start..],
+                &mut candidates.chunks[start..],
                 REPO_AWARE_MODULE_ID,
                 CODEX_CONTEXT_MODULE_ID,
             );
@@ -188,8 +200,13 @@ fn build_ordered_context(
         Repo(_) => REPO_AWARE_MODULE_ID,
         Codex(_) => CODEX_CONTEXT_MODULE_ID,
     };
-    let (chunks, estimate) = apply_byte_budget(chunks, *setting!(max_context_bytes))?;
-    Ok(project_context_bundle(id, providers.len(), chunks, estimate))
+    let (chunks, estimate) = candidates.finish()?;
+    Ok(project_context_bundle(
+        id,
+        providers.len(),
+        chunks,
+        estimate,
+    ))
 }
 
 fn project_instruction_chunks(
@@ -464,7 +481,9 @@ fn build_json<T: DeserializeOwned>(
         let ContextBuilderModuleInput { task, config, .. } = serde_json::from_str(&input_json)?;
         drop(input_json);
         let config = config_or_default(config)?;
+        check_context_cancelled(host)?;
         let bundle = build(task, host, config)?;
+        check_context_cancelled(host)?;
         Ok(serde_json::to_string(&bundle)?)
     })()
     .map_err(|error| ProcessModuleError::new(error.to_string()))
@@ -506,3 +525,6 @@ mod context_summary_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod cancellation_tests;

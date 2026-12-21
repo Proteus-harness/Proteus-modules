@@ -22,3 +22,27 @@ export async function repairNativeCall(call, specs, signal) {
     })), { signal });
     return { ...call, args: event.input, raw_arguments: JSON.stringify(event.input) };
 }
+
+// Broker requests contain only detached JSON. Register once for a large
+// batch. The workflow keeps smaller batches on its per-call path.
+export function repairBrokerCalls(calls, specs, signal) {
+    const hooks = [];
+    let event;
+    const ctx = { tool: {
+        hook: beforeExecute(hooks),
+        list: () => {
+            const spec = specs.find(spec => spec.name === event.tool);
+            return Effect.succeed(spec ? [{ id: spec.name, name: spec.name, description: spec.description, input: spec.input_schema }] : []);
+        },
+    } };
+    return Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        yield* InputRepair.effect(ctx);
+        const repaired = [];
+        for (const call of calls) {
+            event = { tool: call.name, input: call.raw_arguments == null ? call.args : JSON.parse(call.raw_arguments) };
+            for (const hook of hooks) yield* hook(event);
+            repaired.push({ ...call, args: event.input, raw_arguments: JSON.stringify(event.input) });
+        }
+        return repaired;
+    })), { signal });
+}

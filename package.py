@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and deliver independent backend processes, without Core or Desktop."""
 import argparse
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -36,6 +37,34 @@ class VerifiedArtifact(NamedTuple):
 
 def index_path(profile, root=ROOT):
     return root / "dist/.artifacts" / f"{profile}.json"
+
+
+def _read_artifact_index(path):
+    index = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(index, dict) or not isinstance(index.get("packages"), dict):
+        raise ValueError("Invalid module artifact index")
+    return index
+
+
+@contextmanager
+def _artifact_index_lock(destination):
+    """Serialize receipt writers; closing the sidecar releases the OS lock."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock inode stable across atomic replacements and between builds.
+    with destination.with_suffix(".lock").open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+        import fcntl
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        yield
 
 
 def artifact_record(package, executable):
@@ -101,10 +130,23 @@ def _build_artifacts(selected, profile="release", target_dir=None, env=None, roo
     print("+ " + " ".join(command), file=sys.stderr, flush=True)
     # Only the artifact observations outlive a successful build. Read the
     # pipe by line, rather than carrying Cargo's complete transcript in RAM.
-    with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, text=True) as process:
-        outputs, finished, targets, invalid = _collect_cargo_artifacts(
-            process.stdout, selected, root, sys.stderr)
-        status = process.wait()
+    with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE,
+                          encoding="utf-8") as process:
+        try:
+            outputs, finished, targets, invalid = _collect_cargo_artifacts(
+                process.stdout, selected, root, sys.stderr)
+            status = process.wait()
+        except BaseException:
+            # The output reader can stop before Cargo exits (for example on a
+            # closed diagnostics pipe). Do not wait for an unobserved build.
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            raise
     if status:
         raise subprocess.CalledProcessError(status, command)
     if invalid or len(finished) != 1 or finished[0] is not True:
@@ -113,13 +155,21 @@ def _build_artifacts(selected, profile="release", target_dir=None, env=None, roo
         if len(paths) != 1 or not paths[0].is_file():
             raise SystemExit(f"{identity}: expected one existing Cargo executable, received {paths}")
     destination = index_path(profile, root)
-    index = json.loads(destination.read_text()) if destination.exists() else {"packages": {}}
-    index["last_build"] = {"selected": [package.identity for package in selected],
-                           "artifact_targets": sorted(targets)}
     records = {package.identity: artifact_record(package, outputs[package.identity][0])
                for package in selected}
-    index["packages"].update(records)
-    atomic_json(index, destination)
+    with _artifact_index_lock(destination):
+        try:
+            index = _read_artifact_index(destination)
+        except FileNotFoundError:
+            index = {"packages": {}}
+        except ValueError:
+            # There is no usable inventory to merge. Publish only observations
+            # from this successful build, under the normal writer lock.
+            index = {"packages": {}}
+        index["last_build"] = {"selected": [package.identity for package in selected],
+                               "artifact_targets": sorted(targets)}
+        index["packages"].update(records)
+        atomic_json(index, destination)
     return {identity: VerifiedArtifact(outputs[identity][0], record["sha256"])
             for identity, record in records.items()}
 
@@ -127,9 +177,12 @@ def _build_artifacts(selected, profile="release", target_dir=None, env=None, roo
 def _reuse_artifacts(selected, profile="release", root=ROOT, *, verify_source=True):
     """Check metadata, and check bytes here if no staged output will verify them."""
     path = index_path(profile, root)
-    if not path.is_file():
-        raise SystemExit(f"No recorded {profile} module artifacts; run package.py without --no-build")
-    index = json.loads(path.read_text())["packages"]
+    try:
+        index = _read_artifact_index(path)["packages"]
+    except FileNotFoundError:
+        raise SystemExit(f"No recorded {profile} module artifacts; run package.py without --no-build") from None
+    except ValueError:
+        raise SystemExit(f"Invalid {profile} module artifact index; rebuild modules without --no-build") from None
     outputs = {}
     for package in selected:
         record = index.get(package.identity, {})
@@ -202,7 +255,7 @@ def _stage_module(package, binary, destination, root, allocate, expected_sha256)
         raise SystemExit(f"{package.identity}: artifact changed before publication; "
                          "rebuild that package without --no-build")
     staged[metadata] = allocate(metadata)
-    with staged[metadata].open("w") as stream:
+    with staged[metadata].open("w", encoding="utf-8") as stream:
         manifest = _package_manifest.installed_manifest(
             package.identity, package.version, package.binary, package.exports, digest,
             connections=package.model_connections or None)
@@ -363,6 +416,8 @@ def main(argv=None, *, root=ROOT):
 
 
 if __name__ == "__main__":
+    # Cargo's decoded diagnostics can be localized even in a C build shell.
+    sys.stderr.reconfigure(encoding="utf-8")
     try:
         main()
     except subprocess.CalledProcessError as error:

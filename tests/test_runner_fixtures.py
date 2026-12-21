@@ -73,6 +73,27 @@ class RunnerFixturesTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assert_cargo_only(args, expected)
 
+    def test_explicit_cargo_offline_applies_to_metadata_and_nested_fixture_build(self):
+        base = ["-p", "model-pack"]
+        for extra, initial, expected in (
+            (["--offline"], {}, "true"),
+            (["--frozen"], {"CARGO_NET_OFFLINE": "false"}, "true"),
+            (["--locked"], {}, None),
+            (["--", "--offline", "--frozen"], {}, None),
+            ([], {"CARGO_NET_OFFLINE": "false"}, "false"),
+        ):
+            with self.subTest(extra=extra, initial=initial):
+                args = [*base, *extra]
+                capture, setup, cargo = self.invoke(args, initial)
+                self.assertEqual(capture.call_count, 2)
+                self.assertEqual(capture.call_args_list[0].args[0][:2], ["cargo", "metadata"])
+                self.assertEqual(capture.call_args_list[1].args[0][1], str(runner.ROOT / "package.py"))
+                setup.assert_not_called()
+                self.assertEqual(cargo.call_args.args[0],
+                                 ["cargo", "test", *([] if "--locked" in extra else ["--locked"]), *args])
+                self.assertEqual([call.kwargs["env"].get("CARGO_NET_OFFLINE")
+                                  for call in [*capture.call_args_list, cargo.call_args]], [expected] * 3)
+
     def test_harness_fixture_owners_keep_the_pinned_root(self):
         for args in (
             ["-prg-search"], ["--package=rg-search", "-pfile-tools"], ["-p", "model-pack"],

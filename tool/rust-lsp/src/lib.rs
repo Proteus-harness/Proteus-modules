@@ -5,7 +5,7 @@ mod diagnostics;
 mod path;
 
 use std::{
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, TryLockError},
     time::Duration,
 };
 
@@ -25,6 +25,7 @@ const TOOL_NAME: &str = "lsp_diagnostics";
 const TOOL_TIMEOUT_MS: u64 = 60_000;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKSPACE_WAIT_POLL: Duration = Duration::from_millis(20);
 
 pub struct RustLspDiagnosticsTool {
     config: RustAnalyzerConfig,
@@ -72,7 +73,7 @@ impl RustLspDiagnosticsTool {
         let args: DiagnosticsArgs = serde_json::from_value(call.args.clone())
             .map_err(|error| anyhow!("invalid lsp_diagnostics arguments: {error}"))?;
         let document = path::load_rust_document(&context.cwd, &args.path)?;
-        let mut workspace = lock_workspace(&self.workspace);
+        let mut workspace = lock_workspace(&self.workspace, host)?;
         let needs_workspace = match workspace.as_ref() {
             Some(client) => client.root() != document.workspace_root,
             None => true,
@@ -189,12 +190,26 @@ fn invocation_is_cancelled(host: &mut ToolModuleHostMut<'_>) -> Result<bool> {
     }
 }
 
-fn lock_workspace(
-    workspace: &Mutex<Option<RustAnalyzerWorkspace>>,
-) -> MutexGuard<'_, Option<RustAnalyzerWorkspace>> {
-    workspace
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock_workspace<'a>(
+    workspace: &'a Mutex<Option<RustAnalyzerWorkspace>>,
+    host: &mut ToolModuleHostMut<'_>,
+) -> Result<MutexGuard<'a, Option<RustAnalyzerWorkspace>>> {
+    loop {
+        let guard = match workspace.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        // Check while owning the slot too: a canceled peer must not replace
+        // another workspace's healthy analyzer when the lock is released.
+        if invocation_is_cancelled(host)? {
+            bail!("lsp_diagnostics invocation was canceled");
+        }
+        if let Some(guard) = guard {
+            return Ok(guard);
+        }
+        std::thread::sleep(WORKSPACE_WAIT_POLL);
+    }
 }
 
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {

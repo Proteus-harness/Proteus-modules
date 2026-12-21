@@ -5,49 +5,111 @@ use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::{io::Write, path::Path};
 
-pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) struct Staged(Stage);
+
+enum Stage {
+    Named(NamedStage),
+    #[cfg(target_os = "linux")]
+    Anonymous(AnonymousStage),
+}
+
+fn checked_parent(path: &Path) -> Result<&Path> {
     let parent = path.parent().context("missing attachment directory")?;
     crate::io::create_dir_all_durable(parent)?;
     ensure!(
         std::fs::symlink_metadata(parent)?.is_dir() && parent.canonicalize()? == parent,
         "invalid attachment directory"
     );
-    #[cfg(target_os = "linux")]
-    if publish_anonymous(parent, path, |file| file.write_all(bytes))? {
-        return Ok(());
-    }
-    publish_named(parent, path, bytes)
+    Ok(parent)
 }
 
-fn publish_named(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn prepare(path: &Path, bytes: &[u8]) -> Result<Staged> {
+    let parent = checked_parent(path)?;
+    #[cfg(target_os = "linux")]
+    if let Some(stage) = prepare_anonymous(parent, |file| file.write_all(bytes))? {
+        return Ok(Staged(Stage::Anonymous(stage)));
+    }
+    Ok(Staged(Stage::Named(prepare_named(parent, |file| {
+        file.write_all(bytes)
+    })?)))
+}
+
+impl Staged {
+    pub(super) fn publish(self, path: &Path) -> Result<()> {
+        match self.0 {
+            Stage::Named(stage) => stage.publish(path),
+            #[cfg(target_os = "linux")]
+            Stage::Anonymous(mut stage) => {
+                if stage.link(path)? {
+                    return Ok(());
+                }
+                // Some filesystems can create an anonymous inode but cannot
+                // link it. Fall back without retaining the original blob bytes.
+                use std::io::Seek as _;
+                let parent = checked_parent(path)?;
+                stage.file.rewind()?;
+                prepare_named(parent, |file| {
+                    std::io::copy(&mut stage.file, file).map(|_| ())
+                })?
+                .publish(path)
+            }
+        }
+    }
+}
+
+struct NamedStage(Option<tempfile::NamedTempFile>);
+
+impl Drop for NamedStage {
+    fn drop(&mut self) {
+        if let Some(stage) = self.0.take() {
+            discard_named(stage);
+        }
+    }
+}
+
+impl NamedStage {
+    fn publish(mut self, path: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let file = self.0.as_ref().expect("unpublished stage");
+            record_store::check_same_lock(file.path(), file.as_file())
+                .context("attachment stage moved")?;
+        }
+        match self
+            .0
+            .take()
+            .expect("unpublished stage")
+            .persist_noclobber(path)
+        {
+            Ok(_file) => {
+                #[cfg(unix)]
+                record_store::check_same_lock(path, &_file)
+                    .context("published attachment moved")?;
+                crate::io::sync_directory(path.parent().context("missing attachment directory")?)
+            }
+            Err(error) => {
+                discard_named(error.file);
+                Err(error.error.into())
+            }
+        }
+    }
+}
+
+fn prepare_named(
+    parent: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<NamedStage> {
     let mut stage = tempfile::Builder::new()
         .prefix(".storage-")
         .suffix(".tmp")
         .tempfile_in(parent)?;
-    // The fallback lives in the writer-owned directory. Never let a plain
-    // path destructor remove an unrelated replacement after a failed write.
+    // Never let a plain path destructor remove an unrelated replacement.
     stage.disable_cleanup(true);
-    if let Err(error) = stage
-        .write_all(bytes)
-        .and_then(|()| stage.as_file().sync_all())
-    {
-        discard_named(stage);
-        return Err(error.into());
-    }
-    #[cfg(unix)]
-    record_store::check_same_lock(stage.path(), stage.as_file())
-        .context("attachment stage moved")?;
-    match stage.persist_noclobber(path) {
-        Ok(_file) => {
-            #[cfg(unix)]
-            record_store::check_same_lock(path, &_file).context("published attachment moved")?;
-            crate::io::sync_directory(parent)
-        }
-        Err(error) => {
-            discard_named(error.file);
-            Err(error.error.into())
-        }
-    }
+    let mut stage = NamedStage(Some(stage));
+    let file = stage.0.as_mut().expect("unpublished stage").as_file_mut();
+    write(file)?;
+    file.sync_all()?;
+    Ok(stage)
 }
 
 fn discard_named(stage: tempfile::NamedTempFile) {
@@ -57,16 +119,19 @@ fn discard_named(stage: tempfile::NamedTempFile) {
 }
 
 #[cfg(target_os = "linux")]
-fn publish_anonymous(
-    parent: &Path,
-    path: &Path,
-    write: impl FnOnce(&mut File) -> std::io::Result<()>,
-) -> Result<bool> {
-    use rustix::fs::{self, AtFlags, Mode, OFlags};
-    use rustix::io::Errno;
-    use std::os::fd::AsRawFd;
+struct AnonymousStage {
+    directory: File,
+    file: File,
+}
 
-    let name = path.file_name().context("missing attachment hash")?;
+#[cfg(target_os = "linux")]
+fn prepare_anonymous(
+    parent: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<Option<AnonymousStage>> {
+    use rustix::fs::{self, Mode, OFlags};
+    use rustix::io::Errno;
+
     let directory = File::from(fs::open(
         parent,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -79,39 +144,80 @@ fn publish_anonymous(
         Mode::RUSR | Mode::WUSR,
     ) {
         Ok(fd) => File::from(fd),
-        Err(Errno::NOTSUP | Errno::ISDIR | Errno::INVAL | Errno::NOENT) => return Ok(false),
+        Err(Errno::NOTSUP | Errno::ISDIR | Errno::INVAL | Errno::NOENT) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     // Before linkat there is no directory entry to clean up or race against.
     // Dropping the descriptor (including process death) frees this inode.
     write(&mut file)?;
     file.sync_all()?;
-    let result = fs::linkat(&file, "", &directory, name, AtFlags::EMPTY_PATH);
-    match result {
-        Ok(()) => {}
-        Err(Errno::NOENT | Errno::PERM | Errno::ACCESS | Errno::INVAL) => {
-            // Unprivileged kernels which disallow AT_EMPTY_PATH can still
-            // publish this exact open inode through the process descriptor.
-            let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
-            match fs::linkat(fs::CWD, fd, &directory, name, AtFlags::SYMLINK_FOLLOW) {
-                Ok(()) => {}
-                Err(Errno::NOENT | Errno::PERM | Errno::ACCESS | Errno::NOTSUP) => {
-                    return Ok(false);
+    Ok(Some(AnonymousStage { directory, file }))
+}
+
+#[cfg(target_os = "linux")]
+impl AnonymousStage {
+    fn link(&self, path: &Path) -> Result<bool> {
+        use rustix::fs::{self, AtFlags};
+        use rustix::io::Errno;
+        use std::os::fd::AsRawFd;
+
+        let name = path.file_name().context("missing attachment hash")?;
+        let result = fs::linkat(&self.file, "", &self.directory, name, AtFlags::EMPTY_PATH);
+        match result {
+            Ok(()) => {}
+            Err(Errno::NOENT | Errno::PERM | Errno::ACCESS | Errno::INVAL) => {
+                // Unprivileged kernels can try publishing this exact open
+                // inode via the process descriptor, as in the original path.
+                let fd = format!("/proc/self/fd/{}", self.file.as_raw_fd());
+                match fs::linkat(fs::CWD, fd, &self.directory, name, AtFlags::SYMLINK_FOLLOW) {
+                    Ok(()) => {}
+                    Err(Errno::NOENT | Errno::PERM | Errno::ACCESS | Errno::NOTSUP) => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
             }
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => return Err(error.into()),
+        self.directory.sync_all()?;
+        record_store::check_same_lock(path, &self.file).context("published attachment moved")?;
+        Ok(true)
     }
-    directory.sync_all()?;
-    record_store::check_same_lock(path, &file).context("published attachment moved")?;
-    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn publish_named(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+        prepare_named(parent, |file| file.write_all(bytes))?.publish(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn publish_anonymous(
+        parent: &Path,
+        path: &Path,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> Result<bool> {
+        match prepare_anonymous(parent, write)? {
+            Some(stage) => stage.link(path),
+            None => Ok(false),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_named_stage_reclaims_only_its_unpublished_object_on_rejection() {
+        let root = tempfile::tempdir().unwrap();
+        let accepted = root.path().join("accepted");
+        fs::write(&accepted, b"keep the existing object").unwrap();
+        let stage = prepare_named(root.path(), |file| file.write_all(b"pending request")).unwrap();
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+        drop(stage);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(&accepted).unwrap(), b"keep the existing object");
+    }
 
     #[cfg(unix)]
     #[test]

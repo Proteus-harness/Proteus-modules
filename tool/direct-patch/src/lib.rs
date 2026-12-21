@@ -256,3 +256,6 @@ pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), Process
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod edit_allocations;

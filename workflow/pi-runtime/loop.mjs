@@ -1,3 +1,4 @@
+import { setImmediate as yieldIO } from "node:timers/promises";
 import { initialProgress, checkpointInput, failedRun } from "../../components/module-runtime-js/workflow-history.mjs";
 import { runAgentLoop } from "../../tool/pi-tools/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js";
 import { buildSystemPrompt } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js";
@@ -7,11 +8,12 @@ import { retryDelayMs } from "../../tool/pi-tools/node_modules/@earendil-works/p
 import { convertToLlm } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/messages.js";
 import { estimateContextTokens } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js";
 import { resolveModel } from "./model-catalog.mjs";
+import { usage as piUsage } from "../../components/pi-runtime-js/assistant-header.mjs";
 import { piPromptMarker } from "../../components/pi-runtime-js/prompt-chunk.mjs";
 import { executionCall } from "./tool-arguments.mjs";
 import * as workflowEvents from "../../components/module-runtime-js/workflow-events.mjs";
 import { appendModelReply, appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
-import { assistant, finishedStream, piMessages } from "../../components/pi-runtime-js/messages.mjs";
+import { assistant, finishedStream, piHistoryProjector, piMessages } from "../../components/pi-runtime-js/messages.mjs";
 import { piResultFields } from "../../components/pi-runtime-js/tool-result.mjs";
 import { codingPackage, codingToolNames } from "../../components/pi-runtime-js/coding-profile.mjs";
 
@@ -37,26 +39,38 @@ function piRetryDelay(failure, attempt) {
     return Math.min(policy.maxAgentDelayMs, Math.max(retryDelayMs(policy, attempt), advice));
 }
 
-function initialLoopHistory(history, model, prompt) {
-    let first = piMessages(history, model);
+async function initialLoopHistory(history, model, prompt, signal) {
+    signal.throwIfAborted();
+    const project = piHistoryProjector(model);
+    let first = [];
+    for (let index = 0; index < history.length; index++) {
+        // An abort might be sitting on the component's stdin. Let it arrive
+        // before the initial projection consumes the rest of a long session.
+        if (index !== 0 && index % 1024 === 0) {
+            await yieldIO();
+            signal.throwIfAborted();
+        }
+        first.push(project(history[index]));
+    }
     const initial = first.slice(0, -1);
     initial.unshift({ role: "system", content: prompt, timestamp: 0 });
     const tail = first.slice(-1);
 
     function estimateHistoryTokens(messages, usageAnchor) {
-        // A trailing tool result can fire message_end and append a row before the first request.
+        // Do not reuse the initial projection if the history changed before sampling.
         if (first && first.length !== messages.length) first = undefined;
         const projected = first ?? piMessages(messages, model);
         const anchor = usageAnchor ? messages.findIndex((m) => m.id === usageAnchor.id) : -1;
-        if (anchor >= 0) {
+        if (anchor >= 0 && projected[anchor]?.role === "assistant") {
             const row = projected[anchor];
-            const usage = row.usage;
-            // A native header can alias the journal even after a fresh projection.
-            // Core's estimate belongs only to the estimator, not the SDK or saved history.
-            if (usage && typeof usage === "object") {
-                projected[anchor] = { ...row, usage: Array.isArray(usage) ? usage.slice() : { ...usage } };
-            }
-            projected[anchor].usage.totalTokens = usageAnchor.tokens;
+            const counters = row.usage;
+            // Legacy saved headers may have no counters. Core's usage is
+            // estimator-only; preserve the actual journal row either way.
+            const usage = counters && typeof counters === "object"
+                ? (Array.isArray(counters) ? counters.slice() : { ...counters })
+                : piUsage();
+            usage.totalTokens = usageAnchor.tokens;
+            projected[anchor] = { ...row, usage };
         }
         first = undefined;
         return estimateContextTokens(projected).tokens;
@@ -134,7 +148,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
                       tokens: previousUsage.last_tokens,
                   }
                 : null;
-        const { initial: piHistory, tail, estimateHistoryTokens } = initialLoopHistory(messages, model, prompt);
+        const { initial: piHistory, tail, estimateHistoryTokens } = await initialLoopHistory(messages, model, prompt, signal);
         const streamFn = async () => {
             signal.throwIfAborted();
             const input = samplingInput(runtime, messages, specs, {
@@ -171,8 +185,11 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
         };
         const trace = async (event) => {
             if (event.type !== "message_end" || event.message.role !== "toolResult") return;
-            const msg = event.message,
-                binding = pending.get(msg.toolCallId);
+            const msg = event.message;
+            // Pi announces the initial prompt too. That row is already in
+            // canonical history; only results emitted by this run are new.
+            if (msg === tail[0]) return;
+            const binding = pending.get(msg.toolCallId);
             const result = results.get(msg.toolCallId) ?? {
                 call_id: msg.toolCallId,
                 ok: !msg.isError,

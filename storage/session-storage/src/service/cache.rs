@@ -163,17 +163,27 @@ pub(super) fn read_cache(
     session: &SessionLocator,
     key: &str,
     source: Option<StorageSnapshot>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<StorageMetadataDocument>> {
+    ensure!(!cancelled(), "storage read canceled");
     let input = locator::decode(session)?;
     let dir = &input.checked()?.path;
+    let mut stopped = false;
+    let bytes = record_store::object_io::cancellable_bounded_read(
+        &path(dir, key),
+        MAX_CACHE_FILE_BYTES,
+        CACHE_READ_HINT_MAX_BYTES,
+        || {
+            stopped |= cancelled();
+            stopped
+        },
+    );
+    // Malformed or missing cache files are still misses. Cancellation is not
+    // a successful cache lookup with no document.
+    ensure!(!stopped && !cancelled(), "storage read canceled");
     // Drop the envelope and both snapshots before hashing a usable candidate.
     let candidate = || {
-        let bytes = crate::io::bounded_read_with_size_hint(
-            &path(dir, key),
-            MAX_CACHE_FILE_BYTES,
-            CACHE_READ_HINT_MAX_BYTES,
-        )
-        .ok()?;
+        let bytes = bytes.ok()?;
         let cached: Cache = serde_json::from_slice(&bytes).ok()?;
         if &cached.source.session != session
             || source.is_some_and(|s| {
@@ -188,10 +198,13 @@ pub(super) fn read_cache(
         };
         Some((cached.value, expected))
     };
-    let Some((value, expected)) = candidate() else {
+    let candidate = candidate();
+    ensure!(!cancelled(), "storage read canceled");
+    let Some((value, expected)) = candidate else {
         return Ok(None);
     };
     let etag = storage_value_etag(&value)?;
+    ensure!(!cancelled(), "storage read canceled");
     if expected.is_some_and(|expected| expected.as_slice() != etag.as_bytes()) {
         return Ok(None);
     }

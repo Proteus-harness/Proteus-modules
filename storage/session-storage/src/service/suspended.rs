@@ -128,12 +128,7 @@ impl StagedFold {
 
     #[cfg(all(unix, feature = "private-conversation"))]
     pub(super) fn decode(self) -> Option<Fold> {
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        self.0
-            .take(CONVERSATION_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
+        let bytes = read_conversation_stage(self.0)?;
         serde_json::from_slice(&bytes).ok()
     }
 
@@ -256,5 +251,88 @@ impl State {
         {
             self.suspended = None;
         }
+    }
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+fn read_conversation_stage(file: File) -> Option<Vec<u8>> {
+    // Capture finished and rewound this anonymous file. Read its observed
+    // extent into one allocation, not a growing copy next to the decoded fold.
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    read_stage_extent(file, len)
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+fn read_stage_extent(mut file: File, len: usize) -> Option<Vec<u8>> {
+    use std::io::{self, Read};
+    if len > CONVERSATION_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    // Limiting the read to exactly the reserved extent avoids zero-filling a
+    // temporary input before reading it, even when the stage is near its cap.
+    let mut prefix = (&mut file).take(len as u64);
+    if prefix.read_to_end(&mut bytes).ok()? != len {
+        return None;
+    }
+    loop {
+        match file.read(&mut [0]) {
+            Ok(0) => return Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(all(test, unix, feature = "private-conversation"))]
+mod conversation_stage_tests {
+    use super::*;
+    use crate::tests::{Fixture, text};
+
+    #[test]
+    fn oversized_private_stage_is_not_loaded() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(CONVERSATION_BYTES as u64 + 1).unwrap();
+        assert!(read_conversation_stage(file).is_none());
+    }
+
+    #[test]
+    fn private_stage_rejects_changed_extent_and_invalid_json() {
+        let stage = || {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(b"invalid JSON").unwrap();
+            file.rewind().unwrap();
+            file
+        };
+        // The supplied size represents the extent observed before reading.
+        assert!(read_stage_extent(stage(), 13).is_none()); // shortened
+        assert!(read_stage_extent(stage(), 11).is_none()); // grew
+        assert_eq!(read_stage_extent(stage(), 12).unwrap(), b"invalid JSON");
+        assert!(StagedFold(stage()).decode().is_none());
+    }
+
+    #[test]
+    fn writer_admission_reads_large_stage_into_one_exact_input_buffer() {
+        let mut fixture = Fixture::new(BackendKind::Jsonl);
+        let row = text(&"saved line π ".repeat(730_000));
+        fixture.append(vec![row.clone()]);
+        let (stage, decode, revision) = {
+            let mut state = fixture.service.lock_state().unwrap();
+            let fold = state.writer_fold(&fixture.lease).unwrap();
+            let stage = StagedFold::capture_conversation(fixture.root.path(), fold).unwrap();
+            let decode = StagedFold::capture_conversation(fixture.root.path(), fold).unwrap();
+            (stage, decode, fold.revision())
+        };
+        let expected = stage.0.metadata().unwrap().len() as usize;
+        let bytes = read_conversation_stage(stage.0).unwrap();
+        assert_eq!(bytes.len(), expected);
+        let capacity = bytes.capacity();
+        eprintln!("admission stage input bytes {expected}; capacity {capacity}");
+        drop(bytes);
+        let restored = decode.decode().unwrap();
+        assert_eq!(restored.revision(), revision);
+        assert_eq!(restored.validation.history(), &[row]);
+        assert_eq!(capacity, expected, "staged input retained spare capacity");
     }
 }

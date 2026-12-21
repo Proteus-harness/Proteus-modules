@@ -1,7 +1,8 @@
 //! Only the model's draft lives in work/. The last accepted state and
 //! content-addressed archive sit outside that writable directory.
 use super::blocks::{self, Block};
-use proteus_contracts::model_standard::CanonicalMessage;
+use crate::error;
+use proteus_contracts::{model_standard::CanonicalMessage, process_module::ProcessModuleError};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -174,13 +175,39 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub fn open(path: PathBuf, session: &str) -> io::Result<Self> {
-        Self::open_for(path, session, false)?.ok_or_else(|| io::Error::other("missing context"))
+    pub fn open(path: PathBuf, session: &str) -> Result<Self, ProcessModuleError> {
+        Self::open_for(path, session, false, || Ok(()))?.ok_or_else(|| error("missing context"))
     }
 
-    pub fn open_for(path: PathBuf, session: &str, indexed: bool) -> io::Result<Option<Self>> {
-        let lock = regular(&path.join("context.lock"), true)?;
-        lock.lock()?;
+    pub fn open_for(
+        path: PathBuf,
+        session: &str,
+        indexed: bool,
+        mut check: impl FnMut() -> Result<(), ProcessModuleError>,
+    ) -> Result<Option<Self>, ProcessModuleError> {
+        check()?;
+        let lock = regular(&path.join("context.lock"), true).map_err(error)?;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    // Host cancellation cannot interrupt a blocking file lock.
+                    check()?;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => return Err(error(err)),
+            }
+        }
+        check()?;
+        Self::read_locked(path, session, indexed, lock).map_err(error)
+    }
+
+    fn read_locked(
+        path: PathBuf,
+        session: &str,
+        indexed: bool,
+        lock: File,
+    ) -> io::Result<Option<Self>> {
         let memory = match read_memory(&path.join(GOOD))? {
             Some(m) if m.valid(session) => m,
             _ if indexed => return Ok(None),

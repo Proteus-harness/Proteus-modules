@@ -45,3 +45,41 @@ test('final-only folds keep acceptance, failures and the complete response witho
     assert.equal(ignored.started, false, 'blank end packet is not visible output');
     assert.throws(() => ignored.finish(), /ended before finish/);
 });
+
+test('terminal provider failure releases incomplete response buffers before stream cleanup', async () => {
+    for (const stream of [true, false]) {
+        const collector = new NativeResponseCollector('response');
+        const accept = stream
+            ? event => collector.accept(event, true)
+            : event => collector.acceptFinal(event);
+        const text = 'Intermediate explanation and code: пример 🧭.\n'.repeat(2400);
+        const reason = 'Reasoning about the displayed example.\n'.repeat(2100);
+        for (const fragment of [text.slice(0, text.length / 2), text.slice(text.length / 2)])
+            accept({ type: 'text-delta', id: 'visible', text: fragment });
+        accept({ type: 'reasoning-delta', id: 'reason', text: reason });
+        accept({ type: 'tool-call', id: 'accepted-tool', name: 'read', input: { path: 'guide.md' } });
+        accept({ type: 'step-finish', usage: { inputTokens: 60, outputTokens: 50 },
+            providerMetadata: { context: 'incomplete step' } });
+        const before = [...collector.blocks.values()].reduce((n, block) => n + Buffer.byteLength(block.text ?? ''), 0);
+        assert.equal(before, Buffer.byteLength(text) + Buffer.byteLength(reason));
+        let terminal;
+        assert.throws(() => accept({ type: 'provider-error', classification: 'context-overflow' }), error => {
+            terminal = error;
+            return error.code === 'OPENCODE_PROVIDER_ERROR' && error.classification === 'context-overflow';
+        });
+
+        // The response collector can still be retained by the async stream
+        // callback while provider cleanup runs; no partial payload is usable.
+        await Promise.resolve();
+        const retained = [...collector.blocks.values()].reduce((n, block) => n + Buffer.byteLength(block.text ?? ''), 0);
+        assert.equal(collector.started, true);
+        assert.deepEqual(collector.completedMessages, []);
+        assert.throws(() => collector.finish(), error => error === terminal);
+        assert.throws(() => accept({ type: 'step-start' }), error => error === terminal);
+        console.log('retained incomplete native text: '+before+' -> '+retained+' bytes; stream='+stream);
+        assert.equal(retained, 0);
+        assert.equal(collector.blocks.size, 0);
+        assert.equal(collector.usage, undefined);
+        assert.equal(collector.providerMetadata, undefined);
+    }
+});

@@ -15,6 +15,8 @@ use record_store::{
 use sha2::{Digest, Sha256 as HashContext};
 mod checkpoint;
 pub(crate) mod repack;
+#[cfg(test)]
+mod tests;
 use std::sync::{Arc, Mutex as StageMutex};
 
 /// Companion of the canonical journal, not of the archived legacy stage.
@@ -75,21 +77,22 @@ pub(super) fn decode(
 const SNAPSHOT_USAGE_BYTES: usize = 16 * 1024;
 
 fn usage_cost(entry: &JournalEntry) -> usize {
-    let JournalEntry::ModelRequestRecorded(request) = entry else {
-        return 0;
+    // Both request forms contribute the same metadata to UsageProjection.
+    // Prompt bodies are not part of the detached view.
+    let (model, effort) = match entry {
+        JournalEntry::ModelRequestRecorded(full) => (
+            &full.request.model,
+            full.request.reasoning.effort.as_deref(),
+        ),
+        JournalEntry::ModelRequestSummaryRecorded(summary) => {
+            (&summary.model, summary.reasoning.effort.as_deref())
+        }
+        _ => return 0,
     };
-    // Response facts and statuses fit inside the row. Only these strings
-    // from the request outlive the scan; neither messages nor tool bodies do.
-    let model = &request.request.model;
     std::mem::size_of::<ModelRequestUsage>()
         + model.provider.len()
         + model.model.len()
-        + request
-            .request
-            .reasoning
-            .effort
-            .as_ref()
-            .map_or(0, String::len)
+        + effort.map_or(0, str::len)
 }
 
 // A stale display cache may ask for a plain snapshot immediately before
@@ -100,11 +103,20 @@ pub(super) fn validated_snapshot(
     admission: Option<&mut Option<Box<Admission>>>,
     observed: Option<&cache::SourceFiles>,
 ) -> Result<(Box<dyn RecordSnapshot>, StorageRevision, bool)> {
+    validated_snapshot_with_usage_budget(owner, id, admission, observed, SNAPSHOT_USAGE_BYTES)
+}
+
+fn validated_snapshot_with_usage_budget(
+    owner: &ConversationOwner,
+    id: SessionId,
+    admission: Option<&mut Option<Box<Admission>>>,
+    observed: Option<&cache::SourceFiles>,
+    mut usage_budget: usize,
+) -> Result<(Box<dyn RecordSnapshot>, StorageRevision, bool)> {
     let mut full = Fold::default();
     let mut batches = None;
     let mut revision = StorageRevision::default();
     let mut remaining = SESSION_STORAGE_PAGE_BYTE_BUDGET;
-    let mut usage_budget = SNAPSHOT_USAGE_BYTES;
     let mut usage = Some(UsageProjection::default());
     let (prefix, tail, hash) = capture(owner, id, None, &|| false, |record, head| {
         // Each record can advance the history at most once. A session with

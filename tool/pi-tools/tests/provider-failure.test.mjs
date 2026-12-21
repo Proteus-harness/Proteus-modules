@@ -217,3 +217,24 @@ test("a caller reconnect allocates a fresh assistant identity and preserves acce
         },
     );
 });
+
+test("large native failures bound only the diagnostic without changing typed retry", () => {
+    const small = "terminated: other side closed (UND_ERR_SOCKET)";
+    assert.deepEqual(modelFailure(new Error(small), { started: false }), {
+        kind: { retryable: { retry_delay_ms: null } }, message: small, completed_messages: [],
+    });
+    const html = "<html><title>Gateway unavailable</title>";
+    const start = html + "я".repeat(3999 - html.length);
+    const tail = " ".repeat(5000);
+    const gateway = start + "🙂" + tail + "terminated: other side closed (UND_ERR_SOCKET)";
+    const transport = modelFailure(null, { nativeMessage: { stopReason: "error", errorMessage: gateway }, started: true });
+    assert.equal(transport.kind, "stream_disconnected");
+    const expected = start + "... [truncated " + (gateway.length - start.length) + " chars]";
+    assert.equal(transport.message.length, expected.length);
+    assert.equal(transport.message, expected);
+    assert.equal(transport.message.isWellFormed(), true);
+    assert.deepEqual(transport.completed_messages, []);
+    const denied = modelFailure(new Error(gateway + " 401 unauthorized"), { started: true });
+    assert.equal(denied.kind, "other");
+    assert.equal(denied.message.startsWith(start + "... [truncated "), true);
+});

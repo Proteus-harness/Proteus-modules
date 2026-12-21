@@ -49,7 +49,11 @@ export async function withNativeFiles(cwd, use, signal, history = [], includeShe
         Location.node.replace(Layer.succeed(Location.Service, location)),
         Permission.node.replace(Layer.succeed(Permission.Service, permissions)),
         Bus.node.replace(Layer.succeed(Bus.Service, { publish: (type, payload) => Effect.sync(() => { if (type === SessionEvent.Synthetic) synthetic.push({ ...payload, type: "synthetic" }); }) })),
-        Store.node.replace(Layer.succeed(Store.Service, { context: () => Effect.succeed(instructionEvents(history)) })),
+        Store.node.replace(Layer.succeed(Store.Service, {
+            context: () => typeof history === "function"
+                ? Effect.promise(history).pipe(Effect.map(instructionEvents))
+                : Effect.succeed(instructionEvents(history)),
+        })),
         ...shell.replacements,
     ] });
     return Effect.runPromise(Effect.scoped(Effect.gen(function* () {
@@ -73,7 +77,8 @@ export async function withNativeFiles(cwd, use, signal, history = [], includeShe
     }).pipe(Effect.provide(layer))), { signal });
 }
 
-export async function nativeFileDefinitions(cwd, includeShell = false) {
+export async function nativeFileDefinitions(cwd, includeShell = false, signal) {
+    signal?.throwIfAborted();
     const { result } = await withNativeFiles(cwd, tools => Effect.succeed([...tools.values()].map(tool => ({
         name: tool.name, description: tool.description,
         input_schema: ToolRuntime.definition(tool).inputSchema,
@@ -82,7 +87,8 @@ export async function nativeFileDefinitions(cwd, includeShell = false) {
         supports_parallel_tool_calls: false,
         timeout_ms: Number.MAX_SAFE_INTEGER,
         metadata: { "opencode/package": "@opencode/core@2.0.22", "opencode/scope": "workspace-file-plugins" },
-    }))), undefined, [], includeShell);
+    }))), signal, [], includeShell);
+    signal?.throwIfAborted();
     return result;
 }
 
@@ -103,7 +109,9 @@ export async function executeNativeFile(input, signal, snapshot) {
                 id: input.call.id, agent: "build", sessionID: String(agent?.session_id ?? input.attribution?.execution_id ?? "detached"),
                 messageID: snapshot?.message_id ?? input.call.id, progress: () => Effect.void,
             });
-        }), signal, snapshot?.conversation.messages, ["shell", "grep", "glob", "patch"].includes(input.call.name));
+        }), signal, typeof snapshot === "function"
+            ? async () => (await snapshot())?.conversation.messages
+            : snapshot?.conversation.messages, ["shell", "grep", "glob", "patch"].includes(input.call.name));
         const blocks = native.content ?? "";
         const content = [];
         let output = blocks;
@@ -131,13 +139,22 @@ export function createFilesExport(binding) {
         async invoke(method, params, { signal, hostCall }) {
             if (method === "list") {
                 if (params !== null) throw new Error("Expected null tool-list params");
-                return { result: (await nativeFileDefinitions(process.cwd(), true)).map(spec => ({ spec, model_visible: true, user_command: null })) };
+                return { result: (await nativeFileDefinitions(process.cwd(), true, signal)).map(spec => ({ spec, model_visible: true, user_command: null })) };
             }
             if (method === "invoke") {
-                // Read-only, invocation-bound history; never select another session.
-                const snapshot = params.attribution?.agent && params.call.name === "read"
-                    ? await hostCall("host.conversation.read", {}) : undefined;
-                return { result: await executeNativeFile(params, signal, snapshot) };
+                // The pinned read plugin asks Store.context only when it discovers
+                // nested instructions. Do not transfer a conversation for plain reads.
+                const withHistory = params.attribution?.agent && params.call.name === "read";
+                if (withHistory) signal.throwIfAborted();
+                let pendingSnapshot;
+                const snapshot = withHistory
+                    ? () => pendingSnapshot ??= Promise.resolve().then(() => hostCall("host.conversation.read", {}))
+                    : undefined;
+                const result = await executeNativeFile(params, signal, snapshot);
+                // Upstream treats instruction discovery as best-effort; preserve
+                // the host callback's existing RPC error when it was needed.
+                if (pendingSnapshot) await pendingSnapshot;
+                return { result };
             }
             throw new Error(`Unsupported OpenCode file method ${method}`);
         },

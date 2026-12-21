@@ -2,8 +2,9 @@
 // authentication and provider variants belong to their own slots.
 import { historyFields } from './part-fields.mjs';
 import { readFile } from 'node:fs/promises';
+import { setImmediate as yieldIo } from 'node:timers/promises';
 import { modelToolContent, nativeToolDefinition } from '../../components/model-runtime-js/opencode/tools.mjs';
-import { contextText } from '../../components/model-runtime-js/context.mjs';
+import { contextText, fileReferenceText, isAssistantDisplayRecord } from '../../components/model-runtime-js/context.mjs';
 import { LLM, Media } from '../../workflow/opencode-runtime/node_modules/@opencode/ai/dist/index.js';
 import { nativeRoles } from '../../components/model-runtime-js/opencode/roles.mjs';
 
@@ -48,12 +49,88 @@ function toolDefinition(tool) {
     return nativeToolDefinition(tool);
 }
 
-function toolCallNames(messages) {
+// AbortSignal events arrive via worker stdin. Polling alone cannot observe a
+// new cancel while projecting a large all-text history without an I/O turn.
+function projectionCheckpoint(signal) {
+    let remaining = 1024;
+    return () => {
+        if (!signal || --remaining !== 0) return;
+        remaining = 1024;
+        return yieldIo().then(() => signal.throwIfAborted());
+    };
+}
+
+async function toolCallNames(messages, checkpoint) {
     const names = new Map();
-    for (const message of messages)
-        for (const part of message.parts)
-            if (part.payload.ToolCall) names.set(part.payload.ToolCall.call.id, part.payload.ToolCall.call.name);
-    return names;
+    let renamed;
+    for (const message of messages) {
+        const paused = checkpoint();
+        if (paused) await paused;
+        for (const part of message.parts) {
+            const paused = checkpoint();
+            if (paused) await paused;
+            if (!part.payload.ToolCall) continue;
+            const call = part.payload.ToolCall.call;
+            const id = call.id, name = call.name;
+            if (names.has(id) && names.get(id) !== name) (renamed ??= new Set()).add(id);
+            names.set(id, name);
+        }
+    }
+    if (!renamed) return { names };
+    // Most histories need only the normal name index. For an ID reused across
+    // turns, bind each result to its latest preceding call, not a later tool.
+    const previous = new Map(), olderNames = new Map();
+    let position = 0;
+    for (const message of messages) {
+        const paused = checkpoint();
+        if (paused) await paused;
+        for (const { payload } of message.parts) {
+            const paused = checkpoint();
+            if (paused) await paused;
+            const call = payload.ToolCall?.call;
+            if (call && renamed.has(call.id)) previous.set(call.id, call.name);
+            const id = payload.ToolResult?.result?.call_id;
+            if (renamed.has(id) && previous.has(id) && previous.get(id) !== names.get(id))
+                olderNames.set(position, previous.get(id));
+            position++;
+        }
+    }
+    return { names, olderNames };
+}
+
+async function completedFreeformCalls(messages, checkpoint) {
+    const waiting = new Map();
+    const completed = new Set();
+    let position = 0;
+    for (const message of messages) {
+        const paused = checkpoint();
+        if (paused) await paused;
+        if (!Array.isArray(message?.parts)) continue;
+        // The Chat SDK closes its pending call group at each user or
+        // assistant message, even when a later row reuses that call ID.
+        if (message.role === 'User' || message.role === 'Assistant') waiting.clear();
+        for (const part of message.parts) {
+            const paused = checkpoint();
+            if (paused) await paused;
+            const call = part?.payload?.ToolCall?.call;
+            if (call && typeof call.id === 'string') {
+                if (message.role === 'Assistant' && !message.metadata?.opencode_native &&
+                    Object.keys(part.payload).length === 1 &&
+                    call.surface === 'freeform' && call.id && typeof call.name === 'string' && call.name &&
+                    call.raw_arguments == null && typeof call.args?.input === 'string' &&
+                    Object.hasOwn(call.args, 'input') && Object.keys(call.args).length === 1)
+                    waiting.set(call.id, position);
+                else waiting.delete(call.id);
+            }
+            const id = part?.payload?.ToolResult?.result?.call_id;
+            if (message.role === 'Tool' && waiting.has(id) && Object.keys(part.payload).length === 1) {
+                completed.add(waiting.get(id));
+                waiting.delete(id);
+            }
+            position++;
+        }
+    }
+    return completed;
 }
 
 export async function toNativeRequest(request, model, { signal, modelInfo } = {}) {
@@ -76,31 +153,60 @@ export async function toNativeRequest(request, model, { signal, modelInfo } = {}
         'x-session-affinity': sessionID, 'X-Session-Id': sessionID,
         'x-opencode-client': 'proteus',
     } : undefined;
-    let names;
+    let names, historicalFreeform;
+    const functionChat = model?.route?.id === 'openai-chat' || model?.route?.id === 'openai-compatible-chat';
+    // This narrow foreign-route adaptation is not permission to translate or
+    // discard same-provider replay state.
+    const foreignOpenAI = modelInfo?.providerID === 'openai' && model?.provider === 'openai'
+        && (model.route?.id === 'openai-chat' || model.route?.id === 'openai-responses');
+    const checkpoint = projectionCheckpoint(signal);
 
     const messages = [];
+    let position = 0;
     for (const message of request.messages) {
         signal?.throwIfAborted();
+        const paused = checkpoint();
+        if (paused) await paused;
         if (!Array.isArray(message.parts)) unsupported('Invalid canonical message parts');
         const role = nativeRoles[message.role];
         if (!role) unsupported('Unsupported canonical message role');
         // The SDK accepts a single part; stage an array only once there are two.
         let content;
-        for (let index = 0; index < message.parts.length; index++) {
+        let omittedAssistantPart = false;
+        const piHeader = foreignOpenAI && message.role === 'Assistant'
+            ? message.metadata?.pi_native?.header : undefined;
+        const foreignPiReasoning = piHeader?.provider === 'anthropic' && piHeader.api === 'anthropic-messages'
+            && !message.metadata?.opencode_native;
+        for (let index = 0; index < message.parts.length; index++, position++) {
+            const paused = checkpoint();
+            if (paused) await paused;
             const payload = message.parts[index].payload;
+            if (isAssistantDisplayRecord(message, payload)) {
+                omittedAssistantPart = true;
+                continue;
+            }
+            const opaque = payload.Opaque;
+            if (foreignPiReasoning && opaque?.format === 'pi/thinking'
+                && opaque.data?.type === 'thinking' && opaque.data.redacted === true
+                && Object.keys(payload).length === 1) {
+                omittedAssistantPart = true;
+                continue;
+            }
             const toolCall = payload.ToolCall;
             if (toolCall && toolCall.call == null) unsupported('Invalid canonical tool call');
             let native;
             if (payload.Text) native = { type: 'text', text: payload.Text.text };
             else if (payload.Context) native = { type: 'text', text: contextText(payload.Context.chunk) };
-            else if (payload.FileRef && payload.FileRef.content != null)
-                native = { type: 'text', text: payload.FileRef.content };
-            else if (payload.Image) {
+            else if (payload.FileRef) {
+                const text = fileReferenceText(payload.FileRef);
+                if (text === undefined) unsupported('Unsupported canonical model content: ' + Object.keys(payload).join(','));
+                native = { type: 'text', text };
+            } else if (payload.Image) {
                 const image = payload.Image.image;
                 signal?.throwIfAborted();
                 if (image.path) {
                     // Keep the old whole-history check before any file read.
-                    names ??= toolCallNames(request.messages);
+                    names ??= await toolCallNames(request.messages, checkpoint);
                 }
                 native = await imagePart(image, signal);
             } else if (payload.Reasoning) native = {
@@ -110,16 +216,21 @@ export async function toNativeRequest(request, model, { signal, modelInfo } = {}
             else if (payload.ReasoningSummary) native = { type: 'reasoning', text: payload.ReasoningSummary.text };
             else if (toolCall) {
                 const call = toolCall.call;
-                if (call.surface !== 'function')
+                // Chat routes replay completed foreign freeform calls as
+                // historical function messages. This is not a live tool
+                // declaration and does not replay provider-native state.
+                const completedForeign = call.surface === 'freeform' && functionChat &&
+                    (historicalFreeform ??= await completedFreeformCalls(request.messages, checkpoint)).has(position);
+                if (call.surface !== 'function' && !completedForeign)
                     unsupported('Native OpenCode history requires decoded function calls');
                 // Core may retain original provider JSON alongside decoded or
                 // coerced args. The canonical args remain authoritative.
                 native = { type: 'tool-call', id: call.id, name: call.name, input: call.args };
             } else if (payload.ToolResult) {
                 const result = payload.ToolResult.result;
-                // Preserve future matches and the last name for a repeated ID.
-                names ??= toolCallNames(request.messages);
-                const name = names.get(result.call_id) ?? message.name;
+                // When no preceding call exists, keep future matches and the explicit row name.
+                names ??= await toolCallNames(request.messages, checkpoint);
+                const name = names.olderNames?.get(position) ?? names.names.get(result.call_id) ?? message.name;
                 if (!name) unsupported('Tool result has no matching tool name');
                 native = { type: 'tool-result', id: result.call_id, name, result: toolResult(result) };
             } else unsupported('Unsupported canonical model content: ' + Object.keys(payload).join(','));
@@ -130,6 +241,7 @@ export async function toNativeRequest(request, model, { signal, modelInfo } = {}
             else if (Array.isArray(content)) content.push(native);
             else content = [content, native];
         }
+        if (content === undefined && omittedAssistantPart) continue;
         const header = message.metadata?.opencode_native?.header;
         messages.push({ id: message.id, role, content: content ?? [],
             ...(header?.providerMetadata ? { providerMetadata: header.providerMetadata } : {}),

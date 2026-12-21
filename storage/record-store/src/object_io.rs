@@ -7,12 +7,80 @@ use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{self, BufWriter, Read, Write},
     path::Path,
 };
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     digest_hex(digest(&SHA256, bytes))
+}
+
+/// Digest the written bytes only when they meet the requested size. The
+/// in-memory prefix never exceeds that size; large encodings stream through.
+pub fn sha256_written_if_at_least(
+    minimum: usize,
+    encode: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<Option<String>> {
+    struct Hash(ring::digest::Context);
+    impl Write for Hash {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Sink {
+        minimum: usize,
+        prefix: Vec<u8>,
+        streaming: Option<BufWriter<Hash>>,
+    }
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(hash) = &mut self.streaming {
+                return hash.write(bytes);
+            }
+            if bytes.len() < self.minimum - self.prefix.len() {
+                let needed = self.prefix.len() + bytes.len();
+                if needed > self.prefix.capacity() {
+                    let capacity = self
+                        .prefix
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(needed)
+                        .min(self.minimum);
+                    self.prefix.reserve_exact(capacity - self.prefix.len());
+                }
+                self.prefix.extend_from_slice(bytes);
+                return Ok(bytes.len());
+            }
+            let mut hash = ring::digest::Context::new(&SHA256);
+            hash.update(&std::mem::take(&mut self.prefix));
+            // Coalesce small serializer writes; large slices are passed through.
+            self.streaming
+                .insert(BufWriter::with_capacity(4096, Hash(hash)))
+                .write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            match &mut self.streaming {
+                Some(hash) => hash.flush(),
+                None => Ok(()),
+            }
+        }
+    }
+    let mut output = Sink {
+        minimum,
+        prefix: Vec::with_capacity(minimum.min(128)),
+        streaming: None,
+    };
+    encode(&mut output)?;
+    let Some(hash) = output.streaming else {
+        return Ok((minimum == 0).then(|| sha256_hex(&[])));
+    };
+    let Hash(hash) = hash.into_inner().map_err(io::IntoInnerError::into_error)?;
+    Ok(Some(digest_hex(hash.finish())))
 }
 
 pub fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
@@ -135,6 +203,38 @@ pub fn bounded_read_with_size_hint(
     maximum: usize,
     max_hint: usize,
 ) -> Result<Vec<u8>> {
+    let (file, capacity) = sized_regular(path, maximum, max_hint)?;
+    read_bounded(file, maximum, capacity)
+}
+
+/// Read the same bounded object but let a caller abandon it between chunks.
+pub fn cancellable_bounded_read(
+    path: &Path,
+    maximum: usize,
+    max_hint: usize,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Vec<u8>> {
+    struct Checked<F> {
+        file: File,
+        cancelled: F,
+    }
+    impl<F: FnMut() -> bool> Read for Checked<F> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if (self.cancelled)() {
+                // Interrupted is reserved for retryable I/O, not cancellation.
+                return Err(std::io::Error::other("storage read canceled"));
+            }
+            const CHUNK: usize = 128 * 1024;
+            let limit = buffer.len().min(CHUNK);
+            self.file.read(&mut buffer[..limit])
+        }
+    }
+    ensure!(!cancelled(), "storage read canceled");
+    let (file, capacity) = sized_regular(path, maximum, max_hint)?;
+    read_bounded(Checked { file, cancelled }, maximum, capacity)
+}
+
+fn sized_regular(path: &Path, maximum: usize, max_hint: usize) -> Result<(File, usize)> {
     let (file, metadata) = open_regular(path)?;
     // The existing length is an allocation hint from the same file, not an
     // admission check. Large or uncertain reads keep the original growth path.
@@ -143,10 +243,10 @@ pub fn bounded_read_with_size_hint(
     } else {
         0
     };
-    read_bounded(file, maximum, capacity)
+    Ok((file, capacity))
 }
 
-fn read_bounded(mut file: File, maximum: usize, capacity: usize) -> Result<Vec<u8>> {
+fn read_bounded(mut file: impl Read, maximum: usize, capacity: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(capacity);
     // Leave the last permitted byte for the stack probe. Otherwise read_to_end
     // can double a full buffer at the limit just to discover EOF.
@@ -222,4 +322,35 @@ fn staging_cleanup_requires_successful_creation_and_the_same_unique_inode() {
     std::os::unix::fs::symlink(&other, &temp).unwrap();
     discard_owned_stage(&temp, &file);
     assert!(temp.is_symlink() && other.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn cancellable_read_preserves_exact_limits_and_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record");
+    assert_eq!(
+        cancellable_bounded_read(&path, 1, 1, || true)
+            .unwrap_err()
+            .to_string(),
+        "storage read canceled",
+    );
+    for n in [0, 1, 128 * 1024, 3 * 128 * 1024] {
+        let bytes = vec![42; n];
+        std::fs::write(&path, &bytes).unwrap();
+        for budget in [n, n + 1] {
+            assert_eq!(
+                cancellable_bounded_read(&path, budget, budget, || false).unwrap(),
+                bytes
+            );
+        }
+        if n > 0 {
+            assert!(
+                cancellable_bounded_read(&path, n - 1, n, || false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("storage object exceeds")
+            );
+        }
+    }
 }

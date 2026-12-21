@@ -122,10 +122,15 @@ fn upload_key(id: Uuid) -> String {
     format!("{UPLOAD_PREFIX}{id}")
 }
 
-pub(crate) fn record_upload(dir: &Path, id: Uuid, blob: &StorageBlobRef) -> Result<()> {
+pub(crate) fn record_upload(
+    dir: &Path,
+    id: Uuid,
+    blob: &StorageBlobRef,
+    publish_blob: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let key = upload_key(id);
     let value = serde_json::to_value(blob)?;
-    compare_exchange(dir, id, key, None, Some(value))?;
+    compare_exchange_after(dir, id, key, None, Some(value), publish_blob)?;
     Ok(())
 }
 
@@ -297,6 +302,19 @@ pub(crate) fn compare_exchange(
     expected: Option<String>,
     value: Option<serde_json::Value>,
 ) -> Result<Option<StorageMetadataDocument>> {
+    compare_exchange_after(dir, operation_id, key, expected, value, || Ok(()))
+}
+
+// Run the publication of a dependent payload only after admission has
+// succeeded. The caller still holds the session's writer lease.
+fn compare_exchange_after(
+    dir: &Path,
+    operation_id: Uuid,
+    key: String,
+    expected: Option<String>,
+    value: Option<serde_json::Value>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<Option<StorageMetadataDocument>> {
     let request_hash = hash_request(&key, expected.as_deref(), value.as_ref())?;
     let mut envelope: Envelope = load(dir)?;
     if let Some(receipt) = envelope.receipts.remove(&operation_id) {
@@ -307,7 +325,10 @@ pub(crate) fn compare_exchange(
         // This request was already committed. Keep only the recorded result
         // while reading its object, not the request body and the whole ledger.
         drop((envelope, value));
-        return hydrate(dir, receipt.document);
+        let document = hydrate(dir, receipt.document)?;
+        // An exact retry may have to restore the original payload's file.
+        publish()?;
+        return Ok(document);
     }
     // This private ledger is published only after CAS succeeds; on success the
     // slot is overwritten anyway. Move its old pointer into verification.
@@ -338,8 +359,9 @@ pub(crate) fn compare_exchange(
     // The encoded bytes now own the ledger. Do not retain its decoded tree
     // through the object and ledger writes and their durability barriers.
     drop(envelope);
-    // A rejected envelope must not leave an unreferenced object. On success,
-    // the object is still published before the ledger can reference it.
+    // A rejected envelope must not leave unreferenced data. On success,
+    // publish the payload and then its metadata before committing the ledger.
+    publish()?;
     let document = prepared.map(PreparedMetadata::publish).transpose()?;
     atomic_write(&dir.join(FILE), &bytes)?;
     Ok(document)

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 #[cfg(target_os = "linux")]
 mod archive;
+mod match_wire;
 mod provider;
 mod tool;
 const RG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -170,7 +171,13 @@ fn read_rg_matches(
 }
 
 fn parse_rg_match(line: &str, matches_path: impl FnOnce(&str) -> bool) -> Option<ContextChunk> {
-    let mut event: Value = serde_json::from_str(line).ok()?;
+    project_rg_match(match_wire::project(line).ok()?, matches_path)
+}
+
+fn project_rg_match(
+    mut event: Value,
+    matches_path: impl FnOnce(&str) -> bool,
+) -> Option<ContextChunk> {
     if event.get("type")?.as_str()? != "match" {
         return None;
     }

@@ -20,7 +20,10 @@ use proteus_contracts::{
     contracts::{
         ContextPreparationInput, ContextPreparationOutput, HookEvent, HookInput, HookResponse,
     },
-    model_standard::input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
+    model_standard::{
+        CanonicalModelRequest,
+        input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
+    },
     process_module::{HookModule, HookModuleHost, ModuleRegistry, ProcessModuleError},
 };
 
@@ -97,7 +100,24 @@ impl HookModule for CodexPreparationHook {
 }
 
 fn preparation_controls(input: &ContextPreparationInput) -> ContextPreparationInput {
-    let mut controls = ContextPreparationInput::new(Vec::new(), input.request.clone())
+    // The candidate has its own authoritative messages. Some workflows also
+    // provide the same history inside the model template, which is never used
+    // by the summary or native compaction request builder.
+    let request = input.request.as_ref().map(|template| {
+        CanonicalModelRequest::new(template.model.clone(), Vec::new())
+            .with_operation(template.operation)
+            .with_instructions(template.instructions.clone())
+            .with_tools(template.tools.clone())
+            .with_tool_choice(template.tool_choice.clone())
+            .with_response_format(template.response_format.clone())
+            .with_sampling(template.sampling.clone())
+            .with_reasoning(template.reasoning.clone())
+            .with_limits(template.limits.clone())
+            .with_cache(template.cache.clone())
+            .with_client_metadata(template.client_metadata.clone())
+            .with_metadata(template.metadata.clone())
+    });
+    let mut controls = ContextPreparationInput::new(Vec::new(), request)
         .with_token_estimate(input.token_estimate)
         .with_window_tokens(input.window_tokens);
     controls.reason = input.reason.clone();

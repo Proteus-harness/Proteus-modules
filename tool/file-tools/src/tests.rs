@@ -47,6 +47,34 @@ fn invoke<T: ToolModule>(tool: &T, cwd: &std::path::Path, args: Value) -> Value 
 }
 
 #[test]
+fn grep_budgets_real_json_output_from_generated_logs() {
+    let workspace = tempfile::tempdir().unwrap();
+    let source_line = format!("needle {}\n", "🦀\"\\\t".repeat(210));
+    std::fs::write(
+        workspace.path().join("generated.log"),
+        source_line.repeat(580),
+    )
+    .unwrap();
+
+    let result = invoke(
+        &GrepTool,
+        workspace.path(),
+        json!({"pattern":"needle","max_results":1000}),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let output = result["output"].as_str().unwrap();
+    let wire_bytes = serde_json::to_vec(output).unwrap().len();
+    let count = result["metadata"]["match_count"].as_u64().unwrap();
+    println!("generated grep output: {wire_bytes} serialized bytes, {count} matches returned");
+    assert!(wire_bytes <= 1024 * 1024);
+    assert!(count > 0 && count < 580);
+    assert_eq!(result["metadata"]["truncated"], true);
+    assert_eq!(result["metadata"]["truncation_reason"], "output_budget");
+    assert!(output.lines().last().unwrap().contains("Narrow"));
+    assert_eq!(output.lines().count(), count as usize + 1);
+}
+
+#[test]
 fn read_file_supports_line_ranges_and_line_numbers() {
     let dir = tempfile::tempdir().expect("workspace");
     std::fs::write(dir.path().join("sample.txt"), "one\ntwo\nthree\n").expect("sample");
@@ -244,7 +272,12 @@ fn list_dir_returns_sorted_entries_with_kind() {
 
     assert_eq!(result["ok"], true);
     assert_eq!(result["output"], "dir\ta_dir\nfile\tb.txt");
-    assert_eq!(result["metadata"]["entry_count"], 2);
+    assert_eq!(
+        result["metadata"],
+        json!({
+            "entry_count": 2, "tool": "list_dir", "path": dir.path().canonicalize().unwrap(),
+        })
+    );
 }
 
 #[test]
@@ -411,4 +444,36 @@ fn grep_distinguishes_no_matches_from_invalid_regex() {
             .contains("regex parse error"),
         "{invalid}"
     );
+}
+
+#[test]
+fn list_dir_bounds_a_generated_directory_without_losing_order_or_count() {
+    const KEPT: usize = 4096;
+    const TOTAL_FILES: usize = 4300;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("z-subdirectory")).unwrap();
+    // Generated artifacts commonly land in a single directory. Their on-disk
+    // creation order must not choose the prefix returned by the listing.
+    for n in (0..TOTAL_FILES).rev() {
+        std::fs::File::create(dir.path().join(format!("part-{n:04}.dat"))).unwrap();
+    }
+    let result = invoke(&ListDirTool, dir.path(), json!({}));
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["metadata"]["entry_count"], TOTAL_FILES + 1);
+    assert_eq!(result["metadata"]["returned_entries"], KEPT);
+    assert_eq!(result["metadata"]["truncated"], true);
+    let output = result["output"].as_str().unwrap();
+    let mut lines = output.lines();
+    assert_eq!(lines.next(), Some("dir\tz-subdirectory"));
+    for n in 0..KEPT - 1 {
+        assert_eq!(lines.next().unwrap(), format!("file\tpart-{n:04}.dat"));
+    }
+    assert_eq!(
+        lines.next(),
+        Some(
+            "[Directory listing truncated. Use find_files with a narrower pattern or list a subdirectory.]"
+        )
+    );
+    assert_eq!(lines.next(), None);
+    assert!(serde_json::to_string(output).unwrap().len() <= 1024 * 1024);
 }

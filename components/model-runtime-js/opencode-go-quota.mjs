@@ -188,7 +188,12 @@ export function createGoQuotaReader(apiKeyOf = key => key) {
         const apiKey = apiKeyOf(credential);
         if (typeof apiKey !== "string" || !apiKey) throw new Error("OpenCode Go API key unavailable");
         const key = createHash("sha256").update(apiKey).digest("hex");
-        if (cache?.key === key && Date.now() - cache.at < CACHE_MS) return structuredClone(cache.snapshot);
+        if (cache?.key === key) {
+            const age = Date.now() - cache.at;
+            if (age >= 0 && age < CACHE_MS) return structuredClone(cache.snapshot);
+            // Do not let a clock correction revive a snapshot rejected earlier.
+            cache = undefined;
+        }
         const reader = join(key, signal, (controller, current) =>
             load(apiKey, AbortSignal.any([controller.signal, AbortSignal.timeout(TIMEOUT_MS)]))
                 .then(snapshot => {

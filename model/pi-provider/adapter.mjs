@@ -3,12 +3,15 @@ import { randomUUID } from "node:crypto";
 import { chatDescriptor, modelManifest } from "../../components/model-runtime-js/descriptor.mjs";
 import { createGoQuotaReader } from "../../components/model-runtime-js/opencode-go-quota.mjs";
 import { readFile } from "node:fs/promises";
+import { setImmediate as yieldIO } from "node:timers/promises";
 import { ModelRuntime } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js";
 import {
     createInitialSystemMessage,
     isRetryableAssistantError,
 } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/index.js";
+import { MAX_PROVIDER_ERROR_BODY_CHARS, truncateErrorText } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/utils/error-body.js";
 import { DEFAULT_AGENT_IDENTITY } from "../../tool/pi-tools/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js";
+import { isAssistantDisplayRecord } from "../../components/model-runtime-js/context.mjs";
 import { piModelProjector } from "../../components/pi-runtime-js/messages.mjs";
 import { hasVisibleText, reasoningDelta, textDelta } from "../../components/model-runtime-js/visible-delta.mjs";
 import { canonicalAnswer } from "./response.mjs";
@@ -33,17 +36,36 @@ function descriptor(model) {
     });
 }
 
-async function context(request, model) {
+const historyProjectionBatch = 1024;
+
+async function context(request, model, signal) {
+    signal?.throwIfAborted();
     const history = [];
     const project = piModelProjector(model);
+    let visited = 0;
     for (const m of request.messages) {
+        if (signal && visited++ === historyProjectionBatch) {
+            // A text-only history has no file I/O. Let the component read a
+            // queued Stop before projecting more rows or entering the model.
+            await yieldIO();
+            signal.throwIfAborted();
+            visited = 1;
+        }
         let localImages;
         // Keep the actual projected block: opaque parts can be omitted from Pi history.
         const native = project(m, (block, path) => {
             (localImages ??= []).push([block, path]);
         });
+        // Keep observation-only rows in the journal, not in the provider request.
+        if (native.role === "assistant" && native.content.length === 0 && m.parts.length > 0 &&
+            m.parts.every(({ payload }) => isAssistantDisplayRecord(m, payload))) continue;
         if (native.role === "user" && localImages) {
-            for (const [block, path] of localImages) block.data = (await readFile(path)).toString("base64");
+            for (const [block, path] of localImages) {
+                const bytes = await readFile(path, { signal });
+                // A read may already have completed when Stop is observed.
+                signal?.throwIfAborted();
+                block.data = bytes.toString("base64");
+            }
         }
         history.push(native);
     }
@@ -96,16 +118,23 @@ export function modelFailure(error, { signal, started = false, nativeMessage } =
         for (let depth = 0; cause && depth < 6; depth++, cause = cause.cause) {
             if (typeof cause.code === "string" && transportCodes.has(cause.code)) transport = true;
         }
-        // A socket can also close cleanly at HTTP level, leaving the provider
-        // parser without a protocol terminator and without an OS error code.
-        const prematureEnd =
+        // The SDK emits exact native sentinels for incomplete streams and
+        // OpenAI-compatible network_error finishes without an OS error code.
+        const nativeTransport =
             nativeMessage?.stopReason === "error" &&
-            /^(?:stream ended without finish_reason|OpenAI Responses stream ended without a stop reason|stream ended before a terminal response event|stream disconnected before completion(?::.*)?)$/i.test(message);
-        if (retryable && !terminal && (prematureEnd || transport)) {
+            ((nativeMessage.api === "openai-completions" && message === "Provider finish_reason: network_error") ||
+                /^(?:stream ended without finish_reason|OpenAI Responses stream ended without a stop reason|stream ended before a terminal response event|stream disconnected before completion(?::.*)?)$/i.test(message));
+        if (retryable && !terminal && (nativeTransport || transport)) {
             kind = started ? "stream_disconnected" : { retryable: { retry_delay_ms: null } };
         }
     }
-    return { kind, message, completed_messages: [] };
+    // The native body cap does not cover an error with the body already in its
+    // message. Keep the full diagnostic for classification, not for RPC/journal.
+    const limit = MAX_PROVIDER_ERROR_BODY_CHARS;
+    if (message.length <= limit) return { kind, message, completed_messages: [] };
+    const last = message.charCodeAt(limit - 1), next = message.charCodeAt(limit);
+    const splitsPair = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+    return { kind, message: truncateErrorText(message, limit - Number(splitsPair)), completed_messages: [] };
 }
 
 // Core's display_text and reasoning_text share join_visible_parts: discard
@@ -114,6 +143,16 @@ class VisibleDeltas {
     // An index holds its leading whitespace or true once visible, never both.
     blocks = new Map();
     separator = "";
+    #openBlocks;
+    #latestShown = -1;
+
+    #show(index, text) {
+        if (index > this.#latestShown) this.#latestShown = index;
+        const delta = this.separator + text;
+        this.blocks.set(index, true);
+        this.separator = "\n";
+        return delta;
+    }
 
     push(index, delta) {
         const prefix = this.blocks.get(index) ?? "";
@@ -122,13 +161,28 @@ class VisibleDeltas {
             this.blocks.set(index, prefix + delta);
             return undefined;
         }
-        const text = this.separator + prefix + delta;
-        this.blocks.set(index, true);
-        this.separator = "\n";
-        return text;
+        return this.#show(index, prefix + delta);
     }
 
-    end(index) { if (typeof this.blocks.get(index) === "string") this.blocks.delete(index); }
+    startBlock(index) {
+        (this.#openBlocks ??= new Set()).add(index);
+    }
+
+    finishBlock(index, finalText) {
+        this.discard(index);
+        if (this.blocks.get(index) === true) return undefined;
+        // An end packet can replace unseen whitespace, but can't insert text
+        // before a shown block or between another open item's deltas.
+        if (this.#openBlocks?.size || index < this.#latestShown) return undefined;
+        if (typeof finalText === "string" && hasVisibleText(finalText))
+            return this.#show(index, finalText);
+        return undefined;
+    }
+
+    discard(index) {
+        this.#openBlocks?.delete(index);
+        if (typeof this.blocks.get(index) === "string") this.blocks.delete(index);
+    }
 }
 
 export function modelExport(binding) {
@@ -139,13 +193,19 @@ export function modelExport(binding) {
         typeof binding.module_config.implementation !== "string"
     )
         throw new Error("Invalid Pi model configuration");
-    const ready = ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
+    let ready;
     const goQuota = binding.module_config.implementation === "opencode-go"
         ? createGoQuotaReader(credential => credential?.auth?.apiKey) : null;
     return {
         manifest: modelManifest("pi_codex", goQuota ? ["model.quota.v1"] : [], null),
         async invoke(method, params, { signal, hostCall }) {
-            const runtime = await ready;
+            // Start only for a real caller, and reuse the shared attempt.
+            // A failed startup reaches its callers without poisoning later ones.
+            const runtime = await (ready ??= ModelRuntime.create({ modelsPath: null, allowModelNetwork: false })
+                .catch(error => {
+                    ready = undefined;
+                    throw error;
+                }));
             if (method === "quota") {
                 if (!goQuota) throw new Error("Quota discovery is unsupported by this Pi provider");
                 return goQuota(() => runtime.getAuth("opencode-go", { signal }), signal);
@@ -158,14 +218,17 @@ export function modelExport(binding) {
             const r = params.request,
                 id = randomUUID();
             const delivery = modelEventDelivery(hostCall);
+            const providerAbort = new AbortController();
             let started = false;
             let nativeMessage;
             try {
                 if (r.operation !== undefined && r.operation !== "Complete")
                     throw new Error("Pi provider bridge does not support native model compaction");
                 if (!["None", "Auto"].includes(r.tool_choice)) throw new Error("Unsupported Pi tool choice");
-                const stream = runtime.streamSimple(model, await context(r, model), {
-                    signal,
+                const input = await context(r, model, signal);
+                signal?.throwIfAborted();
+                const stream = runtime.streamSimple(model, input, {
+                    signal: signal ? AbortSignal.any([signal, providerAbort.signal]) : providerAbort.signal,
                     reasoning: r.reasoning.effort,
                     toolChoice: r.tool_choice === "None" ? "none" : undefined,
                     // Core's canonical request defaults to temperature=0. Go's GPT
@@ -186,18 +249,42 @@ export function modelExport(binding) {
                     if (e.type === "start") started = true;
                     if (!params.stream) continue;
                     let event;
-                    if (e.type === "text_delta") {
-                        const text = (visibleText ??= new VisibleDeltas()).push(e.contentIndex, e.delta);
+                    if (e.type === "text_start") {
+                        (visibleText ??= new VisibleDeltas()).startBlock(e.contentIndex);
+                    } else if (e.type === "text_delta") {
+                        visibleText ??= new VisibleDeltas();
+                        visibleText.startBlock(e.contentIndex);
+                        const text = visibleText.push(e.contentIndex, e.delta);
                         if (text !== undefined) event = textDelta(id, text);
-                    } else if (e.type === "text_end") visibleText?.end(e.contentIndex);
-                    else if (e.type === "thinking_delta") {
+                    } else if (e.type === "text_end") {
+                        const text = (visibleText ??= new VisibleDeltas()).finishBlock(e.contentIndex, e.content);
+                        if (text !== undefined) event = textDelta(id, text);
+                    } else if (e.type === "thinking_start" || e.type === "thinking_delta" || e.type === "thinking_end") {
                         const block = e.partial?.content?.[e.contentIndex];
                         if (block?.type === "thinking" && !block.redacted) {
-                            const text = (visibleThinking ??= new VisibleDeltas()).push(e.contentIndex, e.delta);
+                            visibleThinking ??= new VisibleDeltas();
+                            let text;
+                            if (e.type === "thinking_end") {
+                                // The readable block is also the terminal DTO's
+                                // text source. Never use the opaque signature.
+                                text = visibleThinking.finishBlock(e.contentIndex, block.thinking);
+                            } else {
+                                visibleThinking.startBlock(e.contentIndex);
+                                if (e.type === "thinking_delta") text = visibleThinking.push(e.contentIndex, e.delta);
+                            }
                             if (text !== undefined) event = reasoningDelta(id, text);
+                        } else if (e.type === "thinking_end") visibleThinking?.discard(e.contentIndex);
+                    }
+                    if (event) {
+                        try {
+                            await delivery.emit(event);
+                        } catch (error) {
+                            // Returning the iterator does not stop Pi's producer.
+                            // Stop only this request, without masking the callback failure.
+                            providerAbort.abort();
+                            throw error;
                         }
-                    } else if (e.type === "thinking_end") visibleThinking?.end(e.contentIndex);
-                    if (event) await delivery.emit(event);
+                    }
                 }
                 const message = await stream.result();
                 nativeMessage = message;
@@ -208,6 +295,9 @@ export function modelExport(binding) {
                     terminal: { kind: "response", response: canonicalAnswer(message, id) },
                 };
             } catch (error) {
+                // Leaving Pi's iterator does not stop its producer. Cancel an unfinished
+                // stream without converting the original delivery error into caller abort.
+                if (nativeMessage === undefined) providerAbort.abort();
                 return {
                     event_count: delivery.count,
                     terminal: {

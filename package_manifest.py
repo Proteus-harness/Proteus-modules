@@ -28,7 +28,7 @@ def model_connections(path, exports):
     """Author-owned creation presets; packages remain independent of providers."""
     if not path.is_file():
         return ()
-    entries = json.loads(path.read_text())
+    entries = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(entries, list):
         raise ValueError(f"Invalid model connection presets: {path}")
     identities = set()
@@ -73,10 +73,10 @@ def installed_manifest(identity, version, binary, exports, digest, *, connection
 
 
 @contextmanager
-def atomic_output(directory, destination, mode):
+def atomic_output(directory, destination, mode, *, encoding=None):
     """Publish one file only after both writing and closing it succeed."""
     directory.mkdir(parents=True, exist_ok=True)
-    temporary = tempfile.NamedTemporaryFile(mode, prefix=f".{destination.name}.", dir=directory, delete=False)
+    temporary = tempfile.NamedTemporaryFile(mode, encoding=encoding, prefix=f".{destination.name}.", dir=directory, delete=False)
     try:
         with temporary:
             yield temporary
@@ -92,7 +92,7 @@ def write_json(value, stream):
 
 
 def atomic_json(value, destination):
-    with atomic_output(destination.parent, destination, "w") as stream:
+    with atomic_output(destination.parent, destination, "w", encoding="utf-8") as stream:
         write_json(value, stream)
 
 
@@ -101,7 +101,7 @@ def package_index(root):
     found = {}
     for exports in sorted((root / "components").glob("*/exports.json")):
         manifest = exports.with_name("Cargo.toml")
-        spec = tomllib.loads(manifest.read_text())["package"]
+        spec = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
         metadata = spec["metadata"]["proteus"]
         identity = metadata["id"]
         if identity in found:
@@ -121,7 +121,7 @@ def package_index(root):
 
 def load_package(identity, indexed):
     manifest, binary, version, implementation, requirements, description = indexed
-    exports = json.loads(manifest.with_name("exports.json").read_text())
+    exports = json.loads(manifest.with_name("exports.json").read_text(encoding="utf-8"))
     return Package(identity, binary, version, manifest.resolve(), implementation, exports,
                    requirements, model_connections(manifest.with_name("model-connections.json"), exports),
                    description=description)

@@ -892,7 +892,9 @@ checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 name = "file-tools"
 version = "0.2.0"
 dependencies = [
+ "memchr",
  "proteus-contracts",
+ "proteus-json-byte-count",
  "rg-capture",
  "serde",
  "serde_json",
@@ -2932,6 +2934,7 @@ dependencies = [
  "proteus-working-context",
  "rg-capture",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
 ]

@@ -1,30 +1,45 @@
 import { piContextChunk } from "../../components/pi-runtime-js/prompt-chunk.mjs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DefaultResourceLoader } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/resource-loader.js";
+import { DefaultResourceLoader, loadProjectContextFiles } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/resource-loader.js";
 import { SettingsManager } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/core/settings-manager.js";
+import { CONFIG_DIR_NAME } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/config.js";
+import { resolvePath } from "../../tool/pi-tools/node_modules/@earendil-works/pi-coding-agent/dist/utils/paths.js";
 
 export async function context(params, { signal } = {}) {
     signal?.throwIfAborted();
-    const loader = new DefaultResourceLoader({
-        cwd: params.task.cwd,
-        agentDir: process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"),
-        // This profile intentionally excludes native packages/extensions/settings.
-        // The real loader still owns AGENTS and SYSTEM/APPEND_SYSTEM discovery,
-        // precedence, BOM stripping and prompt-file resolution.
-        settingsManager: SettingsManager.inMemory(),
-        noExtensions: true,
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-    });
-    await loader.reload();
+    const cwd = params.task.cwd;
+    const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+    const promptDirs = [join(resolvePath(cwd), CONFIG_DIR_NAME), resolvePath(agentDir)];
+    const hasPrompts = promptDirs.some(dir => ["SYSTEM.md", "APPEND_SYSTEM.md"].some(file => existsSync(join(dir, file))));
+    let loader, files;
+    if (hasPrompts) {
+        // Keep native precedence, diagnostics and BOM stripping when a
+        // prompt file is present. Packages and plugins are still disabled.
+        loader = new DefaultResourceLoader({
+            cwd, agentDir, settingsManager: SettingsManager.inMemory(),
+            noExtensions: true,
+            noSkills: true,
+            noPromptTemplates: true,
+            noThemes: true,
+        });
+        await loader.reload();
+        files = loader.getAgentsFiles().agentsFiles;
+    } else {
+        // reload() also discovers package resources this export never uses.
+        // The pinned native helper owns AGENTS precedence in both paths.
+        files = loadProjectContextFiles({ cwd, agentDir });
+    }
     signal?.throwIfAborted();
-    const chunks = loader.getAgentsFiles().agentsFiles.map(file => piContextChunk("project", file.path, file.content));
-    const system = loader.getSystemPrompt();
-    if (system !== undefined) chunks.push(piContextChunk("system", loader.getSystemPromptSource()?.path ?? null, system));
-    for (const [index, content] of loader.getAppendSystemPrompt().entries())
-        chunks.push(piContextChunk("append", loader.getAppendSystemPromptSources()[index]?.path ?? null, content));
+    const chunks = files.map(file => piContextChunk("project", file.path, file.content));
+    if (loader) {
+        const system = loader.getSystemPrompt();
+        if (system !== undefined) chunks.push(piContextChunk("system", loader.getSystemPromptSource()?.path ?? null, system));
+        const appendSources = loader.getAppendSystemPromptSources();
+        for (const [index, content] of loader.getAppendSystemPrompt().entries())
+            chunks.push(piContextChunk("append", appendSources[index]?.path ?? null, content));
+    }
     return {
         result: {
             summary: null,

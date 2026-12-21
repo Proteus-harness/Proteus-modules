@@ -211,3 +211,107 @@ async fn largest_page_of_four_byte_characters_has_a_bounded_envelope() {
     let result = page.into_result(new_call_id(), &request);
     assert!(result.output.len() <= 50 * 1024);
 }
+
+#[test]
+fn canceled_queued_conversion_drops_body_before_a_blocking_slot_is_free() {
+    use std::{
+        future::{Future, poll_fn},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+            mpsc,
+        },
+        task::Poll,
+        time::Duration,
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (started, entered) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let blocker = runtime.spawn_blocking(move || {
+        started.send(()).unwrap();
+        let _ = blocked.recv_timeout(Duration::from_secs(3));
+    });
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    runtime.block_on(async {
+        let body = Arc::new(vec![b'x'; MAX_BYTES]);
+        let weak_body = Arc::downgrade(&body);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let render_calls = calls.clone();
+        let mut pending = Box::pin(blocking_render(move || {
+            render_calls.fetch_add(1, Relaxed);
+            let bytes = Arc::try_unwrap(body).unwrap();
+            Page::render(
+                Url::parse(DOC).unwrap(),
+                "text/plain".into(),
+                bytes,
+                &args(),
+            )
+        }));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(pending);
+        // Observe the exact body while the only worker is still occupied.
+        let retained = weak_body.upgrade().as_ref().map_or(0, |body| body.len());
+
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        // FIFO on the single blocking worker: the stale conversion/no-op ran first.
+        let next = read(args(), |_| ready(Ok(response("text/html", HTML))))
+            .await
+            .unwrap();
+        assert!(next.text.contains("**текст**"));
+        let converted = calls.load(Relaxed);
+        println!(
+            "canceled queued body still live: {retained} bytes; later parser entries: {converted}"
+        );
+        assert_eq!((retained, converted), (0, 0));
+    });
+}
+
+#[tokio::test]
+async fn dropping_wait_after_conversion_started_leaves_that_bounded_render_running() {
+    use std::{
+        future::{Future, poll_fn},
+        sync::mpsc,
+        task::Poll,
+        time::Duration,
+    };
+
+    let (started, entered) = mpsc::channel();
+    let (release, paused) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let mut pending = Box::pin(blocking_render(move || {
+        started.send(()).unwrap();
+        paused.recv_timeout(Duration::from_secs(3)).unwrap();
+        let result = Page::render(
+            Url::parse(DOC).unwrap(),
+            "text/plain".into(),
+            "starting work stays owned".into(),
+            &args(),
+        );
+        finished
+            .send(result.as_ref().unwrap().text.clone())
+            .unwrap();
+        result
+    }));
+    poll_fn(|cx| {
+        assert!(pending.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(pending);
+    release.send(()).unwrap();
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "starting work stays owned"
+    );
+}

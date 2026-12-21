@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow};
 use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip};
 use proteus_contracts::{
     domain::{MemoryItem, MemoryQuery},
-    process_module::{ModuleRegistry, ProcessModuleError},
+    process_module::{ModuleRegistry, ProcessModuleError, ProcessModuleResult},
 };
 use serde::Deserialize;
 #[cfg(test)]
@@ -81,11 +81,24 @@ impl Default for JsonlMemoryStoreModule {
 impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
         encode_memory_line(item)
-            .and_then(|line| self.append_line(&line))
+            .and_then(|line| self.append_line(line))
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
     }
     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
-        recall_impl(&self.path, query)
+        recall_impl(&self.path, query, None)
+            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
+    }
+
+    fn recall_cancellable(
+        &self,
+        query: &MemoryQuery,
+        cancelled: &RecallProbe<'_>,
+    ) -> ProcessModuleResult<Vec<MemoryItem>> {
+        recall_impl(&self.path, query, Some(cancelled))
+            .and_then(|items| {
+                check_recall(cancelled)?;
+                Ok(items)
+            })
             .map_err(|error| ProcessModuleError::new(format!("{error:#}")))
     }
 }
@@ -108,7 +121,7 @@ fn encode_memory_line(item: &MemoryItem) -> Result<Vec<u8>> {
 }
 
 impl JsonlMemoryStoreModule {
-    fn append_line(&self, line: &[u8]) -> Result<()> {
+    fn append_line(&self, mut line: Vec<u8>) -> Result<()> {
         let _guard = self
             .lock
             .lock()
@@ -119,16 +132,69 @@ impl JsonlMemoryStoreModule {
         }
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.path)
             .with_context(|| format!("failed to open memory {}", self.path.display()))?;
-        file.write_all(line)?;
+        if needs_line_separator(&mut file)? {
+            // Two updated workers can open the same imported file. Lock only
+            // repair, then recheck the opened file before adding a separator.
+            file.try_lock().with_context(|| {
+                format!(
+                    "cannot lock unterminated JSONL memory file {}",
+                    self.path.display()
+                )
+            })?;
+            if needs_line_separator(&mut file)? {
+                line.insert(0, b'\n');
+            }
+        }
+        file.write_all(&line)?;
         file.flush()?;
         Ok(())
     }
 }
 
-fn recall_impl(path: &PathBuf, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
+// A complete imported record can end at EOF without LF. Keep the original
+// bytes and append the separator and new row together when one is missing.
+fn needs_line_separator(file: &mut fs::File) -> std::io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
+}
+
+type RecallProbe<'a> = dyn Fn() -> ProcessModuleResult<bool> + 'a;
+
+fn check_recall(cancelled: &RecallProbe<'_>) -> std::io::Result<()> {
+    if cancelled().map_err(std::io::Error::other)? {
+        // BufRead retries Interrupted. Cancellation must end the read instead.
+        Err(std::io::Error::other("memory recall was canceled"))
+    } else {
+        Ok(())
+    }
+}
+
+struct RecallReader<'a, R> {
+    source: R,
+    cancelled: &'a RecallProbe<'a>,
+}
+
+impl<R: Read> Read for RecallReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        check_recall(self.cancelled)?;
+        self.source.read(buffer)
+    }
+}
+
+fn recall_impl(
+    path: &Path,
+    query: &MemoryQuery,
+    cancelled: Option<&RecallProbe<'_>>,
+) -> Result<Vec<MemoryItem>> {
     if query.limit == 0 {
         return Ok(Vec::new());
     }
@@ -137,7 +203,20 @@ fn recall_impl(path: &PathBuf, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
-    recall_lines(BufReader::new(file), path, query)
+    match cancelled {
+        Some(cancelled) => recall_lines(
+            BufReader::with_capacity(
+                8 * 1024,
+                RecallReader {
+                    source: file,
+                    cancelled,
+                },
+            ),
+            path,
+            query,
+        ),
+        None => recall_lines(BufReader::new(file), path, query),
+    }
 }
 
 fn recall_lines(
@@ -220,6 +299,48 @@ pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), Process
 mod tests {
     use super::*;
     use memory_adapter::MemoryStore as _;
+
+    #[test]
+    fn canceled_recall_does_not_finish_a_large_buffered_row_or_return_partial_results() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.jsonl");
+        let first = MemoryItem::new("fact", "target first", Value::Null);
+        let unrelated = MemoryItem::new("fact", "ordinary long note ".repeat(128_000), Value::Null);
+        let last = MemoryItem::new("fact", "target last 🙂", Value::Null);
+        let store = JsonlMemoryStoreModule::new(path.clone());
+        for item in [&first, &unrelated, &last] {
+            store.remember(item).unwrap();
+        }
+        let expected = std::fs::read(&path).unwrap();
+        assert!(expected.len() > 2 * 1024 * 1024);
+
+        let polls = Cell::new(0);
+        let query = MemoryQuery::new("target", 4);
+        let interrupted = store.recall_cancellable(&query, &|| {
+            let observed = polls.get() + 1;
+            polls.set(observed);
+            Ok(observed >= 4)
+        });
+        println!(
+            "memory scan cancellation: poll_count={}, result_is_error={}",
+            polls.get(),
+            interrupted.is_err()
+        );
+        assert!(
+            interrupted
+                .unwrap_err()
+                .message
+                .contains("memory recall was canceled")
+        );
+        assert_eq!(polls.get(), 4);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert_eq!(
+            store.recall_cancellable(&query, &|| Ok(false)).unwrap(),
+            [first, last]
+        );
+    }
 
     #[test]
     fn remember_reuses_bytes_without_changing_legacy_normalization() {
@@ -352,6 +473,73 @@ mod tests {
         assert_eq!(recalled[0].kind, fact.kind);
         assert_eq!(recalled[0].content, fact.content);
         assert_eq!(recalled[0].metadata["scope"], "owner");
+    }
+
+    #[test]
+    fn remember_appends_after_unterminated_import_without_joining_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.jsonl");
+        let original = MemoryItem::new("preference", "сохранённый факт 🦀", Value::Null);
+        let added = MemoryItem::new("fact", "new \"quoted\" fact", Value::Null);
+        let original_line = serde_json::to_vec(&original).unwrap();
+        let added_line = encode_memory_line(&added).unwrap();
+        let store = JsonlMemoryStoreModule::new(path.clone());
+        let query = MemoryQuery::new("", 10);
+
+        for ending in [b"" as &[u8], b"\r", b"\n", b"\r\n"] {
+            let imported = [original_line.as_slice(), ending].concat();
+            fs::write(&path, &imported).unwrap();
+            assert_eq!(store.recall(&query).unwrap(), [original.clone()]);
+            store.remember(&added).unwrap();
+            let actual = fs::read(&path).unwrap();
+            let separator = if ending.ends_with(b"\n") {
+                b"" as &[u8]
+            } else {
+                b"\n"
+            };
+            assert_eq!(
+                actual,
+                [imported.as_slice(), separator, &added_line].concat(),
+                "ending {ending:?}"
+            );
+            assert_eq!(
+                store.recall(&query).unwrap(),
+                [original.clone(), added.clone()]
+            );
+        }
+        fs::write(&path, []).unwrap();
+        store.remember(&added).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), added_line);
+        assert_eq!(store.recall(&query).unwrap(), [added]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn contested_unterminated_record_is_untouched_and_a_retry_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.jsonl");
+        let original = MemoryItem::new("fact", "imported", Value::Null);
+        let next = MemoryItem::new("fact", "next", Value::Null);
+        let original_bytes = serde_json::to_vec(&original).unwrap();
+        fs::write(&path, &original_bytes).unwrap();
+        let lock_owner = fs::File::open(&path).unwrap();
+        lock_owner.try_lock().unwrap();
+        let store = JsonlMemoryStoreModule::new(path.clone());
+        let error = store.remember(&next).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("cannot lock unterminated JSONL memory file"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+        drop(lock_owner);
+
+        store.remember(&next).unwrap();
+        assert_eq!(
+            store.recall(&MemoryQuery::new("", 10)).unwrap(),
+            [original, next]
+        );
     }
 
     #[test]

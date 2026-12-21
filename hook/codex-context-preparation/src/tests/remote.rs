@@ -81,6 +81,89 @@ fn remote_keeps_request_controls_and_tools_without_the_local_summary_prompt() {
     validate_context_preparation_output(&original, &output).unwrap();
 }
 
+// The counter is confined to the invoking test thread. Parts share their
+// payloads; count allocations for the redundant array of owned row records.
+mod template_row_copies {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    pub(super) const ROWS: usize = 8192;
+    pub(super) const ROW_ARRAY_BYTES: usize = ROWS * std::mem::size_of::<super::CanonicalMessage>();
+    thread_local! { static COPIES: Cell<Option<usize>> = const { Cell::new(None) }; }
+
+    struct TestAllocator;
+    #[global_allocator]
+    static ALLOCATOR: TestAllocator = TestAllocator;
+
+    unsafe impl GlobalAlloc for TestAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if layout.size() == ROW_ARRAY_BYTES {
+                let _ = COPIES.try_with(|copies| {
+                    if let Some(n) = copies.get() {
+                        copies.set(Some(n + 1));
+                    }
+                });
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) };
+        }
+    }
+
+    pub(super) fn measure<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+        COPIES.with(|copies| copies.set(Some(0)));
+        let value = operation();
+        let count = COPIES.with(|copies| copies.replace(None).unwrap());
+        (value, count)
+    }
+}
+
+#[test]
+fn typed_preparation_does_not_copy_duplicate_template_history_below_threshold() {
+    let messages = (0..template_row_copies::ROWS)
+        .map(|number| CanonicalMessage::text(MessageRole::User, format!("Source note {number}")))
+        .collect::<Vec<_>>();
+    let mut material = input(messages.clone(), 65_536).preparation();
+    material.request.as_mut().unwrap().messages = messages.clone();
+    let hook = HookInput {
+        event: HookEvent::BeforeContext {
+            input: material,
+            output: ContextPreparationOutput::unchanged(messages),
+            target: None,
+            model_capabilities: None,
+        },
+        attribution: ExecutionAttribution::detached(proteus_contracts::domain::new_execution_id()),
+        cwd: "/repo".into(),
+        conversation: None,
+    };
+    let module = crate::CodexPreparationHook(
+        crate::config::CompactorConfig::parse(&json!({"trigger_tokens":500_000})).unwrap(),
+    );
+    let mut host = TestHost::unavailable();
+    let (response, copies) = template_row_copies::measure(|| module.invoke(&hook, &mut host));
+    let HookResponse::ContextPreparationDiagnostics { diagnostics } = response.unwrap() else {
+        panic!("below threshold should return diagnostics only");
+    };
+    assert_eq!(
+        diagnostics.skipped_reason.as_deref(),
+        Some("below_trigger_threshold")
+    );
+    assert_eq!(diagnostics.token_estimate, Some(65_536));
+    assert!(host.requests.lock().unwrap().is_empty());
+    println!(
+        "duplicated request-history row allocations: {copies} × {} bytes",
+        template_row_copies::ROW_ARRAY_BYTES
+    );
+    assert_eq!(
+        copies, 0,
+        "never duplicate row records from the redundant model request template"
+    );
+}
+
 #[test]
 fn native_capability_selects_remote_and_unsupported_models_keep_local_summary() {
     let user = CanonicalMessage::text(MessageRole::User, "work");
@@ -96,7 +179,11 @@ fn native_capability_selects_remote_and_unsupported_models_keep_local_summary() 
         };
         let mut typed_host = TestHost::with_model_response(model_response.clone());
         let mut host = TestHost::with_model_response(model_response);
-        let input = input(vec![user.clone()], 500).preparation();
+        let mut input = input(vec![user.clone()], 500).preparation();
+        input.request.as_mut().unwrap().messages = vec![CanonicalMessage::text(
+            MessageRole::User,
+            "non-authoritative model preview",
+        )];
         let hook = HookInput {
             event: HookEvent::BeforeContext {
                 output: ContextPreparationOutput::unchanged(input.messages.clone()),
@@ -138,6 +225,16 @@ fn native_capability_selects_remote_and_unsupported_models_keep_local_summary() 
         assert!(output.changed);
         let requests = host.requests.lock().unwrap();
         assert_eq!(requests[0].operation == ModelOperation::Compact, supported);
+        // The local prompt gets a fresh request-only message ID in each run.
+        let mut typed_request = typed_requests[0].clone();
+        let mut wire_request = requests[0].clone();
+        if !supported {
+            assert_eq!(
+                typed_request.messages.pop().unwrap().display_text(),
+                wire_request.messages.pop().unwrap().display_text()
+            );
+        }
+        assert_eq!(typed_request, wire_request);
         assert_eq!(output.summary.is_none(), supported);
     }
 }

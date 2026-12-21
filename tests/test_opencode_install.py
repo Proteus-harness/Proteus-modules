@@ -1,5 +1,7 @@
 """Provider creation metadata can be installed without npm or model requests."""
+import contextlib
 import hashlib
+import io
 import json
 from runpy import run_path
 from pathlib import Path
@@ -7,7 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import stat
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 LOADER = Path(__file__).resolve().with_name("load_source_fixture.py")
@@ -86,6 +90,65 @@ class OpenCodeCreationMetadata(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("Model connection preset is not exported", failed.stderr)
             self.assertEqual(manifest.read_bytes(), original)
+
+    def test_invalid_creation_metadata_preserves_the_existing_runtime_before_npm(self):
+        with tempfile.TemporaryDirectory(prefix="proteus-opencode-preflight-") as directory:
+            root = Path(directory)
+            checkout = root / "source"
+            for folder in ("workflow/opencode-runtime", "components/module-runtime-js",
+                           "components/model-runtime-js", "model/opencode-provider"):
+                shutil.copytree(ROOT / folder, checkout / folder,
+                                ignore=shutil.ignore_patterns("node_modules", "tests"))
+            shutil.copy2(ROOT / "package_manifest.py", checkout / "package_manifest.py")
+            source = checkout / "workflow/opencode-runtime"
+            isolated = load_source(source / "install.py", "opencode_install_preflight")
+            dependency = source / "node_modules/native-fixture.js"
+            dependency.parent.mkdir()
+            dependency.write_bytes(b"previous dependency")
+            prefix = root / "installed"
+
+            def install():
+                with patch.object(sys, "argv", [str(source / "install.py"), "--prefix", str(prefix)]), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    isolated.main()
+
+            def snapshot():
+                return {str(path.relative_to(prefix)): (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+                        for path in prefix.rglob("*") if path.is_file()}
+
+            with patch.object(subprocess, "run") as npm:
+                install()
+                npm.assert_called_once()
+            previous = snapshot()
+
+            exports_file = source / "module-exports.json"
+            exports_bytes = exports_file.read_bytes()
+            exports = json.loads(exports_bytes)
+            exports["model"] = ["opencode-custom"]  # An ordinary edit omits the Go/Zen presets.
+            exports_file.write_text(json.dumps(exports), encoding="utf-8")
+            dependency.write_bytes(b"updated dependency")
+            worker = source / "worker.mjs"
+            worker.write_bytes(worker.read_bytes() + b"\n// New source revision.\n")
+            with patch.object(subprocess, "run") as npm:
+                with self.assertRaisesRegex(ValueError, "Model connection preset is not exported"):
+                    install()
+                calls = npm.call_count
+            current = snapshot()
+            changed = [path for path in sorted(previous.keys() | current.keys())
+                       if previous.get(path) != current.get(path)]
+            self.assertEqual((calls, changed), (0, []))
+
+            exports_file.write_bytes(exports_bytes)
+            with patch.object(subprocess, "run") as npm:
+                install()
+                npm.assert_called_once()
+            runtime = prefix / "share/opencode-runtime/workflow/opencode-runtime"
+            self.assertEqual((runtime / "worker.mjs").read_bytes(), worker.read_bytes())
+            self.assertEqual((runtime / "node_modules/native-fixture.js").read_bytes(), dependency.read_bytes())
+            manifest = json.loads((prefix / "share/modules/opencode-runtime/module.json").read_bytes())
+            self.assertEqual(manifest["exports"], json.loads(exports_bytes))
+            self.assertEqual(manifest["sha256"],
+                             hashlib.sha256((prefix / manifest["command"][0]).read_bytes()).hexdigest())
 
     def test_packager_can_still_load_by_absolute_path_in_isolated_python(self):
         with tempfile.TemporaryDirectory(prefix="outside packager checkout ") as temporary:

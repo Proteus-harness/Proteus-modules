@@ -2,7 +2,7 @@
 //! the request is already over the known context window. It never drops calls.
 //! Adapted from OpenAI Codex 67cc3c3 compact_remote.rs (Apache-2.0).
 use proteus_contracts::{
-    domain::{new_message_id, new_part_id},
+    domain::{ToolResult, new_message_id},
     model_standard::{CanonicalMessage, CanonicalPart, ContentPart, InstructionBlock},
 };
 
@@ -60,16 +60,31 @@ pub(crate) fn trim_trailing_tool_outputs_with_estimates(
         }
         let before = estimate_messages(std::slice::from_ref(message)) as usize;
         message.id = new_message_id();
-        for part in &mut message.parts {
-            if let ContentPart::ToolResult { result } = &mut part.payload {
-                result.output = TRUNCATED_OUTPUT.to_owned();
-                result.content.clear();
-                if result.error.is_some() {
-                    result.error = Some(TRUNCATED_OUTPUT.to_owned());
-                }
-                part.part_id = new_part_id();
-            }
-        }
+        // The source and request may share an immutable part page. Mutating it
+        // would clone the full results before discarding their large bodies.
+        message.parts = message
+            .parts
+            .iter()
+            .map(|part| {
+                let ContentPart::ToolResult { result } = &part.payload else {
+                    unreachable!("trailing row already checked to contain only tool results")
+                };
+                CanonicalPart::new(
+                    part.provenance,
+                    part.scope,
+                    ContentPart::ToolResult {
+                        result: ToolResult::new(
+                            result.call_id.clone(),
+                            result.ok,
+                            TRUNCATED_OUTPUT.to_owned(),
+                            Vec::new(),
+                            result.error.as_ref().map(|_| TRUNCATED_OUTPUT.to_owned()),
+                            result.metadata.clone(),
+                        ),
+                    },
+                )
+            })
+            .collect();
         let after = estimate_messages(std::slice::from_ref(message)) as usize;
         estimate = estimate.saturating_sub(before).saturating_add(after);
     }

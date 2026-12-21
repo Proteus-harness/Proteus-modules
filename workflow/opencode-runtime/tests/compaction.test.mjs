@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildPrompt, estimateContext, estimatePrompt, recentUserMessages } from "@opencode/core/session/compaction";
 import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
+import { modelToolContent } from "../../../components/model-runtime-js/opencode/tools.mjs";
 import { createCompactionExport, runNativeCompaction } from "../compaction.mjs";
 import { nativeContext } from "../context-projection.mjs";
 
@@ -175,6 +176,40 @@ test("native context overflow recovery shrinks the actual summary request", asyn
     assert.equal(host.requests.length, 2);
 });
 
+test("a later malformed summary does not inherit the earlier overflow callback", async () => {
+    const overflow = Object.assign(new Error("initial context full"), { data: {
+        kind: "context_window_exceeded", message: "initial context full", completed_messages: [],
+    } });
+    const host = fakeHost([overflow, "unstructured summary"]);
+    const input = fixture();
+    input.event.output.messages.unshift(...Array.from({ length: 10 }, (_, index) =>
+        canonical("User", { Text: { text: `Historical exchange ${index}: ${"x".repeat(3000)}` } }, "user")));
+    await assert.rejects(createCompactionExport(binding({})).invoke("hook.invoke", input, host.invocation), error => {
+        assert.match(error.message, /summary did not match the required template/);
+        assert.equal(Object.hasOwn(error, "data"), false);
+        return true;
+    });
+    assert.equal(host.requests.length, 3);
+});
+
+test("a later failing callback keeps its own typed failure instead of the earlier overflow", async () => {
+    const overflow = Object.assign(new Error("initial context full"), { data: {
+        kind: "context_window_exceeded", message: "initial context full", completed_messages: [],
+    } });
+    const budget = Object.assign(new Error("budget exhausted on retry"), { data: {
+        kind: "session_budget_exceeded", message: "budget exhausted on retry", completed_messages: [],
+    } });
+    const host = fakeHost([overflow, budget]);
+    const input = fixture();
+    input.event.output.messages.unshift(...Array.from({ length: 10 }, (_, index) =>
+        canonical("User", { Text: { text: `Historical exchange ${index}: ${"x".repeat(3000)}` } }, "user")));
+    await assert.rejects(createCompactionExport(binding({})).invoke("hook.invoke", input, host.invocation), error => {
+        assert.equal(error.data, budget.data);
+        return true;
+    });
+    assert.equal(host.requests.length, 2);
+});
+
 test("cancellation after a summary callback rejects instead of returning changed history", async () => {
     const host = fakeHost();
     const complete = host.invocation.hostCall;
@@ -253,11 +288,38 @@ test("image-first native content does not move later text before the image", asy
     assert.deepEqual(result.content, [imageBlock, { type: "text", text: "later" }]);
 });
 
+test("native estimation and summary match the model's JSON text without changing durable tool blocks", async () => {
+    const value = { rows: ["строка", null, { visible: true }], total: 3 };
+    const content = [imageBlock, { type: "json", value }, { type: "text", text: "after JSON" },
+        { type: "json", value: null }];
+    for (const ok of [true, false]) {
+        const { input, result } = toolMediaFixture(ok, content);
+        input.event.input.token_estimate = null;
+        input.event.input.reason = "manual";
+        const before = structuredClone(input);
+        const rendered = content.map(block => block.type === "json"
+            ? { type: "text", text: JSON.stringify(block.value) } : block);
+        const plain = toolMediaFixture(ok, rendered).input;
+        plain.event.input.token_estimate = null;
+        const context = await nativeContext(input.event.input, input.event.output.messages);
+        const plainContext = await nativeContext(plain.event.input, plain.event.output.messages);
+        assert.deepEqual(projectedTool(context).state, projectedTool(plainContext).state);
+        assert.deepEqual(projectedTool(context).state.content, modelToolContent(result, assert.fail));
+        assert.deepEqual(estimatePrompt(context), estimatePrompt(plainContext));
+        const host = fakeHost();
+        const { result: prepared } = await createCompactionExport(binding({})).invoke("hook.invoke", input, host.invocation);
+        assert.equal(prepared.action, "context_preparation");
+        assert.equal(host.requests.length, 1);
+        assert.deepEqual(callbackResult(host), { ...result, content: rendered });
+        assert.deepEqual(input, before);
+    }
+});
+
 test("unsupported non-image tool content is explicit rather than silently discarded", async () => {
-    for (const block of [{ type: "binary", mime_type: "application/pdf", data: "cGRm" },
-        { type: "json", value: { unsupported: true } }]) {
+    for (const block of [{ type: "binary", mime_type: "application/octet-stream", data: "Ymlu" },
+        { type: "json" }]) {
         const { input } = toolMediaFixture(true, [block]);
-        await assert.rejects(nativeContext(input.event.input, input.event.output.messages), /only text and inline images/);
+        await assert.rejects(nativeContext(input.event.input, input.event.output.messages), /Unsupported canonical OpenCode tool-result content/);
     }
 });
 

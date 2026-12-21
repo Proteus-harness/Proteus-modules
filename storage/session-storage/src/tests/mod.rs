@@ -157,6 +157,8 @@ mod display;
 mod model_context;
 mod persisted_hooks;
 mod usage;
+#[cfg(all(unix, feature = "private-conversation"))]
+pub(crate) use usage::mixed_request_fixture;
 
 mod prefix;
 mod residency;

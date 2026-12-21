@@ -209,6 +209,11 @@ fn conversation_tail(
     Ok(records)
 }
 
+#[cfg(all(test, unix, feature = "private-conversation"))]
+thread_local! {
+    static PREVIEW_BINDING_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Display only: keep whole messages. Return the final encoded size so the
 // caller does not have to traverse the retained rows again to charge the frame.
 #[cfg(all(unix, feature = "private-conversation"))]
@@ -225,9 +230,24 @@ fn trimmed_preview_size(record: &mut JournalRecord, budget: usize) -> Result<usi
         // A provisional result may keep 100 rows of a much larger mutation.
         // Move that suffix out instead of retaining the decoded row allocation.
         change.messages = change.messages.split_off(count - keep);
-        change
-            .tool_results
-            .retain(|binding| change.messages.iter().any(|m| m.id == binding.message_id));
+        // A tool-heavy checkpoint can have far more bindings than visible
+        // rows. Share the same bounded suffix lookup rather than rescanning it.
+        if keep >= 8 && change.tool_results.len() >= 8 {
+            let visible: HashSet<_> = change.messages.iter().map(|message| message.id).collect();
+            change.tool_results.retain(|binding| {
+                #[cfg(test)]
+                PREVIEW_BINDING_PROBES.update(|count| count + 1);
+                visible.contains(&binding.message_id)
+            });
+        } else {
+            change.tool_results.retain(|binding| {
+                change.messages.iter().any(|m| {
+                    #[cfg(test)]
+                    PREVIEW_BINDING_PROBES.update(|count| count + 1);
+                    m.id == binding.message_id
+                })
+            });
+        }
         change.tool_results.shrink_to_fit();
         let size = compact_json_len(record)?;
         if size <= budget || keep == 1 {
@@ -423,5 +443,66 @@ mod tests {
         bytes.resize(bytes.len() + WINDOW_BYTES as usize, b'x');
         std::fs::write(file.path(), &bytes).unwrap();
         assert!(read_window(file.path(), &mut window).unwrap().is_empty());
+    }
+    #[cfg(all(unix, feature = "private-conversation"))]
+    #[test]
+    fn preview_trim_reuses_the_identity_lookup_for_each_retained_suffix() {
+        use proteus_contracts::{
+            contracts::WorkflowToolResultBinding,
+            domain::{ToolCall, ToolResult, new_record_id, new_session_id},
+            storage::journal::{HistoryMutated, HistoryMutationKind},
+        };
+
+        let (messages, mut bindings): (Vec<_>, Vec<_>) = (0..240)
+            .map(|i| {
+                let binding = WorkflowToolResultBinding::new(ToolCall::new(
+                    format!("read-{i}"),
+                    "read",
+                    serde_json::json!({ "path": format!("source-{i}.txt") }),
+                ));
+                let message =
+                    binding.message(ToolResult::ok(binding.call_id.clone(), "saved output"));
+                (message, binding)
+            })
+            .unzip();
+        // The stored binding order need not be the visible row order.
+        bindings.reverse();
+        let mut record = JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq: 25,
+            timestamp_ms: 123,
+            session_id: new_session_id(),
+            execution_id: None,
+            thread_id: None,
+            turn_id: None,
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: 6,
+                new_revision: 7,
+                mutation: HistoryMutationKind::Checkpoint,
+                messages,
+                compaction: None,
+                tool_results: bindings,
+            }),
+        };
+        let mut expected = record.clone();
+        let JournalEntry::HistoryMutated(change) = &mut expected.entry else {
+            unreachable!();
+        };
+        change.messages.drain(..190);
+        change.tool_results.truncate(50);
+        let expected_bytes = serde_json::to_vec(&expected).unwrap();
+        let budget = expected_bytes.len();
+        PREVIEW_BINDING_PROBES.set(0);
+        let size = trimmed_preview_size(&mut record, budget).unwrap();
+        let probes = PREVIEW_BINDING_PROBES.get();
+        assert_eq!(size, budget);
+        assert_eq!(serde_json::to_vec(&record).unwrap(), expected_bytes);
+        eprintln!("binding probes: {probes}; retained 50 rows under the same exact byte budget");
+        assert_eq!(
+            probes,
+            240 + 100,
+            "one membership lookup for each binding in either pass"
+        );
     }
 }

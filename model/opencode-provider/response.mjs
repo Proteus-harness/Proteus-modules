@@ -149,6 +149,11 @@ export class NativeResponseCollector {
         return [{ ToolCallFinished: { call: block.call } }];
     }
 
+    #releaseBlocks() {
+        this.blocks.clear();
+        this.#lastBlock = undefined;
+    }
+
     acceptFinal(event) {
         this.accept(event, false, terminalOnly);
     }
@@ -178,8 +183,7 @@ export class NativeResponseCollector {
                 if (type === 'step-finish') return [];
                 this.response = this.buildResponse(event.reason);
                 // The response owns the final parts; no more events can use the builder.
-                this.blocks.clear();
-                this.#lastBlock = undefined;
+                this.#releaseBlocks();
                 if (mode === terminalOnly) {
                     this.started = true;
                     return acceptedWithoutFrames;
@@ -189,7 +193,15 @@ export class NativeResponseCollector {
                 events.push({ MessageCompleted: { message: this.response.messages[0] } });
                 events.push({ Done: { finish_reason: this.response.finish_reason } });
             } else throw malformed('Unsupported native model output: ' + type);
-        } catch (error) { this.failure = error; throw error; }
+        } catch (error) {
+            this.failure = error;
+            // A rejected native event ends assembly immediately, even if the
+            // upstream stream retains its callback while it unwinds.
+            this.#releaseBlocks();
+            this.usage = undefined;
+            this.providerMetadata = undefined;
+            throw error;
+        }
         if (events === acceptedWithoutFrames || events.length) this.started = true;
         return events;
     }

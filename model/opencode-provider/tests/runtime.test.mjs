@@ -155,3 +155,90 @@ test('fresh native HTTP catalog process acquires no session database or migratio
     assert.equal(JSON.parse(stdout).models.length, 2);
     assert.doesNotMatch(stdout + stderr, /database schema bootstrap|migrations:/i);
 });
+
+test('an expired live catalog cannot reappear during a real in-flight refresh after clock rollback', async t => {
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    let clock = 0, calls = 0;
+    const models_url = await startLoopback(t, async (_req, res) => {
+        const call = ++calls;
+        const source = nativeCatalog();
+        if (call === 1) delete source['opencode-go'].models[second];
+        else {
+            started.resolve();
+            await release.promise;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(source));
+    });
+    const runtime = createNativeRuntime({ provider: 'opencode-go', models_url },
+        { now: () => clock, cacheMs: 10 });
+    assert.deepEqual((await runtime.catalog(signal())).models.map(model => model.id), [flash]);
+    clock = 10;
+    const refreshing = runtime.catalog(signal());
+    try {
+        await started.promise;
+        clock = 5;
+        const sibling = runtime.catalog(signal());
+        const beforeRefresh = await Promise.race([
+            sibling.then(() => 'stale'),
+            new Promise(resolve => setImmediate(resolve, 'waiting')),
+        ]);
+        release.resolve();
+        const result = await Promise.all([refreshing, sibling]);
+        assert.equal(beforeRefresh, 'waiting');
+        assert.deepEqual(result.map(catalog => catalog.models.map(model => model.id)),
+            [[flash, second], [flash, second]]);
+        assert.deepEqual(await runtime.catalog(signal()), result[0]);
+        assert.equal(calls, 2);
+    } finally {
+        release.resolve();
+        await refreshing.catch(() => {});
+    }
+});
+
+test('the expired catalog object is collectible before a slow refresh returns', async () => {
+    const moduleURL = new URL('../runtime.mjs', import.meta.url).href;
+    const source = `
+        import assert from 'node:assert/strict';
+        import { setImmediate as next } from 'node:timers/promises';
+        import { createNativeRuntime } from ${JSON.stringify(moduleURL)};
+        let clock = 0, weak, calls = 0;
+        const loading = Promise.withResolvers(), started = Promise.withResolvers();
+        const runtime = createNativeRuntime({ provider: 'fixture' }, {
+            now: () => clock, cacheMs: 10,
+            async loadSnapshots() {
+                if (++calls === 1) {
+                    const retired = { info: { id: 'fixture', description: Buffer.alloc(2 * 1024 * 1024, 65).toString() },
+                        models: [], environment: ['old'] };
+                    weak = new WeakRef(retired);
+                    return [retired];
+                }
+                started.resolve();
+                return loading.promise;
+            },
+        });
+        assert.deepEqual(await runtime.environment(), ['old']);
+        await next();
+        gc();
+        assert.ok(weak.deref(), 'unexpired snapshot should stay cached');
+        clock = 10;
+        const pending = runtime.environment();
+        await started.promise;
+        try {
+            let collected = false;
+            for (let i = 0; i < 6; i++) {
+                await next();
+                gc();
+                if (weak.deref() === undefined) { collected = true; break; }
+            }
+            assert.ok(collected, 'expired live catalog was retained while refresh was pending');
+        } finally {
+            loading.resolve([{ info: { id: 'fixture' }, models: [], environment: ['new'] }]);
+            assert.deepEqual(await pending, ['new']);
+            assert.deepEqual(await runtime.environment(), ['new']);
+            assert.equal(calls, 2);
+        }
+    `;
+    await promisify(execFile)(process.execPath, ['--expose-gc', '--input-type=module', '-e', source],
+        { timeout: 10000 });
+});

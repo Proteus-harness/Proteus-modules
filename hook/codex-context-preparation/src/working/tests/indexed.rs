@@ -122,7 +122,7 @@ fn send(session: &Session, cache: &index::Cache, rows: &[CanonicalMessage]) -> H
     req.metadata = json!({"proteus/per_result_projection_v1": true,
         "previous_model_usage":{"resultId": rows.last().unwrap().id, "inputTokens": 1234}});
     let mut store = Store::open(session.path(""), "abc").unwrap();
-    project(&req, &mut store, DEFAULT_TARGET, cache).unwrap()
+    project(&req, &mut store, DEFAULT_TARGET, cache, || Ok(())).unwrap()
 }
 
 // Request-only annotations have fresh transport IDs. Compare their complete
@@ -478,7 +478,7 @@ fn cold_pages_keep_the_same_cache_advice_and_count_only_visible_savings() {
             "resultId": rows.last().unwrap().id, "inputTokens": 150_000, "cachedInputTokens": 148_000
         }});
         let mut store = Store::open(session.path(""), "abc").unwrap();
-        project(&req, &mut store, DEFAULT_TARGET, cache).unwrap()
+        project(&req, &mut store, DEFAULT_TARGET, cache, || Ok(())).unwrap()
     };
     same_projection(
         run(&plain, &rows, &index::Cache::default()),

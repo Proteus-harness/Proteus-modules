@@ -3,7 +3,7 @@ use proteus_module_sdk::contracts::{
     contracts::{SessionStorageRequest, SessionStorageResponse, StorageRecordAttribution},
     storage::journal::JournalEntry,
 };
-use record_store::object_io::sha256_hex;
+use record_store::object_io::sha256_written_if_at_least;
 use serde_json::{Value, json};
 
 pub(super) const FEATURE: &str = "compact_commit_ack";
@@ -21,8 +21,7 @@ pub(super) fn request_digest(request: &SessionStorageRequest) -> Option<String> 
     ) {
         return None;
     }
-    let bytes = serde_json::to_vec(&commit.entry).ok()?;
-    (bytes.len() >= MIN_COMPACT_ENTRY_BYTES).then(|| sha256_hex(&bytes))
+    entry_digest(&commit.entry, MIN_COMPACT_ENTRY_BYTES)
 }
 
 pub(super) fn compact(
@@ -34,7 +33,7 @@ pub(super) fn compact(
         return None;
     };
     let record = &ack.record;
-    if !unchanged && sha256_hex(&serde_json::to_vec(&record.entry).ok()?) != expected_digest {
+    if !unchanged && entry_digest(&record.entry, 0)? != expected_digest {
         // Redaction and image-path rebinding must return the actual entry.
         return None;
     }
@@ -54,6 +53,14 @@ pub(super) fn compact(
         },
         "entry_sha256": expected_digest,
     }))
+}
+
+fn entry_digest(entry: &JournalEntry, minimum: usize) -> Option<String> {
+    sha256_written_if_at_least(minimum, |out| {
+        serde_json::to_writer(out, entry).map_err(std::io::Error::other)
+    })
+    .ok()
+    .flatten()
 }
 
 pub(super) const PREFIX: &str = "commit_prefix_v1";

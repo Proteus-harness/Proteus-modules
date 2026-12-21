@@ -13,7 +13,7 @@ import { estimateContext } from "@opencode/core/session/compaction";
 import { fixedManifest } from "./manifest.mjs";
 import { toolBarrier } from "./dispatch.mjs";
 import { selectNativeTools } from "./selection.mjs";
-import { repairNativeCall } from "./repair.mjs";
+import { repairBrokerCalls, repairNativeCall } from "./repair.mjs";
 import { nativeContext } from "./context-projection.mjs";
 import { appendModelReply, appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, requestContextPart } from "../../components/module-runtime-js/canonical.mjs";
 import { receiveModelResponse, samplingInput } from "../../components/module-runtime-js/model-stream.mjs";
@@ -88,6 +88,7 @@ function replyText(reply) {
 }
 
 const JSON_BROKER = Symbol();
+const BATCH_REPAIR_MIN_CALLS = 8;
 
 export async function workflow({ task, history, runtime }, { hostCall, signal }, ownership = undefined) {
     const jsonBroker = ownership === JSON_BROKER;
@@ -147,7 +148,7 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
             let contextRow;
             if (jsonBroker && Array.isArray(context.chunks) && context.chunks.every(c => typeof c?.content === "string"))
                 contextRow = samplingContext(messages, context.chunks, true);
-            const estimate = estimateContext(await nativeContext(input, messages, {}, contextRow));
+            const estimate = estimateContext(await nativeContext(input, messages, {}, contextRow, jsonBroker ? signal : undefined));
             input.token_estimate = lastUsage == null ? estimate : Math.max(estimate, lastUsage);
             const changed = await prepare(input);
             // Never put the sampling-only row in prepare/checkpoint history.
@@ -180,12 +181,14 @@ export async function workflow({ task, history, runtime }, { hostCall, signal },
             // later checkpoint ACK. Collect its text while projecting the events.
             const fragments = jsonBroker ? [] : undefined;
             const events = nativeEvents(reply, fragments);
-            const bindings = new Map(
-                await Promise.all(reply.tool_calls.map(async (call) => [
+            const bindings = new Map(jsonBroker && reply.tool_calls.length >= BATCH_REPAIR_MIN_CALLS
+                ? (await repairBrokerCalls(reply.tool_calls, selection.tools, signal)).map(call => [
+                    call.id, reserveToolResult(call.id, call),
+                ])
+                : await Promise.all(reply.tool_calls.map(async (call) => [
                     call.id,
                     reserveToolResult(call.id, await repairNativeCall(call, selection.tools, signal)),
-                ])),
-            );
+                ])));
             // Keep the borrowed broker input until the checkpoint either replaces
             // it or leaves us responsible for appending the local reply.
             messages = appendModelReply(messages, progress, reply, borrowed);

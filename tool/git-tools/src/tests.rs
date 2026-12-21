@@ -115,7 +115,7 @@ fn git_diff_supports_path_filter() {
         args: json!({"max_bytes":0}),
     };
     assert!(
-        invoke_impl(&call, dir.path(), GitCommand::Diff)
+        invoke_impl(&call, dir.path(), GitCommand::Diff, || Ok(false))
             .unwrap_err()
             .contains("greater than zero")
     );
@@ -222,7 +222,8 @@ fn child_exit_wait_preserves_both_bounded_output_streams_and_exit_status() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn().unwrap();
-    let (output, timed_out) = wait_with_timeout(child, Duration::from_secs(5), 31).unwrap();
+    let (output, timed_out) =
+        wait_with_timeout(child, Duration::from_secs(5), 31, || Ok(false)).unwrap();
     assert!(!timed_out);
     assert_eq!(output.status.code(), Some(7));
     assert_eq!(output.stdout.bytes, b"0123456789abcdef0123456789abcde");
@@ -244,7 +245,8 @@ fn child_exit_wait_still_kills_at_timeout_and_drains_pipes() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let (output, timed_out) = wait_with_timeout(child, Duration::from_millis(100), 1024).unwrap();
+    let (output, timed_out) =
+        wait_with_timeout(child, Duration::from_millis(100), 1024, || Ok(false)).unwrap();
     assert!(timed_out);
     assert!(!output.status.success());
     assert_eq!(output.stdout.bytes, b"before-timeout");
@@ -262,9 +264,79 @@ fn already_observed_child_keeps_its_cached_exit_status() {
         .spawn()
         .unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(3));
-    let (output, timed_out) = wait_with_timeout(child, Duration::ZERO, 1024).unwrap();
+    let (output, timed_out) = wait_with_timeout(child, Duration::ZERO, 1024, || Ok(false)).unwrap();
     assert!(!timed_out);
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(output.stdout.bytes, b"done");
     assert!(output.stderr.bytes.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancellation_reaps_owned_child_without_waiting_for_its_native_exit() {
+    let child = Command::new("sh")
+        .args([
+            "-c",
+            "printf before-stop; printf warning-before-stop >&2; exec sleep 1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let start = Instant::now();
+    let result = wait_with_timeout(child, Duration::from_secs(2), 1024, || {
+        Ok(start.elapsed() >= Duration::from_millis(35))
+    });
+    let elapsed = start.elapsed();
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    println!(
+        "owned subprocess wait: elapsed={elapsed:?}, canceled={}",
+        result.is_err()
+    );
+    let error = result
+        .err()
+        .expect("cancellation should win during the wait");
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(error.to_string(), "git command canceled");
+    assert!(elapsed < Duration::from_millis(700));
+}
+
+#[test]
+fn canceled_git_status_returns_no_stale_output_and_next_call_succeeds() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("note.txt"), "a short note\n").unwrap();
+    let call = json!({"id":"call_stop","name":"git_status","args":{}});
+    let context = ToolModuleInvocationContext {
+        cwd: dir.path().to_path_buf(),
+        skills: Default::default(),
+        attribution: ExecutionAttribution::detached(new_execution_id()),
+        config: json!({}),
+    };
+    struct Stopped;
+    impl ToolModuleHost for Stopped {
+        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+            Ok(true)
+        }
+    }
+    let result: Value = serde_json::from_str(
+        &GitCommand::Status
+            .invoke_json(
+                call.to_string(),
+                serde_json::to_string(&context).unwrap(),
+                &mut Stopped,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error"], "git command canceled");
+    assert_eq!(result["output"], "");
+    let next = invoke("git_status", dir.path(), json!({}));
+    assert_eq!(next["ok"], true);
+    assert!(next["output"].as_str().unwrap().contains("note.txt"));
 }

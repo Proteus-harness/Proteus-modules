@@ -484,3 +484,112 @@ fn benchmark_single_parse_matches_double_parse_reference() {
         single_time.as_millis()
     );
 }
+
+mod allocations {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    struct Measured;
+    #[global_allocator]
+    static ALLOCATOR: Measured = Measured;
+    thread_local! {
+        static BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+    fn count(amount: usize) {
+        let _ = BYTES.try_with(|n| {
+            if let Some(bytes) = n.get() {
+                n.set(Some(bytes.saturating_add(amount)));
+            }
+        });
+    }
+
+    // SAFETY: all allocation requests and lifetimes are forwarded unchanged
+    // to System. A test thread merely records requested allocation sizes.
+    unsafe impl GlobalAlloc for Measured {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            count(size);
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    pub(super) fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        BYTES.with(|n| n.set(Some(0)));
+        let value = f();
+        (value, BYTES.with(|n| n.take().unwrap()))
+    }
+}
+
+#[test]
+fn ordinary_rg_records_do_not_build_discarded_submatch_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = "generated-кириллица.txt";
+    fs::write(
+        dir.path().join(path),
+        format!("{}\nshort needle 🦀\n", "needle ".repeat(8192)),
+    )
+    .unwrap();
+    let query = SearchQuery::new("needle", dir.path().to_owned(), 2);
+    let raw = build_rg_command(&query).output().unwrap();
+    assert!(raw.status.success());
+    let raw_text = std::str::from_utf8(&raw.stdout).unwrap();
+    let (rows, allocated) = allocations::measure(|| {
+        raw_text
+            .lines()
+            .filter_map(|line| parse_rg_match(line, |path| query.matches_path(path)))
+            .collect::<Vec<_>>()
+    });
+    let (wire_rows, cap) = read_rg_matches(raw_text.as_bytes(), &query).unwrap();
+    assert_eq!(rows, wire_rows);
+    assert!(cap);
+    let expected = [(1, "[Omitted long matching line]"), (2, "short needle 🦀")];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (line, text)) in rows.iter().zip(expected) {
+        assert_eq!(row.path.as_deref(), Some(Path::new(path)));
+        assert_eq!(row.content, text);
+        assert_eq!(row.metadata["line"], line);
+    }
+    eprintln!(
+        "rg wire bytes: {}, parser cumulative requested allocation bytes: {allocated}",
+        raw.stdout.len()
+    );
+    assert!(
+        allocated < 400 * 1024,
+        "allocations for discarded submatch records: {allocated}"
+    );
+}
+
+#[test]
+fn selective_rg_projection_agrees_with_the_full_json_wire_reader() {
+    let cases = [
+        r#"{"type":"match","data":{"path":{"text":"./src/зелёный.rs"},"lines":{"text":"🦀\r\n"},"line_number":24,"submatches":[{"start":0,"end":4,"match":{"text":"🦀"}}]}}"#,
+        r#"{"data":[],"data":{"pa\u0074h":{"text":"source.txt","text":"src/lib.rs"},"lines":{"text":"test","text":"last\n"},"line_number":2,"line_number":3},"type":"begin","type":"match"}"#,
+        r#"{"type":"match","data":{"path":{"text":"src/lib.rs"},"lines":{"bytes":"Zm9v"},"line_number":2}}"#,
+        r#"{"type":"match","data":{"path":{"bytes":"Zm9v"},"lines":{"text":"test"},"line_number":2}}"#,
+        r#"{"type":"match","data":{"path":{"text":"src/lib.rs"},"lines":{"text":"test"}}}"#,
+        r#"{"type":"match","data":{"path":{"text":"source.txt"},"lines":{"text":"test"},"line_number":2}}"#,
+        r#"{"type":"match","data":{"path":{"text":"src/lib.rs"},"lines":{"text":"test"},"line_number":2,"submatches":[1e9999]}}"#,
+        r#"{"type":"match","data":{"path":{"text":"src/lib.rs"},"lines":{"text":"test"},"line_number":2,"submatches":{"k":[ ]]}}}"#,
+        r#"{"type":"match","data":{"path":{"text":"src/lib.rs"},"lines":{"text":"test"},"line_number":2}} true"#,
+        r#"{"type":"match","data":[]}"#,
+        r#"{"type":"summary","data":{"elapsed_total":{"human":"0.1s"}}}"#,
+    ];
+    for line in cases {
+        let prior = serde_json::from_str(line)
+            .ok()
+            .and_then(|event| project_rg_match(event, |path| path.ends_with(".rs")));
+        assert_eq!(
+            parse_rg_match(line, |path| path.ends_with(".rs")),
+            prior,
+            "{line}"
+        );
+    }
+}

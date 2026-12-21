@@ -252,6 +252,7 @@ impl State {
     pub(super) fn capture_current_conversation(
         &mut self,
         snapshot: StorageSnapshot,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(
         StorageConversation,
         (
@@ -271,7 +272,7 @@ impl State {
         }
         // A newly admitted turn may have displaced the resident fold. Use
         // only the pinned snapshot, never the current writer's newer history.
-        let mut conversation = source.conversation_at(StorageHistoryPoint::Current)?;
+        let mut conversation = source.conversation_at(StorageHistoryPoint::Current, cancelled)?;
         let rows = std::mem::take(&mut conversation.messages);
         Ok((conversation, (Arc::new(rows), Arc::default())))
     }
@@ -280,6 +281,7 @@ impl State {
         &mut self,
         snapshot: StorageSnapshot,
         point: StorageHistoryPoint,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<StorageConversation> {
         let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
         #[cfg(all(unix, feature = "private-conversation"))]
@@ -289,7 +291,7 @@ impl State {
         {
             return Ok(fold.conversation());
         }
-        source.conversation_at(point)
+        source.conversation_at(point, cancelled)
     }
 
     pub(super) fn read_model_context_before_turn(

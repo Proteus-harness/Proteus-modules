@@ -324,6 +324,11 @@ fn deliver<'js>(
     channels: &Channels,
     completion: Completion,
 ) -> Result<(), String> {
+    // A callback may return while the script is stopping. Preserve the
+    // terminal reason and do not settle promises with a stale result.
+    if let Some(error) = stop_error(&channels.stop) {
+        return Err(error);
+    }
     let Some((resolve, reject)) = state.borrow_mut().pending.remove(&completion.sequence) else {
         return Err("code_mode received an unknown host completion".into());
     };
@@ -368,4 +373,64 @@ fn js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
         message.truncate(end);
     }
     format!("JavaScript error: {message}")
+}
+
+#[cfg(test)]
+mod terminal_completion_tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn already_terminal_script_does_not_deliver_queued_host_response() {
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        let mut observed = Vec::new();
+        context.with(|ctx| {
+            for (reason, expected) in [
+                (CANCELLED, "code_mode cancelled"),
+                (TIMEOUT, "code_mode timeout"),
+            ] {
+                for result in [Ok(r#"{"valid":"body"}"#.to_owned()), Err("late host failure".to_owned())] {
+                    let late_reply = if result.is_ok() { "success" } else { "error" };
+                    let stop = Arc::new(AtomicU8::new(0));
+                    let mark_terminal = stop.clone();
+                    ctx.globals().set("mark_terminal", Function::new(ctx.clone(), move || {
+                        mark_terminal.store(reason, Ordering::Release);
+                    }).unwrap()).unwrap();
+                    // The stop arrives after drive's first check and before it
+                    // drains a completion already queued from a live callback.
+                    ctx.eval::<(), _>("Promise.resolve().then(() => mark_terminal()); void 0").unwrap();
+                    let (promise, resolve, reject) = Promise::new(&ctx).unwrap();
+                    let state = Rc::new(RefCell::new(State {
+                        pending: [(1, (resolve, reject))].into(),
+                        requested: 1,
+                        argument_bytes: 0,
+                        output: String::new(),
+                        output_truncated: false,
+                        error: None,
+                        closed: false,
+                    }));
+                    let (requests, _) = sync_channel(1);
+                    let (sender, completions) = sync_channel(1);
+                    sender.send(Completion { sequence: 1, result }).unwrap();
+                    let channels = Channels { requests, completions, stop };
+                    let outcome = drive(&ctx, &promise, &state, &channels, &AtomicUsize::new(0));
+                    let state = state.borrow();
+                    let promise_state = promise.state();
+                    println!("{expected}, late {late_reply}: {outcome:?}; promise {promise_state:?}; latched host failure: {}", state.error.is_some());
+                    observed.push((expected, outcome, promise_state, state.pending.contains_key(&1), state.error.is_none()));
+                }
+            }
+        });
+        for (expected, outcome, promise_state, pending, no_late_error) in observed {
+            assert_eq!(outcome, Err(expected.into()));
+            assert_eq!(
+                promise_state,
+                PromiseState::Pending,
+                "late reply settled a stopped script"
+            );
+            assert!(pending);
+            assert!(no_late_error, "late host failure replaced terminal reason");
+        }
+    }
 }

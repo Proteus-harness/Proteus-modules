@@ -13,6 +13,16 @@ use serde_json::Value;
 pub trait MemoryStore: Send + Sync + 'static {
     fn remember(&self, item: &MemoryItem) -> ProcessModuleResult<()>;
     fn recall(&self, query: &MemoryQuery) -> ProcessModuleResult<Vec<MemoryItem>>;
+
+    /// Backends with a cooperative read loop can check the active tool call.
+    /// Automatic context recall and other backends keep the original contract.
+    fn recall_cancellable(
+        &self,
+        query: &MemoryQuery,
+        _cancelled: &dyn Fn() -> ProcessModuleResult<bool>,
+    ) -> ProcessModuleResult<Vec<MemoryItem>> {
+        self.recall(query)
+    }
 }
 
 /// Register the same two tools and recall provider against one owned store.

@@ -22,7 +22,6 @@ fn commit_with_hook(
     let changed = paths
         .iter()
         .filter(|(_, state)| path_changed(state))
-        .map(|(path, state)| (path.clone(), state.clone()))
         .collect::<Vec<_>>();
     if changed.is_empty() {
         return Ok(());
@@ -33,7 +32,7 @@ fn commit_with_hook(
         .prefix(".proteus-patch-")
         .tempdir_in(workspace)
         .map_err(|error| format!("failed to create patch transaction: {error}"))?;
-    let mut changes = stage_changes(transaction.path(), changed)?;
+    let mut changes = stage_changes(transaction.path(), &changed)?;
     let mut created_dirs = Vec::new();
     for change in &changes {
         if change.staged.is_some()
@@ -92,19 +91,19 @@ struct StagedChange {
 
 fn stage_changes(
     transaction_dir: &Path,
-    changed: Vec<(PathBuf, PlannedPath)>,
+    changed: &[(&PathBuf, &PlannedPath)],
 ) -> Result<Vec<StagedChange>, String> {
     changed
-        .into_iter()
+        .iter()
         .enumerate()
-        .map(|(index, (target, state))| {
-            let staged = if let Some(current) = state.current {
+        .map(|(index, &(target, state))| {
+            let staged = if let Some(current) = state.current() {
                 let path = transaction_dir.join(format!("new-{index}"));
                 fs::write(&path, current.content.as_bytes()).map_err(|error| {
                     format!("failed to stage patched {}: {error}", target.display())
                 })?;
-                if let Some(permissions) = current.permissions {
-                    fs::set_permissions(&path, permissions).map_err(|error| {
+                if let Some(permissions) = &current.permissions {
+                    fs::set_permissions(&path, permissions.clone()).map_err(|error| {
                         format!(
                             "failed to preserve permissions for {}: {error}",
                             target.display()
@@ -116,7 +115,7 @@ fn stage_changes(
                 None
             };
             Ok(StagedChange {
-                target,
+                target: target.clone(),
                 staged,
                 backup: transaction_dir.join(format!("old-{index}")),
                 original_exists: state.original.is_some(),
@@ -237,7 +236,7 @@ fn create_parent_dirs(
 
 fn revalidate_originals(
     workspace: &Path,
-    changed: &[(PathBuf, PlannedPath)],
+    changed: &[(&PathBuf, &PlannedPath)],
 ) -> Result<(), String> {
     for (target, state) in changed {
         let relative = target
@@ -261,7 +260,7 @@ fn revalidate_originals(
 }
 
 fn path_changed(state: &PlannedPath) -> bool {
-    match (&state.original, &state.current) {
+    match (&state.original, state.current()) {
         (None, None) => false,
         (Some(original), Some(current)) => {
             original.content != current.content || original.permissions != current.permissions
@@ -273,7 +272,7 @@ fn path_changed(state: &PlannedPath) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transaction::FileVersion;
+    use crate::transaction::{CurrentVersion, FileVersion};
 
     #[test]
     fn failed_install_rolls_back_already_installed_files() {
@@ -296,7 +295,7 @@ mod tests {
                         content: old.to_owned(),
                         permissions: Some(permissions.clone()),
                     }),
-                    current: Some(FileVersion {
+                    current: CurrentVersion::Written(FileVersion {
                         content: new.to_owned(),
                         permissions: Some(permissions),
                     }),
@@ -346,7 +345,7 @@ mod tests {
                         content: old.to_owned(),
                         permissions: Some(permissions.clone()),
                     }),
-                    current: Some(FileVersion {
+                    current: CurrentVersion::Written(FileVersion {
                         content: new.to_owned(),
                         permissions: Some(permissions),
                     }),

@@ -22,7 +22,7 @@ impl ToolModule for GrepTool {
     fn spec_json(&self) -> String {
         let spec = json!({
             "name": "grep",
-            "description": "Search for a regex pattern in workspace files using ripgrep. Returns lines that match.",
+            "description": "Search for a regex pattern in workspace files using ripgrep. Returns matching lines, up to 1 MiB of JSON-encoded text.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -62,7 +62,7 @@ impl ToolModule for GrepTool {
         context_json: String,
         host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let (call, context) = parse_invocation(&call_json, &context_json)?;
+        let (call, context) = parse_invocation(call_json, context_json)?;
 
         let pattern = match required_string(&call.args, "pattern", &call.name) {
             Ok(p) => p.to_owned(),
@@ -93,7 +93,7 @@ impl ToolModule for GrepTool {
             .arg(&search_path)
             .stdin(std::process::Stdio::null());
 
-        let (output_text, match_count) = match run_lines_limited(
+        let (output_text, match_count, byte_limited) = match run_lines_limited(
             command,
             max_results,
             RG_TIMEOUT,
@@ -110,15 +110,18 @@ impl ToolModule for GrepTool {
             }
         };
 
-        let truncated = match_count >= max_results;
+        let truncated = byte_limited || match_count >= max_results;
 
-        let metadata = json!({
+        let mut metadata = json!({
             "pattern": pattern,
             "path": search_path.display().to_string(),
             "match_count": match_count,
             "max_results": max_results,
             "truncated": truncated,
         });
+        if byte_limited {
+            metadata["truncation_reason"] = json!("output_budget");
+        }
         ok_result(&call.id, &call.name, output_text, metadata)
     }
 }

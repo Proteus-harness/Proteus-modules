@@ -145,7 +145,7 @@ def pinned_workspace(env, *, plain_full):
     # The pinned Core dependency is unconditional. Limit only a plain host run.
     if plain_full and "CARGO_BUILD_TARGET" not in env:
         command += ["--filter-platform", "host-tuple"]
-    metadata = json.loads(subprocess.check_output(command, cwd=ROOT, env=env, text=True))
+    metadata = json.loads(subprocess.check_output(command, cwd=ROOT, env=env, encoding="utf-8"))
     core = next(package for package in metadata["packages"] if package["name"] == "proteus-core")
     members = set(metadata.get("workspace_members") or ())
     by_name = {p["name"]: p["id"] for p in metadata["packages"] if p.get("id") in members}
@@ -168,6 +168,10 @@ def main(args):
         values = [value for value in env.get(key, "").split(",") if value]
         env[key] = ",".join(dict.fromkeys([*values, "localhost", "127.0.0.1", "::1"]))
     cargo_args = args[:args.index("--")] if "--" in args else args
+    # Cargo preparation and package.py's nested build run before cargo test.
+    # Apply explicit Cargo network restrictions to those subprocesses too.
+    if "--offline" in cargo_args or "--frozen" in cargo_args:
+        env["CARGO_NET_OFFLINE"] = "true"
 
     # Share one lookup per invocation, including version-qualified selections.
     @cache

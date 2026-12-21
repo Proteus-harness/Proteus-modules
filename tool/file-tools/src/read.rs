@@ -68,7 +68,7 @@ impl ToolModule for ReadFileTool {
         context_json: String,
         _host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let (call, context) = parse_invocation(&call_json, &context_json)?;
+        let (call, context) = parse_invocation(call_json, context_json)?;
 
         let path_str = match required_string(&call.args, "path", &call.name) {
             Ok(p) => p,
@@ -118,7 +118,7 @@ impl ToolModule for ReadFileTool {
                     ),
                 );
             }
-            let content = match read_full(&path) {
+            let content = match read_full(&path, metadata_res.len()) {
                 Ok(c) => c,
                 Err(e) => {
                     return err_result(
@@ -172,9 +172,11 @@ impl ReadOptions {
     }
 }
 
-fn read_full(path: &Path) -> Result<String, String> {
+fn read_full(path: &Path, size_hint: u64) -> Result<String, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
+    // The admitted stat size is only an allocation hint. The bounded read
+    // still checks the stream's actual length, including files that grew.
+    let mut bytes = Vec::with_capacity(size_hint.min(MAX_READ_FILE_BYTES) as usize);
     file.take(MAX_READ_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
@@ -216,13 +218,27 @@ fn render_range(
         if remaining_scan == 0 {
             break Some("scan_budget");
         }
-        line.clear();
         let allowance = remaining_scan.min(MAX_READ_FILE_BYTES + 1);
+        let read_error = |e| format!("failed to read {}: {e}", path.display());
+        if scanned_lines + 1 < start_line {
+            let (read, complete) =
+                skip_range_line(&mut reader, allowance as usize).map_err(read_error)?;
+            scanned_bytes += read as u64;
+            if read == 0 {
+                break None;
+            }
+            scanned_lines += 1;
+            if !complete {
+                break Some("line_budget");
+            }
+            continue;
+        }
+        line.clear();
         let read = reader
             .by_ref()
             .take(allowance)
             .read_until(b'\n', &mut line)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            .map_err(read_error)?;
         scanned_bytes += read as u64;
         if read == 0 {
             break None;
@@ -240,12 +256,6 @@ fn render_range(
         } else {
             ""
         };
-        if scanned_lines < start_line {
-            if !complete {
-                break Some("line_budget");
-            }
-            continue;
-        }
         if options.line_numbers {
             prefix.clear();
             write!(prefix, "{scanned_lines}\t").expect("writing to String is infallible");
@@ -272,6 +282,11 @@ fn render_range(
         };
         if end < line.len() || !complete {
             break Some("output_budget");
+        }
+        // A complete row without LF means read_until already observed EOF.
+        // Neither the row limit nor an exactly full output implies more data.
+        if line_ending.is_empty() {
+            break None;
         }
         if output.len() == MAX_READ_FILE_BYTES as usize {
             break Some("output_budget");
@@ -300,6 +315,31 @@ fn render_range(
     ))
 }
 
+/// Consume one unselected line without retaining its bytes. Reaching the
+/// allowance without LF is a budget cut even if that byte was also at EOF.
+fn skip_range_line(reader: &mut impl BufRead, allowance: usize) -> std::io::Result<(usize, bool)> {
+    let mut read = 0;
+    while read < allowance {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok((read, true));
+        }
+        let bytes = &available[..available.len().min(allowance - read)];
+        let delimiter = memchr::memchr(b'\n', bytes);
+        let consumed = delimiter.map_or(bytes.len(), |end| end + 1);
+        reader.consume(consumed);
+        read += consumed;
+        if delimiter.is_some() {
+            return Ok((read, true));
+        }
+    }
+    Ok((read, false))
+}
+
 #[cfg(test)]
 #[path = "read_budget_tests.rs"]
 mod budget_tests;
@@ -307,3 +347,7 @@ mod budget_tests;
 #[cfg(test)]
 #[path = "read_eol_tests.rs"]
 mod eol_tests;
+
+#[cfg(test)]
+#[path = "read_observed_eof_tests.rs"]
+mod observed_eof_tests;

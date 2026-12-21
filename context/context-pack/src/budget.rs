@@ -1,6 +1,43 @@
 use proteus_contracts::domain::ContextChunk;
 use std::cmp::Ordering;
 
+/// Admit only evidence that could fit the complete budget in isolation.
+pub(super) struct ContextCandidates {
+    pub(super) chunks: Vec<ContextChunk>,
+    max_bytes: usize,
+}
+
+impl ContextCandidates {
+    pub(super) fn new(max_bytes: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    pub(super) fn push(&mut self, chunk: ContextChunk) {
+        if chunk.content.len() <= self.max_bytes || is_project_instruction(&chunk) {
+            self.chunks.push(chunk);
+        }
+    }
+
+    pub(super) fn extend(&mut self, chunks: impl IntoIterator<Item = ContextChunk>) {
+        // Release oversized provider payloads before polling another provider.
+        // Required instructions must reach finish even when they cannot fit.
+        for chunk in chunks {
+            self.push(chunk);
+        }
+    }
+
+    pub(super) fn finish(self) -> anyhow::Result<(Vec<ContextChunk>, u32)> {
+        apply_byte_budget(self.chunks, self.max_bytes)
+    }
+}
+
+fn is_project_instruction(chunk: &ContextChunk) -> bool {
+    chunk.metadata["provider"] == "project_instructions"
+}
+
 /// Project rules are admitted before scored evidence, in root-to-cwd order.
 /// Their source-file limit is applied by the loader; this aggregate limit must
 /// not silently remove a loaded rules file or split its shaped wrapper.
@@ -29,7 +66,7 @@ pub(super) fn apply_byte_budget(
     let mut used = 0usize;
     let mut estimate = 0usize;
     for (index, chunk) in chunks.iter().enumerate() {
-        if chunk.metadata["provider"] == "project_instructions" {
+        if is_project_instruction(chunk) {
             used = used
                 .checked_add(chunk.content.len())
                 .ok_or_else(|| anyhow::anyhow!("project instruction byte count overflow"))?;

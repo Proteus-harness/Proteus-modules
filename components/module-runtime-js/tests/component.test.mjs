@@ -8,10 +8,23 @@ function startWorker(t) {
     const runtime = new URL("../component.mjs", import.meta.url);
     const child = spawn(process.execPath, ["--input-type=module", "--eval", `
         import { runComponent } from ${JSON.stringify(runtime.href)};
+        let finishRead, serializations = 0;
         await runComponent(binding => ({
             manifest: binding,
             invoke(method, payload, context) {
                 if (method === "fail") throw new Error("handler failed");
+                if (method === "non-json-result") return { processed: 5n };
+                if (method === "non-json-error") throw Object.assign(new Error("handler failed"), { data: { processed: 5n } });
+                if (method === "success") return { processed: 5 };
+                if (method === "slow-read") return new Promise(resolve => { finishRead = resolve; });
+                if (method === "read-is-pending") return Boolean(finishRead);
+                if (method === "finish-read") {
+                    const complete = finishRead;
+                    finishRead = undefined;
+                    complete({ toJSON() { serializations++; return { history: "x".repeat(1024 * 1024) }; } });
+                    return null;
+                }
+                if (method === "serialization-count") return serializations;
                 return context.hostCall("lookup", { key: payload.key });
             },
         }));
@@ -66,5 +79,82 @@ test("fatal protocol errors close the reader even if stdin stays open", { timeou
     write({ jsonrpc: "2.0", id: "h:7:0", method: "initialize", params: {} });
     assert.equal((await first).error.code, -32602);
     assert.deepEqual(await closed, [1, null]);
+    assert.deepEqual(unexpected, []);
+});
+
+for (const method of ["non-json-result", "non-json-error"]) {
+    test(`one non-serializable ${method} does not stop a shared worker`, { timeout: 10000 }, async t => {
+        const { child, write, read, unexpected, closed } = startWorker(t);
+        const binding = { slot: "tool", module_id: "fixture" };
+        const response = id => Promise.race([
+            read(id),
+            closed.then(status => assert.fail(`worker stopped before ${id}: ${status}`)),
+        ]);
+        const ready = response("h:7:0");
+        write({ jsonrpc: "2.0", id: "h:7:0", method: "initialize", params: {
+            protocol_version: "proteus.component/v1", component_id: "fixture",
+            exports: [{ ...binding, contract_version: "v1", composition: "ordered_many", module_config: {}, host_features: [] }],
+        } });
+        assert.ok((await ready).result);
+        function invoke(id, method) {
+            const reply = response(id);
+            write({ jsonrpc: "2.0", id, method, params: {
+                export: binding, lineage: { root_invocation_id: id, parent_invocation_id: null, depth: 0 },
+                params: {},
+            } });
+            return reply;
+        }
+        assert.deepEqual(await invoke("h:7:1", method), {
+            jsonrpc: "2.0", id: "h:7:1",
+            error: { code: -32603, message: "Component invocation response is not JSON-serializable" },
+        });
+        assert.deepEqual(await invoke("h:7:2", "success"), {
+            jsonrpc: "2.0", id: "h:7:2", result: { processed: 5 },
+        });
+        child.stdin.end();
+        assert.deepEqual(await closed, [0, null]);
+        assert.deepEqual(unexpected, []);
+    });
+}
+
+test("a late successful read is not serialized after cancellation", { timeout: 10000 }, async t => {
+    const { child, write, read, unexpected, closed } = startWorker(t);
+    const binding = { slot: "tool", module_id: "fixture" };
+    const ready = read("h:7:0");
+    write({ jsonrpc: "2.0", id: "h:7:0", method: "initialize", params: {
+        protocol_version: "proteus.component/v1", component_id: "fixture",
+        exports: [{ ...binding, contract_version: "v1", composition: "ordered_many", module_config: {}, host_features: [] }],
+    } });
+    assert.ok((await ready).result);
+    function invoke(id, method) {
+        const reply = read(id);
+        write({ jsonrpc: "2.0", id, method, params: {
+            export: binding, lineage: { root_invocation_id: id, parent_invocation_id: null, depth: 0 }, params: {},
+        } });
+        return reply;
+    }
+
+    const canceled = invoke("h:7:1", "slow-read");
+    assert.equal((await invoke("h:7:2", "read-is-pending")).result, true);
+    // The synthetic asynchronous read completes later without observing the signal.
+    write({ jsonrpc: "2.0", method: "$/cancelRequest", params: { invocation_id: "h:7:1", cause: "user" } });
+    assert.equal((await invoke("h:7:3", "finish-read")).result, null);
+    const reply = await canceled;
+    const count = (await invoke("h:7:4", "serialization-count")).result;
+    assert.equal(count, 0, "the worker serialized a result already discarded by the host");
+    assert.equal(reply.error?.code, -32800);
+    assert.equal(Object.hasOwn(reply, "result"), false);
+
+    const completed = invoke("h:7:5", "slow-read");
+    assert.equal((await invoke("h:7:6", "read-is-pending")).result, true);
+    assert.equal((await invoke("h:7:7", "finish-read")).result, null);
+    assert.equal((await completed).result.history.length, 1024 * 1024);
+    assert.equal((await invoke("h:7:8", "serialization-count")).result, 1);
+    // A cancellation after a terminal success must not change that answer
+    // or affect the next invocation on the same process.
+    write({ jsonrpc: "2.0", method: "$/cancelRequest", params: { invocation_id: "h:7:5", cause: "user" } });
+    assert.deepEqual((await invoke("h:7:9", "success")).result, { processed: 5 });
+    child.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
     assert.deepEqual(unexpected, []);
 });

@@ -55,7 +55,7 @@ impl ToolModule for EditFileTool {
         context_json: String,
         _host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let (call, context) = parse_invocation(&call_json, &context_json)?;
+        let (call, context) = parse_invocation(call_json, context_json)?;
 
         let path_str = match required_string(&call.args, "path", &call.name) {
             Ok(p) => p,

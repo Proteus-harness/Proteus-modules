@@ -1,7 +1,7 @@
 //! Reconnect timing shared by the Codex sampling and compaction paths.
 
 use rand::Rng;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Pinned Codex uses a 200ms exponential backoff (factor 2) and jitter in [0.9, 1.1).
 pub fn retry_delay(attempt: u64) -> Duration {
@@ -12,14 +12,22 @@ pub fn retry_delay(attempt: u64) -> Duration {
 }
 
 /// Check cancellation before each sleep slice and once after the final slice.
-pub fn wait_for_retry<E>(delay: Duration, mut check: impl FnMut() -> Result<(), E>) -> Result<(), E> {
+pub fn wait_for_retry<E>(
+    delay: Duration,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let started = Instant::now();
     let mut remaining = delay;
     let slice = Duration::from_millis(20);
     while !remaining.is_zero() {
         check()?;
-        let current = remaining.min(slice);
+        // Host probes and scheduler delays also consume the requested backoff.
+        let current = delay.saturating_sub(started.elapsed()).min(slice);
+        if current.is_zero() {
+            break;
+        }
         std::thread::sleep(current);
-        remaining = remaining.saturating_sub(current);
+        remaining = delay.saturating_sub(started.elapsed());
     }
     check()
 }

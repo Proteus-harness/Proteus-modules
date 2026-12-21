@@ -775,3 +775,43 @@ fn below_threshold_hook_returns_diagnostics_without_repeating_history() {
     );
     assert!(host.requests.lock().unwrap().is_empty());
 }
+
+#[test]
+fn remote_anchor_classification_preserves_generated_and_request_scoped_exclusions() {
+    use proteus_contracts::model_standard::{CanonicalPart, PartProvenance, PartScope};
+
+    let summary = super::message_text::SUMMARY_PREFIX;
+    let ordinary = "Analyze the attached document.";
+    let document = ContentPart::FileRef {
+        path: "файл.txt".into(),
+        content: Some("document".into()),
+    };
+    let body = |text: &str| ContentPart::Text { text: text.into() };
+    let cases = [
+        (vec![body(ordinary), document.clone()], true),
+        (vec![body("  <turn_aborted>"), document.clone()], false),
+        (vec![body("\u{2003}"), body("<turn_aborted>")], false),
+        (vec![body(summary), document.clone()], false),
+        (vec![body(summary)], true),
+        (vec![body(&format!("{summary} ")), document.clone()], true),
+        (vec![body("<turn_"), document.clone()], true),
+        (vec![document.clone(), body("<turn_aborted>")], true),
+        (vec![body(""), document], true),
+    ];
+    for (parts, expected) in cases {
+        let user = CanonicalMessage::new(MessageRole::User, parts);
+        assert_eq!(super::history::is_real_user_message(&user), expected);
+    }
+
+    let assistant = CanonicalMessage::text(MessageRole::Assistant, ordinary);
+    assert!(!super::history::is_real_user_message(&assistant));
+    let request = CanonicalMessage::from_parts(
+        MessageRole::User,
+        vec![CanonicalPart::new(
+            PartProvenance::ContextBuilder,
+            PartScope::Request,
+            body(ordinary),
+        )],
+    );
+    assert!(!super::history::is_real_user_message(&request));
+}

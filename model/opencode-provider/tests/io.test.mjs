@@ -49,6 +49,45 @@ test('request is an actual native schema with verbatim instructions and unmodifi
 });
 
 
+test('a new cancellation reaches an ongoing text-only request projection without a file read', async () => {
+    for (const multipart of [false, true]) {
+        const controller = new AbortController();
+        const canceled = new Error('user stopped long history');
+        let visited = 0;
+        const payload = text('recorded note');
+        const touch = () => {
+            if (++visited === 1) setImmediate(() => controller.abort(canceled));
+        };
+        const history = multipart
+            ? [message('User', [], { parts: Array.from({ length: 4096 }, () => ({
+                get payload() { touch(); return payload; },
+            })) })]
+            : Array.from({ length: 4096 }, () => ({
+                ...message('User', [payload]),
+                get role() { touch(); return 'User'; },
+            }));
+        await assert.rejects(toNativeRequest(request({ messages: history }), model, { signal: controller.signal }),
+            error => error === canceled);
+        assert.ok(visited > 0 && visited < 4096, 'cancellation precedes the rest of projection');
+    }
+});
+
+test('lazy tool-name lookup yields even when the first result precedes a long history', async () => {
+    const controller = new AbortController(), canceled = new Error('user stopped tool history');
+    let visited = 0;
+    const history = [message('Tool', [{ ToolResult: { result: result('last') } }])];
+    for (let i = 0; i < 4096; i++) {
+        const payload = i === 4095 ? { ToolCall: { call: call('last') } } : text('stored note');
+        history.push(message('Assistant', [], { parts: [{ get payload() {
+            if (++visited === 1) setImmediate(() => controller.abort(canceled));
+            return payload;
+        } }] }));
+    }
+    await assert.rejects(toNativeRequest(request({ messages: history }), model, { signal: controller.signal }),
+        error => error === canceled);
+    assert.ok(visited > 0 && visited < 4096);
+});
+
 test('context rendering follows canonical mode without changing request data or part order', async () => {
     const chunks = [
         { source: 'search', path: null, content: 'found', render_mode: 'source_annotated', metadata: { render_mode: 'verbatim' } },

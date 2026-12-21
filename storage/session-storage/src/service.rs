@@ -68,6 +68,7 @@ pub struct StorageService {
     catalog_scan: Mutex<()>,
     display_scan: Mutex<()>,
     retention_scan: Mutex<()>,
+    metadata_scan: Mutex<()>,
 }
 // Lookup and FIFO eviction must release the same resident snapshot.
 type Snapshots = hashlink::LinkedHashMap<Box<str>, SnapshotState, std::hash::RandomState>;
@@ -150,6 +151,7 @@ impl StorageService {
             catalog_scan: Mutex::new(()),
             display_scan: Mutex::new(()),
             retention_scan: Mutex::new(()),
+            metadata_scan: Mutex::new(()),
             state: Mutex::new(State {
                 kind,
                 conversation_only,
@@ -217,11 +219,11 @@ impl StorageService {
                 point: StorageHistoryPoint::Current,
             } => {
                 let (conversation, pin) = lock_for_read(&self.state, cancelled)?
-                    .capture_current_conversation(snapshot)?;
+                    .capture_current_conversation(snapshot, cancelled)?;
                 (SessionStorageResponse::Conversation { conversation }, pin)
             }
             SessionStorageRequest::ReadCommittedTurn { .. } => {
-                self.read_writer_history(&request, |fold| {
+                self.read_writer_history(&request, cancelled, |fold| {
                     (
                         Vec::new(),
                         (fold.validation.history_snapshot(), fold.digest.pin()),
@@ -246,17 +248,28 @@ impl StorageService {
         request: &SessionStorageRequest,
         encode: impl FnOnce(SessionStorageResponse, &[CanonicalMessage]) -> Result<T>,
     ) -> Result<T> {
+        self.with_cancellable_writer_history_reply(request, &|| false, encode)
+    }
+
+    pub fn with_cancellable_writer_history_reply<T>(
+        &self,
+        request: &SessionStorageRequest,
+        cancelled: &dyn Fn() -> bool,
+        encode: impl FnOnce(SessionStorageResponse, &[CanonicalMessage]) -> Result<T>,
+    ) -> Result<T> {
         let _release = ReleaseEvicted;
-        let (response, snapshot) = self.capture_writer_history_reply(request)?;
+        let (response, snapshot) = self.capture_writer_history_reply(request, cancelled)?;
+        ensure!(!cancelled(), "storage read canceled");
         encode(response, snapshot.as_slice())
     }
 
     fn capture_writer_history_reply(
         &self,
         request: &SessionStorageRequest,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(SessionStorageResponse, Arc<Vec<CanonicalMessage>>)> {
         request.validate()?;
-        self.read_writer_history(request, |fold| {
+        self.read_writer_history(request, cancelled, |fold| {
             (Vec::new(), fold.validation.history_snapshot())
         })
     }
@@ -264,6 +277,7 @@ impl StorageService {
     fn read_writer_history<T>(
         &self,
         request: &SessionStorageRequest,
+        cancelled: &dyn Fn() -> bool,
         messages: impl FnOnce(&Fold) -> (Vec<CanonicalMessage>, T),
     ) -> Result<(SessionStorageResponse, T)> {
         use SessionStorageRequest::*;
@@ -271,8 +285,9 @@ impl StorageService {
             Resume { lease } | ReadCommittedTurn { lease, .. } => lease,
             _ => bail!("not a writer history read"),
         };
-        let mut state = self.lock_state()?;
+        let mut state = lock_for_read(&self.state, cancelled)?;
         let fold = state.writer_fold(lease)?;
+        ensure!(!cancelled(), "storage read canceled");
         let (messages, extra) = messages(fold);
         let response = match request {
             Resume { .. } => SessionStorageResponse::Resumed {
@@ -364,7 +379,7 @@ impl StorageService {
                 key,
                 source,
             } => Ok(SessionStorageResponse::Metadata {
-                document: cache::read_cache(&session, &key, source)?,
+                document: cache::read_cache(&session, &key, source, cancelled)?,
             }),
             AcquireWriter { session } => {
                 let mut state = self.lock_state()?;
@@ -493,11 +508,16 @@ impl StorageService {
                     },
                 })
             }
-            ReadConversation { snapshot, point } => Ok(SessionStorageResponse::Conversation {
-                conversation: self.lock_state()?.read_conversation(snapshot, point)?,
-            }),
+            ReadConversation { snapshot, point } => {
+                let conversation = lock_for_read(&self.state, cancelled)?
+                    .read_conversation(snapshot, point, cancelled)?;
+                ensure!(!cancelled(), "storage read canceled");
+                Ok(SessionStorageResponse::Conversation { conversation })
+            }
             read @ (Resume { .. } | ReadCommittedTurn { .. }) => self
-                .read_writer_history(&read, |fold| (fold.validation.history().to_vec(), ()))
+                .read_writer_history(&read, cancelled, |fold| {
+                    (fold.validation.history().to_vec(), ())
+                })
                 .map(|(response, ())| response),
             ReadExecutionState { lease } => {
                 let mut state = self.lock_state()?;
@@ -534,10 +554,16 @@ impl StorageService {
                 value,
             } => self.lock_state()?.write_cache(session, key, source, value),
             ReadMetadata { session, key } => {
-                let _state = self.lock_state()?;
-                let dir = checked_path(&session)?;
+                // One decoder per service, without serializing unrelated journal
+                // work. The atomically published ledger points to immutable objects.
+                let _scan = lock_for_read(&self.metadata_scan, cancelled)?;
+                let input = locator::decode(session)?;
+                let document = crate::metadata::read(&input.checked()?.path, &key);
+                ensure!(!cancelled(), "storage read canceled");
+                // Check the incarnation before exposing either data or a file error.
+                input.checked()?;
                 Ok(SessionStorageResponse::Metadata {
-                    document: crate::metadata::read(&dir, &key)?,
+                    document: document?,
                 })
             }
             CompareExchangeMetadata {
@@ -910,6 +936,194 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     #[test]
+    fn model_selection_metadata_does_not_wait_for_an_unrelated_journal_fold() {
+        use crate::tests::{Fixture, backends};
+        use SessionStorageRequest::*;
+
+        for kind in backends() {
+            let f = Fixture::new(kind);
+            let service = &f.service;
+            let key = "model-selection.json";
+            let document = service
+                .execute(CompareExchangeMetadata {
+                    lease: f.lease.clone(),
+                    operation_id: Uuid::new_v4(),
+                    key: key.into(),
+                    expected_etag: None,
+                    value: Some(
+                        serde_json::json!({"model":{"provider":"test","model":"configured"}}),
+                    ),
+                })
+                .unwrap();
+            let request = ReadMetadata {
+                session: f.descriptor.session.clone(),
+                key: key.into(),
+            };
+            let result = thread::scope(|scope| {
+                // A resume or cold replay in the same process holds State.
+                let held = service.state.lock().unwrap();
+                let (started, wait) = mpsc::channel();
+                let (send, observe) = mpsc::channel();
+                scope.spawn(move || {
+                    started.send(()).unwrap();
+                    let _ = send.send(service.execute(request));
+                });
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                let response = observe.recv_timeout(Duration::from_millis(750));
+                drop(held);
+                response
+            });
+            assert_eq!(
+                result
+                    .expect("metadata read waited behind the journal fold")
+                    .unwrap(),
+                document,
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_read_keeps_its_published_document_across_a_concurrent_compare_exchange() {
+        use SessionStorageRequest::*;
+        use SessionStorageResponse::Metadata;
+        for kind in crate::tests::backends() {
+            let f = crate::tests::Fixture::new(kind);
+            let key = "settings";
+            let write = |expected_etag, model| CompareExchangeMetadata {
+                lease: f.lease.clone(),
+                operation_id: Uuid::new_v4(),
+                key: key.into(),
+                expected_etag,
+                value: Some(serde_json::json!({"model":model})),
+            };
+            let old = f.service.execute(write(None, "first")).unwrap();
+            let Metadata {
+                document: Some(doc),
+            } = &old
+            else {
+                panic!("missing written metadata");
+            };
+            let read = ReadMetadata {
+                session: f.descriptor.session.clone(),
+                key: key.into(),
+            };
+            let checks = std::cell::Cell::new(0);
+            let committed = std::cell::RefCell::new(None);
+            let answer = f
+                .service
+                .execute_with_cancellation(read.clone(), &|| {
+                    let seen = checks.get();
+                    checks.set(seen + 1);
+                    if seen == 1 {
+                        let reply = f
+                            .service
+                            .execute(write(Some(doc.etag.clone()), "second"))
+                            .unwrap();
+                        *committed.borrow_mut() = Some(reply);
+                    }
+                    false
+                })
+                .unwrap();
+            assert_eq!(answer, old, "the response must own one complete version");
+            assert_eq!(
+                Some(f.service.execute(read).unwrap()),
+                committed.into_inner()
+            );
+        }
+    }
+
+    #[test]
+    fn a_published_metadata_document_is_not_returned_after_retirement() {
+        use SessionStorageRequest::*;
+        for kind in crate::tests::backends() {
+            let f = crate::tests::Fixture::new(kind);
+            let key = "model-selection.json";
+            f.service
+                .execute(CompareExchangeMetadata {
+                    lease: f.lease.clone(),
+                    operation_id: Uuid::new_v4(),
+                    key: key.into(),
+                    expected_etag: None,
+                    value: Some(serde_json::json!({"model":"old chat"})),
+                })
+                .unwrap();
+            let checks = std::cell::Cell::new(0);
+            let replacement = std::cell::RefCell::new(None);
+            let result = f.service.execute_with_cancellation(
+                ReadMetadata {
+                    session: f.descriptor.session.clone(),
+                    key: key.into(),
+                },
+                &|| {
+                    let seen = checks.get();
+                    checks.set(seen + 1);
+                    // The second check is after the file read. Interleave real
+                    // maintenance commands using the same session ID and path.
+                    if seen == 1 {
+                        f.service
+                            .execute(Delete {
+                                lease: f.lease.clone(),
+                                operation_id: Uuid::new_v4(),
+                            })
+                            .unwrap();
+                        let SessionStorageResponse::Session { descriptor } = f
+                            .service
+                            .execute(Create {
+                                config_root: f.root.path().to_owned(),
+                                workspace_path: f.descriptor.workspace_path.clone(),
+                                session_id: f.descriptor.session.session_id,
+                                parent_session_id: None,
+                            })
+                            .unwrap()
+                        else {
+                            panic!("missing new reservation");
+                        };
+                        assert_eq!(descriptor.local_path, f.descriptor.local_path);
+                        let SessionStorageResponse::Writer { lease, .. } = f
+                            .service
+                            .execute(AcquireWriter {
+                                session: descriptor.session.clone(),
+                            })
+                            .unwrap()
+                        else {
+                            panic!("missing new writer")
+                        };
+                        let new = f
+                            .service
+                            .execute(CompareExchangeMetadata {
+                                lease,
+                                operation_id: Uuid::new_v4(),
+                                key: key.into(),
+                                expected_etag: None,
+                                value: Some(serde_json::json!({"model":"recreated chat"})),
+                            })
+                            .unwrap();
+                        *replacement.borrow_mut() = Some((descriptor.session, new));
+                    }
+                    false
+                },
+            );
+            assert_eq!(checks.get(), 2);
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("incarnation is retired")
+            );
+            let (session, value) = replacement.into_inner().unwrap();
+            assert_eq!(
+                f.service
+                    .execute(ReadMetadata {
+                        session,
+                        key: key.into()
+                    })
+                    .unwrap(),
+                value
+            );
+        }
+    }
+
+    #[test]
     fn cold_writer_joins_an_already_running_display_replay() {
         use SessionStorageRequest::*;
         let mut fixture = crate::tests::Fixture::new(BackendKind::Jsonl);
@@ -1078,6 +1292,57 @@ mod writer_history_reply_tests {
     }
 
     #[test]
+    fn queued_writer_history_reads_cancel_while_state_stays_locked() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        for kind in backends() {
+            let mut f = Fixture::new(kind);
+            f.append(vec![text("saved row")]);
+            let service = &f.service;
+            for request in [
+                SessionStorageRequest::Resume {
+                    lease: f.lease.clone(),
+                },
+                SessionStorageRequest::ReadCommittedTurn {
+                    lease: f.lease.clone(),
+                    thread_id: new_thread_id(),
+                    turn_id: new_turn_id(),
+                },
+            ] {
+                let cancelled = AtomicBool::new(false);
+                thread::scope(|scope| {
+                    let held = service.state.lock().unwrap();
+                    let (ready_tx, ready_rx) = mpsc::channel();
+                    let (tx, rx) = mpsc::channel();
+                    let request = request.clone();
+                    let cancelled = &cancelled;
+                    scope.spawn(move || {
+                        ready_tx.send(()).unwrap();
+                        let result = service.execute_with_cancellation(request, &|| {
+                            cancelled.load(Ordering::Relaxed)
+                        });
+                        let _ = tx.send(result);
+                    });
+                    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    cancelled.store(true, Ordering::Relaxed);
+                    let result = rx.recv_timeout(Duration::from_secs(2));
+                    drop(held);
+                    let error = result
+                        .expect("canceled writer read waited for the storage mutex")
+                        .unwrap_err();
+                    assert!(error.to_string().contains("storage read canceled"));
+                });
+                assert!(
+                    service.execute(request).is_ok(),
+                    "writer lease is still valid"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn writer_history_projection_pins_the_fold_and_revalidates_every_read() {
         for kind in backends() {
             let mut f = Fixture::new(kind);
@@ -1116,9 +1381,14 @@ mod writer_history_reply_tests {
                     .unwrap();
             }
 
-            let (resumed, resume_pin) = f.service.capture_writer_history_reply(&resume).unwrap();
-            let (settled, committed_pin) =
-                f.service.capture_writer_history_reply(&committed).unwrap();
+            let (resumed, resume_pin) = f
+                .service
+                .capture_writer_history_reply(&resume, &|| false)
+                .unwrap();
+            let (settled, committed_pin) = f
+                .service
+                .capture_writer_history_reply(&committed, &|| false)
+                .unwrap();
             assert!(Arc::ptr_eq(&resume_pin, &committed_pin));
             let SessionStorageResponse::Resumed { state } = resumed else {
                 panic!()
@@ -1145,7 +1415,10 @@ mod writer_history_reply_tests {
             assert_eq!(committed_pin.as_slice(), &[seed]);
             check(&f, &resume);
             check(&f, &committed);
-            let (_, append_pin) = f.service.capture_writer_history_reply(&resume).unwrap();
+            let (_, append_pin) = f
+                .service
+                .capture_writer_history_reply(&resume, &|| false)
+                .unwrap();
             assert_eq!(append_pin.len(), 2);
             assert_eq!(append_pin[1], appended);
 
@@ -1195,7 +1468,10 @@ mod writer_history_reply_tests {
             assert_eq!(append_pin.len(), 2);
             check(&f, &resume);
             check(&f, &committed);
-            let (_, replaced_pin) = f.service.capture_writer_history_reply(&resume).unwrap();
+            let (_, replaced_pin) = f
+                .service
+                .capture_writer_history_reply(&resume, &|| false)
+                .unwrap();
             assert_eq!(replaced_pin.as_slice(), &[newest]);
 
             let SessionStorageResponse::CommittedTurn { state } =

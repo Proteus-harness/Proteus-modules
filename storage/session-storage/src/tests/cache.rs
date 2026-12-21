@@ -654,3 +654,63 @@ fn migration_rejects_corrupt_or_stale_legacy_state_before_installing_anything() 
         }
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "private-conversation"))]
+#[test]
+fn canceled_display_cache_read_stops_io_and_does_not_invalidate_the_page() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    use std::cell::Cell;
+
+    fn bytes_read() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append_owned(vec![text("display source")]);
+    let source = f.snapshot();
+    let key = "ordinary-large-display-page";
+    let value = serde_json::json!({"rows":[{"text":"A".repeat(3 << 20)}]});
+    let CacheWritten { etag: Some(etag) } = f
+        .service
+        .execute(WriteCache {
+            session: f.descriptor.session.clone(),
+            key: key.into(),
+            source,
+            value: value.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("missing stored display page");
+    };
+
+    let request = ReadCache {
+        session: f.descriptor.session.clone(),
+        key: key.into(),
+        source: None,
+    };
+    let probes = Cell::new(0);
+    let before = bytes_read();
+    let result = f.service.execute_with_cancellation(request.clone(), &|| {
+        probes.set(probes.get() + 1);
+        probes.get() >= 8
+    });
+    let read = bytes_read() - before;
+    let canceled = result
+        .as_ref()
+        .is_err_and(|e| e.to_string() == "storage read canceled");
+    eprintln!(
+        "display page I/O after cancellation cutoff: {read} bytes, {} polls, canceled={canceled}",
+        probes.get()
+    );
+    assert!(canceled);
+    assert!(read > 0 && read < 1 << 20);
+    assert!(matches!(f.service.execute(request).unwrap(),
+        Metadata { document: Some(document) } if document.etag == etag && document.value == value));
+}

@@ -97,7 +97,7 @@ def main(argv=None, *, root=ROOT):
         print(f"{destination}: {len(value['entries'])} модулей")
         return 0
     expected = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-    if not destination.is_file() or destination.read_text() != expected:
+    if not destination.is_file() or destination.read_text(encoding="utf-8") != expected:
         print("Каталог устарел; выполните python3 scripts/catalog.py --write", file=sys.stderr)
         return 1
     print(f"Каталог актуален: {len(value['entries'])} модулей")
@@ -105,4 +105,7 @@ def main(argv=None, *, root=ROOT):
 
 
 if __name__ == "__main__":
+    # The CLI's localized status uses the same encoding as the catalog.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(main())

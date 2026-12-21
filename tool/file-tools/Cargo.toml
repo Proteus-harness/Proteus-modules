@@ -5,8 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+memchr = "2"
 rg-capture = { path = "../../context_provider/rg-capture" }
 proteus-contracts = { workspace = true }
+proteus-json-byte-count = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

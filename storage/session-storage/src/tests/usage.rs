@@ -36,6 +36,10 @@ fn add_turn(f: &mut Fixture, failed: bool) -> TurnId {
 }
 
 fn add_turn_with_model(f: &mut Fixture, failed: bool, name: &str) -> TurnId {
+    add_turn_with_model_record(f, failed, name, false)
+}
+
+fn add_turn_with_model_record(f: &mut Fixture, failed: bool, name: &str, summary: bool) -> TurnId {
     let turn = new_turn_id();
     let owner = || StorageRecordAttribution {
         execution_id: Some(new_execution_id()),
@@ -57,19 +61,36 @@ fn add_turn_with_model(f: &mut Fixture, failed: bool, name: &str) -> TurnId {
             config_snapshot: serde_json::json!({}),
         }),
     );
-    commit(
-        f,
-        model_owner.clone(),
+    let mut request = CanonicalModelRequest::new(
+        ModelRef::new("synthetic", name),
+        vec![text("ordinary model request")],
+    );
+    let entry = if summary {
+        request.reasoning.effort = Some("high".into());
+        request.limits.max_output_tokens = Some(321);
+        JournalEntry::ModelRequestSummaryRecorded(
+            proteus_contracts::storage::journal::ModelRequestSummaryRecorded {
+                exchange_id,
+                origin: ModelCallOrigin::Direct,
+                owner: OperationOwner::Workflow,
+                encoded_request_bytes: crate::io::compact_json_len(&request).unwrap(),
+                message_count: request.messages.len(),
+                tool_count: request.tools.len(),
+                model: request.model,
+                operation: request.operation,
+                limits: request.limits,
+                reasoning: request.reasoning,
+            },
+        )
+    } else {
         JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
             exchange_id,
             origin: ModelCallOrigin::Direct,
             owner: OperationOwner::Workflow,
-            request: CanonicalModelRequest::new(
-                ModelRef::new("synthetic", name),
-                vec![text("ordinary model request")],
-            ),
-        }),
-    );
+            request,
+        })
+    };
+    commit(f, model_owner.clone(), entry);
     let outcome = if failed {
         ModelResponseOutcome::Error {
             failure: ModelFailure::new(ModelFailureKind::Other, "fixture model unavailable"),
@@ -118,6 +139,23 @@ fn read(f: &Fixture, snapshot: &StorageSnapshot) -> SessionStorageResponse {
     let out = f.service.execute(req.clone()).unwrap();
     req.validate_response(&out).unwrap();
     out
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+pub(crate) fn mixed_request_fixture() -> (
+    Fixture,
+    StorageSnapshot,
+    proteus_contracts::domain::SessionUsageSnapshot,
+) {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("one visible entry")]);
+    add_turn_with_model_record(&mut f, false, "ordinary", false);
+    add_turn_with_model_record(&mut f, true, "archived", true);
+    let snapshot = f.snapshot();
+    let SessionStorageResponse::Usage { usage } = read(&f, &snapshot) else {
+        panic!()
+    };
+    (f, snapshot, usage)
 }
 
 #[test]

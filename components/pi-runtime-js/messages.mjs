@@ -1,4 +1,4 @@
-import { contextText } from "../model-runtime-js/context.mjs";
+import { contextText, fileReferenceText, isAssistantDisplayRecord } from "../model-runtime-js/context.mjs";
 import { piResultFields } from "./tool-result.mjs";
 import { nativeHeader as legacyHeader, piStopReason, usage } from "./assistant-header.mjs";
 
@@ -8,15 +8,7 @@ export { usage };
 // Workflow history instead stops indexing each row at the first result.
 export function piModelProjector(model) {
     const names = new Map();
-    return (message, onLocalUserImage) => {
-        for (const part of message.parts) {
-            const tool = part.payload.ToolCall;
-            if (tool) names.set(tool.call.id, tool.call.name);
-        }
-        const row = piMessage(message, model, null, onLocalUserImage);
-        if (row.role === "toolResult") row.toolName = names.get(row.toolCallId) ?? row.toolName;
-        return row;
-    };
+    return (message, onLocalUserImage) => piMessage(message, model, names, onLocalUserImage, true);
 }
 
 // Each chronological projection owns only the calls seen so far.
@@ -32,27 +24,37 @@ export function piMessages(messages, model) {
 // Build default counters only if the native header did not supply usage.
 const missingUsage = Symbol();
 
-export function piMessage(message, model, names, onLocalUserImage) {
+export function piMessage(message, model, names, onLocalUserImage, indexCompleteRow = false) {
     const content = [];
     let hasToolCall = false;
     const native = message.role === "Assistant" ? message.metadata?.pi_native : null;
     for (const [i, { payload }] of message.parts.entries()) {
+        const tool = payload.ToolCall;
+        if (indexCompleteRow && tool) names.set(tool.call.id, tool.call.name);
         if (payload.Text) content.push({ type: "text", text: payload.Text.text });
         else if (payload.Context) {
             content.push({ type: "text", text: contextText(payload.Context.chunk) });
-        } else if (typeof payload.FileRef?.content === "string") {
-            // The journal can already carry the text; Pi needs no file access.
-            content.push({ type: "text", text: payload.FileRef.content });
-        } else if (payload.ToolCall) {
-            const { id, name, args } = payload.ToolCall.call;
-            names?.set(id, name);
+        } else if (payload.FileRef) {
+            const text = fileReferenceText(payload.FileRef);
+            if (text === undefined) throw new Error("Unsupported Pi message part: " + Object.keys(payload));
+            content.push({ type: "text", text });
+        } else if (tool) {
+            const { id, name, args } = tool.call;
+            if (!indexCompleteRow) names?.set(id, name);
             content.push({ type: "toolCall", id, name, arguments: args });
             hasToolCall = true;
         } else if (payload.ToolResult) {
             const r = payload.ToolResult.result;
-            // In model mode the projected prefix already contains the row-local fallback.
+            // Pi emits only the first result of this row. Model input still
+            // remembers later calls, without projecting or visiting the prefix twice.
+            if (indexCompleteRow) {
+                for (let j = i + 1; j < message.parts.length; j++) {
+                    const later = message.parts[j].payload.ToolCall;
+                    if (later) names.set(later.call.id, later.call.name);
+                }
+            }
             let name = names?.get(r.call_id);
-            if (!names && hasToolCall)
+            if (name == null && (!names || indexCompleteRow) && hasToolCall)
                 name = content.findLast(block => block.type === "toolCall" && block.id === r.call_id)?.name;
             return {
                 role: "toolResult",
@@ -70,6 +72,9 @@ export function piMessage(message, model, names, onLocalUserImage) {
                     ? { thinkingSignature: (payload.Reasoning ?? payload.ReasoningSummary).signature }
                     : {}),
             });
+        } else if (isAssistantDisplayRecord(message, payload)) {
+            // Canonical display records are not replayed as model content.
+            continue;
         } else if (payload.Opaque) {
             // Redacted Pi thinking is provider replay data, not displayable
             // reasoning. Unknown opaque formats stay outside the Pi input.

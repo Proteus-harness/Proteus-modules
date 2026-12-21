@@ -20,7 +20,7 @@ impl ToolModule for FindFilesTool {
     fn spec_json(&self) -> String {
         let spec = json!({
             "name": "find_files",
-            "description": "Find workspace files by glob pattern using ripgrep --files. Prefer this over shell find/ls for read-only file discovery.",
+            "description": "Find workspace files by glob pattern using ripgrep --files. Prefer this over shell find/ls for read-only file discovery. Output is bounded to 1 MiB of JSON-encoded text.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -65,7 +65,7 @@ impl ToolModule for FindFilesTool {
         context_json: String,
         host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let (call, context) = parse_invocation(&call_json, &context_json)?;
+        let (call, context) = parse_invocation(call_json, context_json)?;
 
         let pattern = match required_string(&call.args, "pattern", &call.name) {
             Ok(p) => p.to_owned(),
@@ -115,7 +115,7 @@ impl ToolModule for FindFilesTool {
             .arg(&root_relative)
             .stdin(std::process::Stdio::null());
 
-        let (output, match_count) = match run_lines_limited(
+        let (output, match_count, byte_limited) = match run_lines_limited(
             command,
             max_results,
             FIND_TIMEOUT,
@@ -131,19 +131,18 @@ impl ToolModule for FindFilesTool {
                 );
             }
         };
-        ok_result(
-            &call.id,
-            &call.name,
-            output,
-            json!({
-                "pattern": pattern,
-                "path": root.display().to_string(),
-                "exclude": exclude,
-                "match_count": match_count,
-                "max_results": max_results,
-                "truncated": match_count >= max_results,
-            }),
-        )
+        let mut metadata = json!({
+            "pattern": pattern,
+            "path": root.display().to_string(),
+            "exclude": exclude,
+            "match_count": match_count,
+            "max_results": max_results,
+            "truncated": byte_limited || match_count >= max_results,
+        });
+        if byte_limited {
+            metadata["truncation_reason"] = json!("output_budget");
+        }
+        ok_result(&call.id, &call.name, output, metadata)
     }
 }
 

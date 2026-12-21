@@ -4,7 +4,7 @@ use reqwest::{
     Client, Response, StatusCode,
     header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, LOCATION},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use url::Url;
 
 const MAX_REDIRECTS: usize = 5;
@@ -81,11 +81,38 @@ async fn read<F: Future<Output = Result<Response>>>(
         }
         // Conversion is CPU work. Keep the deadline and cancellation future
         // pollable while parsing a bounded, untrusted document.
-        return tokio::task::spawn_blocking(move || Page::render(url, mime, data, &request))
-            .await
-            .map_err(|_| anyhow!("document conversion failed"))?;
+        return blocking_render(move || Page::render(url, mime, data, &request)).await;
     }
     bail!("too many redirects")
+}
+
+// A dropped wait must not pin a downloaded body behind other blocking
+// tasks. Once a parser takes the closure, its bounded work is left alone.
+struct QueuedRender<F>(Arc<Mutex<Option<F>>>);
+
+impl<F> Drop for QueuedRender<F> {
+    fn drop(&mut self) {
+        let pending = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        drop(pending);
+    }
+}
+
+async fn blocking_render(render: impl FnOnce() -> Result<Page> + Send + 'static) -> Result<Page> {
+    let input = Arc::new(Mutex::new(Some(render)));
+    let _queued = QueuedRender(Arc::clone(&input));
+    tokio::task::spawn_blocking(move || {
+        let render = input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        render.ok_or_else(|| anyhow!("document conversion canceled"))?()
+    })
+    .await
+    .map_err(|_| anyhow!("document conversion failed"))?
 }
 
 fn append_chunk(data: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {

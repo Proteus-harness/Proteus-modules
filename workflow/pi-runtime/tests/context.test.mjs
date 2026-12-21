@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { context } from "../context.mjs";
 import { workflow } from "../loop.mjs";
 import { message, reply } from "../../../tests/fixtures/workflow-model.mjs";
@@ -59,6 +62,57 @@ test("native resources preserve independent global/project SYSTEM precedence wit
     chunks = await load();
     assert.equal(chunks.find(c => c.metadata?.["pi/prompt"] === "append").content, "PROJECT_APPEND");
     assert.ok(!chunks.some(c => c.content.includes("GLOBAL_")));
+});
+
+test("Pi AGENTS-only context does not enumerate unused package resources", async t => {
+    const { cwd, agent } = await fixture(t);
+    const nested = `${cwd}/nested`;
+    await mkdir(nested);
+    await writeFile(`${agent}/AGENTS.md`, "\ufeffGLOBAL_AGENT");
+    await writeFile(`${cwd}/AGENTS.md`, "PROJECT_AGENT");
+    await writeFile(`${nested}/AGENTS.override.md`, "NESTED_OVERRIDE");
+    await writeFile(`${nested}/AGENTS.md`, "SHADOWED");
+    const directories = [];
+    for (const dir of [agent, `${nested}/.pi`]) {
+        for (const kind of ["extensions", "skills", "prompts", "themes"]) {
+            const path = `${dir}/${kind}`;
+            directories.push(path);
+            await mkdir(`${path}/example`, { recursive: true });
+            await writeFile(`${path}/example/data.md`, "# Unused resource");
+        }
+    }
+    const nativeRead = fs.readdirSync;
+    const reads = [];
+    t.mock.method(fs, "readdirSync", (path, ...args) => {
+        if (typeof path === "string" && directories.some(dir => path === dir || path.startsWith(dir + sep)))
+            reads.push(path);
+        return nativeRead(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+        const build = async () => (await context({ task: { cwd: pathToFileURL(nested).href } })).result.chunks;
+        const agents = (await build()).filter(chunk => [agent, cwd, nested].some(dir => chunk.path?.startsWith(dir + sep)));
+        assert.deepEqual(agents.map(({ path, content }) => [path, content]), [
+            [`${agent}/AGENTS.md`, "GLOBAL_AGENT"],
+            [`${cwd}/AGENTS.md`, "PROJECT_AGENT"],
+            [`${nested}/AGENTS.override.md`, "NESTED_OVERRIDE"],
+        ]);
+        const before = reads.length;
+        t.diagnostic(`unused resource directory reads before adding a prompt: ${before}`);
+        await writeFile(`${nested}/.pi/SYSTEM.md`, "\ufeffNEW_PROMPT");
+        const withPrompt = await build();
+        assert.deepEqual(withPrompt.filter(chunk => chunk.metadata?.["pi/prompt"] === "system")
+            .map(({ path, content }) => [path, content]), [[`${nested}/.pi/SYSTEM.md`, "NEW_PROMPT"]]);
+        await rm(`${nested}/.pi/SYSTEM.md`);
+        reads.length = 0;
+        assert.ok(!(await build()).some(chunk => chunk.content === "NEW_PROMPT"));
+        t.diagnostic(`unused resource directory reads after removing the prompt: ${reads.length}`);
+        assert.equal(before, 0);
+        assert.equal(reads.length, 0);
+    } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+    }
 });
 
 test("Pi sampling uses native custom/append prompt sections once and keeps AGENTS separate", async t => {

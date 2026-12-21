@@ -65,7 +65,9 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
             self.store.remember(&item)?;
             ToolResult::ok(id, format!("Remembered ({}): {}", item.kind, item.content))
         } else {
-            let items = self.store.recall(&memory_query(args)?)?;
+            let items = self
+                .store
+                .recall_cancellable(&memory_query(args)?, &|| host.is_cancelled())?;
             let (output, metadata) = project_recalled_items(items);
             ToolResult::ok(id, output).with_metadata(metadata)
         };
@@ -236,5 +238,56 @@ mod tests {
             project_recalled_items(Vec::new()),
             ("(no memory entries returned)".into(), json!({"items": []}))
         );
+    }
+    #[test]
+    fn recall_tool_supplies_the_live_host_check_to_its_storage_backend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ProbeStore;
+        impl crate::MemoryStore for ProbeStore {
+            fn remember(&self, _: &MemoryItem) -> ProcessModuleResult<()> {
+                unreachable!()
+            }
+            fn recall(&self, _: &MemoryQuery) -> ProcessModuleResult<Vec<MemoryItem>> {
+                panic!("tool recall must pass the invocation cancellation check")
+            }
+            fn recall_cancellable(
+                &self,
+                _: &MemoryQuery,
+                cancelled: &dyn Fn() -> ProcessModuleResult<bool>,
+            ) -> ProcessModuleResult<Vec<MemoryItem>> {
+                assert!(cancelled()?);
+                Err(ProcessModuleError::new("backend saw cancellation"))
+            }
+        }
+        #[derive(Default)]
+        struct Host(AtomicUsize);
+        impl ToolModuleHost for Host {
+            fn is_cancelled(&self) -> ProcessModuleResult<bool> {
+                Ok(self.0.fetch_add(1, Ordering::Relaxed) != 0)
+            }
+        }
+
+        let tool = MemoryTool {
+            store: Arc::new(ProbeStore),
+            remember: false,
+        };
+        let call = json!({"id":"call","name":"recall_memory","surface":"function","raw_arguments":null,"args":{"query":"note"}});
+        let context = ToolModuleInvocationContext {
+            cwd: ".".into(),
+            config: json!({}),
+            skills: Default::default(),
+            attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
+                proteus_contracts::domain::new_execution_id(),
+            ),
+        };
+        let error = tool
+            .invoke_json(
+                call.to_string(),
+                serde_json::to_string(&context).unwrap(),
+                &mut Host::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error.message, "backend saw cancellation");
     }
 }

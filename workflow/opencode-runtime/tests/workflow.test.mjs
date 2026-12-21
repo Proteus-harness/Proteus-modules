@@ -16,10 +16,11 @@ test("workflow binds the selection snapshot contract and rejects the older respo
     assert.equal(createBrokerWorkflowExport(binding).manifest.contract_version, "v1");
     assert.throws(() => createBrokerWorkflowExport({ ...binding, contract_version: "v22" }), /Invalid/);
 });
-test("upstream loop dispatches the model call once through the bound registry and checkpoints before it", async () => {
+test("upstream loop dispatches and checkpoints a tool once, then samples with its typed JSON result", async () => {
     const history = [{ ...message("User", "read the file"), id: "user2" }],
         trace = [];
     const call = { id: "r1", name: "read", args: { path: "note", offset: "2", limit: null }, surface: "function", raw_arguments: null };
+    const structured = { type: "json", value: { rows: ["строка", null, { visible: true }], total: 3 } };
     const selectRead = readSelection("Read a file");
     assert.throws(() => Schema.decodeUnknownSync(NativeReadInput)(call.args));
     let steps = 0,
@@ -62,11 +63,11 @@ test("upstream loop dispatches the model call once through the bound registry an
                         ++steps === 1
                             ? toolReply(call)
                             : reply("done");
-                    if (steps === 2)
-                        assert.equal(
-                            p.request.messages.at(-1).parts[0].payload.ToolResult.result.output,
-                            "test result",
-                        );
+                    if (steps === 2) {
+                        const result = p.request.messages.at(-1).parts[0].payload.ToolResult.result;
+                        assert.equal(result.output, "test result");
+                        assert.deepEqual(result.content, [structured]);
+                    }
                     return { stream_id: "stream" };
                 }
                 if (method === "host.model.stream.next") {
@@ -79,8 +80,10 @@ test("upstream loop dispatches the model call once through the bound registry an
                         Schema.decodeUnknownSync(NativeReadInput)(tracked[0].execution_call.args);
                     }
                 });
-                if (method === "host.tools.execute")
-                    return read.execute(p, call => assert.deepEqual(call.args, { path: "note", offset: 2 }));
+                if (method === "host.tools.execute") return {
+                    ...read.execute(p, call => assert.deepEqual(call.args, { path: "note", offset: 2 })),
+                    content: [structured],
+                };
                 if (method === "host.events.emit") return {};
                 throw Error(method);
             },
@@ -88,6 +91,8 @@ test("upstream loop dispatches the model call once through the bound registry an
     );
     assert.equal(result.status, "success", JSON.stringify(result.failure));
     assert.equal(result.result.output.text, "done");
+    const persisted = result.result.new_messages.find(m => m.role === "Tool");
+    assert.deepEqual(persisted.parts[0].payload.ToolResult.result.content, [structured]);
     assert.equal(steps, 2);
     assert.equal(trace.filter((m) => m === "host.tools.execute").length, 1);
 });

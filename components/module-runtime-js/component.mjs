@@ -1,4 +1,3 @@
-import { createInterface } from "node:readline";
 import { Console } from "node:console";
 
 function object(value, required, optional = []) {
@@ -9,13 +8,77 @@ function object(value, required, optional = []) {
     return value;
 }
 
+// The Component protocol ends a frame only at LF. readline also splits
+// U+2028 and U+2029, which are valid unescaped characters in JSON strings.
+async function* frameLines(input) {
+    const pieces = [];
+    for await (const chunk of input.setEncoding("utf8")) {
+        let start = 0;
+        for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
+            const suffix = chunk.slice(start, end);
+            let line = suffix;
+            if (pieces.length) {
+                pieces.push(suffix);
+                line = pieces.join("");
+                pieces.length = 0;
+            }
+            yield line.endsWith("\r") ? line.slice(0, -1) : line;
+            start = end + 1;
+        }
+        if (start < chunk.length) pieces.push(chunk.slice(start));
+    }
+    if (pieces.length) {
+        const line = pieces.join("");
+        yield line.endsWith("\r") ? line.slice(0, -1) : line;
+    }
+}
+
 export async function runComponent(factory) {
     globalThis.console = new Console({ stdout: process.stderr, stderr: process.stderr });
     const encode = frame => `${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`;
-    const send = frame => process.stdout.write(encode(frame));
-    const failure = (id, error, code = -32000) => send({ id, error: { code, message: String(error.message ?? error), ...(error.data === undefined ? {} : { data: error.data }) } });
+    const send = frame => { if (!outputClosed) return write(encode(frame)); };
+    function rpcError(error, code) {
+        const data = error?.data;
+        return { code, message: String(error?.message ?? error), ...(data === undefined ? {} : { data }) };
+    }
+    const failure = (id, error, code) => send({ id, error: rpcError(error, code) });
+    function terminal(id, build, canceled = false) {
+        if (outputClosed) return;
+        let line;
+        try {
+            line = encode({ id, ...build() });
+            // Undefined, functions and symbols can disappear without a throw.
+            if (line === encode({ id })) throw new TypeError("Missing terminal payload");
+        } catch {
+            // An adapter's value must not take down other invocations. Encode
+            // the fallback before writing so only one response reaches stdout.
+            const error = canceled ? { code: -32800, message: "canceled" }
+                : { code: -32603, message: "Component invocation response is not JSON-serializable" };
+            line = encode({ id, error });
+        }
+        write(line);
+    }
     const exports = new Map();
     const active = new Map();
+    let outputClosed = false;
+    // Losing the peer's output pipe is terminal, but the active adapters
+    // still need the same stop signal as they receive on input EOF.
+    function stopActive(reason) {
+        for (const controller of active.values()) controller.abort(reason);
+    }
+    function outputFailed(error) {
+        if (outputClosed) return;
+        outputClosed = true;
+        if (error.code !== "EPIPE") {
+            process.exitCode = 1;
+            console.error(error);
+        }
+        stopActive(new Error("Component stdout failed", { cause: error }));
+        process.stdout.destroy();
+        process.stdin.destroy();
+    }
+    process.stdout.on("error", outputFailed);
+    const write = line => { if (!outputClosed) return process.stdout.write(line); };
     // A canceled callback retains only a null marker until its one late reply.
     const callbacks = new Map();
     let generation;
@@ -48,7 +111,7 @@ export async function runComponent(factory) {
                 try { if (callbacks.get(id)) takeCallback(id); }
                 finally { throw error; }
             }
-            process.stdout.write(line);
+            write(line);
         });
     }
     async function initialize(request) {
@@ -89,16 +152,23 @@ export async function runComponent(factory) {
         // Only the initial microtask needs the payload. A pending callback
         // must not pin the whole request after the handler releases it.
         Promise.resolve(params.params).then(payload => handler.invoke(method, payload, context)).then(
-            result => send({ id, result }),
-            error => failure(id, error, controller.signal.aborted ? -32800 : -32000),
+            result => {
+                if (!controller.signal.aborted) return terminal(id, () => ({ result }));
+                // Some handlers cannot stop an in-flight read. The host
+                // already canceled it; do not encode a potentially large reply.
+                terminal(id, () => ({ error: rpcError(controller.signal.reason, -32800) }), true);
+            },
+            error => {
+                const canceled = controller.signal.aborted;
+                terminal(id, () => ({ error: rpcError(error, canceled ? -32800 : -32000) }), canceled);
+            },
         ).finally(() => active.delete(id));
     }
-    const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-    const iterator = lines[Symbol.asyncIterator]();
+    const iterator = frameLines(process.stdin);
     try {
-        for (;;) {
+        while (!outputClosed) {
             let item = await iterator.next();
-            if (item.done) break;
+            if (item.done || outputClosed) break;
             let request;
             try {
                 request = JSON.parse(item.value);
@@ -131,15 +201,14 @@ export async function runComponent(factory) {
                 else console.error(error);
                 if (!ready || typeof request?.id !== "string") { process.exitCode = 1; break; }
             } finally {
-                // V8 can keep the last iterator result and the decoded request
-                // alive throughout an idle wait. Release both before next().
                 item = undefined;
                 request = undefined;
             }
         }
+    } catch (error) {
+        if (!outputClosed) throw error;
     } finally {
-        lines.close();
-        for (const controller of active.values()) controller.abort(new Error("Component stdin closed"));
-        await iterator.return?.();
+        stopActive(new Error("Component stdin closed"));
+        await iterator.return();
     }
 }

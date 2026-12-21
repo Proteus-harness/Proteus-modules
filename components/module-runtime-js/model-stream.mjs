@@ -25,6 +25,29 @@ export function samplingInput(runtime, messages, tools, { model, instructions, t
     return { messages, request, window_tokens: limits.max_input_tokens, token_estimate: null, reason };
 }
 
+/** Read one attempt. Only a response or the retry decision may leave this frame. */
+async function attemptResponse(request, hostCall, signal, nextRetryDelay, retry) {
+    signal.throwIfAborted();
+    await hostCall("host.events.emit", { event: { ModelRequestPrepared: { model: request.model } } });
+    const cursor = await hostCall("host.model.stream.start", { request });
+    for (;;) {
+        signal.throwIfAborted();
+        const item = await hostCall("host.model.stream.next", cursor);
+        if (item.type === "message_completed") continue;
+        if (item.type === "response") return { response: item.response };
+        if (item.type !== "error") throw new Error("Unknown model stream item " + item.type);
+
+        const failure = item.failure;
+        const kind = failure.kind;
+        const retryable = kind === "stream_disconnected" || (kind != null && Object.hasOwn(kind, "retryable"));
+        const delay = retryable ? await nextRetryDelay(failure, retry) : undefined;
+        if (delay !== undefined) return { delay };
+        const error = new Error(failure.message);
+        error.modelFailure = failure;
+        throw error;
+    }
+}
+
 /**
  * Pi and OpenCode dispatch tools only after a terminal response. A failed
  * sampling attempt has made no tool effects; the request already includes
@@ -33,28 +56,10 @@ export function samplingInput(runtime, messages, tools, { model, instructions, t
  */
 export async function receiveModelResponse(request, { hostCall, signal }, nextRetryDelay) {
     for (let retry = 1; ; retry++) {
+        const result = await attemptResponse(request, hostCall, signal, nextRetryDelay, retry);
+        if (Object.hasOwn(result, "response")) return result.response;
+        // The completed attempt frame need not keep its cursor or failed payload alive.
         signal.throwIfAborted();
-        await hostCall("host.events.emit", { event: { ModelRequestPrepared: { model: request.model } } });
-        const cursor = await hostCall("host.model.stream.start", { request });
-        for (;;) {
-            signal.throwIfAborted();
-            const item = await hostCall("host.model.stream.next", cursor);
-            if (item.type === "message_completed") continue;
-            if (item.type === "response") return item.response;
-            if (item.type !== "error") throw new Error("Unknown model stream item " + item.type);
-
-            const failure = item.failure;
-            const kind = failure.kind;
-            const retryable = kind === "stream_disconnected" || (kind != null && Object.hasOwn(kind, "retryable"));
-            const delay = retryable ? await nextRetryDelay(failure, retry) : undefined;
-            if (delay === undefined) {
-                const error = new Error(failure.message);
-                error.modelFailure = failure;
-                throw error;
-            }
-            signal.throwIfAborted();
-            await sleep(delay, undefined, { signal });
-            break;
-        }
+        await sleep(result.delay, undefined, { signal });
     }
 }

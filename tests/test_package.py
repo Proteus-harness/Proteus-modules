@@ -82,6 +82,33 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(after["packages"]["two"], before)
         self.assertEqual(after["last_build"]["selected"], ["one"])
 
+    @unittest.skipUnless(os.name == "posix", "fixture uses a Cargo executable script")
+    def test_fresh_build_recovers_bad_generated_receipt(self):
+        item = self.packages["one"]
+        destination = package.index_path("release", self.root)
+        destination.parent.mkdir(parents=True)
+        records = [cargo_artifact(item, self.outputs["one"]),
+                   {"reason": "build-finished", "success": True}]
+        wire = "\n".join(map(json.dumps, records))
+        cargo = self.root / "cargo"
+        cargo.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({wire!r})\n")
+        cargo.chmod(0o755)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
+        for damaged in (b'{"packages":', b'\xff', b'[]', b'{"packages":[]}'):
+            destination.write_bytes(damaged)
+            with self.subTest(damaged=damaged, reuse=True):
+                with self.assertRaisesRegex(SystemExit, "rebuild .* without --no-build"):
+                    package._reuse_artifacts([item], root=self.root)
+                self.assertEqual(destination.read_bytes(), damaged)
+            with self.subTest(damaged=damaged, failed_build=True):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.build(["one"], status=101)
+                self.assertEqual(destination.read_bytes(), damaged)
+            with self.subTest(damaged=damaged, successful_build=True):
+                outputs = package._build_artifacts([item], env=env, root=self.root)
+                self.assertEqual(package._reuse_artifacts([item], root=self.root), outputs)
+                self.assertEqual(set(json.loads(destination.read_bytes())["packages"]), {"one"})
+
     def test_cargo_stdout_observation_has_no_build_or_publication_side_effects(self):
         selected = self.packages["one"]
         emitted = cargo_artifact(selected, self.outputs["one"].relative_to(self.root),
@@ -161,6 +188,154 @@ class PackageTests(unittest.TestCase):
             outputs = package._build_artifacts([item], "release", env=env, root=self.root)
         self.assertEqual(outputs["one"].path, self.outputs["one"])
         self.assertTrue(acknowledged.exists())
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses a Cargo executable script")
+    def test_build_reads_utf8_cargo_diagnostics_without_a_utf8_locale(self):
+        item = self.packages["one"]
+        notice = "warning: сообщение λ\n"
+        records = (
+            {"reason": "compiler-message", "message": {"rendered": notice}},
+            cargo_artifact(item, self.outputs["one"].relative_to(self.root),
+                           manifest=item.manifest.relative_to(self.root)),
+            {"reason": "build-finished", "success": True},
+        )
+        wire = "\n".join(json.dumps(row, ensure_ascii=False) for row in records).encode()
+        cargo = self.root / "cargo"
+        cargo.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write({wire!r})\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+        script = (
+            "import codecs, locale, runpy, sys\n"
+            "from pathlib import Path\n"
+            "assert not sys.flags.utf8_mode\n"
+            "assert codecs.lookup(locale.getpreferredencoding(False)).name == 'ascii'\n"
+            "runpy.run_path(sys.argv[1])['main'](['--package', 'one', '--print-artifacts'], "
+            "root=Path(sys.argv[2]))\n"
+        )
+        env = dict(os.environ, LC_ALL="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0",
+                   PYTHONIOENCODING="utf-8",
+                   PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
+        result = subprocess.run([sys.executable, "-c", script, package.__file__, str(self.root)],
+                                env=env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual(json.loads(result.stdout), {"one": str(self.outputs["one"])})
+        self.assertIn(notice.encode(), result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses POSIX flock and a Cargo script")
+    def test_parallel_builds_preserve_disjoint_receipts(self):
+        import fcntl
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, local
+
+        # Both real subprocesses compile into different target directories.
+        # Substitute only Cargo's emitted records; use the actual package IO.
+        targets = {identity: self.root / f"{identity}-target" for identity in self.packages}
+        outputs = {}
+        records = {}
+        for identity, item in self.packages.items():
+            target = targets[identity]
+            binary = target / "release" / item.binary
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(identity.encode())
+            outputs[identity] = binary
+            records[item.binary] = (str(target), [
+                cargo_artifact(item, binary), {"reason": "build-finished", "success": True},
+            ])
+        cargo = self.root / "cargo"
+        cargo.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"records = {records!r}\n"
+            "target, events = records[sys.argv[sys.argv.index('-p') + 1]]\n"
+            "assert target == sys.argv[sys.argv.index('--target-dir') + 1]\n"
+            "for event in events: print(json.dumps(event))\n"
+        )
+        cargo.chmod(0o755)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
+
+        at_first_publish = Event()
+        second_attempted = Event()
+        release_first = Event()
+        caller = local()
+        original_publish = package.atomic_json
+        original_flock = fcntl.flock
+
+        def observe_lock(fd, operation):
+            if caller.identity == "two":
+                second_attempted.set()
+            return original_flock(fd, operation)
+
+        def pause_first_publish(value, destination):
+            if caller.identity == "one":
+                at_first_publish.set()
+                if not release_first.wait(10):
+                    raise TimeoutError("first receipt was not released")
+            original_publish(value, destination)
+            if caller.identity == "two":
+                # Without the lock the second receipt actually publishes here,
+                # before the first replaces it with its stale snapshot.
+                second_attempted.set()
+
+        def build(identity):
+            caller.identity = identity
+            return package._build_artifacts(
+                [self.packages[identity]], "release", targets[identity], env=env, root=self.root,
+            )
+
+        with (patch.object(package, "atomic_json", side_effect=pause_first_publish),
+              patch.object(fcntl, "flock", side_effect=observe_lock),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            first = pool.submit(build, "one")
+            try:
+                self.assertTrue(at_first_publish.wait(10), "first build never reached publication")
+                second = pool.submit(build, "two")
+                self.assertTrue(second_attempted.wait(10), "second build never reached publication")
+            finally:
+                release_first.set()
+            self.assertEqual(first.result(timeout=10)["one"].path, outputs["one"])
+            self.assertEqual(second.result(timeout=10)["two"].path, outputs["two"])
+
+        def reuse():
+            return package._reuse_artifacts(list(self.packages.values()), "release", self.root)
+        self.assertEqual({identity: artifact.path for identity, artifact in reuse().items()}, outputs)
+        outputs["two"].write_bytes(b"changed artifact")
+        with self.assertRaisesRegex(SystemExit, "recorded artifact bytes have changed"):
+            reuse()
+
+    @unittest.skipIf(os.name == "nt", "fixture distinguishes POSIX process signals")
+    def test_build_stops_child_after_diagnostic_consumer_closes(self):
+        item = self.packages["one"]
+        payload = {"reason": "compiler-message", "message": {"rendered": "fixture diagnostic"}}
+        popen = subprocess.Popen
+
+        class ClosedDiagnostics(StringIO):
+            def write(self, value):
+                if value == "fixture diagnostic":
+                    raise BrokenPipeError("diagnostic receiver closed")
+                return super().write(value)
+
+        for ignore_term, expected in ((False, -15), (True, -9)):
+            with self.subTest(ignore_term=ignore_term):
+                setup = "signal.signal(signal.SIGTERM, signal.SIG_IGN); " if ignore_term else ""
+                code = ("import signal,sys,time; " + setup
+                        + "print(sys.argv[1], flush=True); time.sleep(2)")
+                command = [sys.executable, "-c", code, json.dumps(payload)]
+                children = []
+
+                def launch(_command, **kwargs):
+                    child = popen(command, **kwargs)
+                    children.append(child)
+                    return child
+
+                with (patch.object(package.subprocess, "Popen", side_effect=launch),
+                      patch.object(package.sys, "stderr", ClosedDiagnostics()),
+                      self.assertRaisesRegex(BrokenPipeError, "diagnostic receiver closed")):
+                    package._build_artifacts([item], root=self.root)
+                self.assertEqual(len(children), 1)
+                self.assertEqual(children[0].returncode, expected)
+                self.assertFalse(package.index_path("release", self.root).exists())
 
     def test_failed_build_never_replaces_recorded_outputs(self):
         self.build(["one"])
@@ -329,6 +504,38 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(manifest["model_connections"], [preset])
         self.assertEqual(manifest["exports"], {"model": ["*"]})
         self.assertEqual(manifest["model_connections"][0]["module_id"], "my-service")
+
+    def test_stock_model_presets_and_metadata_are_utf8_under_ascii_locale(self):
+        root = Path(package.__file__).resolve().parent
+        component = self.root / "components/one"
+        (component / "exports.json").write_text(json.dumps({"model": ["*"]}), encoding="utf-8")
+        presets = root / "components/model-pack-module/model-connections.json"
+        (component / "model-connections.json").write_bytes(presets.read_bytes())
+        script = """
+from pathlib import Path
+from runpy import run_path
+import json, sys
+
+packager = run_path(sys.argv[1])
+root, binary = map(Path, sys.argv[2:])
+assert sys.flags.utf8_mode == 0
+item = packager['load_package']('one', packager['package_index'](root)['one'])
+destination = root / 'runtime'
+packager['install'](item, binary, destination, root)
+manifest = destination / 'share/modules/one/module.json'
+expected = json.loads((root / 'components/one/model-connections.json').read_bytes())
+assert json.loads(manifest.read_bytes().decode('utf-8'))['model_connections'] == expected
+atomic = root / 'generated.json'
+packager['atomic_json']({'title': expected[0]['description']}, atomic)
+assert expected[0]['description'].encode('utf-8') in atomic.read_bytes()
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script, str(root / "package.py"), str(self.root),
+             str(self.outputs["one"])],
+            env={**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"},
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
 
     def test_invalid_or_unexported_creation_presets_are_rejected_before_install(self):
         component = self.root / "components/one"

@@ -225,3 +225,58 @@ test("a stalled optional budget request preserves successful Go meters", async (
         });
     });
 });
+
+test("clock rollback refreshes Go meters and coalesces same-credential readers", async () => {
+    const start = Date.parse("2026-11-01T12:00:00Z");
+    let now = start, usageReads = 0, budgetReads = 0;
+    await withOverride(Date, "now", () => now, async () => {
+        await withFetch(async url => {
+            if (!url.includes("/usage")) {
+                budgetReads++;
+                return response([]);
+            }
+            usageReads++;
+            const current = structuredClone(usage);
+            if (usageReads > 1) current.usage.rolling = { ...meter(100), status: "rate-limited" };
+            return response(current);
+        }, async () => {
+            const read = createGoQuotaReader();
+            const load = () => read(readKey, controller().signal);
+            const first = await load();
+            assert.equal(first.buckets[0].allowed, true);
+            now += 29_999;
+            assert.deepEqual(await load(), first);
+            assert.deepEqual([usageReads, budgetReads], [1, 1]);
+
+            now = start - 3_600_000;
+            const [one, two] = await Promise.all([load(), load()]);
+            assert.deepEqual([usageReads, budgetReads], [2, 2]);
+            assert.equal(one.observed_at, Math.floor(now / 1000));
+            assert.equal(one.buckets[0].allowed, false);
+            assert.deepEqual(one, two);
+            assert.notEqual(one.buckets, two.buckets);
+            assert.deepEqual(await load(), one);
+            assert.deepEqual([usageReads, budgetReads], [2, 2]);
+        });
+    });
+});
+
+test("a failed refresh cannot revive an expired quota when the clock is corrected", async () => {
+    const start = Date.parse("2026-11-01T12:00:00Z");
+    let now = start, usageReads = 0;
+    await withOverride(Date, "now", () => now, async () => {
+        await withFetch(async url => {
+            if (!url.includes("/usage")) return response([]);
+            return ++usageReads === 1 ? response(usage) : response({}, 401);
+        }, async () => {
+            const read = createGoQuotaReader();
+            const load = () => read(readKey, controller().signal);
+            assert.equal((await load()).buckets[0].allowed, true);
+            now = start + 30_000;
+            await assert.rejects(load(), /HTTP 401/);
+            now = start + 5_000;
+            await assert.rejects(load(), /HTTP 401/);
+            assert.equal(usageReads, 3);
+        });
+    });
+});

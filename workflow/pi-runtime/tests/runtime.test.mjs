@@ -4,6 +4,7 @@ import { message, reply, toolReply } from "../../../tests/fixtures/workflow-mode
 import { preparation, preparationFromJsonLine } from "../compaction.mjs";
 import { workflow } from "../loop.mjs";
 import { checkpointedRead } from "../../../tests/fixtures/workflow-bound-read.mjs";
+import { canonical } from "../../../components/module-runtime-js/canonical.mjs";
 const request = {
     model: { provider: "openai_codex", model: "gpt-6.1-sol" },
     reasoning: { effort: "high", summary: true },
@@ -47,7 +48,8 @@ test("Pi compact uses the bound model and retains the latest user turn", async (
 test("Pi compact no-op skips plain user text but still reports the first unsupported row", async () => {
     const plain = message("User", "keep this input");
     const bad = payload => ({ ...plain, parts: [{ ...plain.parts[0], payload }] });
-    const first = bad({ FileRef: { path: "description only" } });
+    const pathOnly = bad({ FileRef: { path: "description only" } });
+    const first = bad({ FileRef: { path: 42 } });
     const later = bad({ Other: {} });
     const compact = messages => preparationFromJsonLine({
         event: {
@@ -59,7 +61,7 @@ test("Pi compact no-op skips plain user text but still reports the first unsuppo
         signal: new AbortController().signal,
         hostCall() { throw new Error("Below-threshold preparation must not call the host"); },
     });
-    assert.deepEqual(await compact([plain]), { result: { action: "continue" } });
+    assert.deepEqual(await compact([plain, pathOnly]), { result: { action: "continue" } });
     await assert.rejects(compact([plain, first, later]), /Unsupported Pi message part: FileRef/);
 });
 
@@ -124,9 +126,13 @@ test("upstream loop dispatches the model call once through the bound registry an
 });
 
 test("Pi estimates use Core's count without overwriting saved native counters", async () => {
-    for (const legacy of [false, true]) {
+    for (const [legacy, usage] of [
+        [false, { input: 10, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 17 }],
+        [true, { input: 10, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 17 }],
+        [false, null],
+        [true, null],
+    ]) {
         const prior = message("Assistant", "original");
-        const usage = { input: 10, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 17 };
         prior.metadata = { pi_native: legacy ? { content: [], usage } : { header: { usage } } };
         const history = [prior, message("User", "next")];
         const original = structuredClone(history);
@@ -160,9 +166,110 @@ test("Pi estimates use Core's count without overwriting saved native counters", 
             },
         );
         assert.equal(result.status, "success", JSON.stringify(result.failure));
-        assert.ok(estimate >= 101);
+        assert.equal(estimate, 102);
         assert.deepEqual(prepared, original);
         assert.deepEqual(requested, original);
         assert.deepEqual(history, original);
     }
 });
+
+test("Pi continuation samples a saved trailing tool result once and still checkpoints new ones", async () => {
+    const old = { id: "saved-read", name: "read", args: { path: "old.txt" }, surface: "function", raw_arguments: null };
+    const fresh = { ...old, id: "fresh-read", args: { path: "new.txt" } };
+    const oldResult = { call_id: old.id, ok: true, output: "saved text", error: null, content: [], metadata: { unchanged: true } };
+    const stored = {
+        id: "committed-result", role: "Tool", phase: null, name: null, tool_call_id: old.id, metadata: null,
+        parts: [{ part_id: "committed-part", provenance: "tool", scope: "conversation", payload: { ToolResult: { result: oldResult } } }],
+    };
+    const history = [message("User", "continue reading"), toolReply(old).messages[0], stored];
+    const snapshots = [], effects = [], checkpoints = [];
+    const read = checkpointedRead();
+    const tool = { name: "read", description: "Read a file", input_schema: {
+        type: "object", properties: { path: { type: "string" } }, required: ["path"],
+    } };
+    let sampled;
+    const result = await workflow({
+        task: { cwd: "/work", text: "continue reading" }, history,
+        runtime: { instructions: [], model_ref: request.model, reasoning: request.reasoning },
+    }, {
+        signal: new AbortController().signal,
+        async hostCall(method, p) {
+            if (method === "host.events.emit") return {};
+            if (method === "host.context.build") return { chunks: [] };
+            if (method === "host.tools.select") return { output: { tools: [tool] } };
+            if (method === "host.context.prepare")
+                return { output: { messages: p.input.messages, changed: false }, target: null };
+            if (method === "host.model.stream.start") {
+                snapshots.push(structuredClone(p.request.messages));
+                sampled = snapshots.length === 1 ? toolReply(fresh) : reply("done");
+                return { stream_id: "fixture" };
+            }
+            if (method === "host.model.stream.next") return { type: "response", response: sampled };
+            if (method === "host.history.checkpoint") {
+                checkpoints.push(structuredClone(p.history.new_messages));
+                return read.checkpoint(p);
+            }
+            if (method === "host.tools.execute") return read.execute(p, call => effects.push(call.id));
+            throw new Error(method);
+        },
+    });
+    assert.equal(result.status, "success", JSON.stringify(result.failure));
+    assert.deepEqual(snapshots[0], history, "the saved tool result is not emitted twice into the model history");
+    assert.deepEqual(snapshots[1].filter(m => m.tool_call_id === old.id), [stored]);
+    assert.deepEqual(effects, [fresh.id]);
+    assert.equal(result.result.new_messages.filter(m => m.tool_call_id === fresh.id).length, 1);
+    assert.ok(checkpoints.length > 0 && checkpoints.every(items => items.every(m => m.tool_call_id !== old.id)));
+});
+
+for (const trailingUser of [false, true]) {
+    test("Pi samples the persisted tool result once with a " + (trailingUser ? "user" : "tool") + " tail", async () => {
+        const makeCall = (id, path) => ({ id, name: "read", args: { path }, surface: "function", raw_arguments: null });
+        const oldCall = makeCall("old", "old.txt");
+        const newCall = makeCall("new", "new.txt");
+        const persisted = { call_id: oldCall.id, ok: true, output: "test result", error: null,
+            content: [], metadata: { already_saved: true } };
+        const history = [message("User", "read"), toolReply(oldCall).messages[0],
+            canonical("Tool", { ToolResult: { result: persisted } }, "tool")];
+        if (trailingUser) history.push(message("User", "continue"));
+        const initial = structuredClone(history);
+        const tool = { name: "read", description: "Read a file",
+            input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } };
+        const results = (rows) => rows.flatMap(row => row.parts.flatMap(({ payload }) =>
+            payload.ToolResult ? [payload.ToolResult.result] : []));
+        const read = checkpointedRead();
+        const samples = [], order = [];
+        const output = await workflow({
+            task: { cwd: "/work", text: "continue" }, history,
+            runtime: { instructions: [], model_ref: request.model, reasoning: request.reasoning },
+        }, {
+            signal: new AbortController().signal,
+            async hostCall(method, params) {
+                if (method === "host.events.emit") return {};
+                if (method === "host.context.build") return { chunks: [] };
+                if (method === "host.tools.select") return { output: { tools: [tool] } };
+                if (method === "host.context.prepare") return { output: { changed: false }, target: null };
+                if (method === "host.model.stream.start") {
+                    samples.push(structuredClone(params.request.messages));
+                    order.push("sample");
+                    return { stream_id: String(samples.length) };
+                }
+                if (method === "host.model.stream.next")
+                    return { type: "response", response: samples.length === 1 ? toolReply(newCall) : reply("done") };
+                if (method === "host.history.checkpoint")
+                    return read.checkpoint(params, bindings => { if (bindings.length) order.push("bind"); });
+                if (method === "host.tools.execute")
+                    return read.execute(params, call => { assert.deepEqual(call, newCall); order.push("execute"); });
+                throw new Error(method);
+            },
+        });
+        assert.equal(output.status, "success", JSON.stringify(output.failure));
+        assert.equal(output.result.output.text, "done");
+        assert.deepEqual(order, ["sample", "bind", "execute", "sample"]);
+        assert.deepEqual(history, initial);
+        assert.deepEqual(samples[0], initial);
+        assert.deepEqual(results(samples[1]).map(({ call_id, output }) => [call_id, output]),
+            [["old", "test result"], ["new", "test result"]]);
+        assert.deepEqual(results(output.result.new_messages).map(({ call_id, output }) => [call_id, output]),
+            [["new", "test result"]]);
+    });
+}

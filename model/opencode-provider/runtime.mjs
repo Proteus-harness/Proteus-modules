@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { Effect, Layer } from '../../workflow/opencode-runtime/node_modules/effect/dist/index.js';
 import { LayerNode } from '../../workflow/opencode-runtime/node_modules/@opencode/util/dist/effect/layer-node.js';
 import { FSUtil } from '../../workflow/opencode-runtime/node_modules/@opencode/util/dist/fs-util.js';
@@ -82,7 +83,14 @@ function snapshotReader(providerID, load, now, cacheMs, packaged = false, retain
     let cache, pending;
     async function snapshot(signal) {
         signal?.throwIfAborted();
-        if (cache && now() - cache.at < cacheMs) return cache.value;
+        if (cache) {
+            if (packaged) return cache.value;
+            const age = now() - cache.at;
+            if (age >= 0 && age < cacheMs) return cache.value;
+            // A missed live TTL retires this generation before loading another.
+            // A stalled refresh must not retain it or let a clock rollback revive it.
+            cache = undefined;
+        }
         const join = pending ??= metadataReads('Catalog lookup canceled', 'Catalog readers canceled');
         const reader = join(providerID, signal, (controller, current) => {
             // A later or in-flight seed normalization cannot change this live flight.
@@ -102,7 +110,7 @@ function snapshotReader(providerID, load, now, cacheMs, packaged = false, retain
                     if (packaged) ids.set(model.id, model);
                     else ids.add(model.id);
                 }
-                const result = packaged ? { source: value, byId: ids } : value;
+                const result = packaged ? { source: value, byId: ids } : { source: value, lastModelIndex: undefined };
                 if (current()) {
                     const fits = cacheable(value);
                     if (packaged && !fits) throw new Error('OpenCode packaged model catalog exceeds the retention budget');
@@ -124,7 +132,8 @@ function snapshotReader(providerID, load, now, cacheMs, packaged = false, retain
 // Private path token: only the in-memory scoped FSUtil below can open it.
 const seedFile = 'proteus:opencode:packaged-model-catalog';
 
-export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cacheMs = CACHE_MS } = {}) {
+// Catalog freshness uses monotonic elapsed time rather than the wall clock.
+export function createNativeRuntime(config, { loadSnapshots, now = () => performance.now(), cacheMs = CACHE_MS } = {}) {
     const providerID = config.provider;
     // A covered exact model always resolves from this package, regardless of
     // previous RPC order, which Worker is alive, or a later remote catalog miss.
@@ -172,12 +181,21 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
         let snap = bundle?.source;
         let model = packagedModel(bundle, id);
         // Environment lookup only needs the provider generation, even on a live model miss.
-        if (!project) return model ? snap : snapshot(signal);
+        if (!project) return model ? snap : (await snapshot(signal)).source;
         if (!model) {
-            snap = await snapshot(signal);
-            model = snap.models.find(model => model.id === id);
+            const live = await snapshot(signal);
+            snap = live.source;
+            // Describe and sampling usually ask for the same model. Keep
+            // only its array position, owned by this exact live generation.
+            let index = live.lastModelIndex;
+            model = index === undefined ? undefined : snap.models[index];
+            if (!model || model.id !== id) {
+                index = snap.models.findIndex(row => row.id === id);
+                model = index < 0 ? undefined : snap.models[index];
+            }
             if (!model || model.providerID !== providerID) throw new Error('OpenCode model unavailable: ' + id);
             if (!supportsChat(model)) throw new Error('OpenCode model does not support canonical chat: ' + id);
+            live.lastModelIndex = index;
         }
         return project(model, snap.info);
     }
@@ -187,7 +205,7 @@ export function createNativeRuntime(config, { loadSnapshots, now = Date.now, cac
     }
     return {
         async catalog(signal) {
-            const live = await snapshot(signal);
+            const { source: live } = await snapshot(signal);
             const models = live.models.filter(eligible);
             const bundle = seed && models.length ? await seed(signal) : undefined;
             const local = bundle?.source === live ? undefined : bundle;

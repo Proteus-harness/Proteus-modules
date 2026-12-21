@@ -678,3 +678,127 @@ fn search_terms_keep_request_order_and_utf8_fallback() {
         }
     }
 }
+#[test]
+fn unfit_context_payloads_are_released_before_the_next_provider() {
+    use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    struct ProbeAlloc;
+    static TRACKED: AtomicUsize = AtomicUsize::new(0);
+    #[global_allocator]
+    static ALLOCATOR: ProbeAlloc = ProbeAlloc;
+
+    // Track only the fixture string's own allocation, not process or suite heap.
+    unsafe impl GlobalAlloc for ProbeAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let _ = TRACKED.compare_exchange(ptr as usize, 0, Relaxed, Relaxed);
+            unsafe { System.dealloc(ptr, layout) };
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let new = unsafe { System.realloc(ptr, layout, size) };
+            if !new.is_null() {
+                let _ = TRACKED.compare_exchange(ptr as usize, new as usize, Relaxed, Relaxed);
+            }
+            new
+        }
+    }
+
+    const LARGE: usize = 4 * 1024 * 1024;
+    struct FixtureHost {
+        calls: AtomicUsize,
+        live_bytes: AtomicUsize,
+        overflow_rules: bool,
+    }
+    impl ContextBuilderModuleHost for FixtureHost {
+        fn context_provider_json(&self, _: String, _: String) -> ProcessModuleResult<String> {
+            unreachable!("uses the typed callback")
+        }
+        fn context_provider_chunks(
+            &self,
+            req: ProcessContextProviderInput,
+        ) -> ProcessModuleResult<Vec<ContextChunk>> {
+            match (self.calls.fetch_add(1, Relaxed), req.provider_id.as_str()) {
+                (0, "first") => {
+                    let content = "x".repeat(LARGE);
+                    TRACKED.store(content.as_ptr() as usize, Relaxed);
+                    let mut impossible = ContextChunk::new("huge", content).with_score(1.0);
+                    if self.overflow_rules {
+                        impossible =
+                            impossible.with_metadata(json!({"provider":"project_instructions"}));
+                    }
+                    Ok(vec![
+                        impossible,
+                        ContextChunk::new("first-small", "ab").with_score(0.5),
+                    ])
+                }
+                (1, "next") => {
+                    self.live_bytes
+                        .store(if TRACKED.load(Relaxed) == 0 { 0 } else { LARGE }, Relaxed);
+                    Ok(vec![
+                        ContextChunk::new("next-ranked", "é").with_score(0.9),
+                        ContextChunk::new("rules", "123")
+                            .with_metadata(json!({"provider":"project_instructions"})),
+                        ContextChunk::new("empty", ""),
+                    ])
+                }
+                _ => panic!("provider order changed"),
+            }
+        }
+    }
+
+    for (builder, expected_profile) in [
+        (ContextBuilder::RepoAware, None),
+        (ContextBuilder::Codex, Some("codex_context")),
+    ] {
+        for overflow_rules in [false, true] {
+            let mut host = FixtureHost {
+                calls: AtomicUsize::new(0),
+                live_bytes: AtomicUsize::new(0),
+                overflow_rules,
+            };
+            let input = ContextBuilderModuleInput {
+                task: AgentTask::new("inspect", ".".into()),
+                config: json!({"providers":["first","next"],"max_context_bytes":5}),
+                attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
+                    proteus_contracts::domain::new_execution_id(),
+                ),
+            };
+            let result = builder.build_json(serde_json::to_string(&input).unwrap(), &mut host);
+            assert_eq!(host.calls.load(Relaxed), 2);
+            assert_eq!(
+                TRACKED.load(Relaxed),
+                0,
+                "must release payload at completion"
+            );
+            if overflow_rules {
+                assert_eq!(host.live_bytes.load(Relaxed), LARGE);
+                assert!(result.unwrap_err().message.contains(
+                    "max_context_bytes (5) cannot fit loaded project instructions (4194304 bytes)",
+                ));
+            } else {
+                let bundle: Value = serde_json::from_str(&result.unwrap()).unwrap();
+                let chunks = bundle["chunks"].as_array().unwrap();
+                assert_eq!(chunks.len(), 3);
+                assert_eq!(chunks[0]["source"], "next-ranked");
+                assert_eq!(chunks[1]["source"], "rules");
+                assert_eq!(chunks[2]["source"], "empty");
+                assert_eq!(
+                    chunks[0]["metadata"]["context_profile"].as_str(),
+                    expected_profile
+                );
+                assert_eq!(bundle["token_estimate"], 3);
+                let bytes = host.live_bytes.load(Relaxed);
+                println!("between providers, still-live unfit content: {bytes} bytes");
+                assert_eq!(bytes, 0, "previous provider's oversized payload still live");
+            }
+        }
+    }
+}

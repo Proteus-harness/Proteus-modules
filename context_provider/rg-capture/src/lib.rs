@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, BufRead, BufReader, Read},
+    ops::ControlFlow,
     process::{ChildStdout, Command, ExitStatus, Stdio},
     sync::mpsc::{self, TryRecvError},
     time::{Duration, Instant},
@@ -9,11 +10,24 @@ use std::{
 
 /// Visit decoded lines until `max_results` have been accepted or EOF is reached.
 pub fn visit_bounded_lines(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     max_results: usize,
     retained_line_capacity: usize,
     mut accept: impl FnMut(&str) -> bool,
 ) -> io::Result<usize> {
+    visit_bounded_lines_until(reader, max_results, retained_line_capacity, |line| {
+        ControlFlow::Continue(accept(line))
+    })
+    .map(|(count, _)| count)
+}
+
+/// Like visit_bounded_lines, with an early stop that does not count the current line.
+pub fn visit_bounded_lines_until(
+    mut reader: impl BufRead,
+    max_results: usize,
+    retained_line_capacity: usize,
+    mut accept: impl FnMut(&str) -> ControlFlow<(), bool>,
+) -> io::Result<(usize, bool)> {
     let mut line = String::new();
     let mut accepted = 0;
     while accepted < max_results {
@@ -30,9 +44,12 @@ pub fn visit_bounded_lines(
             Some(text) => text.strip_suffix('\r').unwrap_or(text),
             None => line.as_str(),
         };
-        accepted += usize::from(accept(text));
+        match accept(text) {
+            ControlFlow::Continue(include) => accepted += usize::from(include),
+            ControlFlow::Break(()) => return Ok((accepted, true)),
+        }
     }
-    Ok(accepted)
+    Ok((accepted, false))
 }
 
 /// Run the existing rg command with concurrent stderr draining (retain 8 KiB).

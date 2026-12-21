@@ -79,11 +79,14 @@ function canonicalPrompt(message) {
 
 /** Run the pinned complete service, redirecting every external effect to Core. */
 export async function runNativeCompaction(context, template, config, { hostCall, signal }, reason = "auto") {
-    let completed, triggerTokens, hostFailure;
+    let completed, triggerTokens, callbackFailureData;
     let prepared = false;
     const llm = {
         stream: request => Stream.unwrap(Effect.tryPromise({ try: async () => {
             signal.throwIfAborted();
+            // Native compaction may shrink and try again. A later attempt
+            // must not report an earlier callback's failure as its own.
+            callbackFailureData = undefined;
             const response = await hostCall("host.model.complete", { request: {
                 ...template, instructions: request.system.map(part => nativeSystemInstruction(part.text)),
                 operation: "Complete",
@@ -97,8 +100,8 @@ export async function runNativeCompaction(context, template, config, { hostCall,
             if (!finish) throw new Error(`OpenCode compaction unsupported model finish ${response.finish_reason}`);
             return Stream.fromIterable([LLMEvent.textDelta({ id: "summary", text }), LLMEvent.finish({ reason: { normalized: finish } })]);
         }, catch: error => {
-            hostFailure = error;
-            return error?.data?.kind === "context_window_exceeded" ?
+            callbackFailureData = error?.data;
+            return callbackFailureData?.kind === "context_window_exceeded" ?
                 new AIError({ reason: new InvalidRequestError({ message: error.message, classification: "context-overflow" }) }) :
                 { error: { type: "compaction.model-failed", message: error.message ?? String(error) } };
         } })),
@@ -137,13 +140,13 @@ export async function runNativeCompaction(context, template, config, { hostCall,
     signal.throwIfAborted();
     if (outcome.status === "failed") {
         const error = new Error(`OpenCode compaction ${outcome.error.type}: ${outcome.error.message}`);
-        if (hostFailure?.data) error.data = hostFailure.data;
+        if (callbackFailureData) error.data = callbackFailureData;
         throw error;
     }
     return { outcome, completed, triggerTokens };
 }
 
-export function createCompactionExport(binding) {
+export function createCompactionExport(binding, { jsonLineInput = false } = {}) {
     const manifest = fixedManifest(binding, { slot: "hook", module_id: "opencode_compact" }, "ordered_many");
     const config = validateConfig(binding.module_config);
     manifest.config_schema = configSchema;
@@ -156,12 +159,21 @@ export function createCompactionExport(binding) {
             invocation.signal.throwIfAborted();
             const input = { ...event.input, messages: event.output.messages,
                 token_estimate: event.output.changed ? event.output.token_estimate : event.input.token_estimate };
-            const context = await nativeContext(input, input.messages, config);
-            const promptEstimate = estimatePrompt(context);
+            // The stock broker's detached history may yield to receive Stop.
+            // Keep the direct callback API's existing projection timing.
+            const context = await nativeContext(input, input.messages, config, undefined,
+                jsonLineInput ? invocation.signal : undefined);
             const reason = input.reason === "manual" ? "manual" : ["overflow", "context_window_exceeded"].includes(input.reason) ? "overflow" : "auto";
+            // On this detached, unmeasured path the pinned native due check
+            // already runs the estimator before any model request. The hook
+            // only needs the components if it actually returns a checkpoint.
+            const nativeEstimates = jsonLineInput && input.token_estimate == null && reason === "auto"
+                && config.auto !== false && !context.messages.some(message => message.type === "compaction" || message.tokens !== undefined);
+            const before = nativeEstimates ? undefined : estimatePrompt(context);
             const { outcome, completed, triggerTokens } = await runNativeCompaction(context, input.request, config, invocation, reason);
             if (outcome.status === "skipped") return { result: { action: "continue" } };
             if (!completed || !completed.text.trim()) throw new Error("Native provider compaction requires a provider-context operation; no local summary was substituted");
+            const promptEstimate = before ?? estimatePrompt(context);
             const native = { type: "compaction", status: "completed", summary: completed.text, recent: completed.recent };
             const serialized = toLLMMessages([{ ...native, id: "checkpoint" }], context.model.ref)[0].content[0].text;
             const checkpoint = canonical("User", { Text: { text: serialized } }, "compactor");

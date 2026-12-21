@@ -1020,3 +1020,71 @@ fn workspace_health_checks_metadata_without_loading_archive_rows() {
     assert!(service.execute(request).is_err());
     assert_eq!(crate::diagnostics::get().decoded, 0);
 }
+
+#[test]
+fn a_rejected_attachment_retry_does_not_publish_a_new_object() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let fixtures = backends().into_iter().map(Fixture::new);
+    #[cfg(all(unix, feature = "private-conversation"))]
+    let fixtures = fixtures.chain([Fixture::with_service(StorageService::conversation())]);
+    for f in fixtures {
+        let operation_id = uuid::Uuid::new_v4();
+        let current = b"attachment originally submitted";
+        let another = b"different local attachment submitted after an ambiguous reply";
+        let request = |operation_id, bytes: &[u8]| PutBlob {
+            lease: f.lease.clone(),
+            operation_id,
+            data_base64: STANDARD.encode(bytes),
+            expected: StorageBlobRef {
+                sha256: crate::io::sha256_hex(bytes),
+                bytes: bytes.len() as u64,
+            },
+        };
+        let first = request(operation_id, current);
+        let accepted = f.service.execute(first.clone()).unwrap();
+        let Blob {
+            local_path: Some(path),
+            ..
+        } = &accepted
+        else {
+            panic!("expected original attachment");
+        };
+        let ledger = f
+            .descriptor
+            .local_path
+            .as_ref()
+            .unwrap()
+            .join(".storage-metadata.json");
+        let receipt = std::fs::read(&ledger).unwrap();
+        let rejected_path = path.with_file_name(crate::io::sha256_hex(another));
+        assert!(!rejected_path.exists());
+        let err = f
+            .service
+            .execute(request(operation_id, another))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "metadata operation id conflicts with earlier content"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), current);
+        assert_eq!(std::fs::read(&ledger).unwrap(), receipt);
+        assert!(
+            !rejected_path.exists(),
+            "the rejected retry published a new attachment"
+        );
+
+        // Exact retry is still able to recover the known attachment after a
+        // local file loss, without changing the accepted receipt.
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(f.service.execute(first).unwrap(), accepted);
+        assert_eq!(std::fs::read(path).unwrap(), current);
+        assert_eq!(std::fs::read(&ledger).unwrap(), receipt);
+        assert!(
+            matches!(f.service.execute(request(uuid::Uuid::new_v4(), another)).unwrap(),
+            Blob { local_path: Some(path), .. } if path == rejected_path)
+        );
+    }
+}

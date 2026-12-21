@@ -43,9 +43,10 @@ export function instructionEvents(messages = []) {
     return events;
 }
 
-export function projectInstructions(messages, model) {
+export function projectInstructions(messages, model, { omitUnchanged = false } = {}) {
     // Rebuild the derived projection so a repeated BeforeModel is idempotent.
-    const source = [];
+    let source = omitUnchanged ? undefined : [];
+    let prefix = 0;
     const seen = new Set();
     const events = [];
     const eligible = message => !message.metadata?.[PROJECTED];
@@ -53,14 +54,22 @@ export function projectInstructions(messages, model) {
     if (!Array.isArray(messages) || messages.some(message => message == null)) {
         return messages.filter(eligible);
     }
-    const append = message => {
-        if (!eligible(message)) return;
-        source.push(message);
+    const append = (message, index) => {
+        // Keep the dense unchanged prefix in the original history. Sparse
+        // input or the first edit makes the replacement array necessary.
+        if (!source && index !== prefix) source = messages.slice(0, prefix);
+        if (!eligible(message)) {
+            source ??= messages.slice(0, index);
+            return;
+        }
+        if (source) source.push(message);
+        else prefix++;
         events.length = 0;
         collectInstructionEvents(message, events);
         for (const [index, event] of events.entries()) {
             const paths = event.metadata?.instruction?.paths ?? [];
             if (paths.every(path => seen.has(path))) continue;
+            source ??= messages.slice(0, prefix);
             for (const path of paths) seen.add(path);
             const id = instructionId(`${message.id}:${index}:opencode-instructions`);
             const [native] = toLLMMessages([{ ...event, id }], nativeModelRef(model));
@@ -75,5 +84,6 @@ export function projectInstructions(messages, model) {
         }
     };
     messages.forEach(append);
-    return source;
+    // A trailing hole also shortens the replacement supplied by forEach.
+    return source ?? (prefix === messages.length ? undefined : messages.slice(0, prefix));
 }

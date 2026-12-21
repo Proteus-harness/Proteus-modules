@@ -72,3 +72,20 @@ test("only the model indexes calls after the first result in a row", () => {
     assert.deepEqual(piMessages(messages, {}).map(m => m.toolName), ["before", "before", "prefix", "prefix"]);
     assert.equal(piModelProjector({})(row(result)).toolName, "fallback");
 });
+
+test("Pi model history examines each canonical part only once without dropping later tool names", () => {
+    let visits = 0;
+    const part = payload => ({ get payload() { visits++; return payload; } });
+    const user = { role: "User", parts: [part({ Text: { text: "inspect" } })] };
+    const tool = (id, name) => part({ ToolCall: { call: { id, name, args: {} } } });
+    const result = id => part({ ToolResult: { result: { call_id: id, ok: true, output: "ok", content: [] } } });
+    const row = (...parts) => ({ role: "Tool", name: "fallback", parts });
+    const messages = [user, { role: "Assistant", parts: [tool("earlier", "read")] },
+        row(tool("same", "prefix"), result("same"), tool("same", null), tool("later", "grep")),
+        row(result("earlier")), row(result("later"))];
+    const project = piModelProjector({});
+    const projected = messages.map(message => project(message));
+    assert.equal(projected[0].content[0].text, "inspect");
+    assert.deepEqual(projected.slice(2).map(message => message.toolName), ["prefix", "read", "grep"]);
+    assert.equal(visits, messages.reduce((count, message) => count + message.parts.length, 0));
+});

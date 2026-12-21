@@ -7,7 +7,10 @@ mod index;
 mod steps;
 mod store;
 
-use crate::{compaction, config, error, remote_history::estimate_messages_with_estimates};
+use crate::{
+    compaction, config, error, host_call::ensure_not_cancelled,
+    remote_history::estimate_messages_with_estimates,
+};
 use blocks::Block;
 use proteus_contracts::{
     contracts::{
@@ -152,12 +155,15 @@ fn invoke(
             request,
         } if request.operation == ModelOperation::Complete => {
             let Some(mut store) =
-                Store::open_for(path, session, index::has_refs(&request.messages))
-                    .map_err(error)?
+                Store::open_for(path, session, index::has_refs(&request.messages), || {
+                    ensure_not_cancelled(host)
+                })?
             else {
                 return Ok(HookResponse::RequireHistory);
             };
-            project(request, &mut store, target, cache)
+            project(request, &mut store, target, cache, || {
+                ensure_not_cancelled(host)
+            })
         }
         HookEvent::BeforeContext {
             input,
@@ -172,7 +178,9 @@ fn invoke(
             let mut input = crate::preparation_controls(input);
             let mut projection = Some(output.messages.as_slice());
             let unbound = input.request.as_mut().map(take_unbound).unwrap_or_default();
-            let Some(mut store) = Store::open_for(path, session, indexed).map_err(error)? else {
+            let Some(mut store) =
+                Store::open_for(path, session, indexed, || ensure_not_cancelled(host))?
+            else {
                 return Ok(HookResponse::RequireHistory);
             };
             // The pre-turn view omits the new user message. Use the complete
@@ -232,6 +240,7 @@ fn invoke(
                 return Ok(HookResponse::RequireHistory);
             }
             if let Some((scan, edit)) = pending {
+                ensure_not_cancelled(host)?;
                 scan.commit(&mut store, edit, &output.messages)
                     .map_err(error)?;
                 cache.remember(&store, &output.messages, &scan);
@@ -296,6 +305,7 @@ fn project(
     store: &mut Store,
     target: u32,
     cache: &index::Cache,
+    check: impl FnOnce() -> Result<(), ProcessModuleError>,
 ) -> Result<HookResponse, ProcessModuleError> {
     // Only instructions and messages leave this branch, never request metadata.
     let unbound =
@@ -306,6 +316,9 @@ fn project(
     let Some(edit) = scan.plan(store, true).map_err(error)? else {
         return Ok(HookResponse::RequireHistory);
     };
+    // A canceled plan must not consume the draft. Once publication starts,
+    // finish it under the lock instead of interrupting individual writes.
+    check()?;
     scan.commit(store, edit, &request.messages).map_err(error)?;
     cache.remember(store, &request.messages, &scan);
     let repeat = scan.repetition(&request.messages);

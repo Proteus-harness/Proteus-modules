@@ -215,8 +215,11 @@ impl Export for StorageExport {
             &request,
             SessionStorageRequest::Resume { .. } | SessionStorageRequest::ReadCommittedTurn { .. }
         ) {
-            return service
-                .with_writer_history_reply(&request, display_reply::writer_history_into_value);
+            return service.with_cancellable_writer_history_reply(
+                &request,
+                &|| host.is_cancelled(),
+                display_reply::writer_history_into_value,
+            );
         }
         let entry_digest = if let Some(prefix) = prefix {
             let Some(digest) =

@@ -18,6 +18,8 @@ use crate::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+// These are short-lived reads of on-disk files, not unsaved editor overlays.
+const MAX_OPEN_DOCUMENTS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub(crate) struct RustAnalyzerConfig {
@@ -34,6 +36,7 @@ pub(crate) struct RustAnalyzerWorkspace {
     diagnostics_timeout: Duration,
     host: ProcessHost<ContentLengthFraming>,
     documents: HashMap<String, i64>,
+    document_version: i64,
     documents_generation: Option<ProcessLifecycle>,
 }
 
@@ -97,6 +100,7 @@ impl RustAnalyzerWorkspace {
             diagnostics_timeout: config.diagnostics_timeout,
             host,
             documents: HashMap::new(),
+            document_version: 0,
             documents_generation: None,
         })
     }
@@ -127,12 +131,30 @@ impl RustAnalyzerWorkspace {
                 .is_some_and(|previous| previous.same_generation(&generation))
             {
                 self.documents.clear();
+                self.document_version = 0;
                 self.documents_generation = Some(generation);
             }
-            let previous_version = self.documents.get(&document.uri).copied();
-            let document_version = previous_version.unwrap_or(0) + 1;
+            let already_open = self.documents.contains_key(&document.uri);
+            // Do not reuse a previous version when a URI is closed and reopened:
+            // an asynchronous report from the earlier open can still be in flight.
+            self.document_version += 1;
+            let document_version = self.document_version;
             session.drain_notifications();
-            if previous_version.is_some() {
+            if !already_open
+                && self.documents.len() == MAX_OPEN_DOCUMENTS
+                && let Some(oldest) = self
+                    .documents
+                    .iter()
+                    .min_by_key(|(_, version)| *version)
+                    .map(|(uri, _)| uri.clone())
+            {
+                session.notify(
+                    "textDocument/didClose",
+                    json!({ "textDocument": { "uri": oldest } }),
+                )?;
+                self.documents.remove(&oldest);
+            }
+            if already_open {
                 session.notify(
                     "textDocument/didChange",
                     json!({
@@ -175,6 +197,7 @@ impl RustAnalyzerWorkspace {
             Err(error) => {
                 self.host.reset();
                 self.documents.clear();
+                self.document_version = 0;
                 self.documents_generation = None;
                 Err(error)
             }

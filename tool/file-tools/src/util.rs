@@ -1,7 +1,7 @@
 //! Общие утилиты для всех file-tools: workspace containment, парсинг аргументов,
 //! сериализация результатов.
 
-use std::{io::BufRead, process::Command, time::Duration};
+use std::{io::BufRead, ops::ControlFlow, process::Command, time::Duration};
 
 use proteus_contracts::{
     process_module::{ProcessModuleError, ProcessModuleResult, ToolModuleInvocationContext},
@@ -15,13 +15,19 @@ pub(crate) use proteus_contracts::tool_support::{
 
 /// Decode the call before the context, so malformed calls keep error priority.
 pub(crate) fn parse_invocation(
-    call_json: &str,
-    context_json: &str,
+    call_json: String,
+    context_json: String,
 ) -> ProcessModuleResult<(ToolCallDto, ToolModuleInvocationContext)> {
-    let call = parse_call(call_json).map_err(ProcessModuleError::new)?;
-    let context = parse_invocation_context(context_json).map_err(ProcessModuleError::new)?;
+    let call = parse_call(&call_json).map_err(ProcessModuleError::new)?;
+    // The decoded call owns its arguments. Keep neither raw RPC buffer alive
+    // through filesystem work; edit/write payloads can already be large.
+    drop(call_json);
+    let context = parse_invocation_context(&context_json).map_err(ProcessModuleError::new)?;
     Ok((call, context))
 }
+
+const MAX_JSON_OUTPUT_BYTES: usize = 1024 * 1024;
+const OUTPUT_TRUNCATED: &str = "[Output truncated at 1 MiB. Narrow the query or search scope.]";
 
 pub(crate) fn run_lines_limited(
     command: Command,
@@ -29,40 +35,70 @@ pub(crate) fn run_lines_limited(
     timeout: Duration,
     render_line: fn(&str) -> &str,
     cancelled: impl Fn() -> std::io::Result<bool>,
-) -> std::io::Result<(String, usize)> {
-    let (mut output, count) = if max_results == 0 {
-        (String::new(), 0)
+) -> std::io::Result<(String, usize, bool)> {
+    let (mut output, count, byte_limited) = if max_results == 0 {
+        (String::new(), 0, false)
     } else {
         rg_capture::capture_cancellable(command, timeout, "command", cancelled, move |reader| {
-            let (output, count) = collect_lines(reader, max_results, render_line)?;
-            Ok(((output, count), count >= max_results))
+            let result = collect_lines(reader, max_results, render_line)?;
+            let stop = result.1 >= max_results || result.2;
+            Ok((result, stop))
         })?
     };
-    if count == 0 {
+    if count == 0 && !byte_limited {
         output.push_str("(no matches)");
     } else {
         // Discard spare capture capacity before serializing the tool reply.
         output.shrink_to_fit();
     }
-    Ok((output, count))
+    Ok((output, count, byte_limited))
 }
 
 fn collect_lines(
     reader: impl BufRead,
     max_results: usize,
     render_line: fn(&str) -> &str,
-) -> std::io::Result<(String, usize)> {
+) -> std::io::Result<(String, usize, bool)> {
+    use proteus_json_byte_count::serialized_json_len;
+
+    let footer = serialized_json_len(&OUTPUT_TRUNCATED).expect("counting JSON bytes") - 2;
     let mut output = String::new();
-    let mut first = true;
-    let count = rg_capture::visit_bounded_lines(reader, max_results, usize::MAX, |line| {
-        if !first {
-            output.push('\n');
-        }
-        first = false;
-        output.push_str(render_line(line));
-        true
-    })?;
-    Ok((output, count))
+    let mut encoded = 2; // output string quotes
+    let mut rows = 0;
+    let mut with_footer = (0, 0);
+    let (count, byte_limited) = rg_capture::visit_bounded_lines_until(
+        reader,
+        max_results,
+        MAX_JSON_OUTPUT_BYTES,
+        |line| {
+            let line = render_line(line);
+            let body = serialized_json_len(&line).expect("counting JSON bytes") - 2;
+            let next = encoded + body + 2 * usize::from(rows != 0);
+            if next > MAX_JSON_OUTPUT_BYTES {
+                return ControlFlow::Break(());
+            }
+            if rows != 0 {
+                output.push('\n');
+            }
+            output.push_str(line);
+            rows += 1;
+            encoded = next;
+            if encoded + 2 + footer <= MAX_JSON_OUTPUT_BYTES {
+                with_footer = (rows, output.len());
+            }
+            ControlFlow::Continue(true)
+        },
+    )?;
+    if !byte_limited {
+        return Ok((output, count, false));
+    }
+    // Retain a whole-line prefix with space for the explanatory footer.
+    output.truncate(with_footer.1);
+    if with_footer.0 != 0 {
+        output.push('\n');
+    }
+    output.push_str(OUTPUT_TRUNCATED);
+    Ok((output, with_footer.0, true))
 }
 #[cfg(test)]
 mod tests {
@@ -73,10 +109,25 @@ mod tests {
     fn capture_keeps_blank_lines_and_matches_lines_endings() {
         let input = "./one\r\n./Строка\n\r\r\n\n./tail\r";
         let reader = BufReader::with_capacity(3, Cursor::new(input));
-        let (output, count) =
+        let (output, count, byte_limited) =
             collect_lines(reader, 8, |line| line.strip_prefix("./").unwrap_or(line)).unwrap();
         assert_eq!(output, "one\nСтрока\n\r\n\ntail\r");
         assert_eq!(count, 5);
+        assert!(!byte_limited);
+    }
+
+    #[test]
+    fn exact_wire_cap_preserves_the_whole_last_row_when_no_overflow() {
+        use super::{MAX_JSON_OUTPUT_BYTES, OUTPUT_TRUNCATED};
+
+        let full = "x".repeat(MAX_JSON_OUTPUT_BYTES - 2);
+        let (output, rows, capped) =
+            collect_lines(Cursor::new(format!("{full}\n")), 9, |line| line).unwrap();
+        assert_eq!((output, rows, capped), (full.clone(), 1, false));
+
+        let (output, rows, capped) =
+            collect_lines(Cursor::new(format!("{full}\nx\n")), 9, |line| line).unwrap();
+        assert_eq!((output.as_str(), rows, capped), (OUTPUT_TRUNCATED, 0, true));
     }
 
     #[test]
@@ -84,7 +135,7 @@ mod tests {
         let input = &b"a\n\n\xff\n"[..];
         assert_eq!(
             collect_lines(Cursor::new(input), 2, |line| line).unwrap(),
-            ("a\n".to_owned(), 2)
+            ("a\n".to_owned(), 2, false)
         );
         assert_eq!(
             collect_lines(Cursor::new(input), 3, |line| line)

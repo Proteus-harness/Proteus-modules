@@ -193,17 +193,24 @@ impl State {
                 && crate::io::sha256_matches(&bytes, &expected.sha256),
             "blob size/hash mismatch"
         );
-        if path.try_exists()? {
+        let prepared = if path.try_exists()? {
             ensure!(
                 crate::io::bounded_file_eq(&path, &bytes, SESSION_STORAGE_MAX_BLOB_BYTES as usize)?,
                 "content-addressed blob collision"
             );
+            None
         } else {
-            staging::publish(&path, &bytes)?;
-        }
-        // The receipt only needs the validated descriptor, not the blob body.
+            Some(staging::prepare(&path, &bytes)?)
+        };
+        // Only the unpublished inode may overlap preparation of the ledger.
+        // A rejected receipt leaves the final content address untouched.
         drop(bytes);
-        crate::metadata::record_upload(&receipt_dir, operation_id, &expected)?;
+        crate::metadata::record_upload(&receipt_dir, operation_id, &expected, || {
+            if let Some(stage) = prepared {
+                stage.publish(&path)?;
+            }
+            Ok(())
+        })?;
         Ok(SessionStorageResponse::Blob {
             blob: expected,
             local_path: Some(std::fs::canonicalize(path)?),

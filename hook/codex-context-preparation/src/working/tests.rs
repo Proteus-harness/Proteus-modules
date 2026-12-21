@@ -290,7 +290,8 @@ fn an_archive_failure_cannot_commit_an_exclusion() {
             &request(&history),
             &mut store,
             DEFAULT_TARGET,
-            &index::Cache::default()
+            &index::Cache::default(),
+            || Ok(()),
         )
         .is_err()
     );
@@ -319,6 +320,7 @@ fn a_large_index_stays_on_disk_and_only_counters_and_notes_reach_the_request() {
         &mut store,
         DEFAULT_TARGET,
         &index::Cache::default(),
+        || Ok(()),
     )
     .unwrap() else {
         panic!()
@@ -568,9 +570,14 @@ fn long_turn_prunes_a_batch_without_an_orphan_or_a_meter_poll() {
         let mut req = request(&rows);
         req.limits.max_input_tokens = None;
         let mut store = Store::open(session.path(""), "abc").unwrap();
-        let HookResponse::ModelContext { messages, .. } =
-            project(&req, &mut store, DEFAULT_TARGET, &index::Cache::default()).unwrap()
-        else {
+        let HookResponse::ModelContext { messages, .. } = project(
+            &req,
+            &mut store,
+            DEFAULT_TARGET,
+            &index::Cache::default(),
+            || Ok(()),
+        )
+        .unwrap() else {
             panic!()
         };
         messages
@@ -719,9 +726,14 @@ fn a_lost_binding_is_selectable_across_preflight_and_resume_not_a_completion() {
     req.metadata = json!({"proteus/unbound_terminals_v1":[terminal]});
     let send = || {
         let mut store = Store::open(session.path(""), "abc").unwrap();
-        let HookResponse::ModelContext { messages, .. } =
-            project(&req, &mut store, DEFAULT_TARGET, &index::Cache::default()).unwrap()
-        else {
+        let HookResponse::ModelContext { messages, .. } = project(
+            &req,
+            &mut store,
+            DEFAULT_TARGET,
+            &index::Cache::default(),
+            || Ok(()),
+        )
+        .unwrap() else {
             panic!()
         };
         messages
@@ -789,7 +801,7 @@ fn working_target_is_optional_positive_and_not_a_provider_limit() {
     let mut req = request(&conversation());
     req.limits.max_input_tokens = None;
     let HookResponse::ModelContext { messages, .. } =
-        project(&req, &mut store, 4_000, &index::Cache::default()).unwrap()
+        project(&req, &mut store, 4_000, &index::Cache::default(), || Ok(())).unwrap()
     else {
         panic!()
     };
@@ -811,9 +823,14 @@ fn working_target_is_optional_positive_and_not_a_provider_limit() {
 
 fn measured(s: &Session, req: &CanonicalModelRequest) -> Vec<CanonicalMessage> {
     let mut store = Store::open(s.path(""), "abc").unwrap();
-    let HookResponse::ModelContext { messages, .. } =
-        project(req, &mut store, DEFAULT_TARGET, &index::Cache::default()).unwrap()
-    else {
+    let HookResponse::ModelContext { messages, .. } = project(
+        req,
+        &mut store,
+        DEFAULT_TARGET,
+        &index::Cache::default(),
+        || Ok(()),
+    )
+    .unwrap() else {
         panic!()
     };
     messages
@@ -1002,4 +1019,108 @@ fn soft_goal_never_asks_to_remove_more_than_the_estimated_visible_blocks() {
     assert!(warn(19_999).is_none());
     assert!(warn(20_000).unwrap().contains("~130000"));
     assert!(warn(90_000).unwrap().contains("~80000"));
+}
+
+#[test]
+fn canceled_projection_stops_at_the_working_store_lock_without_consuming_the_draft() {
+    use proteus_contracts::model_standard::ModelFailureKind;
+    use std::{
+        sync::{atomic::AtomicBool, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    struct CancelHost<'a> {
+        cancel: &'a AtomicBool,
+        checks: AtomicU32,
+        queued: mpsc::Sender<()>,
+    }
+    impl HookModuleHost for CancelHost<'_> {
+        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+            if self.checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                let _ = self.queued.send(());
+            }
+            Ok(self.cancel.load(Ordering::Relaxed))
+        }
+        fn complete_model_json(&self, _: String) -> Result<String, ProcessModuleError> {
+            panic!("a direct context projection never requests another model call");
+        }
+    }
+
+    let session = Session::new();
+    let rows = conversation();
+    session.send(&rows);
+    let id = session.first()["id"].as_str().unwrap().to_owned();
+    session.edit(|draft| {
+        draft["notes"] = json!("keep exact pending local edit");
+        draft["exclude"] = json!([id]);
+    });
+    let accepted = fs::read(session.path("last-good.json")).unwrap();
+    let draft = fs::read(session.path("work/memory.json")).unwrap();
+    let meter = fs::read(session.path("meter.json")).unwrap();
+    let event = HookEvent::BeforeModel {
+        origin: ModelCallOrigin::Direct,
+        request: request(&rows),
+    };
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let lock = fs::File::open(session.path("context.lock")).unwrap();
+        lock.lock().unwrap();
+        let (queued, waiting) = mpsc::channel();
+        let (respond, response) = mpsc::channel();
+        let path = session.path("");
+        let cancel = &cancel;
+        scope.spawn(move || {
+            let mut host = CancelHost {
+                cancel,
+                checks: AtomicU32::new(0),
+                queued,
+            };
+            let result = invoke(
+                &event,
+                path,
+                "abc",
+                &mut host,
+                DEFAULT_TARGET,
+                &index::Cache::default(),
+            );
+            let _ = respond.send(result);
+        });
+        let observed_wait = waiting.recv_timeout(Duration::from_millis(250)).is_ok();
+        cancel.store(true, Ordering::Relaxed);
+        let result = response.recv_timeout(Duration::from_millis(750));
+        drop(lock);
+        let error = result
+            .expect("canceled context projection remained behind the held file lock")
+            .unwrap_err();
+        assert!(observed_wait, "the hook did not observe the contested lock");
+        assert_eq!(
+            error.model_failure.unwrap().kind,
+            ModelFailureKind::Interrupted
+        );
+    });
+    for (name, expected) in [
+        ("last-good.json", accepted),
+        ("work/memory.json", draft),
+        ("meter.json", meter),
+    ] {
+        assert_eq!(fs::read(session.path(name)).unwrap(), expected);
+    }
+    assert_eq!(
+        fs::read_dir(session.path("archive/blocks"))
+            .unwrap()
+            .count(),
+        0
+    );
+    session.send(&rows);
+    assert_eq!(
+        session.json("last-good.json")["notes"],
+        "keep exact pending local edit"
+    );
+    assert_eq!(
+        fs::read_dir(session.path("archive/blocks"))
+            .unwrap()
+            .count(),
+        1
+    );
 }

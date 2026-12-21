@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const TIMEOUT_MS: u64 = 60_000;
+const CANCEL_POLL: Duration = Duration::from_millis(25);
 const DEFAULT_MAX_BYTES: usize = 64 * 1024;
 const MAX_MAX_BYTES: usize = 200 * 1024;
 
@@ -116,9 +117,11 @@ impl ToolModule for GitCommand {
         &self,
         call_json: String,
         context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
+        host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        invoke_tool(call_json.as_str(), context_json.as_str(), *self)
+        invoke_tool(call_json.as_str(), context_json.as_str(), *self, || {
+            host.is_cancelled().map_err(std::io::Error::other)
+        })
     }
 }
 
@@ -134,6 +137,7 @@ fn invoke_tool(
     call_json: &str,
     context_json: &str,
     command_kind: GitCommand,
+    cancelled: impl Fn() -> std::io::Result<bool>,
 ) -> Result<String, ProcessModuleError> {
     let call = match parse_call(call_json) {
         Ok(call) => call,
@@ -147,7 +151,7 @@ fn invoke_tool(
             )));
         }
     };
-    invoke_impl(&call, &context.cwd, command_kind).or_else(|error| {
+    invoke_impl(&call, &context.cwd, command_kind, cancelled).or_else(|error| {
         Ok(tool_result(
             &call.id,
             &call.name,
@@ -164,7 +168,12 @@ fn parse_call(call_json: &str) -> Result<ToolCallDto, String> {
     serde_json::from_str(call_json).map_err(|e| format!("failed to parse ToolCall: {e}"))
 }
 
-fn invoke_impl(call: &ToolCallDto, cwd: &Path, command_kind: GitCommand) -> Result<String, String> {
+fn invoke_impl(
+    call: &ToolCallDto,
+    cwd: &Path,
+    command_kind: GitCommand,
+    cancelled: impl Fn() -> std::io::Result<bool>,
+) -> Result<String, String> {
     let max_bytes = optional_usize(&call.args, "max_bytes")?
         .unwrap_or(DEFAULT_MAX_BYTES)
         .min(MAX_MAX_BYTES);
@@ -173,6 +182,7 @@ fn invoke_impl(call: &ToolCallDto, cwd: &Path, command_kind: GitCommand) -> Resu
         return Err(format!("cwd does not exist: {}", cwd_path.display()));
     }
 
+    check_cancelled(&cancelled).map_err(|error| error.to_string())?;
     let mut command = Command::new("git");
     command.current_dir(cwd_path);
     proteus_contracts::git_support::protect_readonly_git(&mut command)
@@ -228,12 +238,17 @@ fn invoke_impl(call: &ToolCallDto, cwd: &Path, command_kind: GitCommand) -> Resu
         }
     }
 
+    check_cancelled(&cancelled).map_err(|error| error.to_string())?;
     let child = command
         .spawn()
         .map_err(|e| format!("failed to spawn git: {e}"))?;
-    let (output, timed_out) =
-        wait_with_timeout(child, Duration::from_millis(TIMEOUT_MS), max_bytes)
-            .map_err(|e| format!("failed to wait for git: {e}"))?;
+    let (output, timed_out) = wait_with_timeout(
+        child,
+        Duration::from_millis(TIMEOUT_MS),
+        max_bytes,
+        cancelled,
+    )
+    .map_err(|e| format!("failed to wait for git: {e}"))?;
 
     Ok(finish_git_result(
         &call,
@@ -242,6 +257,17 @@ fn invoke_impl(call: &ToolCallDto, cwd: &Path, command_kind: GitCommand) -> Resu
         timed_out,
         max_bytes,
     ))
+}
+
+fn check_cancelled(cancelled: impl Fn() -> std::io::Result<bool>) -> std::io::Result<()> {
+    if cancelled()? {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "git command canceled",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn finish_git_result(
@@ -382,6 +408,7 @@ fn wait_with_timeout(
     mut child: Child,
     timeout: Duration,
     max_bytes: usize,
+    cancelled: impl Fn() -> std::io::Result<bool>,
 ) -> std::io::Result<(GitOutput, bool)> {
     let exit_wait = exit_wait::ChildExitWait::new(child.id());
     let mut stdout = child.stdout.take().expect("stdout pipe");
@@ -390,19 +417,24 @@ fn wait_with_timeout(
     let stderr_handle = std::thread::spawn(move || read_limited(&mut stderr, max_bytes));
     let start = Instant::now();
     let mut timed_out = false;
+    let mut cancellation = None;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if start.elapsed() >= timeout {
-            timed_out = true;
+        cancellation = check_cancelled(&cancelled).err();
+        timed_out = start.elapsed() >= timeout;
+        if cancellation.is_some() || timed_out {
             let _ = child.kill();
             break child.wait()?;
         }
-        exit_wait.wait(timeout.saturating_sub(start.elapsed()));
+        exit_wait.wait(timeout.saturating_sub(start.elapsed()).min(CANCEL_POLL));
     };
     let stdout = join_reader(stdout_handle)?;
     let stderr = join_reader(stderr_handle)?;
+    if let Some(error) = cancellation {
+        return Err(error);
+    }
     Ok((
         GitOutput {
             status,

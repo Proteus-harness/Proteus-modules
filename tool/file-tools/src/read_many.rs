@@ -72,9 +72,9 @@ impl ToolModule for ReadManyFilesTool {
         &self,
         call_json: String,
         context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
+        host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let (call, context) = parse_invocation(&call_json, &context_json)?;
+        let (call, context) = parse_invocation(call_json, context_json)?;
 
         let paths = match required_paths(&call.args, &call.name) {
             Ok(paths) => paths,
@@ -116,6 +116,9 @@ impl ToolModule for ReadManyFilesTool {
         let mut stopped_by_budget = false;
         let mut any_file_truncated = false;
 
+        // The SDK cancellation probe is local. Stop between files, before
+        // resolving or opening the next path, and never publish partial text.
+        let canceled = || err_result(&call.id, &call.name, "read_many_files canceled".into());
         for requested_path in paths {
             if remaining == 0 {
                 stopped_by_budget = true;
@@ -127,6 +130,9 @@ impl ToolModule for ReadManyFilesTool {
             if header_len > remaining {
                 stopped_by_budget = true;
                 break;
+            }
+            if host.is_cancelled()? {
+                return canceled();
             }
             let content_budget = remaining - header_len;
             let absolute = match workspace_path(cwd_path, Path::new(requested_path)) {
@@ -187,6 +193,9 @@ impl ToolModule for ReadManyFilesTool {
             }
         }
 
+        if host.is_cancelled()? {
+            return canceled();
+        }
         drop(scratch);
         if line_numbers {
             // Incremental formatting can grow the String past the byte budget.
@@ -320,4 +329,78 @@ fn per_file_help_distinguishes_source_bytes_from_numbered_output() {
             "Per-file source-text byte budget before adding line numbers. Defaults to {DEFAULT_MAX_BYTES_PER_FILE} and is capped at {MAX_MAX_BYTES_PER_FILE}. Line-number prefixes count toward the total output budget."
         )
     );
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use proteus_contracts::{
+        contracts::ExecutionAttribution,
+        domain::new_execution_id,
+        process_module::{ToolModuleHost, ToolModuleInvocationContext},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct Host {
+        checks: AtomicUsize,
+        stop_at: usize,
+    }
+
+    impl ToolModuleHost for Host {
+        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+            Ok(self.checks.fetch_add(1, Relaxed) + 1 >= self.stop_at)
+        }
+    }
+
+    #[test]
+    fn read_many_stop_discards_partial_or_finished_results() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "first\n").unwrap();
+        std::fs::write(dir.path().join("summary.txt"), "second\n").unwrap();
+        let context = ToolModuleInvocationContext {
+            cwd: dir.path().to_path_buf(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            config: json!({}),
+            skills: Default::default(),
+        };
+        let call = json!({
+            "id": "read-pair",
+            "name": "read_many_files",
+            "args": { "paths": ["notes.txt", "summary.txt"], "line_numbers": true }
+        });
+        let run = |stop_at| {
+            let mut host = Host {
+                checks: AtomicUsize::new(0),
+                stop_at,
+            };
+            let result = ReadManyFilesTool
+                .invoke_json(
+                    call.to_string(),
+                    serde_json::to_string(&context).unwrap(),
+                    &mut host,
+                )
+                .unwrap();
+            (
+                serde_json::from_str::<Value>(&result).unwrap(),
+                host.checks.load(Relaxed),
+            )
+        };
+        // Stop before opening the first file, between two ordinary files,
+        // and after the last file but before reply serialization.
+        for stop_at in 1..=3 {
+            let (result, checks) = run(stop_at);
+            assert_eq!(result["ok"], false, "Stop before checkpoint {stop_at}");
+            assert_eq!(checks, stop_at);
+            assert_eq!(result["call_id"], "read-pair");
+            assert_eq!(result["output"], "");
+            assert_eq!(result["error"], "read_many_files canceled");
+        }
+        let (result, _) = run(usize::MAX);
+        assert_eq!(result["ok"], true);
+        assert_eq!(
+            result["output"],
+            "== notes.txt ==\n1\tfirst\n\n== summary.txt ==\n1\tsecond"
+        );
+        assert_eq!(result["metadata"]["file_count"], 2);
+    }
 }
