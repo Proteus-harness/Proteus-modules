@@ -113,7 +113,7 @@ Arg mapping — только взаимно-однозначное переим�
 
 SDK — **явная внешняя зависимость**, не встроенный новый process runtime.
 Проверенная исходная ревизия Proteus-core —
-[`bee0e409e746e2df9db32748d4f8ea02201bd4af`](https://github.com/Proteus-harness/Proteus-core/tree/bee0e409e746e2df9db32748d4f8ea02201bd4af/examples/modules/hook-process),
+[`4fc81fbc090d434ebc2f1def14b14bc47cadb911`](https://github.com/Proteus-harness/Proteus-core/tree/4fc81fbc090d434ebc2f1def14b14bc47cadb911/examples/modules/hook-process),
 из которой взяты runtime-файлы SDK. Public entry API описан в его README.
 `sdk-pin.json` фиксирует SHA-256 пяти runtime-файлов; инициализация проверяет их
 до импорта helper API. Подходит любой checkout с теми же файлами: совпадение
