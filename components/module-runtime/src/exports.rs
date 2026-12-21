@@ -167,7 +167,10 @@ impl BoundModule {
                 .host_features
                 .iter()
                 .filter(|feature| {
-                    (self.binding.slot == "workflow" && feature.as_str() == workflow_tail::FEATURE)
+                    (self.binding.slot == "workflow"
+                        && (feature.as_str() == workflow_tail::FEATURE
+                            || (feature.as_str() == workflow_tail::APPEND
+                                && workflow_tail::append(&self.binding.host_features))))
                         || matches!(&self.selected, BoundExport::Workflow(Some(workflow))
                             if feature.as_str() == proteus_contracts::standard_process_authority::WORKFLOW_HISTORY_REFS && workflow.supports_history_refs())
                         || matches!(&self.selected, BoundExport::Hook(Some(hook))
@@ -557,7 +560,9 @@ impl BoundModule {
             runtime: input.runtime,
         };
         let host = WorkflowHostBridge(bridge.clone());
-        let result = if module_input.history.len() >= 32
+        let append = workflow_tail::append(&self.binding.host_features);
+        let result = if (module_input.history.len() >= 32
+            || (append && !module_input.history.is_empty()))
             && module_input.runtime.continuation.is_none()
             && self
                 .binding
@@ -568,6 +573,7 @@ impl BoundModule {
             let mut host = workflow_tail::TailHost {
                 bridge: host,
                 initial: module_input.history.clone(),
+                stream: append.then(Default::default),
             };
             workflow.run(module_input, &mut host)
         } else {

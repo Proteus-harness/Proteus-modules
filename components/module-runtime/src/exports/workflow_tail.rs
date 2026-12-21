@@ -10,14 +10,23 @@ use proteus_contracts::{
     model_standard::{CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse},
     process_module::{ModuleInvocation, ProcessModuleResult, WorkflowModuleHost},
 };
-use proteus_module_sdk::hosts::WorkflowHostBridge;
+use proteus_module_sdk::hosts::{WorkflowCheckpointStream, WorkflowHostBridge};
 use std::path::Path;
 
-pub(super) const FEATURE: &str = "checkpoint_tail_v1";
+pub(super) use proteus_contracts::standard_process_authority::{
+    WORKFLOW_CHECKPOINT_APPEND as APPEND, WORKFLOW_CHECKPOINT_TAIL as FEATURE,
+};
+
+// The short receipt also requires the stock wrapper that restores the
+// opening history. Never advertise append on its own to a partial peer.
+pub(super) fn append(features: &[String]) -> bool {
+    features.iter().any(|f| f == FEATURE) && features.iter().any(|f| f == APPEND)
+}
 
 pub(super) struct TailHost {
     pub bridge: WorkflowHostBridge,
     pub initial: Vec<CanonicalMessage>,
+    pub stream: Option<WorkflowCheckpointStream>,
 }
 
 fn expand(ack: &mut WorkflowCheckpointAck, initial: &[CanonicalMessage]) {
@@ -38,6 +47,17 @@ macro_rules! forward {
     };
 }
 
+macro_rules! reusable {
+    ($($name:ident($arg:ident:$ty:ty) -> $out:ty;)+) => {
+        $(fn $name(&self,$arg:$ty)->ProcessModuleResult<$out>{
+            match &self.stream {
+                Some(stream) => stream.$name(&self.bridge, &self.initial, $arg),
+                None => self.bridge.$name($arg),
+            }
+        })+
+    };
+}
+
 impl WorkflowModuleHost for TailHost {
     fn invocation(&self) -> Option<&dyn ModuleInvocation> {
         self.bridge.invocation()
@@ -46,18 +66,23 @@ impl WorkflowModuleHost for TailHost {
         &self,
         checkpoint: &WorkflowHistoryCheckpoint,
     ) -> ProcessModuleResult<WorkflowCheckpointAck> {
-        let mut ack = self.bridge.checkpoint_history(checkpoint)?;
+        let mut ack = match &self.stream {
+            Some(stream) => stream.checkpoint(&self.bridge, checkpoint)?,
+            None => self.bridge.checkpoint_history(checkpoint)?,
+        };
         expand(&mut ack, &self.initial);
         Ok(ack)
+    }
+    reusable! {
+        start_model_stream(request:&CanonicalModelRequest)->WorkflowModelStreamCursor;
+        complete_model(request:&CanonicalModelRequest)->CanonicalModelResponse;
+        prepare_context(input:&ContextPreparationInput)->ContextPreparationResult;
     }
     forward! {
         is_cancelled()->bool;
         queued_user_messages()->u32;
         build_context(task:&AgentTask)->ContextBundle;
-        start_model_stream(request:&CanonicalModelRequest)->WorkflowModelStreamCursor;
         next_model_stream(cursor:&WorkflowModelStreamCursor)->WorkflowModelStreamItem;
-        complete_model(request:&CanonicalModelRequest)->CanonicalModelResponse;
-        prepare_context(input:&ContextPreparationInput)->ContextPreparationResult;
         visible_tools(cwd:&Path)->Vec<ToolSpec>;
         select_tools(request:&ToolSelectionRequest)->ToolSelectionSnapshot;
         execute_tool(task:&AgentTask,call:&ToolCall)->ToolResult;
