@@ -64,10 +64,14 @@ fn stalled_display_replay_allows_foreground_commit_and_cancellation() {
 }
 
 fn append_hook(f: &mut Fixture) {
+    append_hook_with_history(f, 60_000);
+}
+
+fn append_hook_with_history(f: &mut Fixture, repeats: usize) {
     let execution = proteus_contracts::domain::new_execution_id();
     let messages = vec![CanonicalMessage::text(
         MessageRole::User,
-        "diagnostic history ".repeat(60_000),
+        "diagnostic history ".repeat(repeats),
     )];
     let event = HookEvent::BeforeContext {
         input: ContextPreparationInput::new(messages.clone(), None),
@@ -320,6 +324,68 @@ fn oversized_conversation_preview_keeps_complete_recent_messages_only() {
     assert_eq!(change.messages, messages[64..]);
     let snapshot = f.snapshot();
     assert_eq!(snapshot.revision.session_seq, 1);
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn cold_preview_keeps_a_single_large_message_only_when_needed_and_within_budget() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append(vec![text("older")]);
+    let reply = CanonicalMessage::text(MessageRole::Assistant, "fn x() {}\n".repeat(60_000));
+    f.append(vec![reply.clone()]);
+    let request = SessionStorageRequest::ReadDisplayTail {
+        session: f.descriptor.session.clone(),
+        source: None,
+    };
+    let preview = || {
+        crate::diagnostics::reset();
+        let response = StorageService::conversation()
+            .execute(request.clone())
+            .unwrap();
+        request.validate_response(&response).unwrap();
+        let SessionStorageResponse::DisplayTail {
+            records,
+            source_matches: false,
+        } = response
+        else {
+            panic!("expected an unconfirmed tail")
+        };
+        records
+    };
+    let records = preview();
+    assert_eq!(crate::diagnostics::get().decoded, 1);
+    assert_eq!(records.len(), 1);
+    let JournalEntry::HistoryMutated(change) = &records[0].entry else {
+        panic!()
+    };
+    assert_eq!(change.messages, [reply]);
+
+    // A shorter reply is already visible. Do not add the older oversized row.
+    f.append(vec![text("newest")]);
+    let records = preview();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].session_seq, 3);
+
+    // Both rows individually fit the scan window. A later, hidden diagnostic
+    // must not crowd the only user message out of the preview.
+    let prompt = text(&"x".repeat(240 * 1024));
+    f.append(vec![prompt.clone()]);
+    append_hook_with_history(&mut f, 4_300);
+    let records = preview();
+    assert_eq!(crate::diagnostics::get().decoded, 2);
+    assert_eq!(records.len(), 1);
+    let JournalEntry::HistoryMutated(change) = &records[0].entry else {
+        panic!()
+    };
+    assert_eq!(change.messages, [prompt]);
+
+    // Never split a message or show a previous one in its place.
+    f.append_owned(vec![CanonicalMessage::text(
+        MessageRole::Assistant,
+        "x".repeat(SESSION_STORAGE_PAGE_BYTE_BUDGET),
+    )]);
+    assert!(preview().is_empty());
+    assert_eq!(crate::diagnostics::get().decoded, 1);
 }
 
 #[cfg(all(unix, feature = "private-conversation"))]

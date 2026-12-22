@@ -146,7 +146,7 @@ fn conversation_tail(
     );
     let base = owner.source_revision.session_seq;
     let tail = conversation::open_tail(owner)?;
-    let mut records = Vec::new();
+    let mut records: Vec<JournalRecord> = Vec::new();
     let mut remaining = WINDOW_BYTES as usize;
     let mut wire = RECORD_BYTES;
     let mut revision = tail.head().history_revision;
@@ -179,12 +179,21 @@ fn conversation_tail(
                 None => tail.read(seq, decode)?,
             };
         revision = previous_revision;
-        if bytes > remaining
-            && !matches!(&record.entry,
-                JournalEntry::HistoryMutated(change) if change.messages.len() > 1
-            )
-        {
-            break;
+        if bytes > remaining {
+            let JournalEntry::HistoryMutated(change) = &record.entry else {
+                break;
+            };
+            // The boundary row has already been read and verified. A single
+            // message cannot be trimmed like a batch, but can still supply
+            // the first history entry if it fits the separate reply budget.
+            let first_message = change.messages.len() == 1
+                && bytes <= wire
+                && !records
+                    .iter()
+                    .any(|r| matches!(r.entry, JournalEntry::HistoryMutated(_)));
+            if change.messages.len() <= 1 && !first_message {
+                break;
+            }
         }
         remaining = remaining.saturating_sub(bytes);
         if !record.entry.kind().is_display_record() {
