@@ -95,6 +95,13 @@ fn usage_cost(entry: &JournalEntry) -> usize {
         + effort.map_or(0, str::len)
 }
 
+// Imports and long tool results can fill many MiB in only a few records.
+// A routing miss must not change validation or prevent the normal replay.
+fn heavyweight_tail(tail: &CanonicalSnapshot) -> bool {
+    tail.tail_bytes_at_least(suspended::CONVERSATION_BYTES, 128)
+        .unwrap_or(false)
+}
+
 // A stale display cache may ask for a plain snapshot immediately before
 // acquiring the writer. Preserve that full replay for large conversations.
 pub(super) fn validated_snapshot(
@@ -118,11 +125,15 @@ fn validated_snapshot_with_usage_budget(
     let mut revision = StorageRevision::default();
     let mut remaining = SESSION_STORAGE_PAGE_BYTE_BUDGET;
     let mut usage = Some(UsageProjection::default());
-    let (prefix, tail, hash) = capture(owner, id, None, &|| false, |record, head| {
+    let pinned = open_tail(owner)?;
+    // The batch validator discards messages. For a heavy import with a free
+    // admission slot, keep one paged fold instead of rereading it on send.
+    let handoff = admission.is_some() && heavyweight_tail(&pinned);
+    let (prefix, tail, hash) = capture(owner, id, Some(pinned), &|| false, |record, head| {
         // Each record can advance the history at most once. A session with
         // one mutation per record has no turn opens or workflow checkpoints.
         // Still check the actual kinds, envelopes, revisions and identities.
-        if head.session_seq == head.history_revision && head.session_seq > 1 {
+        if !handoff && head.session_seq == head.history_revision && head.session_seq > 1 {
             let validator = batches
                 .get_or_insert_with(|| proteus_session_semantics::HistoryBatchValidator::new(id));
             if remaining > 0
@@ -145,7 +156,7 @@ fn validated_snapshot_with_usage_budget(
                     }
                 }
             };
-            if admission.is_some() && head.session_seq >= 128 {
+            if handoff || (admission.is_some() && head.session_seq >= 128) {
                 full.apply_replayed(id, record.into(), observe)?;
             } else {
                 full.apply_owned_projected::<false, false>(id, record.into(), observe)?;
@@ -161,7 +172,8 @@ fn validated_snapshot_with_usage_budget(
     snapshot.usage = usage.map(|projection| Box::new(projection.into_snapshot(id)));
     if let Some(slot) = admission
         && batches.is_none()
-        && revision.session_seq >= 128
+        && (revision.session_seq >= 128
+            || (handoff && full.payload_at_least(suspended::CONVERSATION_BYTES)))
     {
         *slot = snapshot.stage_writer(owner, &mut full, observed);
     }
@@ -849,7 +861,7 @@ impl WriterBackend {
     fn cold_admission(owner: &ConversationOwner) -> Result<Option<Box<Admission>>> {
         // Continue with the same pinned tail used for admission sizing.
         let tail = open_tail(owner)?;
-        if tail.head().session_seq < 128 {
+        if tail.head().session_seq < 128 && !heavyweight_tail(&tail) {
             return Ok(None);
         }
         let id = owner.launch.binding.session_id;

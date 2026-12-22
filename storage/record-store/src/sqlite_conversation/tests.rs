@@ -810,6 +810,47 @@ fn growing_canonical_history_shares_bytes_across_shifted_revisions() {
 }
 
 #[test]
+fn tail_sizing_counts_logical_bytes_at_the_pinned_head_without_certifying_it() {
+    let root = private_test_dir();
+    let binding = binding();
+    let base = 8;
+    drop(SqliteConversationWriter::create(root.path(), &binding).unwrap());
+    let mut writer = reserve_canonical_genesis(root.path(), &binding, base).unwrap();
+    let open = || CanonicalSnapshot::open(root.path(), &binding, base).unwrap();
+    let mut previous = canonical_revision(base, 4);
+    let mut append = |body: &[u8]| {
+        let current = canonical_revision(previous.session_seq + 1, previous.history_revision + 1);
+        writer
+            .append(CanonicalAppend {
+                record_id: Uuid::new_v4(),
+                previous,
+                current,
+                body,
+            })
+            .unwrap();
+        previous = current;
+    };
+    let big = 256 * 1024;
+    append(&deterministic_bytes(big));
+    let pinned = open();
+    append(&[0xff; chunks::ROOT]);
+    let latest = open();
+    assert!(!latest.tail_bytes_at_least(1, 0).unwrap());
+    assert!(latest.tail_bytes_at_least(chunks::ROOT, 1).unwrap());
+    assert!(!latest.tail_bytes_at_least(chunks::ROOT + 1, 1).unwrap());
+    assert!(latest.tail_bytes_at_least(big + chunks::ROOT, 2).unwrap());
+    assert!(
+        !latest
+            .tail_bytes_at_least(big + chunks::ROOT + 1, 2)
+            .unwrap()
+    );
+    assert!(pinned.tail_bytes_at_least(big, 2).unwrap());
+    assert!(!pinned.tail_bytes_at_least(big + 1, 2).unwrap());
+    assert!(pinned.verified_tail().is_err());
+    assert!(latest.verified_tail().is_err());
+}
+
+#[test]
 fn canonical_chunk_corruption_blocks_read_and_cold_writer_admission() {
     let root = private_test_dir();
     let binding = binding();

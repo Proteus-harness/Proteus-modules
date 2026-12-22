@@ -344,6 +344,28 @@ impl CanonicalSnapshot {
         self.head
     }
 
+    /// Scheduling hint only. Walk a bounded number of headers in the pinned
+    /// transaction, never the chunk tree. A hit is not a verified receipt:
+    /// the caller must still validate every record and recheck under lease.
+    pub fn tail_bytes_at_least(&self, mut budget: usize, max_rows: u32) -> Result<bool> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT length(payload), CASE WHEN length(payload)=?1 THEN payload END
+             FROM journal ORDER BY sequence DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![
+            i64::try_from(HEADER + chunks::ROOT)?,
+            max_rows
+        ])?;
+        while let Some(row) = rows.next()? {
+            let bytes = logical_body_len(row, 0, 1)?;
+            budget = budget.saturating_sub(bytes);
+            if budget == 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Drop evictable scan pages without ending the pinned read transaction.
     pub fn release_read_cache(&self) {
         let _ = self.db.release_memory();
@@ -655,17 +677,7 @@ fn read_one<T>(
         return Ok(None);
     };
     if let Lookup::Bounded(_, budget) = lookup {
-        let body_len = canonical_body_len(usize::try_from(row.get::<_, i64>(3)?)?)?;
-        let logical = if body_len == chunks::ROOT {
-            let bytes = sqlite_rows::payload_bytes(row, 2)?;
-            if bytes[0] & 0x80 != 0 {
-                chunks::length(&bytes[HEADER..])?
-            } else {
-                body_len
-            }
-        } else {
-            body_len
-        };
+        let logical = logical_body_len(row, 3, 2)?;
         if logical > budget {
             return Ok(None);
         }
@@ -776,6 +788,19 @@ fn visit_rows_projecting<T>(
     }
     ensure!(at == head, "incomplete canonical Conversation tail");
     Ok(())
+}
+
+// The query must supply the payload for descriptor-sized records. A literal
+// of that length has the same physical size, but does not have the packed bit.
+fn logical_body_len(row: &rusqlite::Row<'_>, length: usize, payload: usize) -> Result<usize> {
+    let len = canonical_body_len(usize::try_from(row.get::<_, i64>(length)?)?)?;
+    if len == chunks::ROOT {
+        let bytes = sqlite_rows::payload_bytes(row, payload)?;
+        if bytes[0] & 0x80 != 0 {
+            return chunks::length(&bytes[HEADER..]);
+        }
+    }
+    Ok(len)
 }
 
 fn canonical_body_len(payload_len: usize) -> Result<usize> {

@@ -108,6 +108,43 @@ fn compact_commit_drops_hot_ack_before_trim_and_recovery_repages_the_same_rows()
 
 #[cfg(all(unix, feature = "private-conversation"))]
 #[test]
+fn short_heavy_journal_hands_off_verified_snapshot_to_writer() {
+    let mut f = Fixture::with_service(StorageService::conversation());
+    let session = f.descriptor.session.clone();
+    for i in 0..9 {
+        f.append_owned(vec![output(
+            &i.to_string(),
+            SESSION_STORAGE_PAGE_BYTE_BUDGET,
+        )]);
+    }
+    let expected = f.snapshot();
+    // A cold OpenSnapshot, not the OpenDisplaySnapshot fast path. Before
+    // admission this used a disposable validator and decoded every row again.
+    f.service = StorageService::conversation();
+    crate::diagnostics::reset();
+    let current = f.snapshot();
+    assert_eq!(current.content_sha256, expected.content_sha256);
+    assert_eq!(crate::diagnostics::get().decoded, f.revision.session_seq);
+    crate::diagnostics::reset();
+    let Response::Writer { lease, revision } = f
+        .service
+        .execute(Request::AcquireWriter { session })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(revision, expected.revision);
+    f.lease = lease;
+    f.append_owned(vec![text("followup")]);
+    let rows = history(&f);
+    assert_eq!(rows.len(), 10);
+    assert!(rows[..9].iter().all(|row| row.parts.is_cold()));
+    assert_eq!(rows[9].display_text(), "followup");
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
 fn oversized_display_hands_off_verified_pages_and_wakes_without_replay() {
     let mut f = Fixture::with_service(StorageService::conversation());
     let session = f.descriptor.session.clone();

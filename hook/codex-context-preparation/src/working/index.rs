@@ -3,6 +3,7 @@
 //! pass sees the actual neighbours, terminal hints, draft and new tool IDs.
 //! It must prove the same exclusion again or request the canonical input.
 mod prime;
+mod restart;
 
 use super::{Block, Store, advice, blocks, store};
 use crate::remote_history::estimate_messages;
@@ -35,14 +36,17 @@ struct Index {
     primed: Option<(ExecutionAttribution, u64)>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Entry {
     block: Block,
     rows: Vec<Row>,
     calls: Vec<[u8; 32]>,
     tokens: u32,
+    #[serde(skip)]
     staged: Mutex<Option<store::Staged>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Row {
     id: MessageId,
     digest: [u8; 32],
@@ -141,7 +145,15 @@ impl Cache {
             return None;
         }
         let (excluded, accepted) = Store::candidates(path, session)?;
-        let index = self.get(path).unwrap_or_default();
+        let index = if let Some(index) = self.get(path) {
+            index
+        } else if let Some(restored) = restart::load(path, session) {
+            let index = Arc::new(restored);
+            *self.ready.lock().ok()? = Some((path.to_owned(), Arc::clone(&index)));
+            index
+        } else {
+            Arc::default()
+        };
         let mut matched = HashSet::new();
         let mut seen = HashSet::new();
         let mut hidden: Vec<Range<usize>> = Vec::new();
@@ -176,7 +188,14 @@ impl Cache {
             // anchor without forcing all adjacent archived bodies back in.
             hidden.push(i..end);
         }
-        if matched.len() != excluded.len()
+        // Non-local receipts cannot be cached. If all reusable entries
+        // matched and nothing needs staging, pass just those other bodies
+        // through the normal scan instead of priming the whole archive.
+        let reusable_subset = !hidden.is_empty()
+            && matched.len() == index.entries.len()
+            && excluded.is_subset(&accepted);
+        if !reusable_subset
+            && matched.len() != excluded.len()
             && index.primed != Some((query.attribution, query.revision))
         {
             // A new draft needs its original archive, even on the first turn.
@@ -228,6 +247,23 @@ impl Cache {
             calls_left -= entry.calls.len();
             index.entries.insert(first, entry);
         }
+        // A normal step reuses the same immutable entries. Do not write a
+        // multi-MiB file for every call or simply because notes changed.
+        let previous = self.get(store.path());
+        let unchanged = previous.as_ref().is_some_and(|old| {
+            old.primed.is_none()
+                && old.entries.len() == index.entries.len()
+                && index.entries.iter().all(|(id, entry)| {
+                    old.entries
+                        .get(id)
+                        .is_some_and(|prior| Arc::ptr_eq(prior, entry))
+                })
+        });
+        if !unchanged && (previous.is_some() || !index.entries.is_empty()) {
+            // A read-only filesystem, a full disk or a cache miss is not a
+            // failed turn. The next worker can always prime from history.
+            let _ = restart::save(store, &index);
+        }
         if let Ok(mut locked) = self.ready.lock() {
             *locked =
                 (!index.entries.is_empty()).then(|| (store.path().to_owned(), Arc::new(index)));
@@ -236,9 +272,7 @@ impl Cache {
 }
 
 pub(super) fn has_refs(messages: &[CanonicalMessage]) -> bool {
-    messages
-        .iter()
-        .any(|m| m.metadata.is_history_ref())
+    messages.iter().any(|m| m.metadata.is_history_ref())
 }
 
 pub(super) struct Scan {

@@ -186,7 +186,7 @@ impl Previous {
 
 // Keep just the equality and classification facts for an omitted singleton.
 // Hash JSON by Value's Eq/Hash semantics, not by its object iteration order.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, Deserialize)]
 pub(super) struct Probe {
     signature: [u8; 32],
     check: bool,

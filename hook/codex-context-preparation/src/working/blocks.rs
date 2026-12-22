@@ -14,7 +14,7 @@ use proteus_contracts::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Block {
     pub id: String,
     // The visible fields' digest, before applying the occurrence ordinal.
@@ -48,11 +48,15 @@ impl Occurrences {
 }
 
 impl Block {
+    pub(super) fn is_local(&self) -> bool {
+        !self.retired && !self.unbound
+    }
+
     /// A later receipt can complete (or invalidate) a process or agent, and
     /// availability can change without altering a single canonical row. Keep
     /// those exchanges in the normal scan, including the final exit receipt.
     pub(super) fn independent(&self, group: &[CanonicalMessage]) -> bool {
-        !self.retired
+        self.is_local()
             && !group.iter().flat_map(|m| &m.parts).any(|p| {
                 matches!(&p.payload, ContentPart::ToolResult { result }
                     if !result.metadata["exec_generation"].is_null())

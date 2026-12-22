@@ -466,6 +466,8 @@ fn cold_pages_keep_the_same_cache_advice_and_count_only_visible_savings() {
         req.limits.max_input_tokens = None;
         measured(session, &req);
     }
+    // Exercise the cold path even though measured() seeded the restart index.
+    fs::remove_file(indexed.path("selection.cache")).unwrap();
     // Core primes the admitted user turn, never a partial sampling history.
     // The following exchange lands in both views after the opening projection.
     let cache = index::Cache::default();
@@ -490,4 +492,173 @@ fn cold_pages_keep_the_same_cache_advice_and_count_only_visible_savings() {
     assert_eq!(meter["softBatchTokens"], 40_000);
     assert!((24_000..25_000).contains(&meter["estimatedSelectableTokens"].as_u64().unwrap()));
     assert_eq!(meter["targetBand"], 0);
+}
+
+#[test]
+fn restarted_worker_reuses_only_verified_committed_groups() {
+    let session = Session::new();
+    let path = session.path("");
+    let file = session.path("selection.cache");
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "anchor")];
+    rows.extend(exchange("old", &"private result".repeat(16_384)));
+    rows.push(CanonicalMessage::text(MessageRole::User, "pending"));
+    let ids = [blocks::scan(&rows)[0].id.clone()];
+    seed(&session, &ids, false);
+    let old = index::Cache::default();
+    let original = cold(&session, &old, &rows, 1);
+    assert!(!file.exists(), "uncommitted draft must not be cached");
+    let reduced = refs(&rows, &original);
+    let first = send(&session, &old, &reduced);
+    drop(old);
+    let cache_bytes = fs::read(&file).unwrap();
+    assert!(cache_bytes.len() < 2048);
+    let before_index = fs::read(session.path("index.jsonl")).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let identity = fs::metadata(&file).unwrap().ino();
+    let cache = index::Cache::default();
+    let mut next = query(&rows);
+    next.revision += 1;
+    assert_eq!(
+        cache.select(&path, "abc", &next).unwrap().hidden,
+        original.hidden
+    );
+    same_projection(first, send(&session, &cache, &reduced));
+    assert_eq!(before_index, fs::read(session.path("index.jsonl")).unwrap());
+    assert_eq!(cache_bytes, fs::read(&file).unwrap());
+    assert_eq!(
+        identity,
+        fs::metadata(&file).unwrap().ino(),
+        "unchanged file was replaced"
+    );
+
+    // A changed row cannot be selected by ID alone, even with a valid file.
+    let mut changed = next;
+    changed.rows[2].sha256 = "a".repeat(64);
+    assert!(
+        index::Cache::default()
+            .select(&path, "abc", &changed)
+            .unwrap()
+            .hidden
+            .is_empty()
+    );
+    let mut collision = reduced.clone();
+    collision.extend(exchange("old", "duplicate"));
+    assert_eq!(
+        send(&session, &cache, &collision),
+        HookResponse::RequireHistory
+    );
+    session.edit(|m| m["exclude"] = json!([]));
+    assert_eq!(
+        send(&session, &cache, &reduced),
+        HookResponse::RequireHistory
+    );
+    let _ = send(&session, &cache, &rows);
+    assert!(!file.exists());
+}
+
+#[test]
+fn bad_restart_hints_never_consume_a_draft_or_authorize_exclusion() {
+    use std::os::unix::fs::symlink;
+    let session = Session::new();
+    let rows = conversation();
+    let file = session.path("selection.cache");
+    seed(&session, &[blocks::scan(&rows)[0].id.clone()], true);
+    let _ = send(&session, &index::Cache::default(), &rows);
+    let mut bytes = fs::read(&file).unwrap();
+    let miss = || {
+        let plan = index::Cache::default()
+            .select(&session.path(""), "abc", &query(&rows))
+            .unwrap();
+        assert!(plan.hidden.is_empty());
+        assert_eq!(session.json("last-good.json")["baseRevision"], 0);
+    };
+    fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+    miss();
+    bytes[10] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    miss();
+    fs::File::create(&file)
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+    miss();
+    bytes[10] ^= 1;
+    fs::remove_file(&file).unwrap();
+    let target = session.path("work/forged.cache");
+    fs::write(&target, &bytes).unwrap();
+    symlink(&target, &file).unwrap();
+    miss();
+    fs::remove_file(&file).unwrap();
+    fs::hard_link(&target, &file).unwrap();
+    miss();
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(matches!(
+        send(&session, &index::Cache::default(), &rows),
+        HookResponse::ModelContext { .. }
+    ));
+}
+
+#[test]
+fn a_retired_shell_exchange_does_not_force_repriming_the_whole_archive() {
+    let indexed = Session::new();
+    let plain = Session::new();
+    let generation = new_execution_id();
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "anchor")];
+    rows.extend(exchange("ordinary", "done"));
+    for (id, name, args, meta) in [
+        (
+            "launch",
+            "exec_command",
+            json!({"cmd":"cargo test"}),
+            json!({"exec_generation":generation,"session_id":42,"exited":false}),
+        ),
+        (
+            "end",
+            "write_stdin",
+            json!({"session_id":42,"chars":""}),
+            json!({"exec_generation":generation,"exited":true}),
+        ),
+    ] {
+        rows.push(CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: ToolCall::new(id, name, args),
+            }],
+        ));
+        rows.push(
+            CanonicalMessage::new(
+                MessageRole::Tool,
+                vec![ContentPart::ToolResult {
+                    result: ToolResult::ok(id.into(), "output").with_metadata(meta),
+                }],
+            )
+            .with_tool_call_id(id.into()),
+        );
+    }
+    rows.push(CanonicalMessage::text(MessageRole::User, "next"));
+    let ids: Vec<_> = blocks::scan(&rows).into_iter().map(|b| b.id).collect();
+    assert_eq!(ids.len(), 3);
+    for session in [&plain, &indexed] {
+        seed(session, &ids, true);
+        let _ = send(session, &index::Cache::default(), &rows);
+    }
+    let restart = index::Cache::default();
+    let plan = restart
+        .select(&indexed.path(""), "abc", &query(&rows))
+        .unwrap();
+    assert_eq!(plan.hidden.as_slice(), &[1..3]);
+    let mut reduced = refs(&rows, &plan);
+    same_projection(
+        send(&plain, &index::Cache::default(), &rows),
+        send(&indexed, &restart, &reduced),
+    );
+    // Without a matching exit, the launch must reappear in both views.
+    reduced.drain(5..7);
+    rows.drain(5..7);
+    same_projection(
+        send(&plain, &index::Cache::default(), &rows),
+        send(&indexed, &restart, &reduced),
+    );
+    assert_eq!(indexed.json("last-good.json")["exclude"], json!([ids[0]]));
 }

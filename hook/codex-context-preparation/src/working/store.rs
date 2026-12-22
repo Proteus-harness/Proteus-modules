@@ -95,7 +95,7 @@ impl Staged {
     }
 }
 
-fn regular(path: &Path, create: bool) -> io::Result<File> {
+pub(super) fn regular(path: &Path, create: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(create)
@@ -130,7 +130,10 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace_with(path, |file| file.write_all(bytes))
 }
 
-fn replace_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+pub(super) fn replace_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let mut file = NamedTempFile::new_in(path.parent().unwrap())?;
     write(file.as_file_mut())?;
     file.persist(path)?;
@@ -138,6 +141,10 @@ fn replace_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) ->
 }
 
 impl Store {
+    pub(super) fn session(&self) -> &str {
+        &self.memory.session
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
