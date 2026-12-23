@@ -5,10 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{HEAD_LIMIT_BYTES, OUTPUT_LIMIT_BYTES};
-use crate::retained_output::RetainedOutput;
 #[cfg(test)]
 use super::TAIL_LIMIT_BYTES;
+use super::{HEAD_LIMIT_BYTES, OUTPUT_LIMIT_BYTES};
+use crate::retained_output::RetainedOutput;
 
 #[path = "execution/readers.rs"]
 mod readers;
@@ -42,9 +42,8 @@ impl BoundedBuffer {
     }
 
     pub(super) fn original_len(&self) -> usize {
-        self.reported_len.unwrap_or_else(|| {
-            self.len().saturating_add(self.retained.dropped_bytes)
-        })
+        self.reported_len
+            .unwrap_or_else(|| self.len().saturating_add(self.retained.dropped_bytes))
     }
 
     pub(super) fn truncated(&self) -> bool {

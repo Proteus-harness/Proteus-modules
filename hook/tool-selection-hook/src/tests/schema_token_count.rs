@@ -160,5 +160,8 @@ fn phase_and_rank_omissions_both_contribute_to_the_saved_estimate() {
     let after = legacy_estimate(&output.tools);
     assert_eq!(output.metadata["estimated_schema_tokens_before"], before);
     assert_eq!(output.metadata["estimated_schema_tokens_after"], after);
-    assert_eq!(output.metadata["estimated_schema_tokens_saved"], before - after);
+    assert_eq!(
+        output.metadata["estimated_schema_tokens_saved"],
+        before - after
+    );
 }

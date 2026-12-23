@@ -218,7 +218,13 @@ fn handle_search(
         .filter(|tool| !is_meta_tool(&tool.name))
         .filter(|tool| safety_matches(tool, safety))
         .enumerate()
-        .map(|(ordinal, tool)| (lexical_score(tool, &query_terms, [5.0, 1.5, 0.5]), ordinal, tool))
+        .map(|(ordinal, tool)| {
+            (
+                lexical_score(tool, &query_terms, [5.0, 1.5, 0.5]),
+                ordinal,
+                tool,
+            )
+        })
         .filter(|(score, _, _)| *score > 0.0);
     let matches = top_search_matches(ranked, limit, |tool| tool.name.as_str())
         .into_iter()
@@ -247,7 +253,9 @@ fn top_search_matches<T>(
     name: impl Fn(&T) -> &str,
 ) -> Vec<(f32, usize, T)> {
     let compare = |left: &(f32, usize, T), right: &(f32, usize, T)| {
-        right.0.partial_cmp(&left.0)
+        right
+            .0
+            .partial_cmp(&left.0)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| name(&left.2).cmp(name(&right.2)))
             .then_with(|| left.1.cmp(&right.1))
@@ -468,16 +476,30 @@ fn take_search_match(tool: &mut ToolSpec, score: f32) -> Value {
 #[test]
 fn search_cutoff_matches_stable_full_sort() {
     let rows: Vec<_> = (0..64)
-        .map(|index| ((index % 5 + 1) as f32, index, ["é", "a", "a", "b"][index % 4]))
+        .map(|index| {
+            (
+                (index % 5 + 1) as f32,
+                index,
+                ["é", "a", "a", "b"][index % 4],
+            )
+        })
         .collect();
     let mut sorted = rows.clone();
     sorted.sort_by(|left, right| {
-        right.0.partial_cmp(&left.0).unwrap().then_with(|| left.2.cmp(right.2))
+        right
+            .0
+            .partial_cmp(&left.0)
+            .unwrap()
+            .then_with(|| left.2.cmp(right.2))
     });
     for count in 0..=20 {
         for prefix in [0, 1, 8, 20, rows.len()] {
-            let expected: Vec<_> = sorted.iter().filter(|row| row.1 < prefix)
-                .take(count).copied().collect();
+            let expected: Vec<_> = sorted
+                .iter()
+                .filter(|row| row.1 < prefix)
+                .take(count)
+                .copied()
+                .collect();
             let best = top_search_matches(rows[..prefix].iter().copied(), count, |name| name);
             assert_eq!(best, expected);
         }

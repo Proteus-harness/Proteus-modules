@@ -124,14 +124,9 @@ impl Prefix {
         // The next input re-encodes canonical messages (including encrypted
         // reasoning and raw tool arguments), not the provider's output envelopes.
         // Retain the original messages for delivery, without a deep clone.
-        let items = super::super::request::to_openai_input(
-            &mut response.messages,
-            true,
-            true,
-            true,
-            true,
-        )
-        .ok()?;
+        let items =
+            super::super::request::to_openai_input(&mut response.messages, true, true, true, true)
+                .ok()?;
         if items.len() != output.len() {
             return None;
         }

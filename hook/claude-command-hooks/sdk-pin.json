@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/Proteus-harness/Proteus-core",
-  "revision": "90d2048a9ebfd244d3dd01ddf74b3688fe3a7554",
+  "revision": "d897559b8649eb3a775c55ee1622443a9131371e",
   "directory": "examples/modules/hook-process",
   "sha256": {
     "worker.mjs": "14df7787e616c7e68851ff578a13499f2b3c6a14cab7f9848d3bef38c9403267",

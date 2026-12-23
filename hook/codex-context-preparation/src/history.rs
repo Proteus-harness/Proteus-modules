@@ -4,11 +4,11 @@ use crate::{
     budget::truncate_to_tokens,
     message_text::{SUMMARY_PREFIX, message_text},
 };
-use proteus_contracts::{
-    contracts::ContextPreparationOutput, domain::CompactionUserMessageReplacement,
-};
 use proteus_contracts::model_standard::{
     CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
+};
+use proteus_contracts::{
+    contracts::ContextPreparationOutput, domain::CompactionUserMessageReplacement,
 };
 
 pub(crate) struct HistoryParts {

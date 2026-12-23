@@ -85,16 +85,16 @@ default-members = [
 ]
 
 [workspace.metadata.proteus]
-release-version = "0.2.1"
+release-version = "0.2.2"
 
 [workspace.dependencies]
 proteus-canonical-wire = { path = "support/canonical-wire" }
-proteus-session-semantics = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "90d2048a9ebfd244d3dd01ddf74b3688fe3a7554" }
-proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "90d2048a9ebfd244d3dd01ddf74b3688fe3a7554", default-features = false }
-proteus-contracts = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "90d2048a9ebfd244d3dd01ddf74b3688fe3a7554" }
-proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "90d2048a9ebfd244d3dd01ddf74b3688fe3a7554" }
-proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "90d2048a9ebfd244d3dd01ddf74b3688fe3a7554" }
-proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "90d2048a9ebfd244d3dd01ddf74b3688fe3a7554" }
+proteus-session-semantics = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d897559b8649eb3a775c55ee1622443a9131371e" }
+proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d897559b8649eb3a775c55ee1622443a9131371e", default-features = false }
+proteus-contracts = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d897559b8649eb3a775c55ee1622443a9131371e" }
+proteus-module-protocol = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d897559b8649eb3a775c55ee1622443a9131371e" }
+proteus-process-host = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d897559b8649eb3a775c55ee1622443a9131371e" }
+proteus-core = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "d897559b8649eb3a775c55ee1622443a9131371e" }
 proteus-json-byte-count = { path = "support/json-byte-count" }
 proteus-child-exit-wake = { path = "support/child-exit-wake" }
 proteus-tool-lexical = { path = "support/tool-lexical" }

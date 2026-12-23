@@ -118,8 +118,14 @@ fn bounded_field(field: &str, limit: usize) -> (usize, usize) {
 fn bounded_field_counts_scalars_and_preserves_exact_boundary() {
     for field in ["", "abcd", "abcd🦀", "🦀éa中", "a🦀e\u{301}b"] {
         for limit in 0..8 {
-            let end = field.char_indices().nth(limit).map_or(field.len(), |(end, _)| end);
-            assert_eq!(bounded_field(field, limit), (end, field[..end].chars().count()));
+            let end = field
+                .char_indices()
+                .nth(limit)
+                .map_or(field.len(), |(end, _)| end);
+            assert_eq!(
+                bounded_field(field, limit),
+                (end, field[..end].chars().count())
+            );
         }
     }
 }

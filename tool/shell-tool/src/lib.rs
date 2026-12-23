@@ -40,8 +40,8 @@ mod pipe_io;
 #[cfg(all(test, target_os = "linux"))]
 mod process_test;
 mod ptyxis;
-mod retained_output;
 mod result;
+mod retained_output;
 mod sandbox;
 mod unified_exec;
 
@@ -801,7 +801,10 @@ mod tests {
         buffer.push(&vec![b'c'; TAIL_LIMIT_BYTES]);
         assert!(buffer.truncated());
         // Память ограничена head+tail, середина ушла.
-        assert_eq!(buffer.original_len(), HEAD_LIMIT_BYTES + 2 * TAIL_LIMIT_BYTES);
+        assert_eq!(
+            buffer.original_len(),
+            HEAD_LIMIT_BYTES + 2 * TAIL_LIMIT_BYTES
+        );
         assert_eq!(buffer.len(), OUTPUT_LIMIT_BYTES);
         let text = buffer.into_text();
         assert!(text.starts_with('a'));
