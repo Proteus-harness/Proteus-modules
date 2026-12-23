@@ -19,7 +19,9 @@ pub(super) fn read_blob(
     session: SessionLocator,
     sha256: String,
     size: ReadSize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<SessionStorageResponse> {
+    ensure!(!cancelled(), "storage read canceled");
     let (expected, maximum, mismatch) = match size {
         ReadSize::Exact(n) => (
             Some(n),
@@ -37,14 +39,19 @@ pub(super) fn read_blob(
     let (_, path) = locate_blob(&session, &sha256, expected.unwrap_or(0))?;
     let bytes =
         crate::io::bounded_read_with_size_hint(&path, maximum as usize, BLOB_READ_HINT_MAX_BYTES)?;
+    // Do not hash or encode a payload abandoned during the bounded file read.
+    ensure!(!cancelled(), "storage read canceled");
     let len = bytes.len() as u64;
     ensure!(
         expected.is_none_or(|n| len == n) && crate::io::sha256_matches(&bytes, &sha256),
         mismatch
     );
+    ensure!(!cancelled(), "storage read canceled");
+    let data_base64 = encode_verified_blob(bytes);
+    ensure!(!cancelled(), "storage read canceled");
     Ok(SessionStorageResponse::BlobData {
         blob: StorageBlobRef { sha256, bytes: len },
-        data_base64: encode_verified_blob(bytes),
+        data_base64,
     })
 }
 

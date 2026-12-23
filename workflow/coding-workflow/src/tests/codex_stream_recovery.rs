@@ -203,3 +203,85 @@ fn reconnect_before_cursor_restores_initial_and_follow_up_history() {
     assert_eq!(results(&requests[3].messages), 1);
     assert_eq!(results(&output.new_messages), 1);
 }
+
+#[test]
+fn stop_during_terminal_stream_wait_keeps_accepted_progress_without_late_answer() {
+    use proteus_contracts::contracts::WorkflowModelStreamItem;
+    use std::sync::{Arc, atomic::AtomicBool};
+    let input = workflow_input("explain");
+    let progress = CanonicalMessage::text(MessageRole::Assistant, "accepted progress")
+        .with_phase(MessagePhase::Commentary);
+    let terminal = CanonicalMessage::text(MessageRole::Assistant, "late terminal answer");
+    let mut host = FakeHost {
+        cancelled: Some(Arc::new(AtomicBool::new(false))),
+        cancel_on_stream_terminal: true,
+        ..FakeHost::default()
+    };
+    host.responses
+        .get_mut()
+        .unwrap()
+        .push_back(CanonicalModelResponse::new(
+            terminal,
+            Vec::new(),
+            FinishReason::Stop,
+        ));
+    host.stream_items
+        .get_mut()
+        .unwrap()
+        .push_back(WorkflowModelStreamItem::MessageCompleted {
+            message: progress.clone(),
+        });
+
+    let failure = CodingCodexLoopWorkflow.run(input, &mut host).unwrap_err();
+    assert_eq!(failure.message, "turn canceled by client");
+    assert_eq!(
+        failure.history.unwrap().new_messages,
+        vec![progress.clone()]
+    );
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    let checkpoints = host.checkpoints.lock().unwrap();
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0].history.new_messages, vec![progress]);
+    assert!(host.checkpoints_at_finish.lock().unwrap().is_empty());
+}
+
+#[test]
+fn rejected_stream_starts_do_not_recount_model_request_history() {
+    use crate::token_accounting::REQUEST_ESTIMATES;
+    let mut input = workflow_input("explain the build");
+    input.config = json!({"stream_max_retries": 2});
+    let user = input.history.pop().unwrap();
+    input.history = (0..5_000)
+        .map(|_| CanonicalMessage::text(MessageRole::Assistant, "earlier project detail"))
+        .chain([user])
+        .collect();
+    let mut host = FakeHost {
+        fail_before_cursor: true,
+        ..FakeHost::default()
+    };
+    let failure = || {
+        ProcessModuleError::from_model_failure(ModelFailure::new(
+            ModelFailureKind::Retryable {
+                retry_delay_ms: Some(0),
+            },
+            "stream not admitted",
+        ))
+    };
+    *host.model_failures.lock().unwrap() = VecDeque::from([(1, failure()), (2, failure())]);
+    REQUEST_ESTIMATES.with(|count| count.set(0));
+    let output = CodingCodexLoopWorkflow.run(input, &mut host).unwrap();
+    assert_eq!(output.output.text, "done");
+    let requests = host.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0], requests[2]);
+    assert_eq!(
+        host.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::TokenUsageUpdated { .. }))
+            .count(),
+        1
+    );
+    REQUEST_ESTIMATES.with(|count| assert_eq!(count.get(), 1));
+}

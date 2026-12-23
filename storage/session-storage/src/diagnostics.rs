@@ -6,6 +6,7 @@ pub(crate) struct Counters {
     pub fingerprint_bytes: u64,
     pub jsonl_replay_bytes: u64,
     pub allocator_releases: u64,
+    pub suspended_journal_decodes: u64,
 }
 #[cfg(test)]
 thread_local! { static COUNTERS:std::cell::Cell<Counters> = std::cell::Cell::new(Counters::default()); }
@@ -48,4 +49,12 @@ pub(crate) fn replayed_jsonl(bytes: usize) {
     });
     #[cfg(not(test))]
     let _ = bytes;
+}
+
+#[cfg(test)]
+pub(crate) fn suspended_journal_decode() {
+    COUNTERS.set(Counters {
+        suspended_journal_decodes: COUNTERS.get().suspended_journal_decodes + 1,
+        ..COUNTERS.get()
+    });
 }

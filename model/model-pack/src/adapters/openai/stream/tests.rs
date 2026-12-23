@@ -46,8 +46,15 @@ fn authoritative_terminal_or_completed_items_do_not_build_streamed_items() {
             } else {
                 json!([item])
             });
+            // Only the envelope's request echo is disposable, not nested provider fields.
+            parsed["response"]["extra"]["tools"] = json!(["preserve"]);
+            parsed["response"]["attribution"] = json!("preserve");
             let mut expected = parsed["response"].clone();
             expected["output"] = json!([item]);
+            parsed["response"]["input_transformations"] = json!([{"action":"none"}]);
+            parsed["response"]["tools"] = json!([{"name":"shell"}]);
+            parsed["response"]["instructions"] = json!("echo");
+            parsed["response"]["usage"]["attribution"] = json!({"items":[{"input_tokens":17}]});
             if !wrapped {
                 parsed = parsed["response"].take();
             }

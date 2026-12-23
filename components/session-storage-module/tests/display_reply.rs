@@ -1127,7 +1127,8 @@ fn pinned_writer_reply_matches_the_owned_encoder() {
             let rows = (0..count)
                 .map(|n| {
                     let mut row = CanonicalMessage::text(MessageRole::User, compact(4096 + n));
-                    row.metadata = serde_json::json!({"nested":[null,{"data":compact(400)}]}).into();
+                    row.metadata =
+                        serde_json::json!({"nested":[null,{"data":compact(400)}]}).into();
                     row
                 })
                 .collect();
@@ -1152,5 +1153,30 @@ fn pinned_writer_reply_matches_the_owned_encoder() {
             );
             assert_eq!(reply.messages(&borrowed).as_array().unwrap().len(), count);
         }
+    }
+}
+
+#[test]
+fn attachment_reply_moves_tight_base64_without_retaining_slack() {
+    use proteus_contracts::contracts::StorageBlobRef;
+    const BLOCKS: usize = 1024 * 1024;
+    for extra_capacity in [0, 1024 * 1024] {
+        let mut data_base64 = "YWJj".repeat(BLOCKS);
+        assert_eq!(data_base64.len(), data_base64.capacity());
+        data_base64.reserve_exact(extra_capacity);
+        let original = data_base64.as_ptr();
+        let reply = SessionStorageResponse::BlobData {
+            blob: StorageBlobRef {
+                sha256: "a".repeat(64),
+                bytes: (3 * BLOCKS) as u64,
+            },
+            data_base64,
+        };
+        let value = check_wire(reply);
+        let Value::String(text) = &value["data_base64"] else {
+            panic!("attachment response lost its Base64 string");
+        };
+        assert_eq!(text.capacity(), 4 * BLOCKS);
+        assert_eq!(text.as_ptr() == original, extra_capacity == 0);
     }
 }

@@ -631,7 +631,7 @@ fn jsonl_terminal_fold_discards_its_capture_on_append_during_validation() {
     .unwrap();
     crate::diagnostics::reset();
     assert_eq!(
-        snapshot.page(1, 1, true).unwrap(),
+        snapshot.page(1, 1, true, &|| false).unwrap(),
         (expected.records, expected.next_after_seq)
     );
     assert!(

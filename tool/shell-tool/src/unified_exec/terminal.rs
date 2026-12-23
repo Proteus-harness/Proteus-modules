@@ -358,6 +358,7 @@ pub(super) fn control(
             // The PTY writer serializes a complete write; never take interaction.
             session.control.write(&bytes)?;
             if !bytes.is_empty() {
+                session.note_input();
                 session.touch();
             }
         }

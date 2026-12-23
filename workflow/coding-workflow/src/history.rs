@@ -63,14 +63,96 @@ pub(crate) fn missing_tool_outputs(
         return Vec::new();
     };
 
-    let completed: HashSet<_> = results.collect();
+    let pending = [first, second].into_iter().chain(calls);
+    let completed = completion_evidence(
+        pending.clone().map(|(_, id)| id.as_str()),
+        results.map(String::as_str),
+    );
     let mut inserts = Vec::new();
-    for (index, id) in [first, second].into_iter().chain(calls) {
-        if !completed.contains(id) {
+    for (index, id) in pending {
+        if !completed.is_complete(id) {
             inserts.push((index + 1, aborted(id)));
         }
     }
     inserts
+}
+
+enum CompletionEvidence<'a> {
+    Completed(HashSet<&'a str>),
+    Missing(HashSet<&'a str>),
+}
+
+impl CompletionEvidence<'_> {
+    fn is_complete(&self, id: &str) -> bool {
+        match self {
+            Self::Completed(ids) => ids.contains(id),
+            Self::Missing(ids) => !ids.contains(id),
+        }
+    }
+}
+
+fn completion_evidence<'a>(
+    pending: impl Iterator<Item = &'a str>,
+    completed: impl Iterator<Item = &'a str>,
+) -> CompletionEvidence<'a> {
+    // Sparse recovery usually means only the last few candidates are unproven.
+    // Index those IDs, not every completed call in the restored chat. If the
+    // unproven suffix is large, keep the existing completed-index strategy.
+    const SPARSE_LIMIT: usize = 8;
+    let mut pending = pending.fuse();
+    let short: [Option<&str>; SPARSE_LIMIT] = std::array::from_fn(|_| pending.next());
+    if pending.next().is_some() {
+        return CompletionEvidence::Completed(completed.collect());
+    }
+    let mut missing: HashSet<_> = short.into_iter().flatten().collect();
+    for result in completed {
+        missing.remove(result);
+        if missing.is_empty() {
+            break;
+        }
+    }
+    CompletionEvidence::Missing(missing)
+}
+
+#[test]
+fn short_unproven_tail_does_not_index_the_completed_history() {
+    use proteus_contracts::domain::ToolCall;
+    use serde_json::json;
+
+    let ids: Vec<_> = (0..12_000)
+        .map(|i| format!("already-finished-{i}"))
+        .collect();
+    let pending = ["one-open", "reused", "two-open", "one-open"];
+    let completed = ids.iter().map(String::as_str).chain(["reused"]);
+    let evidence = completion_evidence(pending.into_iter(), completed);
+    assert!(matches!(&evidence, CompletionEvidence::Missing(open) if open.len() == 2));
+    assert!(evidence.is_complete("reused"));
+
+    let mut history: Vec<_> = ids
+        .iter()
+        .map(|id| tool_result_message(ToolResult::ok(id.clone(), "prior output")))
+        .collect();
+    history.push(tool_result_message(ToolResult::ok(
+        "reused".into(),
+        "prior output",
+    )));
+    history.push(CanonicalMessage::new(
+        MessageRole::Assistant,
+        pending
+            .into_iter()
+            .map(|id| ContentPart::ToolCall {
+                call: ToolCall::new(id, "fixture_read", json!({})),
+            })
+            .collect(),
+    ));
+    let recovered = missing_tool_outputs(&history);
+    assert_eq!(recovered.len(), 3);
+    let expected = ["one-open", "two-open", "one-open"];
+    for ((position, row), id) in recovered.iter().zip(expected) {
+        assert_eq!(*position, history.len());
+        assert_eq!(row.tool_call_id.as_deref(), Some(id));
+        assert_eq!(row.parts[0].scope, PartScope::Request);
+    }
 }
 
 pub(crate) fn is_history_ref(message: &CanonicalMessage) -> bool {
@@ -86,13 +168,23 @@ pub(crate) fn normalize_missing_tool_outputs(messages: &mut Vec<CanonicalMessage
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static ANCHOR_SEARCHED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn current_user_index(
     messages: &[CanonicalMessage],
     current_user_message_id: MessageId,
 ) -> Option<usize> {
-    messages
+    let position = messages
         .iter()
-        .position(|message| message.id == current_user_message_id)
+        .position(|message| message.id == current_user_message_id);
+    #[cfg(test)]
+    ANCHOR_SEARCHED_ROWS.with(|rows| {
+        rows.set(rows.get() + position.map_or(messages.len(), |index| index + 1));
+    });
+    position
 }
 
 /// Only a nonempty message made entirely of request parts is transient.

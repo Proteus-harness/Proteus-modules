@@ -10,7 +10,7 @@ use std::mem;
 
 use proteus_canonical_wire::{
     MessageSlot, ToolCallPayload, ToolResultPayload, restore_messages, restore_parts,
-    restore_string, slot_at,
+    restore_string, slot_at, take_compact_string,
 };
 
 #[derive(Clone, Copy)]
@@ -79,6 +79,21 @@ pub(super) fn into_value(mut response: SessionStorageResponse, route: Route) -> 
                 )?;
                 Ok(value)
             });
+        }
+        SessionStorageResponse::BlobData { data_base64, .. } => {
+            // The storage service owns this encoded payload. Move a tight
+            // large buffer into the reply instead of copying it with Serde.
+            let Some(payload) = take_compact_string(data_base64) else {
+                return Ok(serde_json::to_value(response)?);
+            };
+            let mut wire = serde_json::to_value(response)?;
+            restore_string(
+                slot_at(&mut wire, &["data_base64"]),
+                payload,
+                "serialized attachment omitted its Base64 data",
+                "serialized attachment Base64 slot changed",
+            )?;
+            return Ok(wire);
         }
         SessionStorageResponse::Metadata {
             document: Some(document),

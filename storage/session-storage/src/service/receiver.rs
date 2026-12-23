@@ -113,9 +113,56 @@ pub(super) fn write_receiver(
         !exists(destination)?,
         "conversation staging directory is already occupied"
     );
-    fs::rename(temporary.keep(), destination)?;
+    promote_receiver(temporary, destination)?;
     sync_directory(parent)?;
     Ok(prepared)
+}
+
+fn promote_receiver(temporary: tempfile::TempDir, destination: &Path) -> std::io::Result<()> {
+    // Keep cleanup armed until the receiver owns its published name.
+    fs::rename(temporary.path(), destination)?;
+    drop(temporary.keep());
+    Ok(())
+}
+
+#[cfg(test)]
+mod stage_publication_tests {
+    use super::*;
+
+    #[test]
+    fn failed_receiver_promotion_removes_unpublished_staging_data() {
+        let root = tempfile::tempdir().unwrap();
+        let temporary = tempfile::tempdir_in(root.path()).unwrap();
+        let original_path = temporary.path().to_owned();
+        fs::write(original_path.join("prepared"), b"staged rows").unwrap();
+
+        let destination = root.path().join("now-occupied");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("existing"), b"previous rows").unwrap();
+
+        assert!(promote_receiver(temporary, &destination).is_err());
+        assert!(!original_path.exists());
+        assert_eq!(
+            fs::read(destination.join("existing")).unwrap(),
+            b"previous rows"
+        );
+    }
+
+    #[test]
+    fn successful_receiver_promotion_preserves_the_new_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let temporary = tempfile::tempdir_in(root.path()).unwrap();
+        let original_path = temporary.path().to_owned();
+        fs::write(original_path.join("prepared"), b"staged rows").unwrap();
+        let destination = root.path().join("published");
+
+        promote_receiver(temporary, &destination).unwrap();
+        assert!(!original_path.exists());
+        assert_eq!(
+            fs::read(destination.join("prepared")).unwrap(),
+            b"staged rows"
+        );
+    }
 }
 
 /// Materialize an explicitly reserved new chat without creating a legacy

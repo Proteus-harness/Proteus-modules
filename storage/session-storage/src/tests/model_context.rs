@@ -98,6 +98,53 @@ fn verified_display_fold_seeds_writer_and_a_changed_shared_node_forces_replay() 
 
 #[cfg(unix)]
 #[test]
+fn changed_suspended_writer_checks_missing_blob_before_decoding_checkpoint() {
+    let mut fixture = Fixture::new(BackendKind::Jsonl);
+    fixture.append_owned(vec![text(&"resumed message ".repeat(150_000))]);
+    let resume = SessionStorageRequest::Resume {
+        lease: fixture.lease.clone(),
+    };
+    let expected = fixture.service.execute(resume.clone()).unwrap();
+    fixture
+        .service
+        .execute(SessionStorageRequest::HibernateWriter {
+            lease: fixture.lease.clone(),
+        })
+        .unwrap();
+    let dir = fixture.descriptor.local_path.as_ref().unwrap();
+    let blob = std::fs::read_dir(dir.join("blobs/shared"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let backup = fixture.root.path().join("offline-attachment-copy");
+    std::fs::rename(&blob, &backup).unwrap();
+    // Simulate the same journal being touched while the writer was asleep.
+    // The accepted bytes remain unchanged and the source identity is stable.
+    std::fs::File::open(fixture.descriptor.record_location.as_ref().unwrap())
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
+            ),
+        )
+        .unwrap();
+    crate::diagnostics::reset();
+    assert!(fixture.service.execute(resume.clone()).is_err());
+    let decoded = crate::diagnostics::get().suspended_journal_decodes;
+    std::fs::rename(backup, blob).unwrap();
+    assert!(
+        fixture
+            .service
+            .execute(resume)
+            .is_ok_and(|current| current == expected)
+    );
+    assert_eq!(decoded, 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn writer_reuses_a_verified_prefix_and_replays_only_the_committed_suffix() {
     let mut first = Fixture::new(BackendKind::Jsonl);
     first.append_owned(
@@ -412,5 +459,43 @@ fn cold_before_turn_keeps_prior_facts_and_only_the_latest_admitted_turn() {
                 snapshot.revision.session_seq
             );
         }
+    }
+}
+
+#[test]
+fn canceled_cold_before_turn_context_stops_replay_and_can_retry() {
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        for n in 0..24 {
+            f.append(vec![text(&format!("history row {n}"))]);
+        }
+        let turn_id = admit(&mut f);
+        let snapshot = f.snapshot();
+        f.service
+            .execute(SessionStorageRequest::ReleaseWriter {
+                lease: f.lease.clone(),
+            })
+            .unwrap();
+        let request = SessionStorageRequest::ReadModelContextBeforeTurn { snapshot, turn_id };
+        let polls = std::cell::Cell::new(0);
+        crate::diagnostics::reset();
+        let result = f.service.execute_with_cancellation(request.clone(), &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 7
+        });
+        assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
+        let decoded = crate::diagnostics::get().decoded;
+        assert!(
+            (1..24).contains(&decoded),
+            "decoded {decoded} rows before cancel"
+        );
+        let response = f.service.execute(request.clone()).unwrap();
+        request.validate_response(&response).unwrap();
+        assert_eq!(
+            response,
+            SessionStorageResponse::ModelContext {
+                observations: vec![]
+            }
+        );
     }
 }

@@ -166,3 +166,29 @@ fn metadata_conversion_keeps_column_errors_for_invalid_text_and_types() {
         .unwrap();
     assert_eq!(item.metadata, serde_json::json!({"tag": "контекст 🙂"}));
 }
+
+#[test]
+fn cancelled_recall_stops_between_expensive_metadata_normalizations() {
+    let store = SqliteMemoryStore { conn: fresh_conn() };
+    let item = MemoryItem::new(
+        "fact",
+        format!("snapshot {}", "text ".repeat(52_428)),
+        serde_json::json!({"nested": {"owner": {"count": 7}}}),
+    );
+    for _ in 0..24 {
+        store.remember(&item).unwrap();
+    }
+    for text in ["", "snapshot"] {
+        NORMALIZED_RECALL_ROWS.with(|count| count.set(0));
+        let query = MemoryQuery::new(text, 24);
+        let error = store
+            .recall_cancellable(&query, &|| {
+                NORMALIZED_RECALL_ROWS.with(|count| Ok(count.get() > 0))
+            })
+            .err()
+            .expect("recall must stop");
+        assert_eq!(error.message, "memory recall was canceled");
+        NORMALIZED_RECALL_ROWS.with(|count| assert_eq!(count.get(), 1));
+        assert_eq!(store.recall(&query).unwrap(), vec![item.clone(); 24]);
+    }
+}

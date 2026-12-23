@@ -530,3 +530,4 @@ fn truncate_head_tail_respects_char_boundaries() {
 }
 
 mod pipe_exec;
+mod quiet_poll;

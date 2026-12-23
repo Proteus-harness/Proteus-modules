@@ -1,6 +1,6 @@
 //! Session ownership, storage and lifetime.
 use super::capture::{CaptureTap, PreparedCapture};
-use super::output::BoundedOutput;
+use super::output::{BoundedOutput, PollState};
 use super::reader::{ReaderCompletions, ReaderEnd};
 use super::{
     CANCELLATION_POLL_INTERVAL, EXIT_DRAIN_GRACE, MAX_SESSIONS, SESSION_JANITOR_INTERVAL,
@@ -22,6 +22,7 @@ use std::{
 /// Состояние вывода сессии; reader/wait-потоки будят ожидающих через Condvar.
 pub(super) struct SessionOutput {
     pub(super) buffer: BoundedOutput,
+    pub(super) poll_state: PollState,
     /// Reader termination facts; closed readers may have failed or timed out.
     pub(super) readers: ReaderCompletions,
     pub(super) exited: bool,
@@ -121,6 +122,7 @@ impl ExecSession {
             generation: proteus_contracts::domain::new_execution_id(),
             output: Mutex::new(SessionOutput {
                 buffer: BoundedOutput::default(),
+                poll_state: PollState::Fresh,
                 readers: ReaderCompletions::new(tty),
                 exited: false,
                 exit_code: None,
@@ -177,6 +179,12 @@ impl ExecSession {
         }
     }
 
+    pub(super) fn note_input(&self) {
+        // Native terminal input can arrive during an agent's poll.
+        lock(&self.output).poll_state = PollState::Active;
+        self.output_cond.notify_all();
+    }
+
     pub(super) fn push_output(&self, chunk: &[u8]) {
         let mut output = lock(&self.output);
         if let Some(capture) = &self.capture {
@@ -184,6 +192,9 @@ impl ExecSession {
         }
         if let Some(terminal) = &self.terminal {
             terminal.append(chunk);
+        }
+        if !chunk.is_empty() {
+            output.poll_state = PollState::Active;
         }
         output.buffer.push(chunk);
         drop(output);

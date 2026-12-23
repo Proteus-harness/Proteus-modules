@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(test)]
+std::thread_local! {
+    static CANDIDATE_PATH_QUEUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Enumerate identities and metadata without reading canonical records.
 pub(super) fn candidates(
     kind: BackendKind,
@@ -10,15 +15,32 @@ pub(super) fn candidates(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<StorageSessionDescriptor>> {
     catalog::check_cancelled(cancelled)?;
-    let mut paths = Vec::new();
-    visit_candidate_paths(root, workspace, strict, cancelled, |path| paths.push(path))?;
     let mut result = Vec::new();
-    for path in paths {
+    let mut open = |path: PathBuf| {
         catalog::check_cancelled(cancelled)?;
         let entry = descriptor::open_selected(kind, &path, conversation_only);
         if let Some(descriptor) = catalog_item(entry, strict)? {
             result.push(descriptor);
         }
+        Ok(())
+    };
+    if strict {
+        // Strict discovery reports traversal errors before attempting any
+        // descriptor, preserving its diagnostic precedence.
+        let mut paths = Vec::new();
+        visit_candidate_paths(root, workspace, true, cancelled, |path| {
+            paths.push(path);
+            Ok(())
+        })?;
+        #[cfg(test)]
+        CANDIDATE_PATH_QUEUE.with(|count| count.set(paths.len()));
+        for path in paths {
+            open(path)?;
+        }
+    } else {
+        // Best-effort discovery consumes each leaf immediately; it does not
+        // hold a second copy of every path while descriptors accumulate.
+        visit_candidate_paths(root, workspace, false, cancelled, open)?;
     }
     catalog::check_cancelled(cancelled)?;
     result.sort_by(catalog_order);
@@ -43,7 +65,14 @@ fn catalog_item<T>(entry: Result<T, impl Into<anyhow::Error>>, audit: bool) -> R
 
 // A path can disappear after read_dir. Other metadata failures mean an
 // audit could not establish whether a listed entry contained session data.
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_METADATA_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn catalog_directory(path: &Path, audit: bool) -> Result<bool> {
+    #[cfg(test)]
+    DIRECTORY_METADATA_READS.update(|count| count + 1);
     let entry = match std::fs::metadata(path) {
         Err(error) if audit && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         entry => entry,
@@ -55,8 +84,9 @@ fn catalog_directory(path: &Path, audit: bool) -> Result<bool> {
 fn visit_child_directories(
     parent: &Path,
     audit: bool,
+    leaf: bool,
     cancelled: &dyn Fn() -> bool,
-    mut visit: impl FnMut(PathBuf),
+    mut visit: impl FnMut(PathBuf) -> Result<()>,
 ) -> Result<()> {
     let entries = match std::fs::read_dir(parent) {
         Ok(entries) => entries,
@@ -68,9 +98,22 @@ fn visit_child_directories(
         let Some(entry) = catalog_item(entry, audit)? else {
             continue;
         };
+        // Ordinary leaf paths are opened and checked again by the session
+        // descriptor. Use their directory-entry type for discovery only;
+        // links, workspace traversal, and audit keep the metadata path.
+        if leaf
+            && !audit
+            && let Ok(kind) = entry.file_type()
+            && !kind.is_symlink()
+        {
+            if kind.is_dir() {
+                visit(entry.path())?;
+            }
+            continue;
+        }
         let path = entry.path();
         if catalog_directory(&path, audit)? {
-            visit(path);
+            visit(path)?;
         }
     }
     Ok(())
@@ -81,20 +124,23 @@ fn visit_candidate_paths(
     workspace: Option<&Path>,
     audit: bool,
     cancelled: &dyn Fn() -> bool,
-    mut visit: impl FnMut(PathBuf),
+    mut visit: impl FnMut(PathBuf) -> Result<()>,
 ) -> Result<()> {
     let sessions = root.join("sessions");
     if let Some(workspace) = workspace {
         let dir = sessions.join(workspace_dir::encode_workspace_path(workspace)?);
         catalog::check_cancelled(cancelled)?;
-        return visit_child_directories(&dir, audit, cancelled, visit);
+        return visit_child_directories(&dir, audit, true, cancelled, visit);
     }
     // Finish workspace discovery before publishing any candidate session.
     let mut directories = Vec::new();
-    visit_child_directories(&sessions, audit, cancelled, |dir| directories.push(dir))?;
+    visit_child_directories(&sessions, audit, false, cancelled, |dir| {
+        directories.push(dir);
+        Ok(())
+    })?;
     for dir in directories {
         catalog::check_cancelled(cancelled)?;
-        visit_child_directories(&dir, audit, cancelled, &mut visit)?;
+        visit_child_directories(&dir, audit, true, cancelled, &mut visit)?;
     }
     Ok(())
 }
@@ -134,7 +180,10 @@ impl StorageService {
         // Full catalog scans still collect paths before validating journals:
         // audit error order and resident-first scheduling depend on that.
         let mut paths = Vec::new();
-        visit_candidate_paths(root, workspace, audit, cancelled, |path| paths.push(path))?;
+        visit_candidate_paths(root, workspace, audit, cancelled, |path| {
+            paths.push(path);
+            Ok(())
+        })?;
         self.prioritize_catalog_paths(&mut paths, audit);
         let mut result = Vec::new();
         for path in paths {
@@ -312,7 +361,10 @@ mod tests {
             let expected = std::fs::metadata(&bad).unwrap_err();
             let collect = |audit| {
                 let mut paths = Vec::new();
-                visit_candidate_paths(root.path(), None, audit, &|| false, |p| paths.push(p))?;
+                visit_candidate_paths(root.path(), None, audit, &|| false, |p| {
+                    paths.push(p);
+                    Ok(())
+                })?;
                 Ok::<_, anyhow::Error>(paths)
             };
             assert_eq!(collect(false).unwrap(), vec![workspace.join("ordinary")]);
@@ -324,6 +376,38 @@ mod tests {
             std::fs::remove_file(&bad).unwrap();
             symlink("absent", &bad).unwrap();
             assert_eq!(collect(true).unwrap(), vec![workspace.join("ordinary")]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_leaf_discovery_avoids_extra_metadata_but_follows_directory_links() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("sessions/workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut expected = Vec::new();
+        for n in 0..128 {
+            let dir = workspace.join(format!("chat-{n}"));
+            std::fs::create_dir(&dir).unwrap();
+            expected.push(dir);
+        }
+        std::fs::write(workspace.join("notes.txt"), b"local note").unwrap();
+        let alias = workspace.join("alias");
+        std::os::unix::fs::symlink(&expected[0], &alias).unwrap();
+        expected.push(alias);
+        expected.sort();
+        for (audit, max_reads) in [(true, 131), (false, 2)] {
+            DIRECTORY_METADATA_READS.set(0);
+            let mut paths = Vec::new();
+            visit_candidate_paths(root.path(), None, audit, &|| false, |p| {
+                paths.push(p);
+                Ok(())
+            })
+            .unwrap();
+            paths.sort();
+            assert_eq!(paths, expected);
+            let reads = DIRECTORY_METADATA_READS.get();
+            assert_eq!(reads, max_reads, "audit={audit}");
         }
     }
 
@@ -348,5 +432,32 @@ mod tests {
         let mut expected = original;
         expected.sort();
         assert_eq!(paths, expected);
+    }
+
+    #[test]
+    fn ordinary_candidate_discovery_does_not_queue_all_leaf_paths() {
+        for kind in [BackendKind::Jsonl, BackendKind::Sqlite] {
+            let f = Fixture::new(kind);
+            let workspace = f.descriptor.local_path.as_ref().unwrap().parent().unwrap();
+            for index in 0..384 {
+                std::fs::create_dir(workspace.join(format!("empty-{index:04}"))).unwrap();
+            }
+            CANDIDATE_PATH_QUEUE.with(|count| count.set(0));
+            crate::diagnostics::reset();
+            let response = f
+                .service
+                .execute(SessionStorageRequest::ListCandidates {
+                    config_root: f.root.path().into(),
+                    workspace_path: Some(f.descriptor.workspace_path.clone()),
+                })
+                .unwrap();
+            let SessionStorageResponse::Candidates { sessions } = response else {
+                panic!("expected candidates");
+            };
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].session, f.descriptor.session);
+            assert_eq!(crate::diagnostics::get().decoded, 0);
+            CANDIDATE_PATH_QUEUE.with(|count| assert_eq!(count.get(), 0));
+        }
     }
 }

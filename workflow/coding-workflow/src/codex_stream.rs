@@ -81,6 +81,9 @@ pub(crate) fn sample(
                         accept(Items::Completed(message))?;
                     }
                     WorkflowModelStreamItem::Response { mut response } => {
+                        // Stop can arrive while waiting for this terminal item.
+                        // Keep already accepted progress, not a late new result.
+                        crate::host::ensure_not_cancelled(host)?;
                         crate::validation::validate_codex_model_response(
                             "codex_loop",
                             request,

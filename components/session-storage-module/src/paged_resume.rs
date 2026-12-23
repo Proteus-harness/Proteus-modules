@@ -47,6 +47,8 @@ pub(super) struct Cursor {
     offset: usize,
     revision: Option<StorageRevision>,
     remaining_bytes: usize,
+    #[cfg(unix)]
+    prefix: Option<proteus_contracts::contracts::session_storage::resume_prefix::PrefixReceipt>,
 }
 
 pub(super) fn read(
@@ -107,6 +109,19 @@ impl Cursor {
         reply["resume_page"] = json!({
             "lease": lease, "offset": self.offset, "total": rows.len(), "done": false,
         });
+        let mut start = self.offset;
+        let mut budget = self.remaining_bytes;
+        // A request alone cannot authorize skipping rows. Compare the receipt
+        // to the very same immutable pin used to encode the tail below.
+        #[cfg(unix)]
+        if let Some(prefix) = self.prefix {
+            ensure!(self.offset == 0, "prefix on a resume continuation");
+            if prefix.bytes < budget && prefix.matches(rows)? {
+                start = prefix.rows;
+                budget -= prefix.bytes;
+                reply["resume_page"]["prefix"] = json!(prefix);
+            }
+        }
         // Charge the complete compact reply, not the unescaped text length.
         // Count each wire row once, without reserializing the growing array.
         let mut bytes = json_bytes(&reply, SESSION_STORAGE_PAGE_BYTE_BUDGET)
@@ -116,7 +131,7 @@ impl Cursor {
             .and_then(Value::as_array_mut)
             .context("missing resume messages slot")?;
         ensure!(messages.is_empty(), "resume page already contains history");
-        for row in rows[self.offset..]
+        for row in rows[start..]
             .iter()
             .take(SESSION_STORAGE_MAX_PAGE_RECORDS as usize)
         {
@@ -128,7 +143,7 @@ impl Cursor {
                     break;
                 }
                 ensure!(
-                    size <= SESSION_STORAGE_MAX_RECORD_BYTES.min(self.remaining_bytes),
+                    size <= SESSION_STORAGE_MAX_RECORD_BYTES.min(budget),
                     "resume message exceeds byte budget"
                 );
             }
@@ -137,7 +152,7 @@ impl Cursor {
                 .context("resume message exceeds single-row budget")?;
             let next = bytes + usize::from(!messages.is_empty()) + size;
             // `true` is one byte shorter than the placeholder `false`.
-            let actual = next - usize::from(self.offset + messages.len() + 1 == rows.len());
+            let actual = next - usize::from(start + messages.len() + 1 == rows.len());
             if !messages.is_empty() && actual > SESSION_STORAGE_PAGE_BYTE_BUDGET {
                 break;
             }
@@ -145,19 +160,16 @@ impl Cursor {
                 actual <= SESSION_STORAGE_MAX_RECORD_BYTES,
                 "resume message exceeds single-row budget"
             );
-            ensure!(
-                actual <= self.remaining_bytes,
-                "resume exceeded total byte budget"
-            );
+            ensure!(actual <= budget, "resume exceeded total byte budget");
             messages.push(value);
             bytes = next;
             if actual >= SESSION_STORAGE_PAGE_BYTE_BUDGET {
                 break;
             }
         }
-        let done = self.offset + messages.len() == rows.len();
+        let done = start + messages.len() == rows.len();
         ensure!(
-            bytes - usize::from(done) <= self.remaining_bytes,
+            bytes - usize::from(done) <= budget,
             "resume exceeded total byte budget"
         );
         reply["resume_page"]["done"] = Value::Bool(done);

@@ -11,7 +11,8 @@ fn mixed_request_metadata_round_trips_through_detached_and_replay_usage() {
     let id = identity.session.session_id;
     let round_trip = |budget| {
         let (snapshot, actual_revision, _) =
-            validated_snapshot_with_usage_budget(&owner, id, None, None, budget).unwrap();
+            validated_snapshot_with_usage_budget(&owner, id, None, None, budget, &|| false)
+                .unwrap();
         assert_eq!(actual_revision, identity.revision);
         assert_eq!(snapshot.fingerprint(), identity.content_sha256);
         snapshot
@@ -33,7 +34,10 @@ fn mixed_request_metadata_round_trips_through_detached_and_replay_usage() {
         })
         .sum::<usize>();
     let resident = round_trip(total);
-    assert_eq!(resident.projected_usage().unwrap(), Some(expected.clone()));
+    assert_eq!(
+        resident.projected_usage().unwrap().as_deref(),
+        Some(&expected)
+    );
 
     // Lower the test-only allowance to select the same read path used when a
     // detached projection does not fit. The journal itself has just two calls.

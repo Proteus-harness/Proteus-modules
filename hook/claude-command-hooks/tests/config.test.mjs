@@ -11,7 +11,7 @@ import { command, hookDocument as source, hookSettings } from "./fixtures/comman
 async function inspect(t, document, overrides = {}) {
   const directory = await temporaryDirectory(t, "proteus-hook-config-");
   const path = join(directory, "hooks.json");
-  await writeFile(path, typeof document === "string" ? document : JSON.stringify(document));
+  await writeFile(path, typeof document === "string" || Buffer.isBuffer(document) ? document : JSON.stringify(document));
   const settings = hookSettings(directory, process.env.PROTEUS_HOOK_SDK_ROOT ?? join(directory, "sdk"), {
     allow_execution: false, ...overrides,
   });
@@ -29,6 +29,25 @@ test("inspection parses unchanged command configuration without executing it", a
   const execResult = await inspect(t, source(command("marker", marker)));
   assert.equal(execResult.report.compatible, true);
   await assert.rejects(readFile(marker), { code: "ENOENT" });
+});
+
+test("a UTF-8 signature does not hide otherwise valid imported hooks", async t => {
+  const doc = source({ type: "command", command: "printf 'Привет 🦀'" });
+  const plain = await inspect(t, doc);
+  const marked = await inspect(t, "\uFEFF" + JSON.stringify(doc));
+  assert.equal(plain.report.compatible, true);
+  assert.deepEqual(marked.report, plain.report);
+});
+
+test("invalid UTF-8 is reported instead of silently altering an imported command", async t => {
+  const doc = JSON.stringify(source({ type: "command", command: "printf 'REPLACE_ME'" }));
+  const [start, end] = doc.split("REPLACE_ME");
+  const malformed = Buffer.concat([Buffer.from(start), Buffer.from([0xe2, 0x82]), Buffer.from(end)]);
+  const result = await inspect(t, malformed);
+  assert.equal(result.report.compatible, false);
+  assert.equal(result.plan.handlers.length, 0);
+  assert.ok(result.report.diagnostics.some(item =>
+    item.level === "error" && item.path === "config_path" && /valid UTF-8/.test(item.message)));
 });
 
 test("known unsupported selected hook behavior is reported, not silently skipped", async t => {

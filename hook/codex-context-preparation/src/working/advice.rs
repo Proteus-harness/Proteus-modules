@@ -39,12 +39,21 @@ pub(super) struct Advice {
     pub target_band: u32,
 }
 
-pub(super) fn removable_bytes(blocks: &[Block], excluded: &[String]) -> usize {
+pub(super) fn removable_bytes(
+    blocks: &[Block],
+    excluded: &[String],
+    plan: &excerpts::Plan,
+) -> usize {
     let excluded: HashSet<_> = excluded.iter().collect();
     blocks
         .iter()
-        .filter(|b| !excluded.contains(&b.id))
-        .fold(0usize, |total, b| total.saturating_add(b.bytes))
+        .filter(|b| !excluded.contains(&b.id) && !plan.keep.contains(&b.range.start))
+        .fold(0usize, |total, b| {
+            total.saturating_add(
+                b.bytes
+                    .saturating_sub(plan.savings.get(&b.range.start).copied().unwrap_or(0)),
+            )
+        })
 }
 
 impl Previous {
@@ -96,17 +105,26 @@ impl Previous {
         selectable_tokens: u32,
     ) -> Advice {
         let step = (target / 5).max(1);
-        let (projected, growth, wide) = match baseline {
+        let (projected, growth, batch) = match baseline {
             Baseline::Measured { input, high_cache } => {
                 // Compare like estimates, not the provider's input with a byte
                 // estimate. Cached tokens still occupy the full context window.
                 let delta = approx.checked_sub(self.estimated_input_tokens);
                 let slow = delta.is_some_and(|n| n > 0 && n <= step / 4);
-                (
-                    input.saturating_add(delta.unwrap_or(0)),
-                    delta,
-                    self.target_tokens == target && high_cache && slow,
-                )
+                let projected = input.saturating_add(delta.unwrap_or(0));
+                // A prefix edit can invalidate the entire cached input. At
+                // high pressure require savings worth at least a quarter of
+                // it, even on a fast step. Never delay a hard window alert.
+                let batch = if self.target_tokens != target || !high_cache {
+                    step
+                } else if input >= target.saturating_mul(2) {
+                    (step * 2).max(input.div_ceil(4))
+                } else if slow {
+                    step * 2
+                } else {
+                    step
+                };
+                (projected, delta, batch)
             }
             // No new step: neither infer another cache hit nor trigger a
             // deferred reminder simply because the receipt was consumed.
@@ -118,10 +136,10 @@ impl Previous {
                 (
                     self.projected_input_tokens,
                     self.estimated_growth_tokens,
-                    self.soft_batch_tokens == step * 2,
+                    self.soft_batch_tokens.max(step),
                 )
             }
-            _ => (approx, None, false),
+            _ => (approx, None, step),
         };
         let safety = approx.max(projected);
         let window_band = match window {
@@ -135,8 +153,7 @@ impl Previous {
         };
         // Always store bands in base steps. A change of pace must not
         // renumber past reminders or consume a crossing that was deferred.
-        let stride = if wide { 2 } else { 1 };
-        let batch = step * stride;
+        let stride = batch.div_ceil(step);
         let band = if selectable_tokens >= step {
             projected.saturating_sub(target) / step
         } else {

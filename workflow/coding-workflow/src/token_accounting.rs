@@ -1,18 +1,26 @@
 use proteus_contracts::{
     domain::{TokenUsageCategory, TokenUsageSnapshot, TokenUsageSource, ToolResult},
     model_standard::{
-        CanonicalMessage, CanonicalModelRequest, ContentPart, MessageRole, TokenUsage,
+        CanonicalMessage, CanonicalModelRequest, ContentPart, MessageMetadata, MessageRole,
+        TokenUsage,
         input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
     },
 };
 use proteus_json_byte_count::{ByteCounter, serialized_json_len};
 use serde_json::Value;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static REQUEST_ESTIMATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn request_token_usage_snapshot(
     request: &CanonicalModelRequest,
     actual: Option<TokenUsage>,
     phase: &str,
 ) -> TokenUsageSnapshot {
+    #[cfg(test)]
+    REQUEST_ESTIMATES.with(|count| count.set(count.get() + 1));
     let categories = estimate_request_categories(request);
     let estimated_input_tokens = categories
         .iter()
@@ -157,8 +165,29 @@ fn displayed_path_bytes(path: &std::path::Path) -> usize {
         .unwrap_or_else(|| path.display().to_string().len())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static JSON_VALUE_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn json_value_bytes(value: &Value) -> usize {
     serialized_json_len(value).expect("JSON value is serializable")
+}
+
+fn message_metadata_bytes(metadata: &MessageMetadata) -> usize {
+    if metadata.is_null() {
+        return "null".len();
+    }
+    if let Some(reference) = metadata.history_ref_digest() {
+        // Compact references serialize as one ASCII field with a fixed-width
+        // hex value. Count its bytes without rendering or materializing JSON.
+        return proteus_contracts::contracts::HISTORY_REF_KEY.len()
+            + reference.len() * 2
+            + r#"{"":""}"#.len();
+    }
+    #[cfg(test)]
+    JSON_VALUE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
+    serialized_json_len(metadata).expect("message metadata is serializable")
 }
 
 fn tool_result_text_bytes(result: &ToolResult) -> usize {
@@ -222,7 +251,7 @@ fn message_envelope_bytes(message: &CanonicalMessage) -> usize {
             .as_ref()
             .map(|id| id.as_str().len())
             .unwrap_or_default()
-        + serialized_json_len(&message.metadata).expect("message metadata is serializable")
+        + message_metadata_bytes(&message.metadata)
         + 4
 }
 
@@ -565,5 +594,40 @@ mod opaque_estimate_metadata_tests {
         }]});
         request.metadata[key] = duplicate;
         assert_eq!(estimate_request_categories(&request), fallback);
+    }
+}
+
+#[cfg(test)]
+mod primitive_metadata_tests {
+    use super::*;
+    use proteus_contracts::domain::ModelRef;
+    use serde_json::json;
+
+    #[test]
+    fn usage_snapshot_does_not_serialize_empty_or_archived_metadata_for_each_row() {
+        let mut messages = (0..50_000)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "body"))
+            .collect::<Vec<_>>();
+        let history_ref = MessageMetadata::from(json!({
+            (proteus_contracts::contracts::HISTORY_REF_KEY):
+                "0123456789abcdef".repeat(4)
+        }));
+        assert!(history_ref.history_ref_digest().is_some());
+        for row in messages.iter_mut().take(25_000) {
+            row.metadata = history_ref.clone();
+            row.parts.clear();
+        }
+        messages[0].metadata = json!({"nested": [0, false, "é🦀\n"]}).into();
+        let metadata_bytes: usize = messages
+            .iter()
+            .map(|row| serialized_json_len(&row.metadata).unwrap())
+            .sum();
+        let expected = estimate_tokens_from_bytes(messages.len() * 8 + 25_000 * 4 + metadata_bytes);
+        let request = CanonicalModelRequest::new(ModelRef::new("fixture", "model"), messages);
+        JSON_VALUE_SERIALIZATIONS.with(|count| count.set(0));
+        let snapshot = request_token_usage_snapshot(&request, None, "fixture");
+        assert_eq!(snapshot.categories.len(), 1);
+        assert_eq!(snapshot.categories[0].tokens, expected);
+        JSON_VALUE_SERIALIZATIONS.with(|count| assert_eq!(count.get(), 1));
     }
 }

@@ -1,5 +1,6 @@
 //! Shared capture and child lifecycle for ripgrep's line and JSON modes.
 
+use proteus_child_exit_wake::{ExitHandle, wait_for};
 use std::{
     io::{self, BufRead, BufReader, Read},
     ops::ControlFlow,
@@ -63,12 +64,32 @@ pub fn capture<T: Send + 'static>(
     capture_cancellable(command, timeout, stdout_owner, || Ok(false), read)
 }
 
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 pub fn capture_cancellable<T: Send + 'static>(
+    command: Command,
+    timeout: Duration,
+    stdout_owner: &'static str,
+    cancelled: impl Fn() -> io::Result<bool>,
+    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<(T, bool)> + Send + 'static,
+) -> io::Result<T> {
+    capture_with_interval(
+        command,
+        timeout,
+        stdout_owner,
+        cancelled,
+        read,
+        EXIT_POLL_INTERVAL,
+    )
+}
+
+fn capture_with_interval<T: Send + 'static>(
     mut command: Command,
     timeout: Duration,
     stdout_owner: &'static str,
     cancelled: impl Fn() -> io::Result<bool>,
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<(T, bool)> + Send + 'static,
+    poll_interval: Duration,
 ) -> io::Result<T> {
     if cancelled()? {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "rg canceled"));
@@ -105,6 +126,7 @@ pub fn capture_cancellable<T: Send + 'static>(
     let started = Instant::now();
     let mut pending_chunks = None;
     let mut received = None;
+    let mut exit_wait = None;
     let result = loop {
         match cancelled() {
             Ok(false) => {}
@@ -153,14 +175,14 @@ pub fn capture_cancellable<T: Send + 'static>(
             let _ = child.wait();
             break Err(io::Error::new(io::ErrorKind::TimedOut, "rg timed out"));
         }
-        let pause = timeout
-            .saturating_sub(started.elapsed())
-            .min(Duration::from_millis(10));
+        let pause = timeout.saturating_sub(started.elapsed()).min(poll_interval);
         if pending_chunks.is_some() {
             // EOF may precede process exit. The parser has dropped its sender,
             // so recv_timeout would return Disconnected immediately and spin.
-            // Keep the existing child observation cadence on this path.
-            std::thread::sleep(pause);
+            // Wake for this owned child when possible. The same wait bound
+            // still controls deadline and cancellation checks.
+            let handle = exit_wait.get_or_insert_with(|| ExitHandle::open(child.id()));
+            wait_for(handle.as_ref(), pause, poll_interval);
         } else {
             // The existing completion channel can wake us as soon as parsing
             // finishes or reaches its cap, without a full polling interval.
@@ -316,6 +338,31 @@ mod tests {
         .unwrap();
         assert!(result.is_empty());
         assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_after_stdout_eof_wakes_before_the_fallback_poll_interval() {
+        if ExitHandle::open(std::process::id()).is_none() {
+            return;
+        }
+        let before = Instant::now();
+        let rows = capture_with_interval(
+            shell("printf 'complete\n'; exec 1>&-; sleep 0.15"),
+            Duration::from_secs(4),
+            "rg",
+            || Ok(false),
+            |reader| Ok((reader.lines().collect::<io::Result<Vec<_>>>()?, false)),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(rows, ["complete"]);
+        let elapsed = before.elapsed();
+        eprintln!("child exit returned after {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "child exit waited for the fallback interval: {elapsed:?}"
+        );
     }
 
     #[test]

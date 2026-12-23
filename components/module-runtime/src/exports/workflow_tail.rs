@@ -1,5 +1,6 @@
 //! Keep the SDK's full checkpoint contract inside the worker. Only the
 //! negotiated process boundary can elide an unchanged invocation prefix.
+use super::history_runs;
 use proteus_contracts::{
     contracts::{
         ContextPreparationInput, ContextPreparationResult, ToolSelectionRequest,
@@ -26,6 +27,7 @@ pub(super) fn append(features: &[String]) -> bool {
 pub(super) struct TailHost {
     pub bridge: WorkflowHostBridge,
     pub initial: Vec<CanonicalMessage>,
+    pub packed_initial: Option<Vec<CanonicalMessage>>,
     pub stream: Option<WorkflowCheckpointStream>,
 }
 
@@ -47,14 +49,43 @@ macro_rules! forward {
     };
 }
 
-macro_rules! reusable {
-    ($($name:ident($arg:ident:$ty:ty) -> $out:ty;)+) => {
-        $(fn $name(&self,$arg:$ty)->ProcessModuleResult<$out>{
+impl TailHost {
+    // The workflow keeps ordinary one-row references for estimates, repairs
+    // and compaction validation. Only the copy crossing the pipe is packed.
+    fn pack(
+        &self,
+        rows: &[CanonicalMessage],
+    ) -> Option<(&[CanonicalMessage], Vec<CanonicalMessage>)> {
+        let opening = self.packed_initial.as_deref()?;
+        let short = history_runs::packed(rows)?;
+        // Even a single edited interior reference must reach Core verbatim
+        // for rejection. IDs alone are not sufficient.
+        let refs = |m: &&CanonicalMessage| m.metadata.is_history_ref();
+        rows.iter()
+            .filter(refs)
+            .eq(self.initial.iter().filter(refs))
+            .then_some((opening, short))
+    }
+}
+
+macro_rules! sample {
+    ($name:ident -> $out:ty) => {
+        fn $name(&self, request: &CanonicalModelRequest) -> ProcessModuleResult<$out> {
+            let mut compact;
+            let (opening, request) = if let Some((opening, rows)) = self.pack(&request.messages) {
+                compact = request.with_message_slice(&[]);
+                compact.messages = rows;
+                // Keep checkpoint reuse for visible messages too. The SDK
+                // verifies the exact packed opening and the accepted suffix.
+                (opening, &compact)
+            } else {
+                (self.initial.as_slice(), request)
+            };
             match &self.stream {
-                Some(stream) => stream.$name(&self.bridge, &self.initial, $arg),
-                None => self.bridge.$name($arg),
+                Some(stream) => stream.$name(&self.bridge, opening, request),
+                None => self.bridge.$name(request),
             }
-        })+
+        }
     };
 }
 
@@ -73,10 +104,35 @@ impl WorkflowModuleHost for TailHost {
         expand(&mut ack, &self.initial);
         Ok(ack)
     }
-    reusable! {
-        start_model_stream(request:&CanonicalModelRequest)->WorkflowModelStreamCursor;
-        complete_model(request:&CanonicalModelRequest)->CanonicalModelResponse;
-        prepare_context(input:&ContextPreparationInput)->ContextPreparationResult;
+    sample!(start_model_stream -> WorkflowModelStreamCursor);
+    sample!(complete_model -> CanonicalModelResponse);
+
+    fn prepare_context(
+        &self,
+        input: &ContextPreparationInput,
+    ) -> ProcessModuleResult<ContextPreparationResult> {
+        let call =
+            |opening: &[CanonicalMessage], input: &ContextPreparationInput| match &self.stream {
+                Some(stream) => stream.prepare_context(&self.bridge, opening, input),
+                None => self.bridge.prepare_context(input),
+            };
+        let Some((opening, rows)) = self.pack(&input.messages) else {
+            return call(&self.initial, input);
+        };
+        let mut compact = ContextPreparationInput::new(rows, input.request.clone())
+            .with_token_estimate(input.token_estimate)
+            .with_window_tokens(input.window_tokens);
+        compact.reason.clone_from(&input.reason);
+        let mut result = call(opening, &compact)?;
+        if !result.output.changed {
+            if result.output.messages != compact.messages {
+                return Err(proteus_contracts::process_module::ProcessModuleError::new(
+                    "unchanged preparation edited a history run",
+                ));
+            }
+            result.output.messages.clone_from(&input.messages);
+        }
+        Ok(result)
     }
     forward! {
         is_cancelled()->bool;

@@ -59,9 +59,22 @@ fn load(dir: &Path) -> Result<Envelope> {
     }
 }
 
-pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocument>> {
+pub(crate) fn read(
+    dir: &Path,
+    key: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<StorageMetadataDocument>> {
+    // The same object checks, cap and hint used by durable mutations, but
+    // a read-only caller need not keep filling the ledger buffer after Stop.
+    let bytes = optional_file(record_store::object_io::cancellable_bounded_read(
+        &dir.join(FILE),
+        MAX_ENVELOPE,
+        ENVELOPE_READ_HINT,
+        cancelled,
+    ))?;
+    ensure!(!cancelled(), "storage read canceled");
     // Drop the validated ledger and input bytes before opening the selected object.
-    let entry = if let Some(bytes) = envelope_bytes(dir)? {
+    let entry = if let Some(bytes) = bytes {
         let mut envelope: Envelope<CheckedReceipts<'_>, BorrowedText<'_>> =
             serde_json::from_slice(&bytes)?;
         envelope.documents.remove(key).map(|document| {
@@ -73,6 +86,7 @@ pub(crate) fn read(dir: &Path, key: &str) -> Result<Option<StorageMetadataDocume
     } else {
         None
     };
+    ensure!(!cancelled(), "storage read canceled");
     current_document(dir, key, entry)
 }
 // Both callers supply a single ASCII hex component.
@@ -447,7 +461,7 @@ mod tests {
         .unwrap();
         let path = dir.path().join(FILE);
         let original = std::fs::read(&path).unwrap();
-        let read_ok = read(dir.path(), "settings").unwrap().unwrap();
+        let read_ok = read(dir.path(), "settings", &|| false).unwrap().unwrap();
         assert_eq!(read_ok.etag, document.etag);
         assert_eq!(read_ok.value, document.value);
         let envelope: serde_json::Value = serde_json::from_slice(&original).unwrap();
@@ -460,12 +474,15 @@ mod tests {
             let mut damaged = envelope.clone();
             damaged["receipts"] = invalid;
             std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
-            assert!(read(dir.path(), "settings").is_err());
+            assert!(read(dir.path(), "settings", &|| false).is_err());
             assert!(load(dir.path()).is_err());
         }
         std::fs::write(&path, original).unwrap();
         assert_eq!(
-            read(dir.path(), "settings").unwrap().unwrap().etag,
+            read(dir.path(), "settings", &|| false)
+                .unwrap()
+                .unwrap()
+                .etag,
             document.etag
         );
     }
@@ -548,7 +565,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(replayed, saved);
-        assert_eq!(read(dir, "key").unwrap(), Some(latest));
+        assert_eq!(read(dir, "key", &|| false).unwrap(), Some(latest));
         assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), ledger);
     }
 

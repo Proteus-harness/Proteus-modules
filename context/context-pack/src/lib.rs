@@ -158,7 +158,11 @@ fn build_ordered_context(
             ("environment", Codex(_)) => candidates
                 .push(environment_chunk(cwd).with_render_mode(ContextRenderMode::Verbatim)),
             // In repo_aware, git_diff remains an external provider.
-            ("git_diff", Codex(config)) => candidates.extend(codex::git_diff_chunks(cwd, config)?),
+            ("git_diff", Codex(config)) => {
+                candidates.extend(codex::git_diff_chunks(cwd, config, &|| {
+                    check_context_cancelled(host)
+                })?)
+            }
             ("manifest", _) => candidates.extend(manifest_chunks(
                 cwd,
                 setting!(manifest_files),
@@ -170,6 +174,7 @@ fn build_ordered_context(
                 *setting!(repo_tree_max_entries),
                 *setting!(repo_tree_max_depth),
                 setting!(repo_tree_skip_entries),
+                &|| check_context_cancelled(host),
             )?),
             ("memory", _) => candidates.extend(memory_chunks(
                 &task,
@@ -372,8 +377,9 @@ fn repo_tree_chunks(
     max_entries: usize,
     max_depth: usize,
     skip_entries: &[String],
+    check_cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let tree = render_workspace_tree(cwd, max_entries, max_depth, skip_entries)?;
+    let tree = render_workspace_tree(cwd, max_entries, max_depth, skip_entries, check_cancelled)?;
     if tree.is_empty() {
         return Ok(Vec::new());
     }

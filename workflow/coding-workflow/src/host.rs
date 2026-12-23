@@ -1,7 +1,9 @@
+use std::borrow::Cow;
+
 use proteus_contracts::{
     contracts::{
-        ContextPreparationInput, ContextPreparationResult, ContextPreparationTarget,
-        ToolSelectionOutput, ToolSelectionRequest,
+        ContextPreparationInput, ContextPreparationOutput, ContextPreparationResult,
+        ContextPreparationTarget, ToolSelectionOutput, ToolSelectionRequest,
     },
     domain::{CacheHints, ContextBundle, Event, HistoryCompactionReport, ToolCall, ToolResult},
     model_standard::{
@@ -306,35 +308,15 @@ fn prepare_and_validate(
     compaction_input: &ContextPreparationInput,
 ) -> Result<(ContextPreparationResult, HistoryCompactionReport), ProcessModuleError> {
     let mut result = host.prepare_context(compaction_input)?;
+    // Stop can arrive while the host is preparing a replacement. Discard
+    // that candidate before scanning archived history or making a report.
+    ensure_not_cancelled(host)?;
     let output = &mut result.output;
-    // Core has already validated the result against the complete history.
-    // A real compaction may retain a formerly hidden row. Verify its digest
-    // before comparing the candidate with the invocation's private input.
-    let restored;
-    let source = if output.changed && compaction_input.messages.iter().any(is_history_ref) {
-        let mut source = compaction_input.clone();
-        let returned: std::collections::HashMap<_, _> =
-            output.messages.iter().map(|m| (m.id, m)).collect();
-        for row in source.messages.iter_mut().filter(|row| is_history_ref(row)) {
-            if let Some(&original) = returned.get(&row.id) {
-                let digest =
-                    proteus_contracts::contracts::HistoryRowIdentity::from_message(original)
-                        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-                if row.metadata[proteus_contracts::contracts::HISTORY_REF_KEY] != digest.sha256 {
-                    return Err(ProcessModuleError::new(
-                        "compaction changed an archived message",
-                    ));
-                }
-                *row = original.clone();
-            }
-        }
-        restored = source;
-        &restored
-    } else {
-        compaction_input
-    };
-    proteus_contracts::contracts::validate_context_preparation_output(source, output)
-        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    {
+        let source = archived_validation_input(compaction_input, output)?;
+        proteus_contracts::contracts::validate_context_preparation_output(&source, output)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    }
     if output.messages.is_empty() && !compaction_input.messages.is_empty() {
         return Err(ProcessModuleError::new(
             "compactor returned empty messages for non-empty history",
@@ -350,7 +332,78 @@ fn prepare_and_validate(
     report.metadata = metadata;
     report.summary = summary;
     report.user_message_replacements = replacements;
+    // Local validation can also take time on a long chat. Do not hand an
+    // abandoned candidate to the caller for a history checkpoint.
+    ensure_not_cancelled(host)?;
     Ok((result, report))
+}
+
+fn archived_validation_input<'a>(
+    input: &'a ContextPreparationInput,
+    output: &ContextPreparationOutput,
+) -> Result<Cow<'a, ContextPreparationInput>, ProcessModuleError> {
+    if !output.changed || !input.messages.iter().any(is_history_ref) {
+        return Ok(Cow::Borrowed(input));
+    }
+    // Core has already validated the result against the complete history.
+    // A real compaction may retain a formerly hidden row. Verify its digest
+    // before comparing the candidate with the invocation's private input.
+    let returned: std::collections::HashMap<_, _> =
+        output.messages.iter().map(|m| (m.id, m)).collect();
+    // Most compactions discard the archived rows. Keep the original source
+    // borrowed unless a retained reference actually needs replacing.
+    let mut source = Cow::Borrowed(input);
+    for (index, row) in input
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| is_history_ref(row))
+    {
+        if let Some(&original) = returned.get(&row.id) {
+            let digest = proteus_contracts::contracts::HistoryRowIdentity::from_message(original)
+                .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+            if row.metadata[proteus_contracts::contracts::HISTORY_REF_KEY] != digest.sha256 {
+                return Err(ProcessModuleError::new(
+                    "compaction changed an archived message",
+                ));
+            }
+            source.to_mut().messages[index] = original.clone();
+        }
+    }
+    Ok(source)
+}
+
+#[test]
+fn compaction_dropping_archived_rows_borrows_original_history_and_model_controls() {
+    use proteus_contracts::{
+        contracts::HISTORY_REF_KEY,
+        domain::{ModelRef, ToolSafety, ToolSpec},
+        model_standard::MessageRole,
+    };
+    let history: Vec<_> = (0..8_192)
+        .map(|_| {
+            CanonicalMessage::new(MessageRole::Assistant, vec![])
+                .with_metadata(serde_json::json!({(HISTORY_REF_KEY): "a".repeat(64)}))
+        })
+        .collect();
+    let request = CanonicalModelRequest::new(ModelRef::new("fixture", "model"), Vec::new())
+        .with_tools(vec![ToolSpec::new(
+            "example",
+            "fixture tool",
+            serde_json::json!({"type":"object", "description": "x".repeat(4 * 1024 * 1024)}),
+            ToolSafety::ReadOnly,
+        )]);
+    let input = ContextPreparationInput::new(history, Some(request));
+    let output = ContextPreparationOutput::changed(
+        vec![CanonicalMessage::text(
+            MessageRole::Assistant,
+            "fresh summary",
+        )],
+        None,
+    );
+    let source = archived_validation_input(&input, &output).unwrap();
+    assert!(matches!(source, Cow::Borrowed(original) if std::ptr::eq(original, &input)));
+    proteus_contracts::contracts::validate_context_preparation_output(&source, &output).unwrap();
 }
 
 pub(super) fn build_context(

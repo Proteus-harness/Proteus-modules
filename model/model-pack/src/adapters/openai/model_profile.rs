@@ -61,6 +61,16 @@ impl OpenAiModelProfile {
         let hosted_tools =
             OpenAiHostedToolsProfile::from_provider_config(config, &supported_kinds)?;
         // Encode requests and describe this endpoint from the same capability set.
+        // Compatible profiles can keep explicit limits alongside the other
+        // capabilities. An explicit top-level value (even null/invalid) wins.
+        // Never infer an input window from the model name or output budget.
+        let max_input_tokens = config
+            .get("max_input_tokens")
+            .or_else(|| match config["implementation"].as_str() {
+                Some("openai_compatible") => capabilities.get("max_input_tokens"),
+                _ => None,
+            })
+            .and_then(input_token_limit);
         let capabilities = super::responses_capabilities()
             .with_tools(true)
             .with_image_input(supports("supports_image_input")?)
@@ -70,7 +80,7 @@ impl OpenAiModelProfile {
             .with_reasoning_config(supports("supports_reasoning_config")?)
             .with_compaction(supports("supports_compaction")?)
             .with_provider_hosted_tools(supported_kinds)
-            .with_max_input_tokens(config.get("max_input_tokens").and_then(input_token_limit));
+            .with_max_input_tokens(max_input_tokens);
 
         Ok(Self {
             capabilities,
@@ -187,6 +197,34 @@ mod tests {
         assert!(!profile.capabilities.supports_json_schema);
         assert!(!profile.capabilities.supports_reasoning_config);
         assert_eq!(profile.verbosity, None);
+    }
+
+    #[test]
+    fn compatible_input_window_uses_only_explicit_valid_limits() {
+        let limit = |config: &Value| {
+            OpenAiModelProfile::from_provider_config(config)
+                .unwrap()
+                .capabilities
+                .max_input_tokens
+        };
+        let mut config = json!({"implementation":"openai_compatible",
+            "capabilities":{"max_input_tokens":123456}});
+        assert_eq!(limit(&config), Some(123456));
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(4294967296u64),
+            json!("123456"),
+            Value::Null,
+        ] {
+            config["max_input_tokens"] = bad;
+            assert_eq!(limit(&config), None);
+        }
+        config["max_input_tokens"] = json!(32000);
+        assert_eq!(limit(&config), Some(32000));
+        config.as_object_mut().unwrap().remove("max_input_tokens");
+        config["implementation"] = json!("openai");
+        assert_eq!(limit(&config), None);
     }
 
     #[test]

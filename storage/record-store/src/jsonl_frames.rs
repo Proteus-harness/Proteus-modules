@@ -14,7 +14,7 @@ pub fn complete_jsonl_offset(file: &mut File) -> Result<u64> {
     complete_jsonl_offset_within(file, len)
 }
 
-fn complete_jsonl_offset_within(file: &mut File, len: u64) -> Result<u64> {
+fn complete_jsonl_offset_within(file: &mut (impl Read + Seek), len: u64) -> Result<u64> {
     if len == 0 {
         return Ok(0);
     }
@@ -26,18 +26,36 @@ fn complete_jsonl_offset_within(file: &mut File, len: u64) -> Result<u64> {
         return Ok(len);
     }
     let mut end = len - 1;
-    let mut block = [0_u8; 8192];
+    if end == 0 {
+        return Ok(0);
+    }
+    let mut small = [0_u8; 8192];
+    if let Some(offset) = scan_preceding_block(file, &mut end, &mut small)? {
+        return Ok(offset);
+    }
+    // A large interrupted record can span many blocks. Keep the normal
+    // small-tail read, then batch the remaining work into wider reads.
+    let mut wide = (end > small.len() as u64).then(|| vec![0_u8; 64 * 1024]);
+    let block = wide.as_deref_mut().unwrap_or(&mut small);
     while end != 0 {
-        let start = end.saturating_sub(block.len() as u64);
-        file.seek(SeekFrom::Start(start))?;
-        let count = (end - start) as usize;
-        file.read_exact(&mut block[..count])?;
-        if let Some(index) = memchr::memrchr(b'\n', &block[..count]) {
-            return Ok(start + index as u64 + 1);
+        if let Some(offset) = scan_preceding_block(file, &mut end, block)? {
+            return Ok(offset);
         }
-        end = start;
     }
     Ok(0)
+}
+
+fn scan_preceding_block(
+    file: &mut (impl Read + Seek),
+    end: &mut u64,
+    block: &mut [u8],
+) -> Result<Option<u64>> {
+    let start = end.saturating_sub(block.len() as u64);
+    let bytes = &mut block[..(*end - start) as usize];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(bytes)?;
+    *end = start;
+    Ok(memchr::memrchr(b'\n', bytes).map(|index| start + index as u64 + 1))
 }
 
 /// Append one already encoded complete frame. The writer holds the slot lock
@@ -269,4 +287,53 @@ fn cold_pin_does_not_adopt_an_append_after_observing_its_version() {
     assert_eq!(source.length(), 4);
     let (next, _) = PinnedLfFrames::pin(&path, None, |_| Ok(())).unwrap();
     assert_eq!(next.length(), 12);
+}
+
+#[test]
+fn torn_tail_recovery_batches_reads_without_widening_small_pins() {
+    struct Counted {
+        source: std::io::Cursor<Vec<u8>>,
+        reads: usize,
+        widest: usize,
+    }
+    impl Read for Counted {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.widest = self.widest.max(dst.len());
+            self.source.read(dst)
+        }
+    }
+    impl Seek for Counted {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.source.seek(position)
+        }
+    }
+
+    let complete = b"one\ntwo\n";
+    for (tail, max_reads, max_width) in [
+        (0, 1, 1),
+        (4 * 1024, 2, 8 * 1024),
+        (8 * 1024 * 1024, 130, 64 * 1024),
+    ] {
+        let mut bytes = complete.to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', tail));
+        let pinned = bytes.len() as u64;
+        // A later append is outside the original observed extent.
+        bytes.extend_from_slice(b"\nlater\n");
+        let mut reader = Counted {
+            source: std::io::Cursor::new(bytes),
+            reads: 0,
+            widest: 0,
+        };
+        assert_eq!(
+            complete_jsonl_offset_within(&mut reader, pinned).unwrap(),
+            complete.len() as u64
+        );
+        assert!(
+            reader.reads <= max_reads && reader.widest <= max_width,
+            "tail {tail}: {} reads (max {max_reads}), {} byte widest read (max {max_width})",
+            reader.reads,
+            reader.widest
+        );
+    }
 }

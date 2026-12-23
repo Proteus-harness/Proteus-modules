@@ -19,20 +19,16 @@ export function reconcileHistory(state, messages, logger) {
       block.effectiveToolIds.every((toolId) => tools.has(toolId));
     if (!valid) invalid.add(id);
   }
-  // Included/consumed blocks provide content to their parents. Invalidation
-  // flows upwards; a valid child must survive when only its parent is invalid.
-  let changed;
-  do {
-    changed = false;
-    for (const [id, block] of prune.blocksById) {
-      if (invalid.has(id)) continue;
-      const dependencies = [...block.includedBlockIds, ...block.consumedBlockIds];
-      if (dependencies.some((childId) => childId >= id || !prune.blocksById.has(childId) || invalid.has(childId))) {
-        invalid.add(id);
-        changed = true;
-      }
-    }
-  } while (changed);
+  // Dependencies can only point to a lower numeric block ID. Visit in
+  // that order, regardless of the insertion order of the hydrated map.
+  const blocked = (child, parent) =>
+    child >= parent || !prune.blocksById.has(child) || invalid.has(child);
+  for (const id of [...prune.blocksById.keys()].sort((a, b) => a - b)) {
+    if (invalid.has(id)) continue;
+    const block = prune.blocksById.get(id);
+    if (block.includedBlockIds.some((child) => blocked(child, id)) ||
+        block.consumedBlockIds.some((child) => blocked(child, id))) invalid.add(id);
+  }
   for (const id of invalid) prune.blocksById.delete(id);
   for (const block of prune.blocksById.values()) {
     block.parentBlockIds = block.parentBlockIds.filter((id) => prune.blocksById.get(id)?.consumedBlockIds.includes(block.blockId));

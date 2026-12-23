@@ -1,6 +1,7 @@
 //! A writer can resume its bounded projection across worker restarts.
 //! No usable authenticated boundary means strict replay.
 use super::*;
+use proteus_contracts::contracts::session_storage::resume_prefix::{LocalPrefix, PrefixReceipt};
 use ring::hmac;
 use sha2::digest::common::hazmat::SerializableState;
 use std::io::{Read, Write};
@@ -236,7 +237,7 @@ pub(super) fn load(owner: &ConversationOwner) -> Result<(ConversationSnapshot, B
         .context("missing digest")?;
     let hash = HashContext::deserialize(&state.try_into()?)
         .map_err(|_| anyhow::anyhow!("invalid digest"))?;
-    let fold: Fold = serde_json::from_slice(data)?;
+    let fold = decode_fold(owner, data)?;
     drop(bytes);
     ensure!(
         position(fold.revision()) == tail.head(),
@@ -275,6 +276,74 @@ fn verified_base(owner: &ConversationOwner) -> Result<Arc<VerifiedPrefix>> {
     }))
 }
 
+// Keep old full folds readable. A distinct non-JSON prefix forces older
+// readers to fall back to the journal instead of installing just the suffix.
+const SPLIT: &[u8] = b"prefix-v1:";
+const SPLIT_AT: usize = suspended::CONVERSATION_BYTES;
+
+// A borrowed Fold avoids duplicating the usage ledger or request metadata.
+// Its validation state alone has a different history vector. This is serialized
+// only inside the authenticated working-state envelope, never on a wire.
+#[derive(serde::Serialize)]
+struct Suffix<'a> {
+    validation: proteus_session_semantics::JournalValidationState,
+    model_context_v2: &'a proteus_session_semantics::ModelContextProjection,
+    usage: &'a UsageProjection,
+    session_seq: u64,
+}
+
+fn encode_split(owner: &ConversationOwner, fold: &Fold, mut body: Vec<u8>) -> Result<Vec<u8>> {
+    let history = fold.validation.history();
+    let dir = owner.root.parent().context("missing session directory")?;
+    let mut slot = fold.residency.restart.lock().unwrap();
+    let receipt = match *slot {
+        // The fold invalidates this hint on truncation or replacement. Never
+        // re-encode a large immutable prefix at every subsequent settlement.
+        Some(p)
+            if p.rows <= history.len()
+                && crate::fold::remaining_payload_bytes(&history[p.rows..], SPLIT_AT / 2) != 0 =>
+        {
+            p
+        }
+        _ => {
+            let p = PrefixReceipt::publish(dir, owner.launch.binding.session_id, history)?;
+            *slot = Some(p);
+            p
+        }
+    };
+    let suffix = Suffix {
+        validation: fold.validation.checkpoint_suffix(receipt.rows),
+        model_context_v2: &fold.model_context,
+        usage: &fold.usage,
+        session_seq: fold.session_seq,
+    };
+    body.extend_from_slice(SPLIT);
+    let out = crate::io::limited_writer(
+        &mut body,
+        suspended::CONVERSATION_BYTES - SPLIT.len(),
+        "working state exceeds its budget",
+    );
+    serde_json::to_writer(out, &(receipt, suffix))?;
+    Ok(body)
+}
+
+fn decode_fold(owner: &ConversationOwner, bytes: &[u8]) -> Result<Fold> {
+    let Some(bytes) = bytes.strip_prefix(SPLIT) else {
+        return Ok(serde_json::from_slice(bytes)?);
+    };
+    let (receipt, mut fold): (PrefixReceipt, Fold) = serde_json::from_slice(bytes)?;
+    let prefix = LocalPrefix::read(
+        owner.root.parent().context("missing session directory")?,
+        owner.launch.binding.session_id,
+    )?;
+    ensure!(prefix.receipt() == receipt, "different checkpoint prefix");
+    fold.validation
+        .restore_checkpoint_prefix(prefix.into_messages())?;
+    *fold.residency.restart.get_mut().unwrap() = Some(receipt);
+    fold.evict_history();
+    Ok(fold)
+}
+
 // The working state and archive tip are committed in one SQLite transaction.
 // No display data or client-provided cache is accepted as executable state.
 pub(super) fn working_bytes(
@@ -285,9 +354,12 @@ pub(super) fn working_bytes(
     let mut body = Vec::new();
     body.extend_from_slice(identity(owner)?.as_ref());
     body.extend_from_slice(&hash.serialize());
-    let body = fold
-        .checkpoint_json(body, suspended::CONVERSATION_BYTES)?
-        .context("working state exceeds its budget")?;
+    let body = if fold.payload_at_least(SPLIT_AT) {
+        encode_split(owner, fold, body)?
+    } else {
+        fold.checkpoint_json(body, suspended::CONVERSATION_BYTES)?
+            .context("working state exceeds its budget")?
+    };
     Ok((key(true)?, body))
 }
 
@@ -380,7 +452,7 @@ fn restore(
                 .context("missing working digest")?;
             let hash = HashContext::deserialize(&sha.try_into()?)
                 .map_err(|_| anyhow::anyhow!("invalid working digest"))?;
-            let fold: Fold = serde_json::from_slice(bytes)?;
+            let fold = decode_fold(owner, bytes)?;
             ensure!(
                 position(fold.revision()) == at,
                 "working state revision mismatch"

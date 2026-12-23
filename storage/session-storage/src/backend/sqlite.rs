@@ -326,7 +326,10 @@ fn replay_catalog_rows<T: Default>(
             |sequence, row| {
                 let bytes = payload_bytes(row, 1)?;
                 hash.update(bytes);
-                apply(&mut folded, record::decode_for_session(id, sequence, bytes)?)
+                apply(
+                    &mut folded,
+                    record::decode_for_session(id, sequence, bytes)?,
+                )
             },
         )?;
         if status != PrefixStatus::Complete {
@@ -584,9 +587,11 @@ impl RecordSnapshot for SqliteSnapshot {
         );
         Ok(Some(crate::io::digest_hex(hash.finish())))
     }
-    fn projected_usage(&self) -> Result<Option<proteus_contracts::domain::SessionUsageSnapshot>> {
+    fn projected_usage(
+        &self,
+    ) -> Result<Option<std::borrow::Cow<'_, proteus_contracts::domain::SessionUsageSnapshot>>> {
         if let Some((conn, head)) = self.conn.as_ref().zip(self.projection.as_ref()) {
-            return projection::usage(conn, self.id, head);
+            return Ok(projection::usage(conn, self.id, head)?.map(std::borrow::Cow::Owned));
         }
         Ok(None)
     }

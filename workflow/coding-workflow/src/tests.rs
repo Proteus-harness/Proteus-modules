@@ -50,6 +50,8 @@ pub(super) struct FakeHost {
     observe_rows: Option<Box<dyn Fn(&str, &[CanonicalMessage]) + Send + Sync>>,
     responses: Mutex<VecDeque<CanonicalModelResponse>>,
     model_failures: Mutex<VecDeque<(usize, ProcessModuleError)>>,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancel_on_stream_terminal: bool,
     fail_before_cursor: bool,
     context_text: Mutex<Option<String>>,
     context_builds: Mutex<Vec<AgentTask>>,
@@ -150,7 +152,10 @@ impl WorkflowModuleHost for FakeHost {
         Ok(ack)
     }
     fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
-        Ok(false)
+        Ok(self
+            .cancelled
+            .as_ref()
+            .is_some_and(|value| value.load(Ordering::SeqCst)))
     }
 
     fn queued_user_messages(&self) -> Result<u32, ProcessModuleError> {
@@ -196,7 +201,17 @@ impl WorkflowModuleHost for FakeHost {
         &self,
         _cursor: &proteus_contracts::contracts::WorkflowModelStreamCursor,
     ) -> Result<proteus_contracts::contracts::WorkflowModelStreamItem, ProcessModuleError> {
-        Ok(self.stream_items.lock().unwrap().pop_front().unwrap())
+        let item = self.stream_items.lock().unwrap().pop_front().unwrap();
+        if self.cancel_on_stream_terminal
+            && matches!(
+                item,
+                proteus_contracts::contracts::WorkflowModelStreamItem::Response { .. }
+            )
+            && let Some(cancelled) = &self.cancelled
+        {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        Ok(item)
     }
 
     fn complete_model(
@@ -342,7 +357,7 @@ impl WorkflowModuleHost for FakeHost {
     }
 }
 
-fn workflow_input(text: &str) -> WorkflowModuleInput {
+pub(crate) fn workflow_input(text: &str) -> WorkflowModuleInput {
     let task = AgentTask::new(text, std::env::current_dir().expect("cwd"));
     let history = vec![CanonicalMessage::text(MessageRole::User, task.text.clone())];
     WorkflowModuleInput {

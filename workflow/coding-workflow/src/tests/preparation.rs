@@ -525,3 +525,28 @@ fn root_acknowledgement_moves_context_from_removed_anchor_without_rewriting_its_
         ]
     );
 }
+
+#[test]
+fn append_checkpoint_uses_the_first_anchor_in_rebased_acknowledgement() {
+    let mut input = workflow_input("continue");
+    let current = input.history[0].clone();
+    let spacer = CanonicalMessage::text(MessageRole::Assistant, "between");
+    let mut host = FakeHost::default();
+    let mut turn = TurnScaffold::begin_persistent(&mut host, &mut input).unwrap();
+    let final_message = CanonicalMessage::text(MessageRole::Assistant, "finished");
+    turn.append_shared_messages([final_message.clone()]);
+    *host.checkpoint_ack.lock().unwrap() = Some(WorkflowCheckpointAck {
+        messages: vec![
+            CanonicalMessage::text(MessageRole::Assistant, "inserted"),
+            current.clone(),
+            spacer.clone(),
+            current.clone(),
+            final_message.clone(),
+        ],
+        revision: Some(4),
+        history: WorkflowHistoryUpdate::new(Vec::new()),
+    });
+    turn.checkpoint(&host, &[]).unwrap();
+    let result = turn.finish(&mut host, "done".into(), json!({})).unwrap();
+    assert_eq!(result.new_messages, [spacer, current, final_message]);
+}

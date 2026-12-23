@@ -109,8 +109,16 @@ pub(super) fn validated_snapshot(
     id: SessionId,
     admission: Option<&mut Option<Box<Admission>>>,
     observed: Option<&cache::SourceFiles>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(Box<dyn RecordSnapshot>, StorageRevision, bool)> {
-    validated_snapshot_with_usage_budget(owner, id, admission, observed, SNAPSHOT_USAGE_BYTES)
+    validated_snapshot_with_usage_budget(
+        owner,
+        id,
+        admission,
+        observed,
+        SNAPSHOT_USAGE_BYTES,
+        cancelled,
+    )
 }
 
 fn validated_snapshot_with_usage_budget(
@@ -119,6 +127,7 @@ fn validated_snapshot_with_usage_budget(
     admission: Option<&mut Option<Box<Admission>>>,
     observed: Option<&cache::SourceFiles>,
     mut usage_budget: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(Box<dyn RecordSnapshot>, StorageRevision, bool)> {
     let mut full = Fold::default();
     let mut batches = None;
@@ -129,7 +138,7 @@ fn validated_snapshot_with_usage_budget(
     // The batch validator discards messages. For a heavy import with a free
     // admission slot, keep one paged fold instead of rereading it on send.
     let handoff = admission.is_some() && heavyweight_tail(&pinned);
-    let (prefix, tail, hash) = capture(owner, id, Some(pinned), &|| false, |record, head| {
+    let (prefix, tail, hash) = capture(owner, id, Some(pinned), cancelled, |record, head| {
         // Each record can advance the history at most once. A session with
         // one mutation per record has no turn opens or workflow checkpoints.
         // Still check the actual kinds, envelopes, revisions and identities.
@@ -628,10 +637,10 @@ impl RecordSnapshot for ConversationSnapshot {
         &self.fingerprint
     }
 
-    fn projected_usage(&self) -> Result<Option<SessionUsageSnapshot>> {
+    fn projected_usage(&self) -> Result<Option<std::borrow::Cow<'_, SessionUsageSnapshot>>> {
         // Populated only by exhaustive validation of this immutable read
         // transaction and sealed prefix, never by writer metadata alone.
-        Ok(self.usage.as_deref().cloned())
+        Ok(self.usage.as_deref().map(std::borrow::Cow::Borrowed))
     }
 
     fn extent(&self) -> u64 {
@@ -1055,7 +1064,7 @@ impl WriterBackend {
                 tip.hash.clone(),
             )));
         }
-        Ok(validated_snapshot(&self.owner, id, None, None)?.0)
+        Ok(validated_snapshot(&self.owner, id, None, None, &|| false)?.0)
     }
 
     pub(super) fn restore_fold(&mut self, id: SessionId) -> Result<Fold> {

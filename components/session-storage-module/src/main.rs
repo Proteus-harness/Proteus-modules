@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 use display_reply::Route::{Cancellable, Writer};
-use proteus_contracts::standard_process_authority::SESSION_STORAGE_PAGED_RESUME_FEATURE;
+use proteus_contracts::standard_process_authority::{
+    SESSION_STORAGE_PAGED_RESUME_FEATURE, SESSION_STORAGE_PREFIX_RESUME_FEATURE,
+};
 use proteus_module_sdk::{
     Export,
     contracts::contracts::{
@@ -11,7 +13,8 @@ use proteus_module_sdk::{
         SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE, SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
         SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
         SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE, SESSION_STORAGE_MODEL_STEPS_FEATURE,
-        SessionStorageRequest, SessionStorageResponse,
+        SESSION_STORAGE_USAGE_SUMMARY_FEATURE, SessionStorageRequest, SessionStorageResponse,
+        UsageSummaryQuery, UsageSummaryReply,
     },
     contracts::storage::journal::{HistoryMutationKind, JournalEntry},
     hosts::HostBridge,
@@ -71,7 +74,9 @@ struct HistoryMatch {
 struct StorageExport {
     history_match: bool,
     paged_resume: bool,
+    resume_prefix: bool,
     model_steps: bool,
+    usage_summary: bool,
     standard: SessionStorageExport<Backend>,
     backend: Backend,
     projection_negotiated: bool,
@@ -90,6 +95,11 @@ impl Export for StorageExport {
         if self.history_match {
             manifest.module_features.push(HISTORY_MATCH.into());
         }
+        if self.usage_summary {
+            manifest
+                .module_features
+                .push(SESSION_STORAGE_USAGE_SUMMARY_FEATURE.into());
+        }
         if self.model_steps {
             manifest
                 .module_features
@@ -99,6 +109,11 @@ impl Export for StorageExport {
             manifest
                 .module_features
                 .push(SESSION_STORAGE_PAGED_RESUME_FEATURE.into());
+        }
+        if self.resume_prefix {
+            manifest
+                .module_features
+                .push(SESSION_STORAGE_PREFIX_RESUME_FEATURE.into());
         }
         if self.compact_commit_ack {
             manifest.module_features.push(commit_reply::FEATURE.into());
@@ -123,8 +138,30 @@ impl Export for StorageExport {
         if method != PROCESS_SESSION_STORAGE_EXECUTE_METHOD {
             return self.standard.invoke(method, params, host);
         }
+        if let Some(summary) = params.as_object_mut().and_then(|p| p.remove("summary")) {
+            ensure!(self.usage_summary, "usage summary was not negotiated");
+            let query: UsageSummaryQuery = serde_json::from_value(summary)?;
+            let request: SessionStorageRequest = serde_json::from_value(params)?;
+            request.validate()?;
+            let SessionStorageRequest::ReadUsage { snapshot } = request else {
+                bail!("usage summary requires read_usage")
+            };
+            let totals = self
+                .backend
+                .0
+                .usage_summary(&snapshot, &query, &|| host.is_cancelled())?;
+            return Ok(serde_json::to_value(UsageSummaryReply {
+                snapshot,
+                query,
+                totals,
+            })?);
+        }
         if let Some(page) = params.as_object_mut().and_then(|p| p.remove("resume_page")) {
             ensure!(self.paged_resume, "paged resume was not negotiated");
+            ensure!(
+                self.resume_prefix || page.get("prefix").is_none(),
+                "resume prefix was not negotiated"
+            );
             return paged_resume::read(
                 &self.backend.0,
                 serde_json::from_value(params)?,
@@ -135,17 +172,21 @@ impl Export for StorageExport {
         let route = match params.get("operation").and_then(Value::as_str) {
             Some(
                 "resume"
-                | "read_execution_state"
                 | "read_committed_turn"
                 | "commit"
                 | "compare_exchange_metadata"
                 | "compare_exchange_session_metadata",
             ) => Writer,
+            Some("read_model_context_before_turn") => Cancellable,
+            Some("open_snapshot") => Cancellable,
+            Some("read_execution_state") => Cancellable,
+            Some("read_writer_model_context_before_turn") => Cancellable,
             // Canonical reads, metadata and disposable caches do not
             // require projection negotiation.
             Some(
-                "read_records" | "read_conversation" | "read_usage" | "read_metadata"
-                | "read_cache" | "write_cache" | "commit_status" | "list" | "list_candidates",
+                "read_records" | "read_conversation" | "read_usage" | "read_metadata" | "read_blob"
+                | "read_blob_by_hash" | "read_cache" | "write_cache" | "commit_status" | "list"
+                | "list_candidates",
             ) => Cancellable,
             Some("open_display_snapshot" | "read_display_records")
                 if self.projection_negotiated =>
@@ -286,6 +327,10 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         .host_features
         .iter()
         .any(|name| name == HISTORY_MATCH);
+    let usage_summary = binding
+        .host_features
+        .iter()
+        .any(|name| name == SESSION_STORAGE_USAGE_SUMMARY_FEATURE);
     let model_steps = binding
         .host_features
         .iter()
@@ -294,6 +339,12 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
         .host_features
         .iter()
         .any(|name| name == SESSION_STORAGE_PAGED_RESUME_FEATURE);
+    let resume_prefix = cfg!(unix)
+        && paged_resume
+        && binding
+            .host_features
+            .iter()
+            .any(|name| name == SESSION_STORAGE_PREFIX_RESUME_FEATURE);
     let compact_commit_ack = binding
         .host_features
         .iter()
@@ -323,7 +374,9 @@ fn load(binding: ProcessComponentExportInitialize) -> Result<Box<dyn Export>> {
     Ok(Box::new(StorageExport {
         history_match,
         paged_resume,
+        resume_prefix,
         model_steps,
+        usage_summary,
         standard,
         backend,
         projection_negotiated,

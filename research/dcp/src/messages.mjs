@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 
 const zero = () => ({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } });
 export const textPart = (text) => ({ part_id: randomUUID(), provenance: "runtime", scope: "request", payload: { Text: { text } } });
+const requestPart = (part, payload) => ({ ...part, part_id: randomUUID(), scope: "request", payload });
 const changed = (part, payload) => JSON.stringify(part.payload) === JSON.stringify(payload)
-  ? part : { ...part, part_id: randomUUID(), scope: "request", payload };
+  ? part : requestPart(part, payload);
 
 // Bookkeeping projection only. Unknown/provider parts remain canonical and immutable.
 export function project(native, durable, session, model = {}, observations = []) {
@@ -47,12 +48,32 @@ export function project(native, durable, session, model = {}, observations = [])
     messages.push(projected);
     originals.set(message.id, projected);
   }
-  for (const message of native) for (const part of message.parts) {
-    const result = part.payload.ToolResult?.result;
-    if (result) {
-      const owner = originals.get(owners.get(result.call_id));
-      const link = owner?.parts.find((part) => part.type === "tool" && part.callID === result.call_id);
-      if (link) links.set(part, link);
+  {
+    // A parallel batch can return one result for every tool in the same
+    // owner. Index dense owners once rather than rescanning for each result.
+    const toolIndexes = new Map();
+    function toolLink(owner, callId) {
+      if (!owner || owner.parts.length < 16) {
+        return owner?.parts.find((part) => part.type === "tool" && part.callID === callId);
+      }
+      let index = toolIndexes.get(owner);
+      if (!index) {
+        index = new Map();
+        for (const part of owner.parts) {
+          // Preserve the first-match behavior of the previous lookup.
+          if (part.type === "tool" && !index.has(part.callID)) index.set(part.callID, part);
+        }
+        toolIndexes.set(owner, index);
+      }
+      return index.get(callId);
+    }
+    for (const message of native) for (const part of message.parts) {
+      const result = part.payload.ToolResult?.result;
+      if (result) {
+        const owner = originals.get(owners.get(result.call_id));
+        const link = toolLink(owner, result.call_id);
+        if (link) links.set(part, link);
+      }
     }
   }
   const facts = observations.slice(observations.findLastIndex((fact) => fact.kind === "history_compacted") + 1);
@@ -88,10 +109,21 @@ export function project(native, durable, session, model = {}, observations = [])
         else if (part.payload.ToolCall && edit?.type === "tool") {
           const call = part.payload.ToolCall.call;
           const altered = JSON.stringify(call.args) !== JSON.stringify(edit.state.input);
-          parts.push(changed(part, { ToolCall: { call: { ...call, args: edit.state.input, raw_arguments: altered ? null : call.raw_arguments } } }));
+          if (!altered && Object.keys(part.payload).length === 1 && Object.keys(part.payload.ToolCall).length === 1) {
+            // The canonical envelope only holds the call. When its args
+            // serialize identically, no remaining field has changed.
+            parts.push(part);
+          } else {
+            const payload = { ToolCall: { call: { ...call, args: edit.state.input, raw_arguments: altered ? null : call.raw_arguments } } };
+            // Changed args prove an edit. Keep the old envelope comparison
+            // only for an unexpected wrapper with equivalent args.
+            parts.push(altered ? requestPart(part, payload) : changed(part, payload));
+          }
         } else if (result && edit?.type === "tool" && edit.state.status === "completed" &&
           typeof edit.state.output === "string" && edit.state.output !== result.output) {
-          parts.push(changed(part, { ToolResult: { result: { ...result, output: edit.state.output, content: [] } } }));
+          // The output inequality above already proves the payload changed.
+          // Do not serialize the tool output and attachments being discarded.
+          parts.push(requestPart(part, { ToolResult: { result: { ...result, output: edit.state.output, content: [] } } }));
         } else parts.push(part);
       }
       parts.push(...added);

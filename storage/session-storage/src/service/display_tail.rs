@@ -125,7 +125,7 @@ impl StorageService {
             Vec::new()
         } else {
             let mut window = Vec::new();
-            let bytes = read_window(&dir.join(JSONL_JOURNAL_FILE), &mut window)?;
+            let bytes = read_window(&dir.join(JSONL_JOURNAL_FILE), &mut window, cancelled)?;
             project_tail(dir, session.session_id, bytes, cancelled)?
         };
         publish((records, source_matches), Some(&stamps))
@@ -271,7 +271,12 @@ fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
     Ok(())
 }
 
-fn read_window<'a>(path: &Path, data: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+fn read_window<'a>(
+    path: &Path,
+    data: &'a mut Vec<u8>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<&'a [u8]> {
+    check_cancelled(cancelled)?;
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(&[]),
@@ -279,26 +284,48 @@ fn read_window<'a>(path: &Path, data: &'a mut Vec<u8>) -> Result<&'a [u8]> {
     };
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "journal is not a regular file");
-    let end = metadata.len();
+    read_window_at_extent(&file, metadata.len(), data, cancelled)
+}
+
+fn read_window_at_extent<'a>(
+    file: &File,
+    end: u64,
+    data: &'a mut Vec<u8>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<&'a [u8]> {
     let start = end.saturating_sub(WINDOW_BYTES);
     // Read one byte before the window to distinguish a complete first line
     // aligned to its boundary from a partial line crossing it.
     let offset = start.saturating_sub(1);
     data.resize((end - offset) as usize, 0);
     #[cfg(unix)]
-    {
+    let read_chunk = |chunk: &mut [u8], position: u64| {
         use std::os::unix::fs::FileExt;
-        file.read_exact_at(data, offset)?;
-    }
+        file.read_exact_at(chunk, position)
+    };
     #[cfg(not(unix))]
-    {
+    let mut read_chunk = {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = file;
         if offset != 0 {
             file.seek(SeekFrom::Start(offset))?;
         }
-        file.read_exact(data)?;
+        move |chunk: &mut [u8], _: u64| file.read_exact(chunk)
+    };
+    // A stale preview can leave while a large window is being fetched.
+    // Preserve the fixed extent, but check the token between physical reads.
+    const READ_CHUNK_BYTES: usize = 128 * 1024;
+    for (index, chunk) in data.chunks_mut(READ_CHUNK_BYTES).enumerate() {
+        check_cancelled(cancelled)?;
+        if let Err(error) = read_chunk(chunk, offset + (index * READ_CHUNK_BYTES) as u64) {
+            // A writer can truncate the pinned window while repairing a torn append.
+            if error.kind() == std::io::ErrorKind::UnexpectedEof && file.metadata()?.len() < end {
+                return Ok(&[]);
+            }
+            return Err(error.into());
+        }
     }
+    check_cancelled(cancelled)?;
     let first = if offset == start {
         0
     } else if let Some(newline) = memchr(b'\n', data) {
@@ -438,6 +465,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repaired_torn_tail_retires_the_old_window_without_error() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let committed = b"committed row\n";
+        let mut original = committed.to_vec();
+        original.extend_from_slice(b"torn append");
+        std::fs::write(file.path(), original).unwrap();
+        let expected_end = file.as_file().metadata().unwrap().len();
+        file.as_file().set_len(committed.len() as u64).unwrap();
+
+        let mut output = Vec::new();
+        assert!(
+            read_window_at_extent(file.as_file(), expected_end, &mut output, &|| false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            read_window(file.path(), &mut output, &|| false).unwrap(),
+            b"committed row"
+        );
+    }
+
+    #[test]
+    fn canceled_window_does_not_finish_reading_a_large_tail() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bytes = vec![b'v'; WINDOW_BYTES as usize];
+        std::fs::write(file.path(), &bytes).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let mut window = Vec::new();
+        let error = read_window(file.path(), &mut window, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 3
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "display tail read canceled");
+        let extent = window.iter().take_while(|&&byte| byte == b'v').count();
+        assert!(
+            (1..bytes.len()).contains(&extent),
+            "read {extent} bytes before cancel"
+        );
+        assert!(
+            read_window(file.path(), &mut window, &|| false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            window, bytes,
+            "uncanceled retry reads the same pinned window"
+        );
+    }
+
+    #[test]
     fn window_discards_only_partial_edges_and_never_searches_beyond_its_bound() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut window = Vec::new();
@@ -445,13 +523,17 @@ mod tests {
         bytes.extend_from_slice(b"\nfirst\nsecond\ntorn");
         std::fs::write(file.path(), &bytes).unwrap();
         assert_eq!(
-            read_window(file.path(), &mut window).unwrap(),
+            read_window(file.path(), &mut window, &|| false).unwrap(),
             b"first\nsecond"
         );
 
         bytes.resize(bytes.len() + WINDOW_BYTES as usize, b'x');
         std::fs::write(file.path(), &bytes).unwrap();
-        assert!(read_window(file.path(), &mut window).unwrap().is_empty());
+        assert!(
+            read_window(file.path(), &mut window, &|| false)
+                .unwrap()
+                .is_empty()
+        );
     }
     #[cfg(all(unix, feature = "private-conversation"))]
     #[test]

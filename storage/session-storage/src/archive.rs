@@ -2,7 +2,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -43,6 +43,16 @@ enum Payload {
     },
 }
 
+fn archive_reader<R: Read>(input: R, journal_bytes: u64) -> BufReader<R> {
+    // Large archived histories can contain multi-block inline records.
+    // Keep the small default for ordinary short journals.
+    if journal_bytes >= 1024 * 1024 {
+        BufReader::with_capacity(64 * 1024, input)
+    } else {
+        BufReader::new(input)
+    }
+}
+
 fn read_envelope(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<Envelope>> {
     const MAX_LINE: usize = MAX_PAYLOAD_BYTES * 2;
     with_bounded_lf_frame(reader, line, MAX_LINE, |frame| {
@@ -66,7 +76,9 @@ pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
         "archive compaction requires a JSONL session"
     );
     let journal = session.join(JSONL_JOURNAL_FILE);
-    let mut reader = BufReader::new(File::open(&journal)?);
+    let input = File::open(&journal)?;
+    let journal_bytes = input.metadata().map_or(0, |metadata| metadata.len());
+    let mut reader = archive_reader(input, journal_bytes);
     let mut payloads = BTreeMap::new();
     let mut line = Vec::new();
     while let Some(envelope) = read_envelope(&mut reader, &mut line)? {
@@ -93,6 +105,9 @@ pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
             }
         }
     }
+    // Do not retain scan buffers while loading and repacking payload blobs.
+    drop(reader);
+    drop(line);
     let mut report = ArchiveCompaction::default();
     for (hash, expected_bytes) in payloads {
         let path = session.join("blobs").join(format!("{hash}.json"));
@@ -125,6 +140,46 @@ pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_archive_batches_physical_reads_without_changing_record_boundaries() {
+        struct Counted<'a> {
+            input: &'a [u8],
+            reads: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                self.input.read(output)
+            }
+        }
+
+        let padding = "x".repeat(1024 * 1024);
+        let large = format!(r#"{{"payload":{{"storage":"inline","text":"{padding}"}}}}"#);
+        let small = r#"{"payload":{"storage":"inline"}}"#;
+        let bytes = format!("{large}\n{small}\n");
+        let mut reader = archive_reader(
+            Counted {
+                input: bytes.as_bytes(),
+                reads: 0,
+            },
+            bytes.len() as u64,
+        );
+        let mut spill = Vec::new();
+        for _ in 0..2 {
+            assert!(matches!(
+                read_envelope(&mut reader, &mut spill).unwrap(),
+                Some(Envelope {
+                    payload: Payload::Inline {}
+                })
+            ));
+        }
+        assert!(read_envelope(&mut reader, &mut spill).unwrap().is_none());
+        let reads = reader.get_ref().reads;
+        assert!(reads <= 18, "archive needed {reads} physical reads");
+        let small = archive_reader(small.as_bytes(), small.len() as u64);
+        assert_eq!(small.capacity(), BufReader::new(&b""[..]).capacity());
+    }
+
     use crate::{BackendKind, StorageService};
     use proteus_contracts::{
         contracts::{

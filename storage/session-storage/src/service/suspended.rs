@@ -65,13 +65,19 @@ impl SuspendedWriter {
             Ok(observed) if !can_extend(kind, &head.stamps, &observed) => return None,
             _ => false,
         };
-        let fold = serde_json::from_reader(BufReader::new(file)).ok()?;
-        if unchanged
-            && catalog::durable::matches_blob_stamps(dir, &head.blobs) == Some(true)
-            && head.matches_source(dir, kind)
-        {
-            return Some((head, fold));
-        }
+        let fold = if unchanged {
+            let fold = decode_journal_stage(&file)?;
+            // Keep the fast path checks after decoding, so a slow stage read
+            // cannot hide a concurrent source or attachment change.
+            if catalog::durable::matches_blob_stamps(dir, &head.blobs) == Some(true)
+                && head.matches_source(dir, kind)
+            {
+                return Some((head, fold));
+            }
+            Some(fold)
+        } else {
+            None
+        };
         let stamps = catalog::source_stamp(dir, kind).ok()?;
         if !can_extend(kind, &head.stamps, &stamps) {
             return None;
@@ -87,6 +93,12 @@ impl SuspendedWriter {
         // The new inventory covers the entire saved prefix. Only it is
         // needed for the post-replay check and the restored writer head.
         drop(head.blobs);
+        // A changed source must be a valid extension with all of its old
+        // inventory present. Only load the staged history after those checks.
+        let fold = match fold {
+            Some(fold) => fold,
+            None => decode_journal_stage(&file)?,
+        };
         let id = self.session.session_id;
         let (frames, fold) =
             Jsonl::replay_after_prefix(dir, id, head.extent, head.hash, fold).ok()?;
@@ -104,6 +116,12 @@ impl SuspendedWriter {
             fold,
         ))
     }
+}
+
+fn decode_journal_stage(file: &File) -> Option<Fold> {
+    #[cfg(test)]
+    crate::diagnostics::suspended_journal_decode();
+    serde_json::from_reader(BufReader::new(file)).ok()
 }
 
 fn can_extend(

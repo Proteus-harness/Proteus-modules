@@ -239,10 +239,14 @@ fn ordinary_conversation_preview_stops_at_resets_and_oversized_rows() {
     );
     let big = CanonicalMessage::text(MessageRole::User, "x".repeat(512 * 1024));
     let large = commit(&mut client, append(lease.clone(), latest.revision, big));
+    // A single newest history row may exceed the 512 KiB scan window,
+    // but never the separate wire budget. Nothing older may follow it.
+    let preview = reader.execute(request.clone());
+    request.validate_response(&preview).unwrap();
     assert_eq!(
-        reader.execute(request.clone()),
+        preview,
         SessionStorageResponse::DisplayTail {
-            records: vec![],
+            records: vec![large.record],
             source_matches: false,
         }
     );
@@ -529,4 +533,65 @@ fn private_checkpoint_follows_the_leased_writer_not_just_a_revision() {
     client.send(&Resume { lease: still_a });
     assert!(client.receive().get("error").is_some());
     assert_eq!(resume(&mut client, &fresh).messages, [first, next]);
+}
+
+#[test]
+fn usage_summary_requires_negotiation_and_preserves_ordinary_read_usage() {
+    for offered in [&[][..], &[SESSION_STORAGE_USAGE_SUMMARY_FEATURE][..]] {
+        let (mut client, manifest) = Client::with_features("conversation", offered);
+        assert_eq!(manifest, json!(offered));
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let session = create(&mut client, root.path(), workspace.path()).session;
+        let (lease, start) = acquire(&mut client, &session);
+        commit(
+            &mut client,
+            append(
+                lease,
+                start,
+                CanonicalMessage::text(MessageRole::User, "hi"),
+            ),
+        );
+        let SessionStorageResponse::Snapshot { snapshot } =
+            client.execute(SessionStorageRequest::OpenSnapshot { session })
+        else {
+            panic!("expected snapshot");
+        };
+        let query = UsageSummaryQuery {
+            window: 20,
+            split: 100,
+            models: vec!["fixture".into()],
+        };
+        let request = SessionStorageRequest::ReadUsage {
+            snapshot: snapshot.clone(),
+        };
+        let mut params = json!(request);
+        params["summary"] = json!(query);
+        client.send_params(params.clone());
+        let reply = client.receive();
+        if offered.is_empty() {
+            assert!(reply.get("error").is_some());
+        } else {
+            let result: UsageSummaryReply =
+                serde_json::from_value(reply["result"].clone()).unwrap();
+            assert_eq!(
+                result.checked(&snapshot, &query).unwrap(),
+                query.summarize(&[])
+            );
+            params["summary"]["window"] = json!(0);
+            client.send_params(params);
+            assert!(client.receive().get("error").is_some());
+            let mut release = json!(SessionStorageRequest::ReleaseSnapshot {
+                snapshot: snapshot.clone()
+            });
+            release["summary"] = json!(query);
+            client.send_params(release);
+            assert!(client.receive().get("error").is_some());
+        }
+        let SessionStorageResponse::Usage { usage } = client.execute(request) else {
+            panic!("expected ledger")
+        };
+        assert!(usage.requests.is_empty());
+        client.execute(SessionStorageRequest::ReleaseSnapshot { snapshot });
+    }
 }

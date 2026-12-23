@@ -117,6 +117,78 @@ fn save_file(
     Ok(())
 }
 
+fn read_checkpoint_body(
+    input: impl Read,
+    payload: &mut Vec<u8>,
+    budget: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<usize> {
+    use std::io::{Error, Result};
+
+    struct Cancellable<R, C>(R, C);
+    impl<R: Read, C: Fn() -> bool> Read for Cancellable<R, C> {
+        fn read(&mut self, output: &mut [u8]) -> Result<usize> {
+            if (self.1)() {
+                return Err(Error::other("display checkpoint read canceled"));
+            }
+            let count = output.len().min(64 * 1024);
+            self.0.read(&mut output[..count])
+        }
+    }
+
+    Cancellable(input.take(budget), cancelled).read_to_end(payload)
+}
+
+#[cfg(test)]
+mod body_read_tests {
+    use super::*;
+    use std::{cell::Cell, io};
+
+    struct Payload<'a> {
+        total: usize,
+        read: &'a Cell<usize>,
+    }
+
+    impl Read for Payload<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = output.len().min(self.total - self.read.get());
+            output[..count].fill(b' ');
+            self.read.set(self.read.get() + count);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn canceled_checkpoint_stops_before_reading_the_remaining_body() {
+        let read = Cell::new(0);
+        let mut payload = Vec::with_capacity(2 * 1024 * 1024);
+        let total = payload.capacity();
+        let input = Payload { total, read: &read };
+        assert!(
+            read_checkpoint_body(input, &mut payload, total as u64, &|| read.get() > 0).is_err()
+        );
+        assert!((1..=64 * 1024).contains(&read.get()));
+    }
+
+    #[test]
+    fn body_read_respects_budget_and_keeps_prefix_without_cancellation() {
+        let read = Cell::new(0);
+        let mut payload = vec![b'+'];
+        let input = Payload {
+            total: 100_000,
+            read: &read,
+        };
+        assert_eq!(
+            read_checkpoint_body(input, &mut payload, 75_000, &|| false).unwrap(),
+            75_000
+        );
+        assert_eq!(read.get(), 75_000);
+        assert_eq!(payload.len(), 75_001);
+        assert_eq!(payload[0], b'+');
+        assert!(payload[1..].iter().all(|byte| *byte == b' '));
+    }
+}
+
 fn verified_payload(dir: &Path, expected: &str, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
     // Inspect the header on the same regular file that supplies the payload.
     // A checkpoint for an older journal is disposable without reading its body.
@@ -140,9 +212,13 @@ fn verified_payload(dir: &Path, expected: &str, cancelled: &dyn Fn() -> bool) ->
         // Failed reservations fall back to the original incremental read.
         let _ = payload.try_reserve_exact(hint as usize);
     }
-    file.take(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64 + 1)
-        .read_to_end(&mut payload)
-        .ok()?;
+    read_checkpoint_body(
+        file,
+        &mut payload,
+        SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES as u64 + 1,
+        cancelled,
+    )
+    .ok()?;
     if payload.len() > SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES || cancelled() {
         return None;
     }

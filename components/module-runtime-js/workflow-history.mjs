@@ -9,9 +9,9 @@ export function checkpointInput(history, tool_results = [], preparation_target =
 
 export function failedRun(error, progress) {
     const failure = {
-        message: String(error.message ?? error),
+        message: String(error?.message ?? error ?? "Workflow failed without an error reason"),
         history: progress.new_messages.length || progress.history_replacement ? progress : null,
-        model_failure: error.modelFailure ?? null,
+        model_failure: error?.modelFailure ?? null,
     };
     return { status: "error", failure };
 }

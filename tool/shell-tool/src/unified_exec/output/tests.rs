@@ -179,6 +179,8 @@ fn rendered(bytes: Vec<u8>, dropped_bytes: usize, exited: bool) -> Value {
         "utf8-call",
         42,
         Collected {
+            yield_time_ms: 5000,
+            suggest_long_poll: false,
             bytes,
             dropped_bytes,
             exited,
@@ -235,6 +237,8 @@ fn display_budget_counts_lossy_utf8_bytes_not_raw_process_bytes() {
         "call",
         42,
         Collected {
+            yield_time_ms: 5000,
+            suggest_long_poll: false,
             bytes: vec![b'a', 0xff, b'z'],
             dropped_bytes: 0,
             exited: true,

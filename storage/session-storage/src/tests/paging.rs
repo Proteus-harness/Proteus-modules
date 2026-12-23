@@ -262,3 +262,115 @@ fn jsonl_suffix_appends_during_validation_and_between_pages_preserve_fixed_prefi
     );
     assert!(rest.next_after_seq.is_none());
 }
+
+#[test]
+fn canceled_history_pages_stop_mid_read_and_retry_the_same_cursor() {
+    use std::cell::Cell;
+
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        for index in 0..32 {
+            f.append(vec![text(&format!("ordinary history row {index}"))]);
+        }
+        let canonical = f.snapshot();
+        let SessionStorageResponse::DisplaySnapshot {
+            projection: Some(display),
+        } = f
+            .service
+            .execute(SessionStorageRequest::OpenDisplaySnapshot {
+                session: f.descriptor.session.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected display stage");
+        };
+        for (snapshot, derived) in [(canonical, false), (display.snapshot, true)] {
+            let request = |after_seq, limit| {
+                if derived {
+                    SessionStorageRequest::ReadDisplayRecords {
+                        snapshot: snapshot.clone(),
+                        after_seq,
+                        limit,
+                    }
+                } else {
+                    SessionStorageRequest::ReadRecords {
+                        snapshot: snapshot.clone(),
+                        after_seq,
+                        limit,
+                    }
+                }
+            };
+            let SessionStorageResponse::Records { page } =
+                f.service.execute(request(0, 1)).unwrap()
+            else {
+                panic!("expected first page");
+            };
+            let after = page.next_after_seq.unwrap();
+            assert_eq!(after, 1);
+
+            let polls = Cell::new(0);
+            crate::diagnostics::reset();
+            let error = f
+                .service
+                .execute_with_cancellation(request(after, 12), &|| {
+                    polls.set(polls.get() + 1);
+                    polls.get() >= 5
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "storage read canceled");
+            assert_eq!(polls.get(), 5);
+            if !derived {
+                let decoded = crate::diagnostics::get().decoded;
+                assert!(
+                    (1..12).contains(&decoded),
+                    "canceled after {decoded} decoded records"
+                );
+            }
+            let SessionStorageResponse::Records { page } =
+                f.service.execute(request(after, 12)).unwrap()
+            else {
+                panic!("expected retry page");
+            };
+            assert_eq!(
+                page.records
+                    .iter()
+                    .map(|record| record.session_seq)
+                    .collect::<Vec<_>>(),
+                (2..=13).collect::<Vec<_>>()
+            );
+            assert_eq!(page.next_after_seq, Some(13));
+        }
+    }
+}
+
+#[test]
+fn canceled_cold_open_abandons_replay_and_can_retry() {
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    for n in 0..20 {
+        f.append(vec![text(&format!("history entry {n}"))]);
+    }
+    let pinned = f.snapshot();
+    let cold = StorageService::new(BackendKind::Jsonl);
+    let sidecar = f
+        .descriptor
+        .local_path
+        .as_ref()
+        .unwrap()
+        .join(".storage-catalog-v1.json");
+    if sidecar.exists() {
+        std::fs::remove_file(sidecar).unwrap();
+    }
+    let request = SessionStorageRequest::OpenSnapshot {
+        session: pinned.session.clone(),
+    };
+    crate::diagnostics::reset();
+    let result =
+        cold.execute_with_cancellation(request.clone(), &|| crate::diagnostics::get().decoded >= 3);
+    assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
+    assert_eq!(crate::diagnostics::get().decoded, 3);
+    let SessionStorageResponse::Snapshot { snapshot } = cold.execute(request).unwrap() else {
+        panic!("expected snapshot on retry");
+    };
+    assert_eq!(snapshot.revision, pinned.revision);
+    assert_eq!(snapshot.content_sha256, pinned.content_sha256);
+}

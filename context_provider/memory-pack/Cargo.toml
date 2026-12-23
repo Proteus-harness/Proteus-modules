@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+memchr = { version = "2", default-features = false }
 memory-adapter = { path = "../memory-adapter" }
 proteus-contracts = { workspace = true }
 anyhow = "1"

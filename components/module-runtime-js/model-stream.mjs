@@ -29,10 +29,12 @@ export function samplingInput(runtime, messages, tools, { model, instructions, t
 async function attemptResponse(request, hostCall, signal, nextRetryDelay, retry) {
     signal.throwIfAborted();
     await hostCall("host.events.emit", { event: { ModelRequestPrepared: { model: request.model } } });
+    signal.throwIfAborted();
     const cursor = await hostCall("host.model.stream.start", { request });
     for (;;) {
         signal.throwIfAborted();
         const item = await hostCall("host.model.stream.next", cursor);
+        signal.throwIfAborted();
         if (item.type === "message_completed") continue;
         if (item.type === "response") return { response: item.response };
         if (item.type !== "error") throw new Error("Unknown model stream item " + item.type);

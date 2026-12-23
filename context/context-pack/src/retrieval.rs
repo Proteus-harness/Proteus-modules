@@ -11,6 +11,8 @@ use std::{
     hash::BuildHasher,
 };
 const SEARCH_SOURCE_PREFIX: &str = "repo_aware:search:";
+const SEARCH_CANCEL_BUDGET: usize = 512 * 1024;
+const MIN_SEARCH_CANDIDATE_COST: usize = 4 * 1024;
 fn search_path(chunk: &ContextChunk) -> &OsStr {
     chunk
         .path
@@ -73,6 +75,11 @@ pub(super) fn memory_chunks(
     Ok(chunks)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static SEARCH_CANDIDATES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn search_chunks(
     task: &AgentTask,
     host: &mut ContextBuilderModuleHostMut<'_>,
@@ -99,13 +106,30 @@ pub(super) fn search_chunks(
             per_query_limit,
             "repo_aware_context",
         )?;
+        let mut inspected = 0usize;
         for mut chunk in results {
+            // Hashing and equality happen locally after the provider returns.
+            // Charge duplicates too; a large duplicate batch may emit one row.
+            if inspected >= SEARCH_CANCEL_BUDGET {
+                check_context_cancelled(host)?;
+                inspected = 0;
+            }
             let key = (
                 search_path(&chunk),
                 chunk.content.as_str(),
                 chunk.source.as_str(),
             );
+            let candidate_cost = key
+                .0
+                .as_encoded_bytes()
+                .len()
+                .saturating_add(key.1.len())
+                .saturating_add(key.2.len())
+                .max(MIN_SEARCH_CANDIDATE_COST);
+            inspected = inspected.saturating_add(candidate_cost);
             // Hash only picks a bucket: the exact tuple still decides equality.
+            #[cfg(test)]
+            SEARCH_CANDIDATES_VISITED.with(|count| count.set(count.get() + 1));
             match seen.entry(seed.hash_one(key)) {
                 Entry::Vacant(slot) => {
                     slot.insert(SearchBucket::One(chunks.len()));

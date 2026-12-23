@@ -25,8 +25,26 @@ pub(super) fn item_key(item: &Value, index: usize) -> Cow<'_, str> {
         .map_or_else(|| Cow::Owned(indexed_item_key(index)), Cow::Borrowed)
 }
 
+// Responses echoes the request and adds per-item reports which grow with the
+// input. Nothing reads them back, but every process and the permanent journal
+// would carry them for each answer.
+fn drop_request_echo(response: &mut Value) {
+    let Some(fields) = response.as_object_mut() else {
+        return;
+    };
+    fields.retain(|key, _| {
+        !matches!(
+            key.as_str(),
+            "input_transformations" | "tools" | "instructions"
+        )
+    });
+    if let Some(usage) = fields.get_mut("usage").and_then(Value::as_object_mut) {
+        usage.retain(|key, _| key != "attribution");
+    }
+}
+
 pub(super) fn from_openai_response(
-    response: Value,
+    mut response: Value,
     ids: Option<&HashMap<String, crate::domain::MessageId>>,
 ) -> Result<CanonicalModelResponse> {
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
@@ -68,6 +86,7 @@ pub(super) fn from_openai_response(
     let mut resp = CanonicalModelResponse::from_messages(messages, tool_calls, finish_reason);
     resp.usage = response.get("usage").and_then(parse_usage);
     resp.end_turn = response.get("end_turn").and_then(Value::as_bool);
+    drop_request_echo(&mut response);
     Ok(resp.with_provider_metadata(response))
 }
 
@@ -83,4 +102,33 @@ fn parse_usage(usage: &Value) -> Option<TokenUsage> {
             .with_cache_creation_input_tokens(token_counter(input.get("cache_write_tokens")))
             .with_reasoning_output_tokens(token_counter(output.get("reasoning_tokens"))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn metadata_keeps_the_answer_without_the_echoed_request() {
+        let output = json!([{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"hi"}]}]);
+        let response = from_openai_response(
+            json!({
+                "id": "resp", "status": "completed", "output": output,
+                "tools": [{"name": "shell"}], "instructions": "long",
+                "input_transformations": [{"id": "item", "action": "none"}],
+                "usage": {"input_tokens": 3, "output_tokens": 2,
+                    "attribution": {"items": [{"input_tokens": 3}]}}
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(response.usage.unwrap().input_tokens, 3);
+        assert_eq!(
+            response.provider_metadata,
+            json!({"id": "resp", "status": "completed", "output": output,
+                "usage": {"input_tokens": 3, "output_tokens": 2}})
+        );
+    }
 }

@@ -1,16 +1,23 @@
-// One slot per metadata source; a superseded load still serves its own readers.
+// Share live reads by key; only the latest requested flight may populate the cache.
 // Keep the await in the caller so cancellation and cache copies do not acquire an extra turn.
 export function metadataReads(canceled, abandoned) {
-    let pending;
+    const live = new Map();
+    let latest;
+    const retire = (key, flight) => {
+        if (live.get(key) === flight) live.delete(key);
+        if (latest === flight) latest = undefined;
+    };
     return (key, signal, start) => {
-        if (!pending || pending.key !== key || pending.controller.signal.aborted) {
+        let flight = live.get(key);
+        if (!flight || flight.controller.signal.aborted) {
             const controller = new AbortController();
-            const flight = { key, controller, readers: 0, done: false, waiters: new Set() };
-            pending = flight;
-            const promise = start(controller, () => pending === flight && !controller.signal.aborted)
+            flight = { controller, readers: 0, done: false, waiters: new Set() };
+            live.set(key, flight);
+            latest = flight;
+            const promise = start(controller, () => latest === flight && !controller.signal.aborted)
                 .finally(() => {
                     flight.done = true;
-                    if (pending === flight) pending = undefined;
+                    retire(key, flight);
                 });
             // An unresolved Promise.race cannot unlink a canceled reader.
             // Attach once, and retain only subscribers that are still waiting.
@@ -19,8 +26,7 @@ export function metadataReads(canceled, abandoned) {
                 for (const settle of flight.waiters) settle(ok, value);
             };
             promise.then(value => finish(true, value), error => finish(false, error));
-        }
-        const flight = pending;
+        } else latest = flight;
         flight.readers++;
         let abort, settle;
         function detach() {
@@ -58,7 +64,10 @@ export function metadataReads(canceled, abandoned) {
             },
             release() {
                 detach();
-                if (--flight.readers === 0 && !flight.done) flight.controller.abort(new Error(abandoned));
+                if (--flight.readers === 0 && !flight.done) {
+                    retire(key, flight);
+                    flight.controller.abort(new Error(abandoned));
+                }
             },
         };
     };

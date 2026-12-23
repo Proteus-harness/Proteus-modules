@@ -8,7 +8,11 @@
 //! Путь к базе задаётся config активного export; без него worker
 //! использует `.proteus/memory.sqlite` относительно своего `cwd`.
 
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Mutex, MutexGuard, TryLockError},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow};
 use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip};
@@ -99,25 +103,70 @@ impl memory_adapter::MemoryStore for SqliteMemoryStore {
         saved.map_err(|error| ProcessModuleError::new(format!("{error:#}")))
     }
     fn recall(&self, query: &MemoryQuery) -> Result<Vec<MemoryItem>, ProcessModuleError> {
-        let items = recall_rows(&self.conn, query)
-            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
-        // These shallow shapes cannot hit the outer JSON recursion limit. Return
-        // the typed rows directly rather than copying their text through JSON.
-        if items
-            .iter()
-            .all(|item| can_skip_metadata_roundtrip(&item.metadata, DIRECT_METADATA))
-        {
-            return Ok(items);
+        normalize_recall(recall_rows(&self.conn, query).map_err(recall_error)?, None)
+    }
+
+    fn recall_cancellable(
+        &self,
+        query: &MemoryQuery,
+        cancelled: &RecallProbe<'_>,
+    ) -> Result<Vec<MemoryItem>, ProcessModuleError> {
+        let items =
+            recall_rows_with_cancel(&self.conn, query, Some(cancelled)).map_err(recall_error)?;
+        let normalized = normalize_recall(items, Some(cancelled))?;
+        check_recall(Some(cancelled)).map_err(recall_error)?;
+        Ok(normalized)
+    }
+}
+
+type RecallProbe<'a> = dyn Fn() -> Result<bool, ProcessModuleError> + 'a;
+
+fn recall_error(error: anyhow::Error) -> ProcessModuleError {
+    ProcessModuleError::new(format!("{error:#}"))
+}
+
+fn check_recall(cancelled: Option<&RecallProbe<'_>>) -> Result<()> {
+    if let Some(cancelled) = cancelled {
+        anyhow::ensure!(
+            !cancelled().map_err(|error| anyhow!("{}", error.message))?,
+            "memory recall was canceled"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static NORMALIZED_RECALL_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn normalize_recall(
+    mut items: Vec<MemoryItem>,
+    cancelled: Option<&RecallProbe<'_>>,
+) -> Result<Vec<MemoryItem>, ProcessModuleError> {
+    for item in &mut items {
+        // Shallow rows cannot hit the outer JSON recursion limit. Don't
+        // round-trip their text just because a different row needs checking.
+        if can_skip_metadata_roundtrip(&item.metadata, DIRECT_METADATA) {
+            continue;
         }
-        let body = serde_json::to_string(&items)
+        // The DB cursor is already closed. Stop before serializing more long
+        // rows, and never return a partially normalized result.
+        check_recall(cancelled).map_err(recall_error)?;
+        // Keep the array wrapper: decoding a bare row would alter the legacy
+        // JSON depth boundary for nested metadata.
+        let body = serde_json::to_string(std::slice::from_ref(&*item))
             .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-        drop(items);
-        serde_json::from_str(&body).map_err(|error| {
+        let [normalized]: [MemoryItem; 1] = serde_json::from_str(&body).map_err(|error| {
             ProcessModuleError::new(format!(
                 "failed to decode assembled SQLite memory recall result: {error}"
             ))
-        })
+        })?;
+        *item = normalized;
+        #[cfg(test)]
+        NORMALIZED_RECALL_ROWS.with(|count| count.set(count.get() + 1));
     }
+    Ok(items)
 }
 
 fn remember_impl(conn: &Mutex<Connection>, payload: &str) -> Result<()> {
@@ -144,12 +193,53 @@ fn remember_item(conn: &Mutex<Connection>, item: &MemoryItem) -> Result<()> {
     Ok(())
 }
 
+fn lock_for_recall<'a>(
+    conn: &'a Mutex<Connection>,
+    cancelled: Option<&RecallProbe<'_>>,
+) -> Result<MutexGuard<'a, Connection>> {
+    if cancelled.is_none() {
+        return conn.lock().map_err(|_| anyhow!("sqlite mutex poisoned"));
+    }
+    loop {
+        check_recall(cancelled)?;
+        match conn.try_lock() {
+            Ok(connection) => return Ok(connection),
+            Err(TryLockError::Poisoned(_)) => return Err(anyhow!("sqlite mutex poisoned")),
+            // A Stop flag cannot wake a blocking mutex acquisition.
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+fn collect_recall_rows(
+    mut rows: rusqlite::Rows<'_>,
+    cancelled: Option<&RecallProbe<'_>>,
+) -> Result<Vec<MemoryItem>> {
+    let mut items = Vec::new();
+    loop {
+        check_recall(cancelled)?;
+        let Some(row) = rows.next()? else {
+            return Ok(items);
+        };
+        items.push(row_to_item(row)?);
+    }
+}
+
 fn recall_rows(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<Vec<MemoryItem>> {
+    recall_rows_with_cancel(conn, query, None)
+}
+
+fn recall_rows_with_cancel(
+    conn: &Mutex<Connection>,
+    query: &MemoryQuery,
+    cancelled: Option<&RecallProbe<'_>>,
+) -> Result<Vec<MemoryItem>> {
     if query.limit == 0 {
+        check_recall(cancelled)?;
         return Ok(Vec::new());
     }
     let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
-    let c = conn.lock().map_err(|_| anyhow!("sqlite mutex poisoned"))?;
+    let c = lock_for_recall(conn, cancelled)?;
 
     // The bound is always an i64. Applying unary + keeps the same limit,
     // without asking SQLite to replan these ordered reads on each rebind.
@@ -158,8 +248,7 @@ fn recall_rows(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<Vec<Memo
         let mut stmt = c.prepare_cached(
             "SELECT kind, content, metadata FROM memory_items ORDER BY id DESC LIMIT +?1",
         )?;
-        stmt.query_map([limit], row_to_item)?
-            .collect::<std::result::Result<Vec<_>, _>>()?
+        collect_recall_rows(stmt.query([limit])?, cancelled)?
     } else {
         let mut stmt = c.prepare_cached(
             "SELECT memory_items.kind, memory_items.content, memory_items.metadata \
@@ -168,8 +257,7 @@ fn recall_rows(conn: &Mutex<Connection>, query: &MemoryQuery) -> Result<Vec<Memo
              WHERE memory_fts MATCH ?1 \
              ORDER BY rank LIMIT +?2",
         )?;
-        stmt.query_map(params![match_expr, limit], row_to_item)?
-            .collect::<std::result::Result<Vec<_>, _>>()?
+        collect_recall_rows(stmt.query(params![match_expr, limit])?, cancelled)?
     };
 
     // The selected rows own their data; callers encode them without the lock.
@@ -259,6 +347,113 @@ mod tests {
         let mut conn = Connection::open_in_memory().expect("in-memory sqlite");
         schema::prepare(&mut conn, None).expect("schema");
         Mutex::new(conn)
+    }
+
+    #[test]
+    fn canceled_recall_exits_while_another_operation_holds_connection() {
+        use std::{
+            sync::{
+                atomic::{AtomicBool, Ordering::Relaxed},
+                mpsc,
+            },
+            thread,
+            time::Duration,
+        };
+        let store = SqliteMemoryStore { conn: fresh_conn() };
+        let query = MemoryQuery::new("fixture", 8);
+        let cancelled = AtomicBool::new(false);
+        let result = thread::scope(|scope| {
+            let held = store.conn.lock().unwrap();
+            let (started, ready) = mpsc::channel();
+            let (send, observe) = mpsc::channel();
+            let (store, query, cancelled) = (&store, &query, &cancelled);
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                let result = store.recall_cancellable(query, &|| Ok(cancelled.load(Relaxed)));
+                let _ = send.send(result);
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            cancelled.store(true, Relaxed);
+            let result = observe.recv_timeout(Duration::from_millis(500));
+            drop(held);
+            result
+        });
+        let error = result
+            .expect("canceled recall stayed behind the SQLite lock")
+            .unwrap_err();
+        assert_eq!(error.message, "memory recall was canceled");
+        assert!(store.recall(&query).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancellation_between_rows_preserves_recent_and_fts_retries() {
+        use std::cell::Cell;
+        let store = SqliteMemoryStore { conn: fresh_conn() };
+        for i in 0..128 {
+            store
+                .remember(&MemoryItem::new(
+                    "fact",
+                    format!("fixture {i}"),
+                    Value::Null,
+                ))
+                .unwrap();
+        }
+        for text in ["", "fixture"] {
+            let query = MemoryQuery::new(text, 128);
+            let polls = Cell::new(0);
+            let error = store
+                .recall_cancellable(&query, &|| {
+                    polls.set(polls.get() + 1);
+                    Ok(polls.get() >= 8)
+                })
+                .unwrap_err();
+            assert_eq!(error.message, "memory recall was canceled");
+            assert_eq!(polls.get(), 8);
+            let expected = store.recall(&query).unwrap();
+            assert_eq!(expected.len(), 128);
+            assert_eq!(
+                store.recall_cancellable(&query, &|| Ok(false)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn one_numeric_row_does_not_roundtrip_unrelated_text_allocations() {
+        let mut items = Vec::with_capacity(97);
+        for i in 0..8 {
+            items.push(MemoryItem::new(
+                "note",
+                format!("fact {i}: {}", "x".repeat(1024 * 1024)),
+                Value::Null,
+            ));
+        }
+        items.insert(
+            3,
+            MemoryItem::new(
+                "number",
+                "numeric metadata",
+                serde_json::json!({"count": 2}),
+            ),
+        );
+        let before = items.as_ptr();
+        let capacity = items.capacity();
+        let addresses: Vec<_> = items.iter().map(|item| item.content.as_ptr()).collect();
+        let wire = serde_json::to_string(&items).unwrap();
+        let expected: Vec<MemoryItem> = serde_json::from_str(&wire).unwrap();
+        let actual = normalize_recall(items, None).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.capacity(),
+            capacity,
+            "the store vector must be reused"
+        );
+        assert_eq!(actual.as_ptr(), before);
+        for (index, item) in actual.iter().enumerate() {
+            if index != 3 {
+                assert_eq!(item.content.as_ptr(), addresses[index], "row {index}");
+            }
+        }
     }
 
     #[test]

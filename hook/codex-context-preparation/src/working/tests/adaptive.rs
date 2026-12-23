@@ -160,3 +160,32 @@ fn a_pinned_floor_requires_a_full_batch_but_never_an_unreachable_goal() {
     assert_eq!(budget(5_001, 20_000).batch, 20_000);
     assert_eq!(budget(0, 20_000).batch, 20_000);
 }
+
+#[test]
+fn hot_large_prefix_needs_meaningful_savings_even_on_a_fast_step() {
+    let previous: advice::Previous = serde_json::from_value(json!({
+        "targetTokens": DEFAULT_TARGET, "estimatedInputTokens": 244_000
+    }))
+    .unwrap();
+    let budget = |window, high_cache, selectable| {
+        previous.budget(
+            window,
+            DEFAULT_TARGET,
+            advice::Baseline::Measured {
+                input: 260_001,
+                high_cache,
+            },
+            260_000,
+            selectable,
+        )
+    };
+    let deferred = budget(None, true, 65_000);
+    assert_eq!(deferred.batch, 65_001);
+    assert_eq!(deferred.target_band, 0);
+    assert!(deferred.notice.is_none());
+    assert!(budget(None, true, 65_001).notice.is_some());
+    assert_eq!(budget(None, false, 20_000).batch, 20_000);
+    let hard = budget(Some(300_000), true, 0);
+    assert_eq!(hard.window_band, 3);
+    assert!(hard.notice.unwrap().contains("80% full"));
+}

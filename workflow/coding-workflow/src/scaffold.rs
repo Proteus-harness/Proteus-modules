@@ -38,6 +38,8 @@ pub(crate) enum PersistentRepair {
 pub(crate) struct TurnScaffold {
     model_delta: ModelDelta,
     pub(crate) persistent_messages: Vec<CanonicalMessage>,
+    // First matching anchor in the accepted vector, not model projection order.
+    current_user_position: Option<usize>,
     pub(crate) current_user_message_id: MessageId,
     pub(crate) current_turn_messages_start: usize,
     pub(crate) context_chunks: usize,
@@ -173,14 +175,14 @@ impl TurnScaffold {
             },
         )?;
 
-        let current_user_message = match &input.runtime.continuation {
-            Some(continuation) => input
-                .history
-                .iter()
-                .find(|message| message.id == continuation.current_user_message_id),
-            None => input.history.last(),
+        let current_user_position = match &input.runtime.continuation {
+            Some(continuation) => {
+                current_user_index(&input.history, continuation.current_user_message_id)
+            }
+            None => input.history.len().checked_sub(1),
         }
         .ok_or_else(|| ProcessModuleError::new("workflow input has no current user anchor"))?;
+        let current_user_message = &input.history[current_user_position];
         if current_user_message.role != MessageRole::User
             || (input.runtime.continuation.is_none()
                 && !message_text_matches(current_user_message, &input.task.text))
@@ -190,6 +192,14 @@ impl TurnScaffold {
             ));
         }
         let current_user_message_id = current_user_message.id;
+        // A fresh turn validates its last row, but split semantics still use
+        // the first matching identity if a legacy history repeats that ID.
+        let current_user_position = if input.runtime.continuation.is_some() {
+            current_user_position
+        } else {
+            current_user_index(&input.history, current_user_message_id)
+                .unwrap_or(current_user_position)
+        };
 
         // The host has already composed the candidate into input.history.
         // Keep its split point and compaction evidence, not the second payload.
@@ -214,6 +224,7 @@ impl TurnScaffold {
             model_delta: ModelDelta::default(),
             persistent_messages,
             current_user_message_id,
+            current_user_position: Some(current_user_position),
             current_turn_messages_start: 0,
             context_chunks: 0,
             context_token_estimate: None,
@@ -346,6 +357,9 @@ impl TurnScaffold {
         if position.is_some() || !require_persistent_anchor {
             self.persistent_messages = std::mem::take(compacted_messages);
             self.model_delta = ModelDelta::split(&mut self.persistent_messages);
+            // The candidate may remove request rows, changing durable indices.
+            // Until committed this branch splits by its replacement boundary.
+            self.current_user_position = None;
         }
         let position = position.ok_or_else(|| {
             ProcessModuleError::new(
@@ -426,7 +440,16 @@ impl TurnScaffold {
             Some(_) => Err(ProcessModuleError::new(
                 "workflow history replacement boundary is beyond persistent history",
             )),
-            None => current_user_index(&self.persistent_messages, self.current_user_message_id)
+            None => self
+                .current_user_position
+                .filter(|&position| {
+                    self.persistent_messages
+                        .get(position)
+                        .is_some_and(|row| row.id == self.current_user_message_id)
+                })
+                .or_else(|| {
+                    current_user_index(&self.persistent_messages, self.current_user_message_id)
+                })
                 .map(|position| position + 1)
                 .ok_or_else(|| {
                     ProcessModuleError::new(

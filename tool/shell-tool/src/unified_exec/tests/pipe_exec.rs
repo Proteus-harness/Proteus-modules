@@ -15,7 +15,7 @@ impl ToolModuleHost for ObservedHost {
     }
 }
 
-struct CountedControl(Arc<AtomicUsize>);
+pub(super) struct CountedControl(pub(super) Arc<AtomicUsize>);
 
 impl ProcessControl for CountedControl {
     fn write(&self, _bytes: &[u8]) -> std::io::Result<()> {
@@ -292,15 +292,35 @@ fn bounded_buffer_keeps_the_original_head_and_latest_tail() {
 
 #[test]
 fn poll_and_input_have_different_timeout_bounds() {
-    assert_eq!(resolve_write_yield_time_ms(None, ""), 5000);
-    assert_eq!(resolve_write_yield_time_ms(None, "input"), 250);
-    let args = json!({"yield_time_ms": u64::MAX});
-    assert_eq!(resolve_write_yield_time_ms(Some(&args), ""), 300000);
-    assert_eq!(resolve_write_yield_time_ms(Some(&args), "input"), 30000);
-    assert_eq!(
-        resolve_yield_time_ms(Some(&args), DEFAULT_EXEC_YIELD_MS),
-        30000
-    );
+    let fresh = PollState::Fresh;
+    assert_eq!(resolve_write_wait(None, "").yield_time_ms(fresh), 5000);
+    assert_eq!(resolve_write_wait(None, "input").yield_time_ms(fresh), 250);
+    let quiet = PollState::Repeated;
+    assert_eq!(resolve_write_wait(None, "input").yield_time_ms(quiet), 250);
+    for (requested, poll, input) in [
+        (1, 5000, 250),
+        (1000, 5000, 1000),
+        (1500, 5000, 1500),
+        (7000, 7000, 7000),
+        (30000, 30000, 30000),
+        (u64::MAX, 300000, 30000),
+    ] {
+        let args = json!({"yield_time_ms": requested});
+        for state in [fresh, quiet] {
+            assert_eq!(
+                resolve_write_wait(Some(&args), "").yield_time_ms(state),
+                poll
+            );
+            assert_eq!(
+                resolve_write_wait(Some(&args), "input").yield_time_ms(state),
+                input
+            );
+        }
+        assert_eq!(
+            resolve_yield_time_ms(Some(&args), DEFAULT_EXEC_YIELD_MS),
+            input
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

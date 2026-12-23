@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::{fs, os::unix::fs::PermissionsExt};
 
 mod adaptive;
+mod excerpts;
 mod indexed;
 mod journal;
 
@@ -85,6 +86,8 @@ impl HookModuleHost for Host {
         self.0.fetch_add(1, Ordering::Relaxed);
         assert!(!req.contains("Working context:"));
         assert!(!req.contains("proteus/unbound_terminals_v1"));
+        assert!(!req.contains("proteus/result_excerpt_v1"));
+        assert!(!req.contains("[OCM: middle omitted;"));
         serde_json::to_string(&CanonicalModelResponse::new(
             CanonicalMessage::text(MessageRole::Assistant, "checkpoint"),
             vec![],

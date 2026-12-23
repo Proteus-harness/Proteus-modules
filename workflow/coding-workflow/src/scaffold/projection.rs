@@ -86,24 +86,7 @@ impl ModelDelta {
         if self.inserts.is_empty() {
             return;
         }
-        // Most turns have one prefix group even when many chunks were
-        // injected. Count distinct lookups, not the number of inserted rows.
-        let mut scans = 4;
-        let mut index = None;
-        let mut find = |id| {
-            if scans != 0 {
-                scans -= 1;
-                return current_user_index(accepted, id);
-            }
-            let positions = index.get_or_insert_with(|| {
-                let mut positions = std::collections::HashMap::with_capacity(accepted.len());
-                for (i, row) in accepted.iter().enumerate() {
-                    positions.entry(row.id).or_insert(i);
-                }
-                positions
-            });
-            positions.get(&id).copied()
-        };
+        let mut positions = AckPositions::new(accepted);
         let mut next = 0;
         let mut position = accepted.len();
         for entry in &mut self.inserts {
@@ -114,7 +97,7 @@ impl ModelDelta {
                         break accepted.len();
                     };
                     next += 1;
-                    if let Some(position) = find(row.id) {
+                    if let Some(position) = positions.find(row.id) {
                         break position;
                     }
                 };
@@ -153,6 +136,84 @@ impl ModelDelta {
         };
         use_messages(loan.base)
     }
+}
+
+// Short prefix scans are cheaper than indexing a long ACK. Keep a bound on
+// how much searching can happen before indexing makes more sense.
+struct AckPositions<'a> {
+    accepted: &'a [CanonicalMessage],
+    scan_budget: usize,
+    index: Option<std::collections::HashMap<MessageId, usize>>,
+}
+
+impl<'a> AckPositions<'a> {
+    fn new(accepted: &'a [CanonicalMessage]) -> Self {
+        Self {
+            accepted,
+            scan_budget: accepted.len().saturating_mul(4),
+            index: None,
+        }
+    }
+
+    fn find(&mut self, id: MessageId) -> Option<usize> {
+        if self.index.is_none() {
+            let scan = self.scan_budget.min(self.accepted.len());
+            if let Some(position) = current_user_index(&self.accepted[..scan], id) {
+                self.scan_budget -= position + 1;
+                return Some(position);
+            }
+            self.scan_budget -= scan;
+            if scan == self.accepted.len() {
+                return None;
+            }
+        }
+        let positions = self.index.get_or_insert_with(|| {
+            let mut positions = std::collections::HashMap::with_capacity(self.accepted.len());
+            for (i, row) in self.accepted.iter().enumerate() {
+                positions.entry(row.id).or_insert(i);
+            }
+            positions
+        });
+        positions.get(&id).copied()
+    }
+}
+
+#[test]
+fn rebasing_prefix_groups_does_not_index_a_large_unchanged_ack() {
+    use proteus_contracts::model_standard::PartScope;
+    let mut accepted: Vec<_> = (0..12_000)
+        .map(|i| CanonicalMessage::text(MessageRole::User, format!("accepted {i}")))
+        .collect();
+    let anchors: Vec<_> = (0..32).map(|i| accepted[i * 2].id).collect();
+    let mut positions = AckPositions::new(&accepted);
+    for (i, &id) in anchors.iter().enumerate() {
+        assert_eq!(positions.find(id), Some(i * 2));
+    }
+    assert!(
+        positions.index.is_none(),
+        "indexed {} ACK rows for short prefix hits",
+        accepted.len()
+    );
+    // The same lookup must still fall back after exhausting its scan budget.
+    positions.scan_budget = 1;
+    assert_eq!(positions.find(anchors[31]), Some(62));
+    assert!(positions.index.is_some());
+    assert_eq!(positions.find(anchors[0]), Some(0));
+
+    let mut previous = accepted.clone();
+    for (i, _) in anchors.iter().enumerate().rev() {
+        let mut context = CanonicalMessage::text(MessageRole::User, "request context");
+        context.parts[0].scope = PartScope::Request;
+        previous.insert(i * 2, context);
+    }
+    let mut delta = ModelDelta::split(&mut previous);
+    delta.rebase(&mut previous, &accepted);
+    delta.with_messages(&mut accepted, |rows| {
+        for (i, &id) in anchors.iter().enumerate() {
+            assert!(is_request_only(&rows[3 * i]));
+            assert_eq!(rows[3 * i + 1].id, id);
+        }
+    });
 }
 
 // The last `inserts.len()` rows are the additions, already in order. A

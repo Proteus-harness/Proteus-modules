@@ -232,7 +232,7 @@ impl State {
             input.checked()?;
             return Ok(true);
         }
-        let (fresh, _) = self.prepare_snapshot(input)?;
+        let (fresh, _) = self.prepare_snapshot(input, &|| false)?;
         Ok(snapshot_prefix_identity(&fresh.identity) == snapshot_prefix_identity(source))
     }
 

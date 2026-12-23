@@ -1,7 +1,8 @@
 //! Bounded output collection, completion and model-visible rendering.
 use super::{
-    CANCELLATION_POLL_INTERVAL, EXIT_DRAIN_GRACE, SESSION_BUFFER_LIMIT, invocation_is_cancelled,
-    session::{ExecSession, lock},
+    CANCELLATION_POLL_INTERVAL, EXIT_DRAIN_GRACE, MIN_EMPTY_WRITE_YIELD_MS, SESSION_BUFFER_LIMIT,
+    invocation_is_cancelled,
+    session::{ExecSession, SessionOutput, lock},
 };
 use crate::omitted_marker;
 use anyhow::Result;
@@ -12,7 +13,41 @@ use std::{
     time::{Duration, Instant},
 };
 
+const QUIET_POLL_MS: u64 = 15_000;
+const REPEATED_POLL_MS: u64 = 30_000;
+
+// Owned by one generation, under the same lock as its unread bytes. Track
+// activity before UTF-8 buffering, truncation or rendering can hide it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PollState {
+    Fresh,
+    Active,
+    Quiet,
+    Repeated,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Wait {
+    Fixed(u64),
+    DefaultPoll,
+}
+
+impl Wait {
+    pub(super) fn yield_time_ms(self, state: PollState) -> u64 {
+        match self {
+            Self::Fixed(ms) => ms,
+            Self::DefaultPoll => match state {
+                PollState::Fresh | PollState::Active => MIN_EMPTY_WRITE_YIELD_MS,
+                PollState::Quiet => QUIET_POLL_MS,
+                PollState::Repeated => REPEATED_POLL_MS,
+            },
+        }
+    }
+}
+
 pub(super) struct Collected {
+    yield_time_ms: u64,
+    suggest_long_poll: bool,
     pub(super) bytes: Vec<u8>,
     pub(super) dropped_bytes: usize,
     pub(super) exited: bool,
@@ -34,11 +69,13 @@ impl BoundedOutput {
 /// Ждёт до дедлайна (или до exit + drain) и забирает накопленный вывод.
 pub(super) fn wait_and_collect(
     session: &ExecSession,
-    yield_time: Duration,
+    policy: Wait,
     host: &mut ToolModuleHostMut<'_>,
 ) -> Result<Collected> {
-    let deadline = Instant::now() + yield_time;
+    let started = Instant::now();
     let mut output = lock(&session.output);
+    let yield_time_ms = policy.yield_time_ms(output.poll_state);
+    let mut deadline = started + Duration::from_millis(yield_time_ms);
     let mut exit_seen_at: Option<Instant> = None;
     loop {
         // A process host round trip must not block the local output readers.
@@ -54,6 +91,10 @@ pub(super) fn wait_and_collect(
             if output.readers.is_closed() || seen.elapsed() >= EXIT_DRAIN_GRACE {
                 break;
             }
+        } else if matches!(policy, Wait::DefaultPoll) && output.poll_state == PollState::Active {
+            // Do not hide a new interactive prompt behind an extended wait.
+            // Restore the ordinary poll deadline, not another 5s from now.
+            deadline = started + Duration::from_millis(MIN_EMPTY_WRITE_YIELD_MS);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -71,14 +112,31 @@ pub(super) fn wait_and_collect(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         output = guard;
     }
-    let final_output = output.exited || output.readers.is_closed();
-    let (bytes, dropped_bytes) = output.buffer.take(final_output);
-    Ok(Collected {
-        bytes,
-        dropped_bytes,
-        exited: output.exited,
-        exit_code: output.exit_code,
-    })
+    Ok(output.collect(yield_time_ms))
+}
+
+impl SessionOutput {
+    // Only completed waits advance the streak. Cancellation leaves both the
+    // bytes and the last known activity available to the next interaction.
+    pub(super) fn collect(&mut self, yield_time_ms: u64) -> Collected {
+        let (bytes, dropped_bytes) = self.buffer.take(self.exited || self.readers.is_closed());
+        self.poll_state = match self.poll_state {
+            // Reader EOF can flush a held scalar without a new push_output.
+            _ if self.exited || !bytes.is_empty() || dropped_bytes != 0 => PollState::Fresh,
+            PollState::Active => PollState::Fresh,
+            PollState::Fresh => PollState::Quiet,
+            PollState::Quiet | PollState::Repeated => PollState::Repeated,
+        };
+        Collected {
+            yield_time_ms,
+            suggest_long_poll: self.poll_state == PollState::Repeated
+                && yield_time_ms < QUIET_POLL_MS,
+            bytes,
+            dropped_bytes,
+            exited: self.exited,
+            exit_code: self.exit_code,
+        }
+    }
 }
 
 /// Keep only an incomplete trailing UTF-8 scalar for the next live poll.
@@ -145,6 +203,9 @@ pub(super) fn render_result(
         }
     } else {
         sections.push(format!("Process running with session ID {session_id}"));
+        if collected.suggest_long_poll {
+            sections.push("Still quiet. Same session: write_stdin with empty chars; omit yield_time_ms or use 15000–30000.".to_owned());
+        }
     }
     if collected.dropped_bytes > 0 {
         sections.push(format!(
@@ -173,6 +234,7 @@ pub(super) fn render_result(
                 json!(session_id)
             },
         );
+        map.insert("yield_time_ms".to_owned(), json!(collected.yield_time_ms));
         map.insert("exited".to_owned(), json!(collected.exited));
         map.insert("exit_code".to_owned(), json!(collected.exit_code));
         map.insert(

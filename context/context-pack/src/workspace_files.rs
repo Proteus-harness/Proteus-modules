@@ -5,6 +5,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+const SMALL_WORKSPACE_FILE_BYTES: usize = 8 * 1024;
+
 pub(crate) fn read_bounded_workspace_utf8_file(
     root: &Path,
     path: &Path,
@@ -25,6 +27,11 @@ pub(crate) struct BoundedUtf8Prefix {
     pub(crate) bytes_read: usize,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static RAW_PREFIX_BUFFER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reads a valid UTF-8 prefix without exceeding `max_bytes` in either the raw
 /// read or the returned string. Project instructions use this because their
 /// shared budget is defined in bytes across all ancestor directories.
@@ -37,11 +44,26 @@ pub(crate) fn read_bounded_workspace_utf8_prefix(
         return Ok(None);
     };
     let bytes_read = bytes.len();
+    #[cfg(test)]
+    RAW_PREFIX_BUFFER.with(|pointer| pointer.set(bytes.as_ptr() as usize));
     let content = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => {
-            let valid = error.utf8_error().valid_up_to();
-            std::str::from_utf8(&error.as_bytes()[..valid])?.to_owned()
+            let validation = error.utf8_error();
+            let valid = validation.valid_up_to();
+            // A byte budget often cuts the last code point. Reuse the buffer
+            // for a substantial prefix when its spare capacity remains small;
+            // malformed files or large excess capacity still get tight copies.
+            let mut bytes = error.into_bytes();
+            if validation.error_len().is_none()
+                && valid >= SMALL_WORKSPACE_FILE_BYTES
+                && bytes.capacity() - valid <= SMALL_WORKSPACE_FILE_BYTES
+            {
+                bytes.truncate(valid);
+                String::from_utf8(bytes)?
+            } else {
+                std::str::from_utf8(&bytes[..valid])?.to_owned()
+            }
         }
     };
     Ok(Some(BoundedUtf8Prefix {
@@ -71,7 +93,10 @@ fn read_bounded_workspace_bytes(
     }
     // Valid text keeps this allocation after decoding, so a tiny regular file
     // should not keep an 8 KiB reserve. The read limit still does not trust size.
-    let capacity = metadata.len().min(max_bytes as u64).min(8192) as usize;
+    let capacity = metadata
+        .len()
+        .min(max_bytes as u64)
+        .min(SMALL_WORKSPACE_FILE_BYTES as u64) as usize;
     let mut bytes = Vec::with_capacity(capacity);
     let mut file = std::fs::File::open(resolved)?;
     file.by_ref()
@@ -105,9 +130,18 @@ pub(crate) fn render_workspace_tree(
     max_entries: usize,
     max_depth: usize,
     skip_entries: &[String],
+    check_cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
     let mut tree = TreeEntries::default();
-    append_tree_directory(root, root, max_entries, max_depth, skip_entries, &mut tree)?;
+    append_tree_directory(
+        root,
+        root,
+        max_entries,
+        max_depth,
+        skip_entries,
+        &mut tree,
+        check_cancelled,
+    )?;
     tree.text.shrink_to_fit();
     Ok(tree.text)
 }
@@ -125,7 +159,9 @@ fn append_tree_directory(
     remaining_depth: usize,
     skip_entries: &[String],
     tree: &mut TreeEntries,
+    check_cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    check_cancelled()?;
     if tree.count >= max_entries {
         return Ok(());
     }
@@ -137,7 +173,13 @@ fn append_tree_directory(
     };
     let capacity = max_entries - tree.count;
     let mut children: BTreeMap<_, _> = BTreeMap::new();
+    const CHECK_EVERY: usize = 128;
     for (index, child) in entries.enumerate() {
+        // A small output limit still requires scanning all sibling names to
+        // select the first entries in lexical order.
+        if index != 0 && index % CHECK_EVERY == 0 {
+            check_cancelled()?;
+        }
         let child = child?;
         let name = child.file_name();
         // Every admitted child consumes at least one row. A larger key
@@ -175,7 +217,10 @@ fn append_tree_directory(
         }
     }
 
-    for (_, (path, relative, file_type)) in children {
+    for (index, (_, (path, relative, file_type))) in children.into_iter().enumerate() {
+        if index % CHECK_EVERY == 0 {
+            check_cancelled()?;
+        }
         if tree.count >= max_entries {
             break;
         }
@@ -190,7 +235,15 @@ fn append_tree_directory(
         if file_type.is_dir() {
             tree.text.push('/');
             if let Some(child_depth) = remaining_depth.checked_sub(1) {
-                append_tree_directory(root, &path, max_entries, child_depth, skip_entries, tree)?;
+                append_tree_directory(
+                    root,
+                    &path,
+                    max_entries,
+                    child_depth,
+                    skip_entries,
+                    tree,
+                    check_cancelled,
+                )?;
             }
         }
     }
@@ -223,7 +276,7 @@ mod read_tests {
             (9, 9, "a\nsrc/\nsrc/deep/\nsrc/deep/log\nsrc/read\nz"),
         ] {
             assert_eq!(
-                render_workspace_tree(root, max_entries, max_depth, &skip).unwrap(),
+                render_workspace_tree(root, max_entries, max_depth, &skip, &|| Ok(())).unwrap(),
                 expected
             );
         }
@@ -242,11 +295,11 @@ mod read_tests {
         symlink(root, root.join("link")).unwrap();
         let skip = ["entry/skip".to_owned()];
         assert_eq!(
-            render_workspace_tree(root, 2, 3, &skip).unwrap(),
+            render_workspace_tree(root, 2, 3, &skip, &|| Ok(())).unwrap(),
             "entry/keep\ninvalid_�"
         );
         assert_eq!(
-            render_workspace_tree(root, 6, 3, &skip).unwrap(),
+            render_workspace_tree(root, 6, 3, &skip, &|| Ok(())).unwrap(),
             "entry/keep\ninvalid_�"
         );
     }
@@ -294,5 +347,40 @@ mod read_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn capped_project_instruction_reuses_its_long_utf8_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("AGENTS.md");
+        let text = "a".repeat(125 * 1024);
+        let body = format!(
+            "{text}🦀
+"
+        );
+        std::fs::write(&file, body.as_bytes()).unwrap();
+        let budget = text.len() + 2;
+        let result = read_bounded_workspace_utf8_prefix(root.path(), &file, budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.content, text);
+        assert_eq!(result.bytes_read, budget);
+        RAW_PREFIX_BUFFER
+            .with(|pointer| assert_eq!(result.content.as_ptr() as usize, pointer.get()));
+    }
+
+    #[test]
+    fn malformed_project_instruction_does_not_keep_a_discarded_long_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("AGENTS.md");
+        let mut bytes = vec![b'a'; 125 * 1024];
+        bytes[1] = 0xff;
+        std::fs::write(&file, &bytes).unwrap();
+        let result = read_bounded_workspace_utf8_prefix(root.path(), &file, bytes.len())
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.content, "a");
+        assert_eq!(result.bytes_read, bytes.len());
+        assert_eq!(result.content.capacity(), 1);
     }
 }

@@ -235,3 +235,42 @@ test("a pre-aborted held wait rejects first while its native flight is still unr
     await outcome;
     assert.equal(await first, "ordinary result");
 });
+
+test('returning to a quota profile reuses its live read without letting another profile replace the cache', async () => {
+    const join = metadataReads('lookup canceled', 'last caller canceled');
+    const sources = [];
+    const load = (controller, current) => new Promise(resolve => sources.push({ controller, current, resolve }));
+    const first = consume(join('profile-a', undefined, load));
+    const middlePanel = new AbortController();
+    const middle = consume(join('profile-b', middlePanel.signal, load));
+    const returned = consume(join('profile-a', undefined, load));
+    const starts = sources.length;
+    const eligible = sources.map(source => source.current());
+    // Finish each launched provider request, even when the old code starts one extra.
+    sources.forEach((source, index) => source.resolve(index === 1 ? 'B' : 'A'));
+    assert.deepEqual(await Promise.all([first, middle, returned]), ['A', 'B', 'A']);
+    assert.equal(starts, 2, 'one active network read for each profile');
+    assert.deepEqual(eligible, [true, false], 'the most recently requested profile owns the cache');
+});
+
+test('abandoning an older profile neither aborts the current one nor rejoins the abandoned load', async () => {
+    const join = metadataReads('lookup canceled', 'last caller canceled');
+    const sources = [];
+    const load = (controller, current) => new Promise(resolve => sources.push({ controller, current, resolve }));
+    const panel = new AbortController();
+    const abandoned = consume(join('profile-a', panel.signal, load));
+    const other = consume(join('profile-b', undefined, load));
+    panel.abort(new Error('profile changed'));
+    await assert.rejects(abandoned, /profile changed/);
+    assert.equal(sources[0].controller.signal.aborted, true);
+    assert.equal(sources[1].controller.signal.aborted, false);
+    const renewed = consume(join('profile-a', undefined, load));
+    assert.equal(sources.length, 3);
+    sources[0].resolve('old A');
+    await Promise.resolve();
+    const follower = consume(join('profile-a', undefined, load));
+    assert.equal(sources.length, 3);
+    sources[1].resolve('B');
+    sources[2].resolve('new A');
+    assert.deepEqual(await Promise.all([other, renewed, follower]), ['B', 'new A', 'new A']);
+});

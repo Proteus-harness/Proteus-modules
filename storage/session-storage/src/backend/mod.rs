@@ -271,7 +271,9 @@ pub(crate) trait RecordSnapshot: Send {
     }
     fn extent(&self) -> u64;
     fn prefix_fingerprint(&mut self, sequence: u64) -> Result<Option<String>>;
-    fn projected_usage(&self) -> Result<Option<proteus_contracts::domain::SessionUsageSnapshot>> {
+    fn projected_usage(
+        &self,
+    ) -> Result<Option<std::borrow::Cow<'_, proteus_contracts::domain::SessionUsageSnapshot>>> {
         Ok(None)
     }
 }

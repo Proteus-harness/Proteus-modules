@@ -1,6 +1,7 @@
 //! Read-only projection of the unfiltered request. Only complete, unambiguous
 //! conversation segments may be excluded. No journal or message is modified.
 mod completed;
+pub(super) use completed::{Exchange, completed, exchanges};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -172,11 +173,7 @@ pub(super) fn standalone(message: &CanonicalMessage) -> bool {
     !prelude(message) && !has_calls(message) && message.role != MessageRole::Tool
 }
 
-fn collect(
-    messages: &[CanonicalMessage],
-    boundary: usize,
-    unbound: &HashSet<String>,
-) -> Vec<Block> {
+pub(super) fn counts(messages: &[CanonicalMessage]) -> HashMap<&str, usize> {
     // Count even protected messages. A reused ID or a second output elsewhere
     // makes removal ambiguous.
     let mut counts = HashMap::<&str, usize>::new();
@@ -189,14 +186,37 @@ fn collect(
         *counts.entry(id).or_default() += 1;
     }
 
-    let completed = completed::completed(&messages[..boundary], &counts);
+    counts
+}
+
+fn collect(
+    messages: &[CanonicalMessage],
+    boundary: usize,
+    unbound: &HashSet<String>,
+) -> Vec<Block> {
+    let counts = counts(messages);
+    let pairs = exchanges(messages, &counts);
+    let completed = completed(&messages[..boundary], &pairs);
+    // A batch with one running process used to pin all its siblings forever.
+    // Relax the live guard only if *every* result is individually accounted
+    // for. Permission, agent and control batches never take this shortcut.
+    let verified: HashSet<_> = pairs
+        .iter()
+        .filter(|p| {
+            matches!(p.call.name.as_str(), "exec_command" | "write_stdin")
+                && (completed.contains(&p.end)
+                    || (p.result.metadata["exited"] == true
+                        && p.result.metadata["session_id"].is_null()))
+        })
+        .map(|p| p.end)
+        .collect();
     let mut blocks = Vec::new();
     let mut occurrences = Occurrences::default();
     let mut cursor = 0;
     while cursor < boundary {
         let start = cursor;
         cursor += 1;
-        if messages[start].role != MessageRole::Assistant {
+        if messages[start].role != MessageRole::Assistant || messages[start].parts.is_empty() {
             continue;
         }
         // Responses emits one assistant item per call. Other adapters bundle
@@ -222,7 +242,15 @@ fn collect(
         // Message, part and call IDs are transport identities. Hash framed
         // visible fields instead, without cloning long transcripts per scan.
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        let closed = completed.contains(&start) && group.len() == 2;
+        let closed = if group.len() == 2 {
+            completed.contains(&(start + 1))
+        } else {
+            range.clone().any(|i| completed.contains(&i))
+                && range
+                    .clone()
+                    .filter(|&i| messages[i].role == MessageRole::Tool)
+                    .all(|i| verified.contains(&i))
+        };
         let detached = if closed || unbound.is_empty() {
             None
         } else {
@@ -236,10 +264,12 @@ fn collect(
             // Late eligibility must not renumber any previously indexed
             // block with the same visible output (including reused handles).
             hash.update(b"retired-v1");
-            if let ContentPart::ToolResult { result } = &group[1].parts[0].payload
-                && let Some(generation) = result.metadata["exec_generation"].as_str()
-            {
-                hash.update(generation.as_bytes());
+            for part in group.iter().flat_map(|m| &m.parts) {
+                if let ContentPart::ToolResult { result } = &part.payload
+                    && let Some(generation) = result.metadata["exec_generation"].as_str()
+                {
+                    hash.update(generation.as_bytes());
+                }
             }
         }
         let mut bytes = if detached.is_some() {

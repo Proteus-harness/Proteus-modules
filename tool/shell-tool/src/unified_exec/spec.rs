@@ -119,7 +119,7 @@ impl ToolModule for WriteStdinTool {
                     },
                     "yield_time_ms": {
                         "type": "integer",
-                        "description": "How long to wait (in milliseconds) for output before yielding; non-empty writes: 250-30000, default 250; empty polls: 5000-300000, default 5000."
+                        "description": "How long to wait (in milliseconds) for output before yielding; non-empty writes: 250-30000, default 250; empty polls: 5000-300000. Omit for 5000, rising to 15000 then 30000 after consecutive silent waits (including exec_command). Input or output resets the default."
                     },
                     "max_output_tokens": {
                         "type": "integer",

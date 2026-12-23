@@ -7,6 +7,10 @@ use crate::display::DisplayRecords;
 use proteus_contracts::contracts::session_storage::{
     StorageConversation, StorageHistoryPoint, StorageResumeState,
 };
+use proteus_contracts::{
+    contracts::{UsageSummary, UsageSummaryQuery},
+    domain::SessionUsageSnapshot,
+};
 
 pub(super) type PreparedDisplay = (SnapshotState, StorageResumeState);
 
@@ -79,7 +83,9 @@ impl State {
     pub(super) fn prepare_snapshot(
         &mut self,
         input: locator::Input,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(SnapshotState, bool)> {
+        ensure!(!cancelled(), "storage read canceled");
         let dir = &input.checked()?.path;
         let session = input.session();
         #[cfg(all(unix, feature = "private-conversation"))]
@@ -134,7 +140,13 @@ impl State {
                     )
                 } else {
                     let slot = (!self.writers.contains_key(session)).then_some(&mut self.admission);
-                    conversation::validated_snapshot(&owner, id, slot, observed.as_ref())?
+                    conversation::validated_snapshot(
+                        &owner,
+                        id,
+                        slot,
+                        observed.as_ref(),
+                        cancelled,
+                    )?
                 }
             };
             let issue = reserve_snapshot(revision, source.fingerprint());
@@ -150,7 +162,7 @@ impl State {
         let cached = self
             .prefixes
             .get(session)
-            .filter(|cache| cache.valid_at(dir, &stamps, &|| false));
+            .filter(|cache| cache.valid_at(dir, &stamps, cancelled));
         let descriptor = self.describe_input(&input)?;
         let kind = self.kind;
         let session_id = session.session_id;
@@ -184,7 +196,7 @@ impl State {
             verified = true;
             remember_and_warm(self, summary, prefix)?
         } else if let Some((facts, prefix)) =
-            load_facts_with_cancellation(kind, dir, &descriptor.session, &stamps, &|| false)
+            load_facts_with_cancellation(kind, dir, &descriptor.session, &stamps, cancelled)
         {
             remember_and_warm(self, facts.with_descriptor(descriptor), prefix)?
         } else if matches!(kind, BackendKind::Sqlite)
@@ -204,6 +216,7 @@ impl State {
                 cut,
                 |_| Default::default(),
                 |(state, boundary), record, hash, _| {
+                    ensure!(!cancelled(), "storage read canceled");
                     state.apply_validated_owned(session_id, record)?;
                     if let Some(hash) = hash {
                         *boundary = Some((state.revision(), hash));
@@ -298,6 +311,7 @@ impl State {
         &mut self,
         snapshot: StorageSnapshot,
         turn_id: proteus_contracts::domain::TurnId,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<proteus_contracts::contracts::ModelContextObservation>> {
         // Validate the caller's exact live handle before considering resident
         // state. A writer can be newer than an older pinned snapshot.
@@ -317,7 +331,7 @@ impl State {
         {
             fold.model_context.before_turn(turn_id)
         } else {
-            source.model_context_before_turn(turn_id)?
+            source.model_context_before_turn(turn_id, cancelled)?
         }
         .context("model context requested outside the latest admitted turn")
     }
@@ -326,11 +340,25 @@ impl State {
         &mut self,
         snapshot: StorageSnapshot,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<proteus_contracts::domain::SessionUsageSnapshot> {
-        let source = checked_snapshot(&mut self.snapshots, &snapshot)?;
+    ) -> Result<SessionUsageSnapshot> {
+        self.with_usage(&snapshot, cancelled, |source| match source {
+            UsageRead::Pinned(rows) => rows.into_owned(),
+            UsageRead::Resident(fold) => fold.snapshot(snapshot.session.session_id),
+        })
+    }
+
+    // Both views share the same immutable snapshot and blob checks. Never
+    // materialize a second ledger merely to iterate over its rows.
+    fn with_usage<T>(
+        &mut self,
+        snapshot: &StorageSnapshot,
+        cancelled: &dyn Fn() -> bool,
+        project: impl FnOnce(UsageRead<'_>) -> T,
+    ) -> Result<T> {
+        let source = checked_snapshot(&mut self.snapshots, snapshot)?;
         if let Some(usage) = source.source.projected_usage()? {
             ensure!(!cancelled(), "storage read canceled");
-            return Ok(usage);
+            return Ok(project(UsageRead::Pinned(usage)));
         }
         let id = snapshot.session.session_id;
         // A usage poll holds the service lock. Replaying every checkpoint
@@ -340,7 +368,7 @@ impl State {
             source.resident_conversation_fold(&self.writers, self.admission.as_deref())?
         {
             ensure!(!cancelled(), "storage read canceled");
-            return Ok(fold.usage.snapshot(id));
+            return Ok(project(UsageRead::Resident(&fold.usage)));
         }
         if source.source_is_unchanged()?
             && matches!(self.kind, BackendKind::Jsonl)
@@ -354,10 +382,38 @@ impl State {
             if matches_source_and_blobs(&dir, self.kind, &head.stamps, &head.blobs).unwrap_or(false)
             {
                 ensure!(!cancelled(), "storage read canceled");
-                return Ok(fold.usage.snapshot(id));
+                return Ok(project(UsageRead::Resident(&fold.usage)));
             }
         }
-        Ok(source.fold_usage(cancelled)?.into_snapshot(id))
+        Ok(project(UsageRead::Pinned(std::borrow::Cow::Owned(
+            source.fold_usage(cancelled)?.into_snapshot(id),
+        ))))
+    }
+}
+
+enum UsageRead<'a> {
+    Pinned(std::borrow::Cow<'a, SessionUsageSnapshot>),
+    Resident(&'a proteus_session_semantics::UsageProjection),
+}
+
+impl StorageService {
+    pub fn usage_summary(
+        &self,
+        snapshot: &StorageSnapshot,
+        query: &UsageSummaryQuery,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<UsageSummary> {
+        let _release = ReleaseEvicted;
+        query.validate()?;
+        let totals =
+            lock_for_read(&self.state, cancelled)?.with_usage(snapshot, cancelled, |source| {
+                match source {
+                    UsageRead::Pinned(usage) => query.summarize(&usage.requests),
+                    UsageRead::Resident(fold) => query.summarize(fold.requests()),
+                }
+            })?;
+        ensure!(!cancelled(), "storage read canceled");
+        Ok(totals)
     }
 }
 

@@ -39,18 +39,21 @@ pub(crate) fn complete_sampling_request(
                 model: request.model.clone(),
             },
         )?;
-        let (estimate, cursor) = turn.with_model(|messages| {
+        let started = turn.with_model(|messages| {
             with_sampling_history(request, messages, |request| {
-                (
-                    request_token_usage_snapshot(request, None, "codex_loop"),
-                    host.start_model_stream(request),
-                )
+                host.start_model_stream(request).map(|cursor| {
+                    // A rejected start cannot emit usage. Keep the exact loaned
+                    // request for accounting, but only traverse it after admission.
+                    let estimate = request_token_usage_snapshot(request, None, "codex_loop");
+                    (cursor, estimate)
+                })
             })
         });
-        let error = match cursor.and_then(|cursor| {
-            crate::codex_stream::sample(host, input, turn, request, tools, cursor)
+        let error = match started.and_then(|(cursor, estimate)| {
+            let response = crate::codex_stream::sample(host, input, turn, request, tools, cursor)?;
+            Ok((response, estimate))
         }) {
-            Ok(response) => {
+            Ok((response, estimate)) => {
                 emit_event(
                     host,
                     &Event::TokenUsageUpdated {

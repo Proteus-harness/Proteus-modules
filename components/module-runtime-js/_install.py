@@ -1,6 +1,8 @@
 """Private dependency preparation and file delivery for optional Node runtimes."""
 import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 
 
 def prepare_dependencies(source, *, omit_dev=False, env=None):
@@ -14,6 +16,36 @@ def install_runtime(source, prefix, name, entry, *, files, components, launcher,
                     scripts=False, recursive=False, extra=()):
     modules = source.parents[1]
     runtime = prefix / "share" / f"{name}-runtime"
+    runtime.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{name}-runtime-", dir=runtime.parent))
+    old = stage / "previous"
+    try:
+        candidate = stage / "new"
+        _copy_runtime(source, modules, candidate, entry, files, components, scripts, recursive, extra)
+        if runtime.exists() or runtime.is_symlink():
+            runtime.rename(old)
+        try:
+            candidate.rename(runtime)
+        except BaseException:
+            if old.exists() or old.is_symlink():
+                old.rename(runtime)
+            raise
+    except BaseException:
+        # If rollback also failed, preserve the previous runtime for recovery.
+        if not (old.exists() or old.is_symlink()):
+            shutil.rmtree(stage)
+        raise
+    else:
+        shutil.rmtree(stage)
+
+    binary = prefix / "bin" / f"proteus-{name}-module"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text(launcher)
+    binary.chmod(0o755)
+    return binary
+
+
+def _copy_runtime(source, modules, runtime, entry, files, components, scripts, recursive, extra):
     package = runtime / entry
 
     def copy_group(folder, target, names, include_scripts=False):
@@ -24,7 +56,7 @@ def install_runtime(source, prefix, name, entry, *, files, components, launcher,
             shutil.copy2(folder / filename, target / filename)
 
     copy_group(source, package, files, scripts)
-    shutil.copytree(source / "node_modules", package / "node_modules", dirs_exist_ok=True)
+    shutil.copytree(source / "node_modules", package / "node_modules")
     for relative in components:
         folder = modules / relative
         target = runtime / relative
@@ -40,9 +72,3 @@ def install_runtime(source, prefix, name, entry, *, files, components, launcher,
             shutil.copy2(path, target / child)
     for relative, names in extra:
         copy_group(modules / relative, runtime / relative, names)
-
-    binary = prefix / "bin" / f"proteus-{name}-module"
-    binary.parent.mkdir(parents=True, exist_ok=True)
-    binary.write_text(launcher)
-    binary.chmod(0o755)
-    return binary

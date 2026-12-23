@@ -172,7 +172,7 @@ impl StorageService {
         let Ok(_inspection) = self.retention_scan.try_lock() else {
             return hold(RetentionHold::Unavailable);
         };
-        let Ok(state) = self.lock_state() else {
+        let Ok(state) = self.state.try_lock() else {
             return hold(RetentionHold::Unavailable);
         };
         let active = state.writers.contains_key(&session)
@@ -388,4 +388,39 @@ mod tests {
         );
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn attachment_inspection_does_not_queue_behind_foreground_state() {
+    use crate::tests::Fixture;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new(BackendKind::Jsonl);
+    let service = &fixture.service;
+    let locator = fixture.descriptor.session.clone();
+    let report = std::thread::scope(|scope| {
+        let held = service.state.lock().unwrap();
+        let (send, receive) = mpsc::channel();
+        let locator = locator.clone();
+        scope.spawn(move || {
+            let _ = send.send(service.inspect_attachment_retention(locator, &|| false));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        result.expect("advisory retention inspection waited for foreground storage")
+    });
+    assert_eq!(
+        report,
+        AttachmentRetention::RetainAll {
+            reason: RetentionHold::Unavailable
+        }
+    );
+    assert_eq!(
+        service.inspect_attachment_retention(locator, &|| false),
+        AttachmentRetention::RetainAll {
+            reason: RetentionHold::Active
+        }
+    );
 }

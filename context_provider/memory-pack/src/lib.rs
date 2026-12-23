@@ -227,25 +227,10 @@ fn recall_lines(
     let mut items = Vec::new();
     let mut line = String::new();
     for line_number in 1usize.. {
-        let bytes_read = reader
-            .read_line(&mut line)
-            .with_context(|| format!("failed to read JSONL memory line {line_number}"))?;
-        if bytes_read == 0 {
-            break;
-        }
-        // Match BufRead::lines: an unpaired CR at EOF is not a delimiter.
-        let text = match line.strip_suffix('\n') {
-            Some(text) => text.strip_suffix('\r').unwrap_or(text),
-            None => &line,
-        };
-        let item = recall_line(text, &query.text).with_context(|| {
-            format!(
-                "invalid MemoryItem JSON in {} line {line_number}",
-                path.display()
-            )
-        })?;
-        if let Some(item) = item {
-            items.push(item);
+        match next_recall_line(&mut reader, &mut line, path, &query.text, line_number)? {
+            RecallLine::End => break,
+            RecallLine::Skipped => {}
+            RecallLine::Matched(item) => items.push(item),
         }
         if items.len() >= query.limit {
             break;
@@ -258,6 +243,78 @@ fn recall_lines(
         }
     }
     Ok(items)
+}
+
+enum RecallLine {
+    End,
+    Skipped,
+    Matched(MemoryItem),
+}
+
+fn next_recall_line(
+    reader: &mut BufReader<impl Read>,
+    scratch: &mut String,
+    path: &Path,
+    query: &str,
+    line_number: usize,
+) -> Result<RecallLine> {
+    let read_context = || format!("failed to read JSONL memory line {line_number}");
+    loop {
+        let buffer = match reader.fill_buf() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.with_context(read_context)?,
+        };
+        if buffer.is_empty() {
+            return Ok(RecallLine::End);
+        }
+        let Some(end) = memchr::memchr(b'\n', buffer) else {
+            break;
+        };
+        // Complete rows are already contiguous. Decode directly from the
+        // reader, moving only the matching item's fields into the reply.
+        let text = std::str::from_utf8(&buffer[..end])
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                )
+            })
+            .with_context(read_context)?;
+        let row = parse_recall_row(
+            text.strip_suffix('\r').unwrap_or(text),
+            path,
+            query,
+            line_number,
+        );
+        reader.consume(end + 1);
+        return row;
+    }
+    // A row crossing the current buffer boundary still needs scratch.
+    let bytes_read = reader.read_line(scratch).with_context(read_context)?;
+    if bytes_read == 0 {
+        return Ok(RecallLine::End);
+    }
+    // Match BufRead::lines: an unpaired CR at EOF is not a delimiter.
+    let text = match scratch.strip_suffix('\n') {
+        Some(text) => text.strip_suffix('\r').unwrap_or(text),
+        None => scratch,
+    };
+    parse_recall_row(text, path, query, line_number)
+}
+
+fn parse_recall_row(
+    text: &str,
+    path: &Path,
+    query: &str,
+    line_number: usize,
+) -> Result<RecallLine> {
+    let item = recall_line(text, query).with_context(|| {
+        format!(
+            "invalid MemoryItem JSON in {} line {line_number}",
+            path.display()
+        )
+    })?;
+    Ok(item.map_or(RecallLine::Skipped, RecallLine::Matched))
 }
 
 #[derive(Deserialize)]
@@ -383,6 +440,40 @@ mod tests {
             format!("invalid MemoryItem JSON: {legacy_error}")
         );
         assert_eq!(fs::read(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn complete_buffered_rows_need_no_line_scratch() {
+        let note = MemoryItem::new("fact", "fixture text 🙂", Value::Null);
+        let row = serde_json::to_string(&note).unwrap();
+        let input = format!("{row}\r\n").repeat(64);
+        assert!(input.len() < 8192);
+        let mut reader = BufReader::new(input.as_bytes());
+        let mut scratch = String::new();
+        for index in 1..=64 {
+            let item = next_recall_line(
+                &mut reader,
+                &mut scratch,
+                Path::new("fixture.jsonl"),
+                "fixture",
+                index,
+            )
+            .unwrap();
+            assert!(matches!(item, RecallLine::Matched(item) if item == note));
+            assert_eq!(scratch.capacity(), 0, "row {index} copied to scratch");
+            scratch.clear();
+        }
+        assert!(matches!(
+            next_recall_line(
+                &mut reader,
+                &mut scratch,
+                Path::new("fixture.jsonl"),
+                "",
+                65
+            )
+            .unwrap(),
+            RecallLine::End
+        ));
     }
 
     #[test]

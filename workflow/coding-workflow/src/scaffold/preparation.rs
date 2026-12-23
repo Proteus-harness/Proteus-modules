@@ -6,6 +6,7 @@ pub(super) struct PendingPreparation {
     persistent_messages: Vec<CanonicalMessage>,
     model_delta: ModelDelta,
     current_user_message_id: MessageId,
+    current_user_position: Option<usize>,
     current_turn_messages_start: usize,
     // Reports are append-only until all fallible ACK checks pass.
     accepted_reports: usize,
@@ -28,6 +29,7 @@ impl TurnScaffold {
             persistent_messages: std::mem::take(&mut self.persistent_messages),
             model_delta: std::mem::take(&mut self.model_delta),
             current_user_message_id: self.current_user_message_id,
+            current_user_position: self.current_user_position.take(),
             current_turn_messages_start: self.current_turn_messages_start,
             accepted_reports: self.compactions.len(),
             history_replacement_len: self.history_replacement_len,
@@ -40,6 +42,7 @@ impl TurnScaffold {
             self.persistent_messages = previous.persistent_messages;
             self.model_delta = previous.model_delta;
             self.current_user_message_id = previous.current_user_message_id;
+            self.current_user_position = previous.current_user_position;
             self.current_turn_messages_start = previous.current_turn_messages_start;
             self.compactions.truncate(previous.accepted_reports);
             self.history_replacement_len = previous.history_replacement_len;
@@ -73,6 +76,7 @@ impl TurnScaffold {
                 self.model_delta
                     .rebase(&mut self.persistent_messages, &ack.messages);
                 self.persistent_messages = ack.messages;
+                self.current_user_position = Some(position);
                 self.current_turn_messages_start = self.model_delta.model_position(position) + 1;
             }
             self.pending_preparation = None;
@@ -109,23 +113,8 @@ struct CheckpointLoan<'a> {
 
 impl<'a> CheckpointLoan<'a> {
     fn new(turn: &'a mut TurnScaffold, split: usize) -> Self {
-        let mut tool_results: Vec<WorkflowToolResultBinding> =
-            Vec::with_capacity(turn.result_bindings.len());
-        if !turn.result_bindings.is_empty() {
-            // Conversation order, independent of completion order. If a call
-            // ID is repeated the host must still see both declarations.
-            for part in turn.persistent_messages.iter().flat_map(|row| &row.parts) {
-                if let ContentPart::ToolCall { call } = &part.payload {
-                    if let Some(binding) = turn.result_bindings.remove(&call.id) {
-                        tool_results.push(binding);
-                    } else if let Some(repeated) =
-                        tool_results.iter().find(|b| b.call_id == call.id)
-                    {
-                        tool_results.push(repeated.clone());
-                    }
-                }
-            }
-        }
+        let tool_results =
+            project_tool_bindings(&mut turn.result_bindings, &turn.persistent_messages);
         let messages = &mut turn.persistent_messages;
         let new_messages = if split == 0 {
             std::mem::take(messages)
@@ -154,6 +143,118 @@ impl<'a> CheckpointLoan<'a> {
             split,
         }
     }
+}
+
+type BindingMap = std::collections::HashMap<String, WorkflowToolResultBinding>;
+
+fn project_tool_bindings(
+    bindings: &mut BindingMap,
+    history: &[CanonicalMessage],
+) -> Vec<WorkflowToolResultBinding> {
+    let mut projected = Vec::with_capacity(bindings.len());
+    if bindings.is_empty() {
+        return projected;
+    }
+    let mut seen = PriorBindings::new(bindings.len());
+    // Conversation order, independent of completion order. If a call
+    // ID is repeated the host must still see both declarations.
+    for part in history.iter().flat_map(|row| &row.parts) {
+        if let ContentPart::ToolCall { call } = &part.payload {
+            if let Some(binding) = bindings.remove(&call.id) {
+                seen.remember(&call.id, projected.len());
+                projected.push(binding);
+            } else if let Some(repeated) = seen.find(&projected, &call.id) {
+                projected.push(repeated.clone());
+            }
+        }
+    }
+    projected
+}
+
+const INLINE_BINDINGS: usize = 8;
+
+enum PriorBindings<'a> {
+    Small([Option<(&'a str, usize)>; INLINE_BINDINGS]),
+    Indexed(std::collections::HashMap<&'a str, usize>),
+}
+
+impl<'a> PriorBindings<'a> {
+    fn new(pending: usize) -> Self {
+        if pending <= INLINE_BINDINGS {
+            Self::Small([None; INLINE_BINDINGS])
+        } else {
+            Self::Indexed(std::collections::HashMap::with_capacity(pending))
+        }
+    }
+
+    fn remember(&mut self, id: &'a str, position: usize) {
+        match self {
+            Self::Small(entries) => {
+                let slot = entries
+                    .iter_mut()
+                    .find(|entry| entry.is_none())
+                    .expect("distinct bindings fit the inline index");
+                *slot = Some((id, position));
+            }
+            Self::Indexed(index) => {
+                index.insert(id, position);
+            }
+        }
+    }
+
+    fn find<'b>(
+        &self,
+        projected: &'b [WorkflowToolResultBinding],
+        id: &str,
+    ) -> Option<&'b WorkflowToolResultBinding> {
+        match self {
+            Self::Small(entries) => entries
+                .iter()
+                .map_while(|entry| *entry)
+                .find_map(|(name, position)| (name == id).then(|| &projected[position])),
+            Self::Indexed(index) => index.get(id).map(|&position| &projected[position]),
+        }
+    }
+}
+
+#[test]
+fn large_checkpoint_projects_repeated_tool_bindings_in_conversation_order() {
+    use proteus_contracts::{domain::ToolCall, model_standard::MessageRole};
+    use serde_json::json;
+
+    const PENDING: usize = 64;
+    let ids: Vec<_> = (0..PENDING).map(|i| format!("pending-{i}")).collect();
+    assert!(matches!(
+        PriorBindings::new(PENDING),
+        PriorBindings::Indexed(_)
+    ));
+    assert!(matches!(PriorBindings::new(1), PriorBindings::Small(_)));
+
+    let make_call = |id: &str| ToolCall::new(id, "fixture_read", json!({"turn": id}));
+    let make_row = |id: &str| {
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: make_call(id),
+            }],
+        )
+    };
+    let mut bindings: BindingMap = ids
+        .iter()
+        .rev()
+        .map(|id| (id.clone(), WorkflowToolResultBinding::new(make_call(id))))
+        .collect();
+    let mut history: Vec<_> = ids.iter().map(|id| make_row(id)).collect();
+    history.extend((0..12_000).map(|i| make_row(&format!("older-{i}"))));
+    history.extend([make_row(&ids[15]), make_row(&ids[0])]);
+
+    let projected = project_tool_bindings(&mut bindings, &history);
+    assert!(bindings.is_empty());
+    assert!(projected[..PENDING].iter().map(|b| &b.call_id).eq(&ids));
+    assert_eq!(
+        &projected[PENDING..],
+        &[projected[15].clone(), projected[0].clone()]
+    );
 }
 
 impl Drop for CheckpointLoan<'_> {

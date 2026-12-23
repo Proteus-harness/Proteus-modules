@@ -662,3 +662,72 @@ fn a_retired_shell_exchange_does_not_force_repriming_the_whole_archive() {
     );
     assert_eq!(indexed.json("last-good.json")["exclude"], json!([ids[0]]));
 }
+
+#[test]
+fn small_additions_batch_only_the_restart_hint_not_the_visible_edit() {
+    let session = Session::new();
+    let cache = index::Cache::default();
+    let path = session.path("");
+    let file = session.path("selection.cache");
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "question")];
+    for i in 0..546 {
+        let text = if i == 545 {
+            "x".repeat(80_000)
+        } else {
+            format!("result-{i}")
+        };
+        rows.extend(exchange(&i.to_string(), &text));
+    }
+    rows.push(CanonicalMessage::text(MessageRole::User, "next"));
+    let ids: Vec<_> = blocks::scan(&rows).into_iter().map(|b| b.id).collect();
+    seed(&session, &ids[..512], true);
+    let _ = send(&session, &cache, &rows);
+    let base = fs::read(&file).unwrap();
+    let q = query(&rows);
+    let opening = cache.select(&path, "abc", &q).unwrap();
+    assert_eq!(opening.hidden.len(), 512);
+    let reduced = refs(&rows, &opening);
+    let edit = |ids: &[String]| session.edit(|m| m["exclude"] = json!(ids));
+    for count in [513, 543] {
+        edit(&ids[..count]);
+        let step = send(&session, &cache, &reduced);
+        assert_eq!(
+            session.json("last-good.json")["exclude"],
+            json!(ids[..count])
+        );
+        assert!(
+            session
+                .path(&format!("archive/blocks/{}.txt", ids[count - 1]))
+                .is_file()
+        );
+        assert_eq!(cache.select(&path, "abc", &q).unwrap().hidden.len(), count);
+        assert_eq!(fs::read(&file).unwrap(), base);
+        let cold = index::Cache::default();
+        let plan = cold.select(&path, "abc", &q).unwrap();
+        assert_eq!(plan.hidden, opening.hidden);
+        same_projection(step, send(&session, &cold, &refs(&rows, &plan)));
+    }
+    edit(&ids[..544]);
+    let _ = send(&session, &cache, &reduced);
+    let persisted = || {
+        index::Cache::default()
+            .select(&path, "abc", &q)
+            .unwrap()
+            .hidden
+            .len()
+    };
+    assert_eq!(persisted(), 544);
+    edit(&ids[..545]);
+    let _ = send(&session, &cache, &reduced);
+    assert_eq!(persisted(), 544);
+    edit(&ids);
+    let _ = send(&session, &cache, &reduced);
+    assert_eq!(persisted(), 546, "a large addition must not be deferred");
+    edit(&ids[1..]);
+    assert_eq!(
+        send(&session, &cache, &reduced),
+        HookResponse::RequireHistory
+    );
+    let _ = send(&session, &cache, &rows);
+    assert_eq!(persisted(), 545, "an explicit restore must drop its hint");
+}

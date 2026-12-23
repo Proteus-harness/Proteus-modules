@@ -166,7 +166,7 @@ fn execute_command(
         }
     };
     recheck_owned_session(session_id, &session, context)?;
-    let collected = match wait_and_collect(&session, Duration::from_millis(yield_time_ms), host) {
+    let collected = match wait_and_collect(&session, Wait::Fixed(yield_time_ms), host) {
         Ok(collected) => collected,
         Err(error) => {
             terminate_session(session_id, &session);
@@ -179,7 +179,6 @@ fn execute_command(
     }
 
     let mut metadata = json!({
-        "yield_time_ms": yield_time_ms,
         "workdir": resolved.workdir,
         "sandbox": session.sandbox.as_ref().map(SandboxKind::label),
         "escalated": escalated,
@@ -226,7 +225,7 @@ fn write_stdin_impl(
         .and_then(|args| args.get("chars"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let yield_time_ms = resolve_write_yield_time_ms(args, chars);
+    let wait = resolve_write_wait(args, chars);
     let max_output_bytes = resolve_max_output_bytes(args);
 
     let session = owned_session(session_id, &context)?;
@@ -246,9 +245,11 @@ fn write_stdin_impl(
                 .control
                 .interrupt()
                 .context("failed to interrupt session")?;
+            session.note_input();
         } else {
             match session.control.write(chars.as_bytes()) {
                 Ok(()) => {
+                    session.note_input();
                     // Pinned Codex gives the PTY 100ms to react before polling.
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -260,7 +261,7 @@ fn write_stdin_impl(
         }
     }
     let started = Instant::now();
-    let collected = match wait_and_collect(&session, Duration::from_millis(yield_time_ms), host) {
+    let collected = match wait_and_collect(&session, wait, host) {
         Ok(collected) => collected,
         Err(error) => {
             // Cancelling a poll ends only this wait. The launched command and
@@ -278,7 +279,6 @@ fn write_stdin_impl(
     }
 
     let mut metadata = json!({
-        "yield_time_ms": yield_time_ms,
         "stdin_bytes": chars.len(),
         "exec_generation": session.generation,
         "tty": session.tty,
@@ -307,15 +307,18 @@ fn resolve_yield_time_ms(args: Option<&Value>, default_ms: u64) -> u64 {
         })
 }
 
-fn resolve_write_yield_time_ms(args: Option<&Value>, chars: &str) -> u64 {
-    let requested = args
-        .and_then(|args| args.get("yield_time_ms"))
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_WRITE_YIELD_MS);
-    if chars.is_empty() {
-        requested.clamp(MIN_EMPTY_WRITE_YIELD_MS, MAX_EMPTY_WRITE_YIELD_MS)
-    } else {
-        requested.clamp(MIN_YIELD_MS, MAX_YIELD_MS)
+fn resolve_write_wait(args: Option<&Value>, chars: &str) -> Wait {
+    if !chars.is_empty() {
+        return Wait::Fixed(resolve_yield_time_ms(args, DEFAULT_WRITE_YIELD_MS));
+    }
+    match args.and_then(|args| args.get("yield_time_ms")) {
+        None => Wait::DefaultPoll,
+        Some(value) => Wait::Fixed(
+            value
+                .as_u64()
+                .unwrap_or(MIN_EMPTY_WRITE_YIELD_MS)
+                .clamp(MIN_EMPTY_WRITE_YIELD_MS, MAX_EMPTY_WRITE_YIELD_MS),
+        ),
     }
 }
 

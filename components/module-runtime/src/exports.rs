@@ -32,6 +32,7 @@ use serde_json::Value;
 
 use crate::registry::CollectedModules;
 
+mod history_runs;
 mod tools;
 mod workflow_tail;
 mod workflow_wire;
@@ -74,6 +75,7 @@ pub struct ModuleExport {
 struct BoundModule {
     binding: ProcessComponentExportInitialize,
     selected: BoundExport,
+    history: history_runs::HookHistory,
 }
 
 /// Only the stock SDK runner owns this adapter and asks for its manifest
@@ -136,7 +138,11 @@ impl ModuleExport {
             binding.module_config = Value::Null;
         }
         Ok(Self {
-            module: BoundModule { binding, selected },
+            module: BoundModule {
+                binding,
+                selected,
+                history: Default::default(),
+            },
             config_schema,
         })
     }
@@ -172,9 +178,11 @@ impl BoundModule {
                             || (feature.as_str() == workflow_tail::APPEND
                                 && workflow_tail::append(&self.binding.host_features))))
                         || matches!(&self.selected, BoundExport::Workflow(Some(workflow))
-                            if feature.as_str() == proteus_contracts::standard_process_authority::WORKFLOW_HISTORY_REFS && workflow.supports_history_refs())
+                            if (feature.as_str() == proteus_contracts::standard_process_authority::WORKFLOW_HISTORY_REFS
+                                || (feature.as_str() == history_runs::FEATURE && self.workflow_runs())) && workflow.supports_history_refs())
                         || matches!(&self.selected, BoundExport::Hook(Some(hook))
-                            if feature.as_str() == proteus_contracts::contracts::HOOK_INDEXED_HISTORY_FEATURE && hook.indexes_history())
+                            if (feature.as_str() == proteus_contracts::contracts::HOOK_INDEXED_HISTORY_FEATURE
+                                || (feature.as_str() == history_runs::FEATURE && self.hook_runs())) && hook.indexes_history())
                         || (self.binding.slot == "hook"
                         && matches!(
                             feature.as_str(),
@@ -260,13 +268,20 @@ impl BoundModule {
             let request: proteus_contracts::contracts::HistorySelectionRequest = decode(params)?;
             return encode(hook.select_history(&request.select_history)?);
         }
-        let input = decode_hook_input(
+        let mut input = decode_hook_input(
             params,
             self.binding
                 .host_features
                 .iter()
                 .any(|feature| feature == HOOK_SHARED_CONTEXT_MESSAGES_FEATURE),
         )?;
+        if hook.indexes_history() && self.hook_runs() && !self.history.restore(&mut input)? {
+            // The process restarted or a concurrent execution replaced the slot.
+            // No handler has run, so the normal read-only retry is still safe.
+            return encode(proteus_contracts::contracts::ProcessHookResponse {
+                result: HookResponse::RequireHistory,
+            });
+        }
         let response = hook.invoke(&input, &mut HookHostBridge(bridge.clone()))?;
         if matches!(response, HookResponse::RequireHistory) {
             ensure!(
@@ -574,6 +589,11 @@ impl BoundModule {
                 bridge: host,
                 initial: module_input.history.clone(),
                 stream: append.then(Default::default),
+                packed_initial: if self.workflow_runs() && workflow.supports_history_refs() {
+                    history_runs::packed(&module_input.history)
+                } else {
+                    None
+                },
             };
             workflow.run(module_input, &mut host)
         } else {

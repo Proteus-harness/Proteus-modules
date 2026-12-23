@@ -12,6 +12,7 @@ import { reconcileHistory } from "./platform/history.mjs";
 import { PromptStore } from "./platform/prompts.mjs";
 import { Logger } from "./platform/logger.mjs";
 import { transaction, saveSessionState } from "./platform/persistence.mjs";
+import { sessionQueue } from "./platform/session-queue.mjs";
 import { command, commandSpec, executeDcpCommand } from "./commands.mjs";
 
 export function createDcp(settings = {}) {
@@ -19,7 +20,7 @@ export function createDcp(settings = {}) {
   const prompts = new PromptStore();
   const logger = new Logger(config.debug);
   const sessions = new Map();
-  const queues = new Map();
+  const enqueue = sessionQueue();
   const define = (state, client) => (config.compress.mode === "message" ? createCompressMessageTool : createCompressRangeTool)({ config, prompts, logger, state, client });
   const definition = define(createSessionState("compact"), {});
   const schema = tool.schema.object(definition.args);
@@ -27,18 +28,13 @@ export function createDcp(settings = {}) {
     surface: { kind: "function", strict: false, output_schema: null }, safety: "ReadOnly", supports_parallel_tool_calls: false,
     timeout_ms: 30000, metadata: { permission: "compress", upstream: "opencode-dcp@3.2.0" } };
 
-  async function serial(session, signal, operation) {
-    const previous = queues.get(session) ?? Promise.resolve();
-    const running = previous.catch(() => {}).then(async () => {
-      signal.throwIfAborted();
+  function serial(session, signal, operation) {
+    return enqueue(session, signal, async () => {
       const state = structuredClone(sessions.get(session) ?? createSessionState("compact"));
       const result = await transaction(directory, signal, () => operation(state));
       sessions.set(session, state);
       return result;
     });
-    queues.set(session, running);
-    try { return await running; }
-    finally { if (queues.get(session) === running) queues.delete(session); }
   }
 
   async function load(state, conversation, session, model) {

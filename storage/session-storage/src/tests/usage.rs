@@ -1127,3 +1127,108 @@ fn cold_conversation_usage_reuses_only_a_bounded_verified_projection() {
         assert!(f.service.execute(ReadUsage { snapshot: pinned }).is_err());
     }
 }
+
+#[test]
+fn usage_summary_tracks_the_exact_pin_even_after_writer_advances() {
+    use proteus_contracts::contracts::UsageSummaryQuery;
+    let check = |mut f: Fixture| {
+        let query = UsageSummaryQuery {
+            window: 2,
+            split: 100,
+            models: vec!["usage".into()],
+        };
+        add_turn(&mut f, false);
+        let pinned = f.snapshot();
+        let original = f.service.usage_summary(&pinned, &query, &|| false).unwrap();
+        add_turn(&mut f, true);
+        add_turn(&mut f, false);
+        let latest = f.snapshot();
+        for pin in [&pinned, &latest] {
+            let SessionStorageResponse::Usage { usage } = read(&f, pin) else {
+                panic!("missing usage")
+            };
+            let totals = f.service.usage_summary(pin, &query, &|| false).unwrap();
+            assert_eq!(totals, query.summarize(&usage.requests));
+            assert_eq!(totals == original, pin == &pinned);
+            assert!(f.service.usage_summary(pin, &query, &|| true).is_err());
+            let mut altered = pin.clone();
+            altered.revision.session_seq += 1;
+            assert!(
+                f.service
+                    .usage_summary(&altered, &query, &|| false)
+                    .is_err()
+            );
+        }
+        f.service
+            .execute(SessionStorageRequest::ReleaseSnapshot {
+                snapshot: pinned.clone(),
+            })
+            .unwrap();
+        assert!(f.service.usage_summary(&pinned, &query, &|| false).is_err());
+    };
+    for kind in backends() {
+        check(Fixture::new(kind));
+    }
+    #[cfg(all(unix, feature = "private-conversation"))]
+    check(Fixture::with_service(StorageService::conversation()));
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn split_checkpoint_keeps_its_own_pages_across_idle_reads_and_writes() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    f.append_owned(vec![text(&"p".repeat(1024))]);
+    for _ in 0..8 {
+        f.append_owned(vec![text(&"x".repeat(SESSION_STORAGE_PAGE_BYTE_BUDGET))]);
+    }
+    add_turn(&mut f, false); // publish the working state with a separate history prefix
+    f.service = StorageService::conversation();
+    crate::diagnostics::reset();
+    let Writer { lease, revision } = f
+        .service
+        .execute(AcquireWriter {
+            session: f.descriptor.session.clone(),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(revision, f.revision);
+    f.lease = lease;
+    let first = |f: &Fixture| {
+        f.service
+            .with_writer_history_reply(
+                &Resume {
+                    lease: f.lease.clone(),
+                },
+                |_, rows| Ok(rows[0].parts.clone()),
+            )
+            .unwrap()
+    };
+    let original = first(&f);
+    assert!(original.is_cold());
+    // Stay below the threshold for creating a local page file in this writer.
+    f.append_owned(vec![text("small suffix")]);
+    let sleep = HibernateWriter {
+        lease: f.lease.clone(),
+    };
+    f.service.execute(sleep.clone()).unwrap();
+    let snapshot = f.snapshot();
+    assert_eq!(snapshot.revision, f.revision);
+    let Usage { usage } = read(&f, &snapshot) else {
+        panic!()
+    };
+    assert_eq!(usage.requests.len(), 1);
+    f.service.execute(ReleaseSnapshot { snapshot }).unwrap();
+    let after_read = first(&f);
+    f.service.execute(sleep).unwrap();
+    f.append_owned(vec![text("next")]);
+    let after_write = first(&f);
+    // A fresh checkpoint decode can also report zero journal reads. Verify
+    // the same immutable page survived both wakes, not just equivalent text.
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    assert!(std::ptr::eq(original.as_slice(), after_read.as_slice()));
+    assert!(std::ptr::eq(original.as_slice(), after_write.as_slice()));
+}

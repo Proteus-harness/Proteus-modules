@@ -20,6 +20,7 @@ const DRAFT: &str = "work/memory.json";
 const GOOD: &str = "last-good.json";
 const INDEX: &str = "index.jsonl";
 const NOTES_POSITION: &str = "notes-position";
+const SHORT_READS: &str = "short-reads.json";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -357,6 +358,24 @@ impl Store {
         Ok(())
     }
 
+    /// Publish only the exact public text, never commands, stdin or metadata.
+    /// A missing, damaged or unwritable archive must not cost the model its
+    /// only copy of a result. Check existing files in bounded chunks.
+    pub fn archive_output(&self, id: &str, output: &str) -> io::Result<()> {
+        let path = self.path.join("archive/blocks").join(format!("{id}.txt"));
+        if let Ok(mut file) = regular(&path, false)
+            && file.metadata()?.len() == output.len() as u64
+        {
+            let mut buf = [0u8; 8192];
+            if output.as_bytes().chunks(buf.len()).all(|chunk| {
+                file.read_exact(&mut buf[..chunk.len()]).is_ok() && &buf[..chunk.len()] == chunk
+            }) {
+                return Ok(());
+            }
+        }
+        replace(&path, output.as_bytes())
+    }
+
     fn archive_path(&self, block: &Block) -> PathBuf {
         self.path
             .join("archive/blocks")
@@ -432,6 +451,10 @@ impl Store {
         self.hint("meter.json", 4096)
     }
 
+    pub fn short_reads(&self) -> super::reread::Receipts {
+        self.hint(SHORT_READS, 1024 * 1024)
+    }
+
     pub fn readings(&self) -> super::steps::Readings {
         self.hint("step-usage.json", 2 * 1024 * 1024)
     }
@@ -442,20 +465,59 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub fn publish(&self, blocks: &[Block], meter: &serde_json::Value) -> io::Result<()> {
+        self.publish_plan(blocks, meter, &Default::default())
+    }
+
+    pub fn publish_plan(
+        &self,
+        blocks: &[Block],
+        meter: &serde_json::Value,
+        plan: &super::excerpts::Plan,
+    ) -> io::Result<()> {
+        // Serialize borrowed fields straight to the buffered writer. Building a
+        // JSON object per archived group needlessly clones every preview on
+        // every step even when the rest of the index is fully paged out.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct IndexLine<'a> {
+            id: &'a str,
+            label: &'a str,
+            bytes: usize,
+            preview: &'a str,
+            excluded: bool,
+            first: usize,
+            end: usize,
+            terminal_unavailable: bool,
+            keep_recent: bool,
+            visible_bytes: usize,
+        }
         let excluded = self.memory.exclude.iter().collect::<HashSet<_>>();
         replace_with(&self.path.join(INDEX), |file| {
             let mut index = BufWriter::new(file);
             for block in blocks {
-                serde_json::to_writer(
-                    &mut index,
-                    &serde_json::json!({
-                        "id":block.id, "label":block.label, "bytes":block.bytes, "preview":block.preview,
-                        "excluded":excluded.contains(&block.id),
-                        "first":block.range.start, "end":block.range.end,
-                        "terminalUnavailable":block.unbound
-                    }),
-                )?;
+                let first = block.range.start;
+                let hidden = excluded.contains(&block.id);
+                let line = IndexLine {
+                    id: &block.id,
+                    label: &block.label,
+                    bytes: block.bytes,
+                    preview: &block.preview,
+                    excluded: hidden,
+                    first,
+                    end: block.range.end,
+                    terminal_unavailable: block.unbound,
+                    keep_recent: plan.keep.contains(&first),
+                    visible_bytes: if hidden {
+                        0
+                    } else {
+                        block
+                            .bytes
+                            .saturating_sub(plan.savings.get(&first).copied().unwrap_or(0))
+                    },
+                };
+                serde_json::to_writer(&mut index, &line)?;
                 index.write_all(b"\n")?;
             }
             index.flush()
@@ -463,6 +525,16 @@ impl Store {
         replace(&self.path.join("meter.json"), &serde_json::to_vec(meter)?)?;
         if self.rejected {
             std::fs::remove_file(self.path.join("edit-rejected"))?;
+        }
+        // Preflight may verify archives, but only the model projection can
+        // publish evidence that an excerpt was actually shown.
+        if let Some(reads) = &plan.short_reads {
+            let path = self.path.join(SHORT_READS);
+            if reads.is_empty() {
+                let _ = std::fs::remove_file(path);
+            } else if let Ok(bytes) = serde_json::to_vec(reads) {
+                let _ = replace(&path, &bytes);
+            }
         }
         Ok(())
     }

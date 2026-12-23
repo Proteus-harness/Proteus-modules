@@ -7,9 +7,49 @@ use ring::digest::{Context, SHA256};
 use std::io::{self, BufWriter, Read, Write};
 
 // Change the domain when changing eligibility, grouping or probe semantics.
-const DOMAIN: &[u8] = b"proteus/working-context/selection-v1\0";
+const DOMAIN: &[u8] = b"proteus/working-context/selection-v2\0";
 const FILE: &str = "selection.cache";
 const LIMIT: usize = 16 * 1024 * 1024;
+
+// This is a hint, not the accepted edit or its archive. A restarted worker
+// can project the verified subset from disk and scan the remaining bodies.
+// Bound that gap across *all* additions since the last successful write.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Lag {
+    groups: usize,
+    rows: usize,
+    tokens: u32,
+    bytes: usize,
+}
+
+impl Lag {
+    pub(super) fn extend(old: &Index, next: &Index) -> Option<Self> {
+        let mut lag = old.lag?;
+        if old.entries.len() < 512 || next.entries.len() <= old.entries.len() {
+            return None;
+        }
+        // A removal, replacement, re-keyed block or provisional index must
+        // not extend the old hint, even when the total count increased.
+        let mut reused = 0;
+        for (key, entry) in &next.entries {
+            if let Some(prior) = old.entries.get(key) {
+                if !Arc::ptr_eq(prior, entry) {
+                    return None;
+                }
+                reused += 1;
+                continue;
+            }
+            lag.groups += 1;
+            lag.rows += entry.rows.len();
+            lag.tokens = lag.tokens.saturating_add(entry.tokens);
+            lag.bytes = lag.bytes.saturating_add(entry.block.bytes);
+            if lag.groups >= 32 || lag.rows > 128 || lag.tokens > 16_384 || lag.bytes > 64 * 1024 {
+                return None;
+            }
+        }
+        (reused == old.entries.len()).then_some(lag)
+    }
+}
 
 fn checksum(session: &str) -> Context {
     let mut digest = Context::new(&SHA256);
@@ -55,6 +95,7 @@ pub(super) fn load(path: &Path, session: &str) -> Option<Index> {
             return None;
         }
     }
+    index.lag = Some(Lag::default());
     Some(index)
 }
 

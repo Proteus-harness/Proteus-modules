@@ -47,6 +47,11 @@ fn marker(id: TurnId) -> CanonicalMessage {
     marker
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static EMISSION_ANCHORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn insert_many(
     messages: &[CanonicalMessage],
     interruptions: &[WorkflowHistoryInterruption],
@@ -64,9 +69,15 @@ fn insert_many(
             anchors.entry(id).or_insert_with(Anchor::default);
         }
     }
-    for row in messages.iter() {
-        if let Some(anchor) = anchors.get_mut(&row.id) {
+    // Remember the first canonical position of only the relevant IDs.
+    // Emission can then skip unrelated history and keeps first-duplicate order.
+    let mut canonical = Vec::new();
+    for (position, row) in messages.iter().enumerate() {
+        if let Some(anchor) = anchors.get_mut(&row.id)
+            && !anchor.present
+        {
             anchor.present = true;
+            canonical.push((position, row.id));
         }
     }
     let mut added = 0;
@@ -88,10 +99,11 @@ fn insert_many(
     // siblings newest first and also handles chains without recursion.
     let mut inserts = Vec::with_capacity(added);
     let mut pending = Vec::new();
-    for (index, row) in messages.iter().enumerate() {
-        let Some(anchor) = anchors.remove(&row.id) else {
-            continue;
-        };
+    for (index, id) in canonical {
+        #[cfg(test)]
+        EMISSION_ANCHORS.with(|count| count.set(count.get() + 1));
+        // A canonical anchor could not have been created as a synthetic child.
+        let anchor = anchors.remove(&id).unwrap();
         pending.extend(anchor.children);
         while let Some(id) = pending.pop() {
             inserts.push((index + 1, marker(id)));
@@ -223,5 +235,46 @@ mod tests {
             prepare_interrupted_turns(&mut expected, std::slice::from_ref(fact));
         }
         assert_eq!(original, expected);
+    }
+
+    #[test]
+    fn sparse_markers_emit_from_recorded_roots_in_conversation_order() {
+        let mut messages: Vec<_> = (0..12_000)
+            .map(|_| CanonicalMessage::text(MessageRole::Assistant, "old"))
+            .collect();
+        let first_root = messages[11_996].id;
+        let last_root = messages[11_999].id;
+        messages[11_998].id = first_root;
+        let last = WorkflowHistoryInterruption {
+            turn_id: new_turn_id(),
+            after_message_id: last_root,
+        };
+        let earlier = WorkflowHistoryInterruption {
+            turn_id: new_turn_id(),
+            after_message_id: first_root,
+        };
+        let later = WorkflowHistoryInterruption {
+            turn_id: new_turn_id(),
+            after_message_id: first_root,
+        };
+        let child = WorkflowHistoryInterruption {
+            turn_id: new_turn_id(),
+            after_message_id: later.turn_id,
+        };
+        EMISSION_ANCHORS.with(|count| count.set(0));
+        let inserts = interruption_markers(&messages, &[last, earlier, later, child]);
+        assert_eq!(
+            inserts
+                .iter()
+                .map(|(gap, row)| (*gap, row.id))
+                .collect::<Vec<_>>(),
+            [
+                (11_997, later.turn_id),
+                (11_997, child.turn_id),
+                (11_997, earlier.turn_id),
+                (12_000, last.turn_id)
+            ]
+        );
+        EMISSION_ANCHORS.with(|count| assert_eq!(count.get(), 2));
     }
 }

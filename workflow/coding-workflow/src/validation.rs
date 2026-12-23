@@ -79,19 +79,44 @@ fn validate_tool_calls_are_request_visible(
     request_tools: &[ToolSpec],
     tool_calls: &[ToolCall],
 ) -> Result<(), ProcessModuleError> {
-    let visible_names = request_tools
-        .iter()
-        .map(|tool| tool.name.as_str())
-        .collect::<HashSet<_>>();
-    for call in tool_calls {
-        if !visible_names.contains(call.name.as_str()) {
-            return Err(ProcessModuleError::new(format!(
-                "{workflow} model requested tool '{}' that was not present in the model request",
-                call.name
-            )));
-        }
+    let names = request_tools.iter().map(|tool| tool.name.as_str());
+    if let Some(call) = first_invisible_call(names, tool_calls) {
+        return Err(ProcessModuleError::new(format!(
+            "{workflow} model requested tool '{}' that was not present in the model request",
+            call.name
+        )));
     }
     Ok(())
+}
+
+fn first_invisible_call<'a, 'b>(
+    mut request_names: impl ExactSizeIterator<Item = &'a str>,
+    tool_calls: &'b [ToolCall],
+) -> Option<&'b ToolCall> {
+    match tool_calls {
+        [] => return None,
+        [call] => return (!request_names.any(|name| name == call.name)).then_some(call),
+        _ => {}
+    }
+    // Index the smaller side. A short call batch can stop scanning a long
+    // catalog as soon as all its names are found.
+    if request_names.len() <= tool_calls.len() {
+        let visible_names = request_names.collect::<HashSet<_>>();
+        return tool_calls
+            .iter()
+            .find(|call| !visible_names.contains(call.name.as_str()));
+    }
+    let mut missing: HashSet<_> = tool_calls.iter().map(|call| call.name.as_str()).collect();
+    for name in request_names {
+        missing.remove(name);
+        if missing.is_empty() {
+            return None;
+        }
+    }
+    // Preserve the exact first-error order, independent of set iteration.
+    tool_calls
+        .iter()
+        .find(|call| missing.contains(call.name.as_str()))
 }
 
 #[cfg(test)]
@@ -102,6 +127,47 @@ mod tests {
         model_standard::{FinishReason, MessageRole},
     };
     use serde_json::json;
+
+    #[test]
+    fn visibility_stops_once_the_calls_are_found_and_keeps_first_missing_order() {
+        let names: Vec<_> = (0..4096).map(|i| format!("tool-{i}")).collect();
+        let calls = |targets: &[&str]| {
+            targets
+                .iter()
+                .enumerate()
+                .map(|(i, name)| ToolCall::new(i.to_string(), *name, json!({})))
+                .collect::<Vec<_>>()
+        };
+        for (targets, expected_visits) in [
+            (&["tool-0"][..], 1),
+            (&["tool-4", "tool-0", "tool-4"][..], 5),
+        ] {
+            let visited = std::cell::Cell::new(0);
+            let answer = first_invisible_call(
+                names
+                    .iter()
+                    .map(String::as_str)
+                    .inspect(|_| visited.set(visited.get() + 1)),
+                &calls(targets),
+            )
+            .is_none();
+            assert!(answer);
+            assert_eq!(visited.get(), expected_visits);
+        }
+        let calls = calls(&["tool-2", "unknown-first", "tool-4", "unknown-later"]);
+        for request in [&names[..], &names[..3], &names[..0]] {
+            let first_unknown =
+                first_invisible_call(request.iter().map(String::as_str), &calls).unwrap();
+            assert_eq!(
+                first_unknown.name,
+                if request.is_empty() {
+                    "tool-2"
+                } else {
+                    "unknown-first"
+                }
+            );
+        }
+    }
 
     #[test]
     fn responses_without_calls_still_require_valid_assistant_messages() {

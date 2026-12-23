@@ -52,7 +52,7 @@ fn wide_tree_retains_only_lexical_prefix_needed_by_budget() {
     let skip = ["note0001.rs".into()];
 
     MAX_ALLOC.set(Some(0));
-    let result = render_workspace_tree(root, 6, 1, &skip);
+    let result = render_workspace_tree(root, 6, 1, &skip, &|| Ok(()));
     let peak = MAX_ALLOC.replace(None).unwrap();
     assert_eq!(
         result.unwrap(),

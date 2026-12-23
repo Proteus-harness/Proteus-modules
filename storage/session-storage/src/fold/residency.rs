@@ -9,10 +9,16 @@ use proteus_session_semantics::session_preview::canonical;
 
 #[derive(Default)]
 pub(crate) struct Residency {
+    #[cfg(all(unix, feature = "private-conversation"))]
+    pub(crate) restart: std::sync::Mutex<
+        Option<proteus_contracts::contracts::session_storage::resume_prefix::PrefixReceipt>,
+    >,
     pages: Option<HistoryPages>,
     // Cumulative byte lower bounds, indexed by the last included row.
     sizes: Vec<usize>,
     pending: usize,
+    // Cumulative payload already considered by the last paging pass.
+    pending_base: usize,
     preview: Option<(usize, String)>,
     preview_end: usize,
 }
@@ -24,7 +30,18 @@ impl Residency {
             // keep their own backing alive until the reply has been encoded.
             *self = Self::default();
         } else {
-            self.sizes.truncate(len);
+            #[cfg(all(unix, feature = "private-conversation"))]
+            self.restart.get_mut().unwrap().take_if(|p| p.rows > len);
+            if len < self.sizes.len() {
+                self.sizes.truncate(len);
+                // The replaced suffix will be measured again, including
+                // any captured results carried to a new position. Charge
+                // at most the retained bytes since the last paging pass.
+                // The bound is conservative when that prefix has cold rows.
+                let retained = self.measured();
+                self.pending_base = self.pending_base.min(retained);
+                self.pending = self.pending.min(retained - self.pending_base);
+            }
             self.preview_end = self.preview_end.min(len);
             if self
                 .preview
@@ -100,6 +117,7 @@ impl Fold {
             return;
         }
         resident.pending = 0;
+        resident.pending_base = resident.measured();
         // Paging is an optimization. A full temporary filesystem must never
         // change the outcome of an already accepted commit or erase its ACK.
         if let Ok(bytes) = self
@@ -115,7 +133,9 @@ impl Fold {
         // Never extend the lifetime of an oversized replay just because one
         // page succeeded (for example if the scratch disk filled mid-pass).
         let history = self.validation.history();
-        if self.residency.pages.is_none() || self.residency.sizes.len() != history.len() {
+        // A restored checkpoint prefix owns its own pages. The local spill
+        // file is lazy, so only the rows themselves prove what is cold.
+        if self.residency.sizes.len() != history.len() {
             return false;
         }
         let mut previous = 0;
@@ -124,7 +144,9 @@ impl Fold {
         for (row, &end) in history.iter().zip(&self.residency.sizes) {
             if row.parts.is_cold() {
                 paged = true;
-            } else {
+            } else if end - previous >= 1024 {
+                // HistoryPages never spills smaller rows; they are not a
+                // sign of a failed paging pass.
                 hot += end - previous;
                 if hot > SESSION_STORAGE_PAGE_BYTE_BUDGET {
                     return false;
@@ -237,6 +259,148 @@ mod tests {
         },
         storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION, TurnOpened},
     };
+
+    #[test]
+    fn rebased_history_does_not_count_a_carried_result_twice_for_paging() {
+        use proteus_contracts::{
+            contracts::OperationOwner,
+            domain::{ToolCallResolution, ToolResult},
+            storage::journal::{ToolCallRecordPhase, ToolCallRecorded, ToolResultRecorded},
+        };
+        let id = new_session_id();
+        let thread_id = Some(new_thread_id());
+        let turn_id = Some(new_turn_id());
+        let execution_id = new_execution_id();
+        let record = |session_seq, entry| JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq,
+            timestamp_ms: 123,
+            session_id: id,
+            execution_id: (!matches!(&entry, JournalEntry::HistoryMutated(_)))
+                .then_some(execution_id),
+            thread_id,
+            turn_id,
+            entry,
+        };
+        let mut fold = Fold::default();
+        fold.apply(
+            id,
+            &record(
+                1,
+                JournalEntry::TurnOpened(TurnOpened {
+                    task: AgentTask::new("editing a long checkpoint", "/tmp/workspace".into()),
+                    intent: None,
+                    base_history_revision: 0,
+                    module_epoch: 0,
+                    config_snapshot: serde_json::json!({}),
+                }),
+            ),
+        )
+        .unwrap();
+        let call = ToolCall::new("captured", "read_file", serde_json::json!({}));
+        let binding = WorkflowToolResultBinding::new(call.clone());
+        let keep = CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall { call: call.clone() }],
+        );
+        let mutation = |sequence, previous_revision, mutation, messages| {
+            record(
+                sequence,
+                JournalEntry::HistoryMutated(HistoryMutated {
+                    previous_revision,
+                    new_revision: previous_revision + 1,
+                    mutation,
+                    messages,
+                    compaction: None,
+                    tool_results: vec![binding.clone()],
+                }),
+            )
+        };
+        fold.apply(
+            id,
+            &mutation(2, 0, HistoryMutationKind::Checkpoint, vec![keep.clone()]),
+        )
+        .unwrap();
+        fold.evict_history();
+        for (sequence, phase) in [
+            (
+                3,
+                ToolCallRecordPhase::Requested {
+                    owner: OperationOwner::Workflow,
+                },
+            ),
+            (
+                4,
+                ToolCallRecordPhase::Resolved {
+                    resolution: ToolCallResolution::Allowed,
+                },
+            ),
+        ] {
+            fold.apply(
+                id,
+                &record(
+                    sequence,
+                    JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                        call: call.clone(),
+                        phase,
+                    }),
+                ),
+            )
+            .unwrap();
+        }
+        let threshold = SESSION_STORAGE_PAGE_BYTE_BUDGET / 2;
+        let result_bytes = threshold * 7 / 8;
+        fold.apply(
+            id,
+            &record(
+                5,
+                JournalEntry::ToolResultRecorded(ToolResultRecorded {
+                    result: ToolResult::ok("captured".into(), "o".repeat(result_bytes)),
+                }),
+            ),
+        )
+        .unwrap();
+        fold.evict_history();
+        assert_eq!(fold.residency.pending, result_bytes);
+        assert!(fold.residency.pages.is_none());
+        let captured = fold.validation.history()[1].clone();
+
+        let next = crate::tests::text("x");
+        let rebase = mutation(
+            6,
+            2,
+            HistoryMutationKind::CheckpointRebase { prefix_len: 1 },
+            vec![next.clone()],
+        );
+        fold.apply(id, &rebase).unwrap();
+        fold.evict_history();
+        assert!(
+            fold.residency.pages.is_none(),
+            "same result counted twice toward paging"
+        );
+        assert_eq!(fold.residency.pending, result_bytes + 1);
+        assert_eq!(
+            fold.validation.history(),
+            &[keep.clone(), next.clone(), captured.clone()]
+        );
+
+        let more = crate::tests::text(&"m".repeat(threshold / 8));
+        let rebase = mutation(
+            7,
+            3,
+            HistoryMutationKind::CheckpointRebase { prefix_len: 2 },
+            vec![more.clone()],
+        );
+        fold.apply(id, &rebase).unwrap();
+        fold.evict_history();
+        assert!(
+            fold.residency.pages.is_some(),
+            "new bytes must still cross the paging threshold"
+        );
+        assert_eq!(fold.residency.pending, 0);
+        assert_eq!(fold.validation.history(), &[keep, next, more, captured]);
+    }
 
     #[test]
     fn restored_cold_prefix_survives_suffix_binding_rebase_and_duplicate_checks() {

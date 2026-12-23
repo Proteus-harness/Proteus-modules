@@ -450,9 +450,10 @@ impl StorageService {
                 .commit(commit)
                 .map(|(response, _)| response),
             OpenSnapshot { session } => {
-                let mut state = self.lock_state()?;
+                let mut state = lock_for_read(&self.state, cancelled)?;
                 let (prepared, released_history) =
-                    state.prepare_snapshot(locator::decode(session)?)?;
+                    state.prepare_snapshot(locator::decode(session)?, cancelled)?;
+                ensure!(!cancelled(), "storage read canceled");
                 let snapshot = state.publish_snapshot(prepared);
                 drop(state);
                 // Return the temporary validation allocation before Core loads
@@ -478,13 +479,13 @@ impl StorageService {
                 after_seq,
                 limit,
             } => {
-                let mut state = self.lock_state()?;
+                let mut state = lock_for_read(&self.state, cancelled)?;
                 let sole_snapshot = !display_page && state.snapshots.len() == 1;
                 let reader = views::checked_snapshot(&mut state.snapshots, &snapshot)?;
                 let (records, next_after_seq) = if display_page {
-                    reader.display_page(after_seq, limit)?
+                    reader.display_page(after_seq, limit, cancelled)?
                 } else {
-                    reader.page(after_seq, limit, sole_snapshot)?
+                    reader.page(after_seq, limit, sole_snapshot, cancelled)?
                 };
                 // Reuse the checked handle without retaining spare capacity
                 // carried by an in-process caller.
@@ -520,31 +521,35 @@ impl StorageService {
                 })
                 .map(|(response, ())| response),
             ReadExecutionState { lease } => {
-                let mut state = self.lock_state()?;
+                let mut state = lock_for_read(&self.state, cancelled)?;
                 let fold = state.writer_fold(&lease)?;
-                Ok(SessionStorageResponse::ExecutionState {
+                ensure!(!cancelled(), "storage read canceled");
+                let response = SessionStorageResponse::ExecutionState {
                     revision: fold.revision(),
                     model_steps: fold.model_context.steps_for(fold.validation.history()),
                     interrupted_turns: fold.validation.interrupted_turns(),
                     explicit_history_prefix_len: self
                         .conversation_only
                         .then(|| fold.validation.explicit_history_prefix_len()),
-                })
+                };
+                ensure!(!cancelled(), "storage read canceled");
+                Ok(response)
             }
             ReadModelContextBeforeTurn { snapshot, turn_id } => {
-                Ok(SessionStorageResponse::ModelContext {
-                    observations: self
-                        .lock_state()?
-                        .read_model_context_before_turn(snapshot, turn_id)?,
-                })
+                let observations = lock_for_read(&self.state, cancelled)?
+                    .read_model_context_before_turn(snapshot, turn_id, cancelled)?;
+                ensure!(!cancelled(), "storage read canceled");
+                Ok(SessionStorageResponse::ModelContext { observations })
             }
             ReadWriterModelContextBeforeTurn { lease, turn_id } => {
-                let observations = self
-                    .lock_state()?
-                    .writer_fold(&lease)?
+                let mut state = lock_for_read(&self.state, cancelled)?;
+                let fold = state.writer_fold(&lease)?;
+                ensure!(!cancelled(), "storage read canceled");
+                let observations = fold
                     .model_context
                     .before_turn(turn_id)
                     .context("model context requested outside the latest admitted turn")?;
+                ensure!(!cancelled(), "storage read canceled");
                 Ok(SessionStorageResponse::ModelContext { observations })
             }
             WriteCache {
@@ -558,7 +563,7 @@ impl StorageService {
                 // work. The atomically published ledger points to immutable objects.
                 let _scan = lock_for_read(&self.metadata_scan, cancelled)?;
                 let input = locator::decode(session)?;
-                let document = crate::metadata::read(&input.checked()?.path, &key);
+                let document = crate::metadata::read(&input.checked()?.path, &key, cancelled);
                 ensure!(!cancelled(), "storage read canceled");
                 // Check the incarnation before exposing either data or a file error.
                 input.checked()?;
@@ -616,16 +621,26 @@ impl StorageService {
                 .lock_state()?
                 .put_blob(lease, operation_id, data_base64, expected),
             ReadBlob { session, blob } => {
-                let _state = self.lock_state()?;
-                objects::read_blob(session, blob.sha256, objects::ReadSize::Exact(blob.bytes))
+                let _state = lock_for_read(&self.state, cancelled)?;
+                objects::read_blob(
+                    session,
+                    blob.sha256,
+                    objects::ReadSize::Exact(blob.bytes),
+                    cancelled,
+                )
             }
             ReadBlobByHash {
                 session,
                 sha256,
                 max_bytes,
             } => {
-                let _state = self.lock_state()?;
-                objects::read_blob(session, sha256, objects::ReadSize::UpTo(max_bytes))
+                let _state = lock_for_read(&self.state, cancelled)?;
+                objects::read_blob(
+                    session,
+                    sha256,
+                    objects::ReadSize::UpTo(max_bytes),
+                    cancelled,
+                )
             }
             Delete {
                 lease,
@@ -936,6 +951,105 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     #[test]
+    fn cancelled_attachment_reads_do_not_wait_for_writer() {
+        use SessionStorageRequest::*;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        for kind in crate::tests::backends() {
+            let f = crate::tests::Fixture::new(kind);
+            let service = &f.service;
+            let bytes = vec![b'a'; 512 * 1024];
+            let data_base64 = STANDARD.encode(&bytes);
+            let blob = StorageBlobRef {
+                sha256: crate::io::sha256_hex(&bytes),
+                bytes: bytes.len() as u64,
+            };
+            service
+                .execute(PutBlob {
+                    lease: f.lease.clone(),
+                    operation_id: Uuid::new_v4(),
+                    data_base64: data_base64.clone(),
+                    expected: blob.clone(),
+                })
+                .unwrap();
+            for request in [
+                ReadBlob {
+                    session: f.descriptor.session.clone(),
+                    blob: blob.clone(),
+                },
+                ReadBlobByHash {
+                    session: f.descriptor.session.clone(),
+                    sha256: blob.sha256.clone(),
+                    max_bytes: blob.bytes,
+                },
+            ] {
+                thread::scope(|scope| {
+                    let held = service.state.lock().unwrap();
+                    let (send, observe) = mpsc::channel();
+                    let queued = request.clone();
+                    scope.spawn(move || {
+                        let _ = send.send(service.execute_with_cancellation(queued, &|| true));
+                    });
+                    let result = observe.recv_timeout(Duration::from_millis(250));
+                    drop(held);
+                    let error = result
+                        .expect("canceled attachment read waited for writer")
+                        .unwrap_err();
+                    assert_eq!(error.to_string(), "storage read canceled");
+                });
+                assert_eq!(
+                    service.execute(request).unwrap(),
+                    SessionStorageResponse::BlobData {
+                        blob: blob.clone(),
+                        data_base64: data_base64.clone(),
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_read_can_stop_during_large_ledger_before_hydration() {
+        use SessionStorageRequest::*;
+        use std::cell::Cell;
+        for kind in crate::tests::backends() {
+            let f = crate::tests::Fixture::new(kind);
+            let dir = f.descriptor.local_path.as_ref().unwrap();
+            let mut docs = serde_json::Map::new();
+            for i in 0..16_384 {
+                docs.insert(
+                    format!("gone-{i:05}-{}", "x".repeat(64)),
+                    serde_json::Value::Null,
+                );
+            }
+            let ledger = serde_json::to_vec(&serde_json::json!({
+                "documents": docs,
+                "receipts": {},
+            }))
+            .unwrap();
+            assert!(ledger.len() > 1024 * 1024);
+            std::fs::write(dir.join(".storage-metadata.json"), ledger).unwrap();
+            std::fs::write(dir.join("visible.json"), b"{\"selected\":true}").unwrap();
+            let request = ReadMetadata {
+                session: f.descriptor.session.clone(),
+                key: "visible.json".into(),
+            };
+            let polls = Cell::new(0);
+            let result = f.service.execute_with_cancellation(request.clone(), &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 8
+            });
+            assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
+            let SessionStorageResponse::Metadata {
+                document: Some(document),
+            } = f.service.execute(request).unwrap()
+            else {
+                panic!("cancelled ledger read changed the metadata");
+            };
+            assert_eq!(document.value, serde_json::json!({"selected":true}));
+        }
+    }
+
+    #[test]
     fn model_selection_metadata_does_not_wait_for_an_unrelated_journal_fold() {
         use crate::tests::{Fixture, backends};
         use SessionStorageRequest::*;
@@ -982,6 +1096,17 @@ mod tests {
         }
     }
 
+    fn final_metadata_poll(service: &StorageService, request: &SessionStorageRequest) -> usize {
+        let checks = std::cell::Cell::new(0);
+        service
+            .execute_with_cancellation(request.clone(), &|| {
+                checks.set(checks.get() + 1);
+                false
+            })
+            .unwrap();
+        checks.get() - 1
+    }
+
     #[test]
     fn metadata_read_keeps_its_published_document_across_a_concurrent_compare_exchange() {
         use SessionStorageRequest::*;
@@ -1007,6 +1132,9 @@ mod tests {
                 session: f.descriptor.session.clone(),
                 key: key.into(),
             };
+            // Calibrate the last poll on the same intact small document;
+            // chunking may add earlier checks before the document is hydrated.
+            let after_hydration = final_metadata_poll(&f.service, &read);
             let checks = std::cell::Cell::new(0);
             let committed = std::cell::RefCell::new(None);
             let answer = f
@@ -1014,7 +1142,7 @@ mod tests {
                 .execute_with_cancellation(read.clone(), &|| {
                     let seen = checks.get();
                     checks.set(seen + 1);
-                    if seen == 1 {
+                    if seen == after_hydration {
                         let reply = f
                             .service
                             .execute(write(Some(doc.etag.clone()), "second"))
@@ -1047,63 +1175,62 @@ mod tests {
                     value: Some(serde_json::json!({"model":"old chat"})),
                 })
                 .unwrap();
+            let read = ReadMetadata {
+                session: f.descriptor.session.clone(),
+                key: key.into(),
+            };
+            let after_hydration = final_metadata_poll(&f.service, &read);
             let checks = std::cell::Cell::new(0);
             let replacement = std::cell::RefCell::new(None);
-            let result = f.service.execute_with_cancellation(
-                ReadMetadata {
-                    session: f.descriptor.session.clone(),
-                    key: key.into(),
-                },
-                &|| {
-                    let seen = checks.get();
-                    checks.set(seen + 1);
-                    // The second check is after the file read. Interleave real
-                    // maintenance commands using the same session ID and path.
-                    if seen == 1 {
-                        f.service
-                            .execute(Delete {
-                                lease: f.lease.clone(),
-                                operation_id: Uuid::new_v4(),
-                            })
-                            .unwrap();
-                        let SessionStorageResponse::Session { descriptor } = f
-                            .service
-                            .execute(Create {
-                                config_root: f.root.path().to_owned(),
-                                workspace_path: f.descriptor.workspace_path.clone(),
-                                session_id: f.descriptor.session.session_id,
-                                parent_session_id: None,
-                            })
-                            .unwrap()
-                        else {
-                            panic!("missing new reservation");
-                        };
-                        assert_eq!(descriptor.local_path, f.descriptor.local_path);
-                        let SessionStorageResponse::Writer { lease, .. } = f
-                            .service
-                            .execute(AcquireWriter {
-                                session: descriptor.session.clone(),
-                            })
-                            .unwrap()
-                        else {
-                            panic!("missing new writer")
-                        };
-                        let new = f
-                            .service
-                            .execute(CompareExchangeMetadata {
-                                lease,
-                                operation_id: Uuid::new_v4(),
-                                key: key.into(),
-                                expected_etag: None,
-                                value: Some(serde_json::json!({"model":"recreated chat"})),
-                            })
-                            .unwrap();
-                        *replacement.borrow_mut() = Some((descriptor.session, new));
-                    }
-                    false
-                },
-            );
-            assert_eq!(checks.get(), 2);
+            let result = f.service.execute_with_cancellation(read, &|| {
+                let seen = checks.get();
+                checks.set(seen + 1);
+                // The final check is after the file read. Interleave real
+                // maintenance commands using the same session ID and path.
+                if seen == after_hydration {
+                    f.service
+                        .execute(Delete {
+                            lease: f.lease.clone(),
+                            operation_id: Uuid::new_v4(),
+                        })
+                        .unwrap();
+                    let SessionStorageResponse::Session { descriptor } = f
+                        .service
+                        .execute(Create {
+                            config_root: f.root.path().to_owned(),
+                            workspace_path: f.descriptor.workspace_path.clone(),
+                            session_id: f.descriptor.session.session_id,
+                            parent_session_id: None,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("missing new reservation");
+                    };
+                    assert_eq!(descriptor.local_path, f.descriptor.local_path);
+                    let SessionStorageResponse::Writer { lease, .. } = f
+                        .service
+                        .execute(AcquireWriter {
+                            session: descriptor.session.clone(),
+                        })
+                        .unwrap()
+                    else {
+                        panic!("missing new writer")
+                    };
+                    let new = f
+                        .service
+                        .execute(CompareExchangeMetadata {
+                            lease,
+                            operation_id: Uuid::new_v4(),
+                            key: key.into(),
+                            expected_etag: None,
+                            value: Some(serde_json::json!({"model":"recreated chat"})),
+                        })
+                        .unwrap();
+                    *replacement.borrow_mut() = Some((descriptor.session, new));
+                }
+                false
+            });
+            assert_eq!(checks.get(), after_hydration + 1);
             assert!(
                 result
                     .unwrap_err()
@@ -1310,6 +1437,9 @@ mod writer_history_reply_tests {
                     thread_id: new_thread_id(),
                     turn_id: new_turn_id(),
                 },
+                SessionStorageRequest::ReadExecutionState {
+                    lease: f.lease.clone(),
+                },
             ] {
                 let cancelled = AtomicBool::new(false);
                 thread::scope(|scope| {
@@ -1340,6 +1470,105 @@ mod writer_history_reply_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn queued_history_pages_cancel_before_waiting_for_the_state_lock() {
+        use std::sync::mpsc;
+
+        let mut f = Fixture::new(BackendKind::Jsonl);
+        f.append(vec![text("saved row")]);
+        let service = &f.service;
+        let SessionStorageResponse::Snapshot { snapshot } = service
+            .execute(SessionStorageRequest::OpenSnapshot {
+                session: f.descriptor.session.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected snapshot");
+        };
+        for request in [
+            SessionStorageRequest::ReadRecords {
+                snapshot: snapshot.clone(),
+                after_seq: 0,
+                limit: 1,
+            },
+            SessionStorageRequest::ReadDisplayRecords {
+                snapshot: snapshot.clone(),
+                after_seq: 0,
+                limit: 1,
+            },
+        ] {
+            thread::scope(|scope| {
+                let held = service.state.lock().unwrap();
+                let (tx, rx) = mpsc::channel();
+                scope.spawn(move || {
+                    let _ = tx.send(service.execute_with_cancellation(request, &|| true));
+                });
+                let result = rx.recv_timeout(Duration::from_secs(2));
+                drop(held);
+                let error = result
+                    .expect("canceled page waited for storage state")
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "storage read canceled");
+            });
+        }
+    }
+
+    #[test]
+    fn queued_writer_context_cancels_without_waking_the_lease() {
+        use std::sync::mpsc;
+        let mut f = Fixture::new(BackendKind::Jsonl);
+        let mut opening = f.append(vec![text("seed")]);
+        let turn_id = new_turn_id();
+        opening.expected.session_seq += 1;
+        opening.expected.history_revision += 1;
+        opening.operation_id = new_record_id();
+        opening.attribution.execution_id = Some(new_execution_id());
+        opening.attribution.turn_id = Some(turn_id);
+        opening.entry = JournalEntry::TurnOpened(TurnOpened {
+            task: AgentTask::new("test cold writer", f.descriptor.workspace_path.clone()),
+            intent: None,
+            base_history_revision: opening.expected.history_revision,
+            module_epoch: 0,
+            config_snapshot: serde_json::json!({}),
+        });
+        f.service
+            .execute(SessionStorageRequest::Commit { commit: opening })
+            .unwrap();
+        f.service
+            .execute(SessionStorageRequest::HibernateWriter {
+                lease: f.lease.clone(),
+            })
+            .unwrap();
+        let request = SessionStorageRequest::ReadWriterModelContextBeforeTurn {
+            lease: f.lease.clone(),
+            turn_id,
+        };
+        let service = &f.service;
+        let result = thread::scope(|scope| {
+            let held = service.state.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let request = request.clone();
+            scope.spawn(move || {
+                let _ = send.send(service.execute_with_cancellation(request, &|| true));
+            });
+            let result = receive.recv_timeout(Duration::from_secs(1));
+            drop(held);
+            result.expect("canceled writer context waited for storage")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
+        assert!(
+            service.state.lock().unwrap().writers[&f.lease.session]
+                .fold
+                .is_none()
+        );
+        assert_eq!(
+            service.execute(request).unwrap(),
+            SessionStorageResponse::ModelContext {
+                observations: Vec::new()
+            }
+        );
     }
 
     #[test]

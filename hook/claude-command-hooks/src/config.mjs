@@ -4,6 +4,7 @@ import { isAbsolute } from "node:path";
 import { matcher } from "./matcher.mjs";
 
 export const MAX_CONFIG_BYTES = 1_048_576;
+const configurationText = new TextDecoder("utf-8", { fatal: true });
 const supportedEvents = new Set(["PreToolUse", "Stop"]);
 const own = (value, key) => Object.hasOwn(value, key);
 export const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -30,7 +31,12 @@ export async function readJson(path) {
       length += bytesRead;
     }
     if (length > MAX_CONFIG_BYTES) throw new Error("configuration exceeds 1 MiB");
-    return JSON.parse(buffer.subarray(0, length).toString("utf8"));
+    // Accept the optional UTF-8 signature used by some editors, but never
+    // substitute replacement characters in an executable configuration.
+    let text;
+    try { text = configurationText.decode(buffer.subarray(0, length)); }
+    catch (cause) { throw new Error("configuration must be valid UTF-8", { cause }); }
+    return JSON.parse(text);
   } finally { await file.close(); }
 }
 

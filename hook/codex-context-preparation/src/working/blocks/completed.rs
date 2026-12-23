@@ -9,40 +9,64 @@ use proteus_contracts::{
     domain::ExecutionId,
 };
 
-// Only singleton exchanges can supply evidence. Parallel groups, request
-// repairs, secret answers and ambiguous IDs keep the conservative rules.
-fn exchange<'a>(
-    pair: &'a [CanonicalMessage],
+// Resolve a tool's output by call ID, even when steering separated it from
+// the call or several parallel calls drain in a different order. This is not
+// permission to remove the interval between them.
+pub(in crate::working) struct Exchange<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub call: &'a ToolCall,
+    pub result: &'a ToolResult,
+}
+
+pub(in crate::working) fn exchanges<'a>(
+    messages: &'a [CanonicalMessage],
     counts: &HashMap<&str, usize>,
-) -> Option<(&'a ToolCall, &'a ToolResult)> {
-    let [a, b] = pair else { return None };
-    let ([x], [y]) = (a.parts.as_slice(), b.parts.as_slice()) else {
-        return None;
-    };
-    let (ContentPart::ToolCall { call }, ContentPart::ToolResult { result }) =
-        (&x.payload, &y.payload)
-    else {
-        return None;
-    };
-    (a.role == MessageRole::Assistant
-        && b.role == MessageRole::Tool
-        && a.tool_call_id.is_none()
-        && x.provenance == PartProvenance::Model
-        && y.provenance == PartProvenance::Tool
-        && x.scope == PartScope::Conversation
-        && y.scope == PartScope::Conversation
-        && !call.id.is_empty()
-        && call.id == result.call_id
-        && counts.get(call.id.as_str()) == Some(&2)
-        && b.tool_call_id.as_ref().is_none_or(|id| id == &call.id)
-        && result.ok
-        && result.error.is_none()
-        && !protected(&a.metadata)
-        && !protected(&b.metadata)
-        && !protected(&call.args)
-        && !protected_flags(&result.metadata)
-        && call.args.get("questions").is_none())
-    .then_some((call, result))
+) -> Vec<Exchange<'a>> {
+    let mut calls = HashMap::new();
+    let mut pairs = Vec::new();
+    for (i, row) in messages.iter().enumerate() {
+        // Do not materialize lazy JSON metadata for thousands of HistoryRef
+        // placeholders. A row without any parts cannot contain either side.
+        if row.parts.is_empty() || protected(&row.metadata) {
+            continue;
+        }
+        if row.role == MessageRole::Assistant && row.tool_call_id.is_none() {
+            for part in &row.parts {
+                if let ContentPart::ToolCall { call } = &part.payload
+                    && part.scope == PartScope::Conversation
+                    && part.provenance == PartProvenance::Model
+                    && !call.id.is_empty()
+                    && counts.get(call.id.as_str()) == Some(&2)
+                    && !protected(&call.args)
+                    && call.args.get("questions").is_none()
+                {
+                    calls.insert(call.id.as_str(), (i, call));
+                }
+            }
+        } else if row.role == MessageRole::Tool
+            && let [part] = row.parts.as_slice()
+            && part.provenance == PartProvenance::Tool
+            && part.scope == PartScope::Conversation
+            && let ContentPart::ToolResult { result } = &part.payload
+            && row
+                .tool_call_id
+                .as_ref()
+                .is_none_or(|id| id == &result.call_id)
+            && result.ok
+            && result.error.is_none()
+            && !protected_flags(&result.metadata)
+            && let Some((start, call)) = calls.remove(result.call_id.as_str())
+        {
+            pairs.push(Exchange {
+                start,
+                end: i,
+                call,
+                result,
+            });
+        }
+    }
+    pairs
 }
 
 /// A launch may outlive the client that could poll it. A retired terminal
@@ -53,7 +77,10 @@ pub(super) fn detached<'a>(
     counts: &HashMap<&str, usize>,
     unbound: &HashSet<String>,
 ) -> Option<&'a str> {
-    let (call, result) = exchange(group, counts)?;
+    if group.len() != 2 || group[0].parts.len() != 1 {
+        return None;
+    }
+    let Exchange { call, result, .. } = exchanges(group, counts).pop()?;
     let meta = &result.metadata;
     if call.name != "exec_command"
         || meta["exited"] != false
@@ -78,24 +105,36 @@ struct Process {
     invalid: bool,
 }
 
-pub(super) fn completed(
+// Key by result position, not the start of a possibly multi-call message.
+// A terminal receipt must follow the launch and match both generation and
+// handle. A cross-generation handle collision never supplies evidence.
+pub(in crate::working) fn completed(
     messages: &[CanonicalMessage],
-    counts: &HashMap<&str, usize>,
+    pairs: &[Exchange<'_>],
 ) -> HashSet<usize> {
     let mut processes = HashMap::<ExecutionId, Process>::new();
     let mut children = HashMap::new();
     let mut complete = HashSet::new();
-    for (i, pair) in messages.windows(2).enumerate() {
-        if i > 0 && has_calls(&messages[i - 1])
-            || messages
-                .get(i + 2)
-                .is_some_and(|m| m.role == MessageRole::Tool)
+    for &Exchange {
+        start,
+        end: i,
+        call,
+        result,
+    } in pairs
+    {
+        if i >= messages.len() {
+            break;
+        }
+        if !matches!(call.name.as_str(), "exec_command" | "write_stdin")
+            && (start + 1 != i
+                || messages[start].parts.len() != 1
+                || start > 0 && has_calls(&messages[start - 1])
+                || messages
+                    .get(i + 1)
+                    .is_some_and(|m| m.role == MessageRole::Tool))
         {
             continue;
         }
-        let Some((call, result)) = exchange(pair, counts) else {
-            continue;
-        };
         let meta = &result.metadata;
         match call.name.as_str() {
             "exec_command" | "write_stdin" => {
@@ -114,8 +153,10 @@ pub(super) fn completed(
                     ("exec_command", None, Some(false)) if let Some(id) = handle => {
                         process.start = Some((i, id))
                     }
-                    ("write_stdin", Some((_, id)), Some(exited))
-                        if !process.closed && call.args["session_id"].as_i64() == Some(id) =>
+                    ("write_stdin", Some((launch, id)), Some(exited))
+                        if start > launch
+                            && !process.closed
+                            && call.args["session_id"].as_i64() == Some(id) =>
                     {
                         if exited && meta["session_id"].is_null() {
                             process.closed = true;

@@ -175,10 +175,11 @@ impl SnapshotState {
     pub(crate) fn model_context_before_turn(
         &mut self,
         turn_id: proteus_contracts::domain::TurnId,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<proteus_contracts::contracts::ModelContextObservation>>> {
         let mut reached = false;
         let mut observations = None;
-        self.fold_rows(false, &|| false, |state, id, record, _| {
+        self.fold_rows(false, cancelled, |state, id, record, _| {
             let opening = match &record.entry {
                 JournalEntry::TurnOpened(_) => record.turn_id,
                 _ => None,
@@ -208,10 +209,14 @@ impl SnapshotState {
         .map(|fold| fold.usage)
     }
 
-    fn fold_canonical_read(&mut self, capture: bool) -> Result<Option<Terminal>> {
+    fn fold_canonical_read(
+        &mut self,
+        capture: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Terminal>> {
         let boundary = self.identity.revision.session_seq;
         let mut terminal = None;
-        let fold = self.fold_rows(capture, &|| false, |state, id, record, external| {
+        let fold = self.fold_rows(capture, cancelled, |state, id, record, external| {
             if !capture || record.session_seq != boundary {
                 return state.apply_validated_owned(id, record);
             }
@@ -313,7 +318,9 @@ impl SnapshotState {
         after: u64,
         limit: u32,
         sole_snapshot: bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<JournalRecord>, Option<u64>)> {
+        ensure!(!cancelled(), "storage read canceled");
         ensure!(
             after <= self.identity.revision.session_seq,
             "record cursor is past the snapshot prefix"
@@ -326,7 +333,7 @@ impl SnapshotState {
             let capture =
                 limit > 0 && self.identity.revision.session_seq.checked_sub(1) == Some(after);
             // Canonical pages need full verification, not the derived views.
-            terminal = self.fold_canonical_read(capture)?;
+            terminal = self.fold_canonical_read(capture, cancelled)?;
         }
         // Failed pages leave no reusable cursor. Cover repositioning as well
         // as streaming with the same source-version check.
@@ -359,6 +366,7 @@ impl SnapshotState {
         let mut bytes = 0_usize;
         let mut line = Vec::new();
         while records.len() < limit as usize {
+            ensure!(!cancelled(), "storage read canceled");
             let cursor = (!sole_snapshot && !records.is_empty()).then(|| self.source.page_cursor());
             let (mut record, known_bytes) = match self.pending.take() {
                 Some(pending) => {
@@ -421,6 +429,7 @@ impl SnapshotState {
         if observed != page_version {
             self.recheck_version(observed, self.verified)?;
         }
+        ensure!(!cancelled(), "storage read canceled");
         let last = records.last().map_or(after, |record| record.session_seq);
         self.served_record_bytes = self.served_record_bytes.saturating_add(bytes);
         self.page_after = Some(last);
@@ -431,7 +440,9 @@ impl SnapshotState {
         &mut self,
         after: u64,
         limit: u32,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<JournalRecord>, Option<u64>)> {
+        ensure!(!cancelled(), "storage read canceled");
         let version = self.source.source_version()?;
         if version != self.verified_version {
             self.recheck_version(version, self.verified)?;
@@ -440,11 +451,12 @@ impl SnapshotState {
             .display
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("snapshot has no display projection"))?
-            .page(self.identity.revision.session_seq, after, limit)?;
+            .page(self.identity.revision.session_seq, after, limit, cancelled)?;
         let observed = self.source.source_version()?;
         if observed != self.verified_version {
             self.recheck_version(observed, self.verified)?;
         }
+        ensure!(!cancelled(), "storage read canceled");
         Ok(page)
     }
     pub fn conversation_at(

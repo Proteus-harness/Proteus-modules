@@ -58,6 +58,17 @@ struct CheckpointBaseline {
     staged_bytes: u64,
 }
 
+impl CheckpointBaseline {
+    fn release_spare_slots(&mut self) {
+        let messages = &mut self.messages;
+        if messages.capacity() > 512 && messages.len() <= messages.capacity() / 4 {
+            // A much shorter checkpoint can leave thousands of dead slots.
+            // Keep room for ordinary appends without shrinking on every edit.
+            messages.shrink_to((messages.len() * 2).max(128));
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct CheckpointSuffix<'a> {
     previous_revision: u64,
@@ -265,6 +276,7 @@ impl DisplayWriter {
                 // Only existing messages survived. The new record's envelope
                 // adds no retained message bytes, even if it carries tool results.
                 baseline.messages.truncate(prefix);
+                baseline.release_spare_slots();
                 return;
             }
             // Overcount discarded tails and envelopes to bound retained payload
@@ -280,6 +292,7 @@ impl DisplayWriter {
                         baseline.messages.extend(rows.into_iter().skip(prefix))
                     }
                 }
+                baseline.release_spare_slots();
                 baseline.staged_bytes = staged_bytes;
             } else {
                 self.checkpoint = None;
@@ -770,11 +783,18 @@ impl DisplayRecords {
         final_seq: u64,
         after: u64,
         limit: u32,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<JournalRecord>, Option<u64>)> {
         ensure!(
             after <= final_seq,
             "display cursor is past the snapshot prefix"
         );
+        // The immutable stage already knows its last visible row. An empty
+        // tail probe must not decode skipped rows or disturb another cursor.
+        if after >= self.last_staged_seq {
+            ensure!(!cancelled(), "storage read canceled");
+            return Ok((Vec::new(), None));
+        }
         // Keep the sequential fast path, including its pending lookahead.
         // On a jump skip only complete rows from this immutable private stage.
         // Invalidate the cursor before any fallible seek or read.
@@ -795,6 +815,7 @@ impl DisplayRecords {
         let mut bytes = 0;
         let mut finished = false;
         while records.len() < limit as usize {
+            ensure!(!cancelled(), "storage read canceled");
             // A measured large row cannot fit. Leave it on the stage instead
             // of keeping it alive while the caller is idle. Length includes LF.
             if !records.is_empty()
@@ -822,6 +843,7 @@ impl DisplayRecords {
             bytes += record_bytes;
             records.push(record);
         }
+        ensure!(!cancelled(), "storage read canceled");
         let last = records.last().map_or(after, |record| record.session_seq);
         self.after = Some(last);
         // Trailing canonical records need not be visible. A full final
@@ -888,7 +910,7 @@ fn stage_with_hidden_rows(rows: u64, text_bytes: usize) -> DisplayRecords {
 fn large_display_boundary_waits_on_the_stage_instead_of_pinning_a_decoded_row() {
     let mut stage = stage_with_hidden_rows(3, SESSION_STORAGE_PAGE_BYTE_BUDGET / 2);
     for (after, expected) in [(0, 2), (2, 4), (4, 6), (0, 2)] {
-        let (page, _) = stage.page(7, after, 3).unwrap();
+        let (page, _) = stage.page(7, after, 3, &|| false).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].session_seq, expected);
         assert!(stage.pending.is_none());
@@ -903,7 +925,7 @@ fn sparse_display_seeks_respect_hidden_rows_and_page_boundaries() {
     assert!(stage.seek_points.len() as u64 <= stage.bytes / DISPLAY_SEEK_STRIDE);
     let anchor = stage.seek_points[3].0;
     for after in [anchor, anchor + 6, 3, anchor - 1, 191, 200, 201, 0] {
-        let (page, next) = stage.page(201, after, 3).unwrap();
+        let (page, next) = stage.page(201, after, 3, &|| false).unwrap();
         let expected: Vec<_> = (1..=100)
             .map(|n| 2 * n)
             .filter(|&seq| seq > after)
@@ -930,9 +952,12 @@ fn measure_sparse_display_seeks() {
     );
     for _ in 0..4 {
         for indexed in [true, false] {
-            assert_eq!(stage.page(100_001, 0, 1).unwrap().0[0].session_seq, 2);
+            assert_eq!(
+                stage.page(100_001, 0, 1, &|| false).unwrap().0[0].session_seq,
+                2
+            );
             let start = std::time::Instant::now();
-            let (page, next) = stage.page(100_001, 99_872, 64).unwrap();
+            let (page, next) = stage.page(100_001, 99_872, 64, &|| false).unwrap();
             let elapsed = start.elapsed();
             assert_eq!(page.len(), 64);
             assert_eq!(page[0].session_seq, 99_874);
@@ -1023,4 +1048,63 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
         }
     }
     assert!(reader.next(&mut scratch).unwrap().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn short_checkpoint_keeps_the_prefix_without_retaining_obsolete_message_slots() {
+    use proteus_contracts::{domain::*, model_standard::MessageRole};
+
+    let owner = (new_turn_id(), new_thread_id());
+    let message = CanonicalMessage::text(MessageRole::User, "checkpoint row");
+    let mut writer = DisplayWriter::new(MAX_STAGING_BYTES, None).unwrap();
+    for replace_suffix in [false, true] {
+        let messages = vec![message.clone(); 32_768];
+        writer.keep_checkpoint(owner, messages.into(), 0, 12 * 1024 * 1024);
+        assert_eq!(
+            writer.checkpoint.as_ref().unwrap().messages.capacity(),
+            32_768
+        );
+        let mut short = vec![message.clone(); 64];
+        if replace_suffix {
+            short.push(CanonicalMessage::text(MessageRole::User, "replacement"));
+        }
+        writer.keep_checkpoint(owner, (&short[..]).into(), 64, 512);
+        let baseline = writer.checkpoint.as_ref().unwrap();
+        assert_eq!(baseline.messages, short);
+        assert_eq!(baseline.owner, owner);
+        eprintln!(
+            "message slots: 32768 -> {} ({} bytes per slot)",
+            baseline.messages.capacity(),
+            std::mem::size_of::<CanonicalMessage>()
+        );
+        assert!(baseline.messages.capacity() <= 256);
+
+        // A nearby checkpoint keeps that headroom, not a shrink on every append.
+        let capacity = baseline.messages.capacity();
+        let prefix = short.len();
+        short.push(CanonicalMessage::text(MessageRole::User, "next"));
+        writer.keep_checkpoint(owner, short.clone().into(), prefix, 512);
+        let baseline = writer.checkpoint.as_ref().unwrap();
+        assert_eq!(baseline.messages, short);
+        assert_eq!(baseline.messages.capacity(), capacity);
+    }
+}
+
+#[test]
+fn known_empty_display_tail_does_not_move_an_existing_reader() {
+    // The visible stage has rows 2, 4, 6, but its journal ends at 7.
+    // These small rows create no sparse seek points.
+    let mut stage = stage_with_hidden_rows(3, 32);
+    assert!(stage.seek_points.is_empty());
+    assert_eq!(stage.page(7, 0, 1, &|| false).unwrap().1, Some(2));
+    let position = stage.reader.stream_position().unwrap();
+    for after in [6, 7] {
+        assert_eq!(stage.page(7, after, 8, &|| false).unwrap(), (vec![], None));
+        assert_eq!(stage.reader.stream_position().unwrap(), position);
+        assert_eq!(stage.after, Some(2));
+    }
+    let (rows, next) = stage.page(7, 2, 1, &|| false).unwrap();
+    assert_eq!(rows[0].session_seq, 4);
+    assert_eq!(next, Some(4));
 }

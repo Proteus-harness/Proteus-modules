@@ -214,14 +214,19 @@ fn wait_for_diagnostics(
     is_cancelled: &mut impl FnMut() -> Result<bool>,
 ) -> Result<DiagnosticReport> {
     let started = Instant::now();
-    let mut latest = None;
+    let mut latest: Option<(DiagnosticReport, Instant)> = None;
     loop {
         if is_cancelled()? {
             bail!("lsp_diagnostics invocation was canceled");
         }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            if let Some(report) = latest {
+        // Only a newer report for this document extends the quiet window.
+        // Unrelated progress and diagnostic messages can arrive continuously.
+        let quiet = latest.as_ref().map_or(POLL_INTERVAL, |(_, observed)| {
+            POLL_INTERVAL.saturating_sub(observed.elapsed())
+        });
+        let wait = quiet.min(timeout.saturating_sub(started.elapsed()));
+        if wait.is_zero() {
+            if let Some((report, _)) = latest {
                 return Ok(report);
             }
             bail!(
@@ -229,12 +234,9 @@ fn wait_for_diagnostics(
                 timeout.as_millis()
             );
         }
-        let wait = (timeout - elapsed).min(POLL_INTERVAL);
         let message = match session.recv_frame(wait) {
             Ok(message) => message,
-            Err(ReceiveFrameError::Timeout { .. }) if latest.is_some() => {
-                return latest.ok_or_else(|| anyhow!("diagnostic report disappeared"));
-            }
+            // Recheck cancellation and both deadlines before returning a report.
             Err(ReceiveFrameError::Timeout { .. }) => continue,
             Err(error) => return Err(error.into()),
         };
@@ -242,7 +244,7 @@ fn wait_for_diagnostics(
             continue;
         }
         if let Some(report) = parse_publish_diagnostics(&message, document_uri, document_version)? {
-            latest = Some(report);
+            latest = Some((report, Instant::now()));
         }
     }
 }

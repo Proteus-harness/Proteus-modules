@@ -5,14 +5,20 @@ export function reserveToolResult(call_id, execution_call) {
     return { call_id, execution_call, message_id: randomUUID(), part_id: randomUUID() };
 }
 
+// A broker reply is an array of rows, not a list of JavaScript call arguments.
+function appendRows(target, rows) {
+    for (let index = 0, count = rows.length; index < count; index++)
+        target.push(rows[index]);
+}
+
 // A null checkpoint can leave the compacted prefix as the working array.
 // Detach only on append. A borrowed input waits for the workflow's ACK.
 export function appendModelReply(messages, progress, reply, borrowed = false) {
     if (!borrowed) {
         if (messages === progress.history_replacement) messages = messages.slice();
-        messages.push(...reply.messages);
+        appendRows(messages, reply.messages);
     }
-    progress.new_messages.push(...reply.messages);
+    appendRows(progress.new_messages, reply.messages);
     return messages;
 }
 

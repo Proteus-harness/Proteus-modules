@@ -46,25 +46,25 @@ pub(super) fn apply_byte_budget(
     max_context_bytes: usize,
 ) -> anyhow::Result<(Vec<ContextChunk>, u32)> {
     // Ranking only affects admission when a whole chunk must be dropped.
-    if let Some((_, estimate)) = chunks
-        .iter()
-        .try_fold((max_context_bytes, 0usize), |(remaining, estimate), chunk| {
+    if let Some((_, estimate)) = chunks.iter().try_fold(
+        (max_context_bytes, 0usize),
+        |(remaining, estimate), chunk| {
             let bytes = chunk.content.len();
             Some((
                 remaining.checked_sub(bytes)?,
                 estimate + super::chunk_token_estimate(bytes),
             ))
-        })
-    {
+        },
+    ) {
         return Ok((chunks, estimate as u32));
     }
 
     // Keep the original vector as the sole owner of the payload. Rank only
     // its indices, then compact it in provider order.
     let mut selected = vec![false; chunks.len()];
-    let mut ranked = Vec::new();
     let mut used = 0usize;
     let mut estimate = 0usize;
+    let mut has_unordered_score = false;
     for (index, chunk) in chunks.iter().enumerate() {
         if is_project_instruction(chunk) {
             used = used
@@ -77,17 +77,17 @@ pub(super) fn apply_byte_budget(
             estimate += super::chunk_token_estimate(chunk.content.len());
             selected[index] = true;
         } else {
-            ranked.push(index);
+            has_unordered_score |= chunk.score.is_some_and(f32::is_nan);
         }
     }
-    ranked.sort_by(|&left, &right| {
-        chunks[right]
-            .score
-            .unwrap_or(0.0)
-            .partial_cmp(&chunks[left].score.unwrap_or(0.0))
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| left.cmp(&right))
-    });
+    // Drop impossible ranking candidates once the mandatory byte count is
+    // known. Preserve the legacy comparator input for unordered scores.
+    let largest_optional = if has_unordered_score {
+        usize::MAX
+    } else {
+        max_context_bytes - used
+    };
+    let ranked = rank_optional_chunks(&chunks, &selected, largest_optional);
     for index in ranked {
         let bytes = chunks[index].content.len();
         if bytes <= max_context_bytes - used {
@@ -101,4 +101,63 @@ pub(super) fn apply_byte_budget(
     // A heavily filtered vector must not retain all its original slots.
     chunks.shrink_to_fit();
     Ok((chunks, estimate as u32))
+}
+
+fn rank_optional_chunks(
+    chunks: &[ContextChunk],
+    selected: &[bool],
+    largest_optional: usize,
+) -> Vec<usize> {
+    let mut ranked: Vec<_> = selected
+        .iter()
+        .zip(chunks)
+        .enumerate()
+        .filter_map(|(index, (&selected, chunk))| {
+            (!selected && chunk.content.len() <= largest_optional).then_some(index)
+        })
+        .collect();
+    ranked.sort_by(|&left, &right| {
+        chunks[right]
+            .score
+            .unwrap_or(0.0)
+            .partial_cmp(&chunks[left].score.unwrap_or(0.0))
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| left.cmp(&right))
+    });
+    ranked
+}
+
+#[test]
+fn ranking_ignores_evidence_larger_than_post_instruction_budget() {
+    use serde_json::json;
+    let mut chunks = vec![
+        ContextChunk::new("instructions", "r".repeat(1000))
+            .with_metadata(json!({"provider": "project_instructions"})),
+    ];
+    // These fit the original 1008-byte budget alone, but never fit next
+    // to mandatory instructions. Score alone cannot make them admissible.
+    chunks.extend(
+        (0..8192).map(|i| ContextChunk::new(i.to_string(), "x".repeat(64)).with_score(0.9)),
+    );
+    let first = chunks.len();
+    chunks.extend([
+        ContextChunk::new("first", "abcd").with_score(0.0),
+        ContextChunk::new("empty", "").with_score(0.5),
+        ContextChunk::new("second", "efgh").with_score(0.7),
+        ContextChunk::new("does-not-fit-after", "zz").with_score(-1.0),
+    ]);
+    let mut admitted = vec![false; chunks.len()];
+    admitted[0] = true;
+    let ranked = rank_optional_chunks(&chunks, &admitted, 8);
+    assert_eq!(ranked.len(), 4);
+    assert_eq!(ranked, [first + 2, first + 1, first, first + 3]);
+    let (retained, estimate) = apply_byte_budget(chunks, 1008).unwrap();
+    assert_eq!(
+        retained
+            .iter()
+            .map(|row| row.source.as_str())
+            .collect::<Vec<_>>(),
+        ["instructions", "first", "empty", "second"],
+    );
+    assert_eq!(estimate, super::token_estimate(&retained));
 }

@@ -8,6 +8,7 @@ fn turn() -> TurnScaffold {
         checkpoint_tail: Vec::new(),
         instructions: Vec::new(),
         current_user_message_id: current.id,
+        current_user_position: Some(1),
         persistent_messages: vec![
             CanonicalMessage::text(MessageRole::Assistant, "old answer"),
             current,
@@ -113,4 +114,26 @@ fn failure_during_preparation_includes_only_the_accepted_reports() {
     turn.compactions.push(pending);
     let failure = turn.failure(ProcessModuleError::new("cancelled before checkpoint"));
     assert_eq!(failure.history, Some(accepted));
+}
+
+#[test]
+fn repeated_append_checkpoints_do_not_rescan_the_opening_history() {
+    use crate::history::ANCHOR_SEARCHED_ROWS;
+    let initial = turn();
+    let mut input = crate::tests::workflow_input("current request");
+    input.history =
+        std::iter::repeat_with(|| CanonicalMessage::text(MessageRole::Assistant, "old"))
+            .take(12_000)
+            .chain(initial.persistent_messages)
+            .collect();
+    let mut host = FakeHost::default();
+    let mut turn = TurnScaffold::begin_persistent(&mut host, &mut input).unwrap();
+    ANCHOR_SEARCHED_ROWS.with(|rows| rows.set(0));
+    for _ in 0..32 {
+        turn.append_shared_messages([CanonicalMessage::text(MessageRole::Assistant, "result")]);
+        turn.checkpoint(&host, &[]).unwrap();
+    }
+    let output = turn.finish(&mut host, "done".into(), Value::Null).unwrap();
+    assert_eq!(output.new_messages.len(), 32);
+    ANCHOR_SEARCHED_ROWS.with(|rows| assert_eq!(rows.get(), 0));
 }

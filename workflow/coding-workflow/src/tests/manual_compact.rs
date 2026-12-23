@@ -210,3 +210,45 @@ fn resuming_a_command_skips_pre_turn_and_keeps_the_normal_follow_up() {
     assert_eq!(output.compactions[0].reason.as_deref(), Some("codex_loop"));
     assert_eq!(output.output.text, "finished");
 }
+
+#[test]
+fn stop_while_preparing_never_publishes_the_returned_compaction() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    for valid in [true, false] {
+        let mut input = enabled("/compact");
+        input.history.insert(
+            0,
+            CanonicalMessage::text(MessageRole::Assistant, "accepted history"),
+        );
+        let target = ContextPreparationTarget {
+            execution_id: input.runtime.execution_id,
+            revision: 19,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut host = FakeHost {
+            preparation_target: Some(target),
+            checkpoint_prefix: Some(input.history.clone()),
+            cancelled: Some(Arc::clone(&cancel)),
+            observe_rows: Some(Box::new(move |stage, _| {
+                if stage == "prepare" {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            })),
+            ..Default::default()
+        }
+        .with_compaction_outputs(vec![ContextPreparationOutput::changed(
+            if valid { vec![summary()] } else { Vec::new() },
+            Some("not admitted".into()),
+        )]);
+        let failure = CodingCodexLoopWorkflow.run(input, &mut host).unwrap_err();
+        assert_eq!(failure.message, "turn canceled by client");
+        assert!(failure.history.is_none());
+        assert_eq!(host.compactions.lock().unwrap().len(), 1);
+        assert!(host.checkpoints.lock().unwrap().is_empty());
+        assert!(host.checkpoints_at_finish.lock().unwrap().is_empty());
+        assert!(host.requests.lock().unwrap().is_empty());
+    }
+}

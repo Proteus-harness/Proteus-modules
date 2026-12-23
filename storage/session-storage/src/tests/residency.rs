@@ -203,3 +203,112 @@ fn oversized_display_hands_off_verified_pages_and_wakes_without_replay() {
     assert!(current[0].parts.is_cold());
     assert_eq!(crate::diagnostics::get().decoded, 0);
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn mixed_history_wakes_for_usage_and_append_without_replay() {
+    use proteus_contracts::contracts::UsageSummaryQuery;
+    let (mut f, snapshot, usage) = mixed_request_fixture();
+    f.service
+        .execute(Request::ReleaseSnapshot { snapshot })
+        .unwrap();
+    let query = UsageSummaryQuery {
+        window: 2,
+        split: 100,
+        models: vec!["ordinary".into(), "archived".into()],
+    };
+    let expected = query.summarize(&usage.requests);
+    // Exceed the checkpoint limit, then the hot budget in inline rows alone.
+    for i in 0..7 {
+        f.append_owned(vec![output(
+            &i.to_string(),
+            SESSION_STORAGE_PAGE_BYTE_BUDGET,
+        )]);
+    }
+    let small = "s".repeat(1023);
+    for _ in 0..5 {
+        f.append_owned((0..1024).map(|_| text(&small)).collect());
+    }
+    f.append_owned(vec![text(&"t".repeat(1 << 20))]);
+    let before = f.snapshot();
+    let hash = before.content_sha256.clone();
+    f.service
+        .execute(Request::ReleaseSnapshot { snapshot: before })
+        .unwrap();
+    let sleep = Request::HibernateWriter {
+        lease: f.lease.clone(),
+    };
+    crate::diagnostics::reset();
+    for _ in 0..2 {
+        f.service.execute(sleep.clone()).unwrap();
+        let snapshot = f.snapshot();
+        assert_eq!(snapshot.content_sha256, hash);
+        assert_eq!(snapshot.revision, f.revision);
+        assert_eq!(
+            f.service
+                .usage_summary(&snapshot, &query, &|| false)
+                .unwrap(),
+            expected
+        );
+        f.service
+            .execute(Request::ReleaseSnapshot { snapshot })
+            .unwrap();
+        assert_eq!(crate::diagnostics::get().decoded, 0);
+    }
+    f.service.execute(sleep).unwrap();
+    f.append_owned(vec![text("next")]);
+    let rows = history(&f);
+    assert!(rows.iter().filter(|r| r.parts.is_cold()).count() >= 7);
+    assert_eq!(rows.last().unwrap().display_text(), "next");
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn paged_retention_charges_hot_rows_from_one_kib_and_requires_a_cold_page() {
+    use crate::fold::Fold;
+    let session_id = new_session_id();
+    let thread_id = Some(new_thread_id());
+    let append = |fold: &mut Fold, sizes: &[usize]| {
+        let previous_revision = fold.revision().history_revision;
+        let record = JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq: fold.session_seq + 1,
+            timestamp_ms: 1,
+            session_id,
+            execution_id: None,
+            thread_id,
+            turn_id: None,
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision,
+                new_revision: previous_revision + 1,
+                mutation: HistoryMutationKind::Append,
+                messages: sizes.iter().map(|&n| text(&"x".repeat(n))).collect(),
+                compaction: None,
+                tool_results: vec![],
+            }),
+        };
+        fold.apply(session_id, &record).unwrap();
+    };
+    let mut fold = Fold::default();
+    let half = SESSION_STORAGE_PAGE_BYTE_BUDGET / 2;
+    append(&mut fold, &[half]);
+    fold.evict_history();
+    assert!(!fold.can_keep_paged()); // paging ran but nothing was spilled
+    append(&mut fold, &[half, 1024, 1023, half]);
+    fold.evict_history();
+    assert!(fold.can_keep_paged());
+    append(&mut fold, &[1]);
+    assert!(!fold.can_keep_paged()); // new row has not been measured yet
+    fold.evict_history();
+    let rows = fold.validation.history();
+    assert!(rows[..3].iter().all(|r| r.parts.is_cold()));
+    assert!(rows[3..].iter().all(|r| !r.parts.is_cold()));
+    // Pin decoded bodies to model a partially paged fold. The first page
+    // stays cold, so the byte budget alone decides whether to retain it.
+    let _ = rows[1].parts.as_slice();
+    assert!(fold.can_keep_paged()); // exactly the budget, plus two inline rows
+    let _ = rows[2].parts.as_slice();
+    assert!(!fold.can_keep_paged()); // 1024 more bytes are chargeable
+}

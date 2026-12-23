@@ -34,6 +34,20 @@ pub(super) struct Cache {
 struct Index {
     entries: HashMap<MessageId, Arc<Entry>>,
     primed: Option<(ExecutionAttribution, u64)>,
+    // None until a committed restart file has been written or validated.
+    lag: Option<restart::Lag>,
+}
+
+impl Index {
+    fn reuses(&self, entries: &HashMap<MessageId, Arc<Entry>>) -> bool {
+        self.primed.is_none()
+            && self.entries.len() == entries.len()
+            && entries.iter().all(|(id, entry)| {
+                self.entries
+                    .get(id)
+                    .is_some_and(|prior| Arc::ptr_eq(prior, entry))
+            })
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -154,8 +168,8 @@ impl Cache {
         } else {
             Arc::default()
         };
-        let mut matched = HashSet::new();
-        let mut seen = HashSet::new();
+        let mut matched = HashSet::with_capacity(index.entries.len().min(rows.len()));
+        let mut seen = HashSet::with_capacity(rows.len());
         let mut hidden: Vec<Range<usize>> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             if !seen.insert(row.id)
@@ -223,6 +237,16 @@ impl Cache {
     /// Only actual bodies can create a new entry. Unchanged references reuse
     /// the already verified entry without hashing or copying any transcript.
     pub(super) fn remember(&self, store: &Store, messages: &[CanonicalMessage], scan: &Scan) {
+        // plan + commit proved every omitted group remains excluded. If they
+        // account for the entire draft, keep the verified index as-is.
+        let previous = self.get(store.path());
+        if scan.omitted.len() == store.memory.exclude.len()
+            && previous
+                .as_ref()
+                .is_some_and(|old| old.reuses(&scan.omitted))
+        {
+            return;
+        }
         let excluded: HashSet<_> = store.memory.exclude.iter().collect();
         let mut index = Index::default();
         let mut rows_left = MAX_ROWS;
@@ -236,7 +260,22 @@ impl Cache {
             let entry = if let Some(entry) = scan.omitted.get(&first) {
                 Arc::clone(entry)
             } else if let Some(entry) = Entry::new(block, group, calls_left) {
-                Arc::new(entry)
+                // Rows newly excluded during this turn still arrive as bodies.
+                // Reuse only after rechecking eligibility, ID, order and digests.
+                match previous.as_ref().and_then(|old| old.entries.get(&first)) {
+                    Some(old)
+                        if old.block.id == entry.block.id
+                            && old.rows.len() == entry.rows.len()
+                            && old
+                                .rows
+                                .iter()
+                                .zip(&entry.rows)
+                                .all(|(a, b)| a.id == b.id && a.digest == b.digest) =>
+                    {
+                        Arc::clone(old)
+                    }
+                    _ => Arc::new(entry),
+                }
             } else {
                 continue;
             };
@@ -249,20 +288,18 @@ impl Cache {
         }
         // A normal step reuses the same immutable entries. Do not write a
         // multi-MiB file for every call or simply because notes changed.
-        let previous = self.get(store.path());
-        let unchanged = previous.as_ref().is_some_and(|old| {
-            old.primed.is_none()
-                && old.entries.len() == index.entries.len()
-                && index.entries.iter().all(|(id, entry)| {
-                    old.entries
-                        .get(id)
-                        .is_some_and(|prior| Arc::ptr_eq(prior, entry))
-                })
-        });
-        if !unchanged && (previous.is_some() || !index.entries.is_empty()) {
+        if let Some(old) = &previous {
+            if old.reuses(&index.entries) {
+                return;
+            }
+            index.lag = restart::Lag::extend(old, &index);
+        }
+        if index.lag.is_none() && (previous.is_some() || !index.entries.is_empty()) {
             // A read-only filesystem, a full disk or a cache miss is not a
             // failed turn. The next worker can always prime from history.
-            let _ = restart::save(store, &index);
+            index.lag = restart::save(store, &index)
+                .ok()
+                .map(|()| Default::default());
         }
         if let Ok(mut locked) = self.ready.lock() {
             *locked =
@@ -311,7 +348,7 @@ impl Scan {
             messages.len()
         };
         let mut calls = HashSet::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(messages.len());
         let mut start = 0;
         while start < messages.len() {
             let message = &messages[start];
@@ -376,7 +413,7 @@ impl Scan {
         }
         let mut occurrences = blocks::Occurrences::default();
         let mut end = 0;
-        let mut ids = HashSet::new();
+        let mut ids = HashSet::with_capacity(scan.blocks.len());
         scan.blocks.sort_unstable_by_key(|b| b.range.start);
         for block in &mut scan.blocks {
             if block.range.start < end {
