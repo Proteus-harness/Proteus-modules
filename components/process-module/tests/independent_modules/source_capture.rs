@@ -187,7 +187,7 @@ async fn optin_capture_catalog_schema_and_raw_range_work_in_real_standalone_and_
                 expected_catalog = Some(catalog);
             }
             if let Some(expected) = &expected_manifest {
-                assert_eq!(&manifest, expected);
+                assert_same_manifest(manifest, expected, id);
             } else {
                 expected_manifest = Some(manifest);
             }

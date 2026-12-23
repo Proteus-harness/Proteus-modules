@@ -63,6 +63,19 @@ fn connect(
     )
 }
 
+// Compare every advertised field except the value of the per-connection nonce.
+// Both brokers must have negotiated valid, independent history scopes.
+fn assert_same_manifest(mut actual: Value, expected: &Value, identity: &str) {
+    use proteus_module_protocol::v1::history::{REF_FEATURE, Scope};
+    let offer = &mut actual["_meta"][REF_FEATURE];
+    let other = &expected["_meta"][REF_FEATURE];
+    let scope = Scope::from_offer(offer).expect("worker history scope");
+    let baseline = Scope::from_offer(other).expect("reference history scope");
+    assert!(scope != baseline, "{identity}: repeated history scope");
+    offer.clone_from(other);
+    assert_eq!(&actual, expected, "{identity}");
+}
+
 async fn invoke(
     worker: &ComponentBroker,
     target: &ProcessComponentExportRef,
@@ -183,10 +196,10 @@ async fn every_independent_package_preserves_manifests_and_tool_catalogs() {
         }
         let baseline = connect(reference, workspace.path(), &exports)
             .unwrap_or_else(|error| panic!("reference {identity}: {error:#}"));
-        assert_eq!(
+        assert_same_manifest(
             serde_json::to_value(&manifest).unwrap(),
-            serde_json::to_value(baseline.manifest().unwrap()).unwrap(),
-            "{identity}"
+            &serde_json::to_value(baseline.manifest().unwrap()).unwrap(),
+            identity,
         );
         for export in &manifest.exports {
             let target = ProcessComponentExportRef {

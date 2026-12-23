@@ -867,9 +867,25 @@ fn dispatch_workflow_callback(
             ))
         }
         proteus_contracts::contracts::WORKFLOW_HOST_CHECKPOINT_HISTORY_METHOD => {
-            let checkpoint: proteus_contracts::contracts::WorkflowHistoryCheckpoint =
-                serde_json::from_value(request.params)
-                    .map_err(|error| ProcessModuleRpcError::new(-32602, error.to_string()))?;
+            use proteus_contracts::contracts::{
+                WorkflowCheckpointAppend, WorkflowCheckpointPrefix, WorkflowHistoryCheckpoint,
+            };
+            // This single-turn host always returns a full ACK without a revision,
+            // so the worker must not reuse any previously proposed prefix.
+            let mut params = request.params;
+            let marker = params
+                .as_object_mut()
+                .and_then(|params| params.remove("checkpoint_append"))
+                .expect("negotiated append proposal");
+            let append: WorkflowCheckpointAppend = serde_json::from_value(marker).unwrap();
+            let checkpoint: WorkflowHistoryCheckpoint = serde_json::from_value(params)
+                .map_err(|error| ProcessModuleRpcError::new(-32602, error.to_string()))?;
+            assert!(append.base.is_none());
+            assert!(checkpoint.history.history_replacement.is_none());
+            assert_eq!(
+                append.proposed,
+                WorkflowCheckpointPrefix::of(&checkpoint.history.new_messages).unwrap()
+            );
             assert!(!checkpoint.history.new_messages.is_empty());
             assert!(checkpoint.tool_results.is_empty());
             let messages = checkpoint

@@ -182,7 +182,8 @@ async fn subscription_catalog_crosses_real_worker_and_updates_app_selection() {
         "discovered-a",
         json!({"access_token":"catalog-access","refresh_token":"catalog-refresh",
                "account_id":"catalog-account","expires_at":u64::MAX / 2}),
-        json!({"base_url":base_url,
+        // Catalog levels are selectable only when the adapter can send effort.
+        json!({"base_url":base_url, "capabilities":{"supports_reasoning_config":true},
                "quota_url":format!("{base_url}/wham/usage"),"client_version":CLIENT_VERSION}),
         None,
     )
