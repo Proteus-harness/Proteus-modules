@@ -57,6 +57,15 @@ pub(super) fn removable_bytes(
 }
 
 impl Previous {
+    pub fn defer_review(&self, advice: &mut Advice, window: Option<u32>) {
+        advice.notice = None;
+        advice.target_band = if window == self.window_tokens {
+            self.target_band
+        } else {
+            0
+        };
+    }
+
     pub fn baseline(
         &self,
         request: &CanonicalModelRequest,

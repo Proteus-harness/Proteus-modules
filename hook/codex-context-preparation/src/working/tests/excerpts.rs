@@ -38,13 +38,13 @@ fn original_output(s: &Session, projected: &str) -> PathBuf {
 fn steering_never_leaves_the_request_and_only_the_output_is_archived() {
     let s = Session::new();
     let text = format!(
-        "Process exited with code 7\nOutput:\n{}end",
+        "Process exited with code 0\nOutput:\n{}end",
         "中😀".repeat(8000)
     );
     let [a, b] = exchange(
         "a",
         &text,
-        json!({"exited":true,"exit_code":7,"private":"opaque"}),
+        json!({"exited":true,"exit_code":0,"private":"opaque"}),
     );
     let rows = [
         CanonicalMessage::text(MessageRole::User, "first"),
@@ -66,7 +66,7 @@ fn steering_never_leaves_the_request_and_only_the_output_is_archived() {
     let short = result(row);
     assert_eq!(short.metadata, result(&rows[3]).metadata);
     assert!(
-        short.output.starts_with("Process exited with code 7") && short.output.ends_with("end")
+        short.output.starts_with("Process exited with code 0") && short.output.ends_with("end")
     );
     assert!(short.output.len() < 17_000);
     let archive = original_output(&s, &short.output);
@@ -122,7 +122,8 @@ fn parallel_process_requires_matching_generation_and_handle_not_rendered_status(
     assert!(blocks::scan(&rows).iter().all(|b| b.range.start > 4));
     rows[5].parts[0].payload = call(42);
     let view = project_rows(&s, &rows);
-    assert!(result(&view[5]).output.contains("middle omitted"));
+    // The exit allows explicit retirement, not a retroactive rewrite.
+    assert_eq!(view[5], rows[4]);
     assert_eq!(view[7], rows[6]);
     assert_eq!(blocks::scan(&rows)[0].range, 1..5);
     let id = s.first()["id"].clone();
@@ -180,35 +181,70 @@ fn do_not_excerpt_protected_ambiguous_failed_or_unconfirmed_results() {
 }
 
 #[test]
-fn batch_cut_preserves_recent_output_decisions_and_prefix_until_next_batch() {
+fn prior_views_survive_64_and_96_tools_without_rewriting_the_prefix() {
     let s = Session::new();
-    let mut rows = vec![
-        CanonicalMessage::text(MessageRole::User, "first"),
-        CanonicalMessage::text(MessageRole::Assistant, "decision"),
-    ];
-    for n in 0..64 {
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "first")];
+    let mut previous = Vec::<CanonicalMessage>::new();
+    for n in 0..97 {
+        let bytes = [6_000, 16_000, 26_000, 4_096][n % 4];
         rows.extend(exchange(
             &n.to_string(),
-            &"z".repeat(6000),
+            &"z".repeat(bytes),
             json!({"exited":true}),
         ));
+        if ![0, 1, 2, 3, 62, 63, 64, 94, 95, 96].contains(&n) {
+            continue;
+        }
+        let view = project_rows(&s, &rows);
+        // Transient budget warnings may disappear. Compare every actual
+        // payload, including first-view excerpts, across worker reopens.
+        for (x, y) in previous.iter().zip(&view) {
+            assert_eq!(
+                x.parts[0].payload,
+                y.parts[0].payload,
+                "after {} tools",
+                n + 1
+            );
+        }
+        assert_eq!(view[3], rows[2]);
+        if n >= 2 {
+            assert!(result(&view[5]).output.len() < 8300);
+            assert!(result(&view[7]).output.len() < 16500);
+        }
+        previous = view[..rows.len() + 1].to_vec();
     }
+    let index = fs::read_to_string(s.path("index.jsonl")).unwrap();
+    let entries: Vec<Value> = index
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    // Last call has no following model response yet, hence no index row.
+    assert_eq!(entries.len(), 96);
+    assert!(entries[..65].iter().all(|x| x["keepRecent"] == false));
+    assert!(entries[65..].iter().all(|x| x["keepRecent"] == true));
+}
+
+#[test]
+fn initial_size_uses_local_evidence_and_respects_diagnostics_and_opt_out() {
+    let s = Session::new();
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "first")];
+    let repeated = "same line\n".repeat(800);
+    rows.extend(reading("a", "cat f", &repeated));
+    rows.extend(reading("b", "cat g # CCM_FULL", &"d".repeat(30_000)));
+    rows.extend(exchange(
+        "c",
+        &"error".repeat(6000),
+        json!({"exited":true,"exit_code":1}),
+    ));
+    rows.extend(exchange(
+        "d",
+        &"late".repeat(8000),
+        json!({"exited":true,"timed_out":true}),
+    ));
     let view = project_rows(&s, &rows);
-    assert_eq!(s.json("meter.json")["excerptedResults"], 32);
-    assert!(s.first()["keepRecent"] == true);
-    assert!(result(&view[4]).output.len() < 1700);
-    assert_eq!(&view[67..], &rows[66..]);
-    assert!(
-        s.json("meter.json")["estimatedSelectableTokens"]
-            .as_u64()
-            .unwrap()
-            < 16_000
-    );
-    rows.extend(exchange("65", "x", json!({"exited":true})));
-    let again = project_rows(&s, &rows);
-    for (x, y) in view[1..].iter().zip(&again[1..]) {
-        assert_eq!(x.parts[0].payload, y.parts[0].payload);
-    }
+    assert!(result(&view[3]).output.len() < 1700);
+    assert_eq!(&view[4..], &rows[3..]);
+    assert_eq!(s.json("meter.json")["excerptedResults"], 1);
 }
 
 #[test]
@@ -244,7 +280,7 @@ fn different_commands_overlapping_ranges_warn_once_without_echo_or_crossing_user
 #[test]
 fn preflight_uses_a_verified_window_and_never_compacts_a_preview() {
     use proteus_contracts::model_standard::ModelCapabilities;
-    let [a, b] = exchange("a", &"row\n".repeat(20_000), json!({"exited":true}));
+    let [a, b] = exchange("a", &"row!".repeat(20_000), json!({"exited":true}));
     let rows = vec![
         CanonicalMessage::text(MessageRole::User, "question"),
         a,
@@ -370,7 +406,7 @@ fn identical_read_recovers_only_the_new_result_and_replays_its_view() {
     assert_eq!(view[8], rows[7]);
     assert_eq!(result(&view[3]), result(&first[3]));
     assert_eq!(s.json("meter.json")["recoveredRead"], true);
-    // The full copies still age out of the recent tail in a single batch.
+    // No age-based rewrite, including deliberately recovered full copies.
     for i in 3..64 {
         rows.extend(exchange(
             &format!("filler-{i}"),
@@ -379,8 +415,9 @@ fn identical_read_recovers_only_the_new_result_and_replays_its_view() {
         ));
     }
     let aged = project_rows(&s, &rows);
-    assert!(result(&aged[5]).output.contains("middle omitted"));
-    assert!(result(&aged[8]).output.contains("middle omitted"));
+    assert_eq!(aged[5], original[4]);
+    assert_eq!(aged[8], rows[7]);
+    assert_eq!(result(&aged[3]), result(&first[3]));
 }
 
 #[test]
@@ -449,7 +486,12 @@ fn reread_requires_the_same_plain_command_location_and_complete_body() {
         }
         rows.extend([a, b]);
         let view = project_rows(&s, &rows);
-        assert!(result(&view[5]).output.contains("middle omitted"), "{case}");
+        if case == "nonzero" {
+            assert_eq!(view[5], rows[4]);
+            assert_eq!(s.json("meter.json")["recoveredRead"], false);
+        } else {
+            assert!(result(&view[5]).output.contains("middle omitted"), "{case}");
+        }
     }
 }
 
@@ -681,4 +723,136 @@ fn unified_exec_capture_headers_are_verified_and_only_the_body_is_compared() {
         assert_eq!(result(&view[3]), result(&first[3]));
         assert_eq!(view[5] == rows[4], case == "same", "{case}");
     }
+}
+
+#[test]
+fn review_uses_newest_unique_visible_reads_and_never_edits_the_selection() {
+    let s = Session::new();
+    let mut rows = vec![CanonicalMessage::text(
+        MessageRole::User,
+        "u".repeat(240_000),
+    )];
+    for i in 0..85 {
+        let cmd = match i {
+            48 | 50 => "cat same".to_string(),
+            _ => format!("cat f{i}"),
+        };
+        let body = match i {
+            46 => format!("error: problem\n{}", "e".repeat(8000)),
+            47 => "y".repeat(28_000), // already excerpted
+            _ => "x".repeat(8000),
+        };
+        rows.extend(reading(&format!("read{i}"), &cmd, &body));
+    }
+    let model = project_rows(&s, &rows);
+    let meter = s.json("meter.json");
+    let review = &meter["cacheReview"];
+    assert_eq!(review["blocks"], 25);
+    assert!(review["savedTokens"].as_u64().unwrap() >= 50_000);
+    assert!(review["replayTokens"].as_u64().unwrap() >= 64_000);
+    assert!(
+        review["coldRequestsAt20x"].as_u64().unwrap()
+            > review["paybackRequestsAt20x"].as_u64().unwrap()
+    );
+    let index = fs::read_to_string(s.path("index.jsonl")).unwrap();
+    let selected: Vec<_> = index
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            (entry["reviewCandidate"] == true).then_some(i)
+        })
+        .collect();
+    let expected: Vec<usize> = (24..53).filter(|n| ![46, 47, 48, 50].contains(n)).collect();
+    assert_eq!(selected, expected);
+    assert!(
+        serde_json::to_string(model.last().unwrap())
+            .unwrap()
+            .contains("pay back")
+    );
+    assert_eq!(s.json("work/memory.json")["exclude"], json!([]));
+    assert_eq!(s.json("last-good.json")["exclude"], json!([]));
+    // Hide a recent batch explicitly. Earlier still-visible results move into
+    // the protected window. Neither the draft nor the old payloads are edited.
+    let ids = blocks::scan(&rows)
+        .into_iter()
+        .skip(69)
+        .map(|b| b.id)
+        .collect::<Vec<_>>();
+    s.edit(|m| m["exclude"] = json!(ids));
+    project_rows(&s, &rows);
+    let index = fs::read_to_string(s.path("index.jsonl")).unwrap();
+    for (i, line) in index.lines().enumerate() {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(entry["keepRecent"], (38..69).contains(&i), "row {i}");
+        if i >= 38 {
+            assert!(entry.get("reviewCandidate").is_none());
+        }
+    }
+}
+
+#[test]
+fn warm_prefix_defers_small_review_on_growth_and_retry_but_not_safety() {
+    let s = Session::new();
+    let mut rows = vec![CanonicalMessage::text(
+        MessageRole::User,
+        "u".repeat(32_000),
+    )];
+    for i in 0..54 {
+        rows.extend(exchange(
+            &i.to_string(),
+            &"x".repeat(8000),
+            json!({"exited":true}),
+        ));
+    }
+    project_rows(&s, &rows);
+    assert_eq!(s.json("meter.json")["targetBand"], 0);
+    rows.extend(exchange("next", "ok", json!({"exited":true})));
+    let mut req = request(&rows);
+    req.limits.max_input_tokens = None;
+    req.metadata = json!({(super::super::excerpts::CAPABILITY):true,"proteus/per_result_projection_v1":true,
+        "previous_model_usage":{"resultId":rows.last().unwrap().id,"inputTokens":145000,"cachedInputTokens":144000}});
+    for _ in 0..2 {
+        let view = measured(&s, &req);
+        let meter = s.json("meter.json");
+        assert!(meter["estimatedSelectableTokens"].as_u64().unwrap() > 40_000);
+        assert!(meter["cacheReview"].is_null());
+        assert_eq!(meter["targetBand"], 0);
+        assert!(
+            !serde_json::to_string(&view)
+                .unwrap()
+                .contains("Working budget")
+        );
+    }
+    req.limits.max_input_tokens = Some(140_000);
+    let view = measured(&s, &req);
+    assert!(
+        serde_json::to_string(view.last().unwrap())
+            .unwrap()
+            .contains("80% full")
+    );
+}
+
+#[test]
+fn no_soft_prune_for_repeated_reads_without_usage_even_at_crossings() {
+    let s = Session::new();
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "first")];
+    for i in 0..98 {
+        rows.extend(reading(&format!("r{i}"), "cat same", &"z".repeat(6000)));
+    }
+    let mut req = request(&rows);
+    req.metadata[super::super::excerpts::CAPABILITY] = json!(true);
+    req.limits.max_input_tokens = Some(200_000);
+    let output = measured(&s, &req);
+    let meter = s.json("meter.json");
+    assert!(meter["estimatedSelectableTokens"].as_u64().unwrap() > 50_000);
+    assert!(meter["cacheReview"].is_null());
+    assert_eq!(meter["targetBand"], 0);
+    assert_eq!(output.last(), rows.last());
+    req.limits.max_input_tokens = Some(170_000);
+    assert!(
+        serde_json::to_string(measured(&s, &req).last().unwrap())
+            .unwrap()
+            .contains("80% full")
+    );
 }

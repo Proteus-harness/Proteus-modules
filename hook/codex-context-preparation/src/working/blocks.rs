@@ -1,7 +1,8 @@
 //! Read-only projection of the unfiltered request. Only complete, unambiguous
 //! conversation segments may be excluded. No journal or message is modified.
 mod completed;
-pub(super) use completed::{Exchange, completed, exchanges};
+use completed::completed;
+pub(super) use completed::{Exchange, exchanges};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -134,7 +135,7 @@ fn has_calls(message: &CanonicalMessage) -> bool {
 // An adapter may split a single model response into a private prelude and
 // a visible item. Only the immediately adjacent, model-only prelude follows
 // its owner. No checkpoints, context, user data or standalone index entries.
-fn prelude(message: &CanonicalMessage) -> bool {
+pub(super) fn prelude(message: &CanonicalMessage) -> bool {
     message.role == MessageRole::Assistant
         && message.tool_call_id.is_none()
         && !message.parts.is_empty()

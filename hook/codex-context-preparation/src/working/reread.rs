@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 
 pub(super) const MAX_BYTES: usize = 32_000;
-const BULK: usize = 8;
+pub(super) const BULK: usize = 8;
 
 // Only opaque receipt IDs survive a request. In particular an archive file
 // alone is not a receipt: preflight may have written it without a model call.
@@ -214,4 +214,60 @@ fn small_batch(messages: &[CanonicalMessage], at: usize) -> bool {
         .count()
         + messages[at..].iter().take_while(tools).take(BULK).count()
         < BULK
+}
+
+// Only suggest a whole, isolated read. Count peers even when they are too
+// recent or shortened: a repeat is evidence that this source still matters.
+#[derive(Default)]
+pub(super) struct Singles<'a>(HashMap<Command<'a>, Option<usize>>);
+
+impl<'a> Singles<'a> {
+    pub fn observe(
+        &mut self,
+        read: &Read<'a>,
+        pair: &Exchange<'a>,
+        group: Option<&super::Block>,
+        original: &[CanonicalMessage],
+    ) {
+        let candidate = group
+            .filter(|b| {
+                b.is_local()
+                    && b.range.start <= pair.start
+                    && original[b.range.start..pair.start]
+                        .iter()
+                        .all(super::blocks::prelude)
+                    && pair.end == pair.start + 1
+                    && b.range.end == pair.end + 1
+                    && original[pair.start].parts.len() == 1
+                    && !read.body.is_empty()
+                    && read.body.len() <= MAX_BYTES
+                    && !read.body.lines().any(|line| {
+                        let line = line.trim_start();
+                        [
+                            "error:",
+                            "error[",
+                            "fatal:",
+                            "panic:",
+                            "Traceback (",
+                            "FAILED",
+                            "Exception:",
+                        ]
+                        .iter()
+                        .any(|s| line.starts_with(s))
+                    })
+            })
+            .map(|b| b.range.start);
+        self.0
+            .entry(read.command)
+            .and_modify(|entry| *entry = None)
+            .or_insert(candidate);
+    }
+
+    pub fn into_candidates(self, plan: &super::excerpts::Plan) -> std::collections::HashSet<usize> {
+        self.0
+            .into_values()
+            .flatten()
+            .filter(|i| !plan.keep.contains(i) && !plan.savings.contains_key(i))
+            .collect()
+    }
 }

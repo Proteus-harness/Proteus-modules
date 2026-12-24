@@ -491,6 +491,8 @@ impl Store {
             end: usize,
             terminal_unavailable: bool,
             keep_recent: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            review_candidate: bool,
             visible_bytes: usize,
         }
         let excluded = self.memory.exclude.iter().collect::<HashSet<_>>();
@@ -509,6 +511,7 @@ impl Store {
                     end: block.range.end,
                     terminal_unavailable: block.unbound,
                     keep_recent: plan.keep.contains(&first),
+                    review_candidate: !hidden && plan.review.contains(&first),
                     visible_bytes: if hidden {
                         0
                     } else {

@@ -17,6 +17,9 @@ const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 pub(super) struct Plan {
     pub keep: HashSet<usize>,
     pub savings: HashMap<usize, usize>,
+    // Offsets into the verified original, never an instruction to hide rows.
+    pub eligible: HashSet<usize>,
+    pub review: HashSet<usize>,
     pub count: usize,
     pub bytes: usize,
     pub unavailable: usize,
@@ -48,28 +51,59 @@ fn excerpt(result: &ToolResult, id: &str, side: usize) -> CanonicalPart {
     )
 }
 
-// Roll over at most once per batch, never rewrite the oldest surviving prefix
-// on every append. Count original tool rows, including indexed placeholders.
-fn boundaries(original: &[CanonicalMessage]) -> (usize, usize) {
-    let total = original
+// Like CCM v13 (Kiwunaka/codex-context-manager, 6133fb8), select a
+// view on first presentation. Only immutable evidence up to this result can
+// affect its size. In particular the recent boundary is not a display rule.
+fn first_view(
+    original: &[CanonicalMessage],
+    pair: &blocks::Exchange<'_>,
+    plain: bool,
+) -> Option<usize> {
+    let text = pair.result.output.as_str();
+    if text.len() <= 4096 {
+        return None;
+    }
+    let args = &pair.call.args;
+    if ["cmd", "command"]
         .iter()
-        .filter(|m| m.role == MessageRole::Tool)
-        .count();
-    let recent = total.saturating_sub(RECENT);
-    let cutoff = recent / RECENT * RECENT;
-    let at = |n: usize| {
-        if n == 0 {
-            0
-        } else {
-            original
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.role == MessageRole::Tool)
-                .nth(n - 1)
-                .map_or(0, |(i, _)| i + 1)
+        .any(|k| args[*k].as_str().is_some_and(|s| s.contains("# CCM_FULL")))
+    {
+        return None;
+    }
+    if plain {
+        // Use only preceding members of a parallel drain: appending a peer
+        // must not retroactively change a result that has already been sent.
+        let bulk = original[..pair.end]
+            .iter()
+            .rev()
+            .take_while(|m| m.role == MessageRole::Tool)
+            .take(reread::BULK - 1)
+            .count()
+            == reread::BULK - 1;
+        if bulk || repetitive(text) {
+            return Some(768);
         }
+        if text.len() > 12 * 1024 && text.len() <= 24 * 1024 && pair.call.name != "read_file" {
+            return Some(4096);
+        }
+    }
+    (text.len() > 24 * 1024).then_some(8192)
+}
+
+// Shorten an identical line run, not a diagnostic with an unusual middle.
+fn repetitive(text: &str) -> bool {
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return false;
     };
-    (at(recent), at(cutoff))
+    let mut count = 1;
+    for line in lines {
+        if line != first {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 8
 }
 
 pub(super) fn apply(
@@ -79,11 +113,20 @@ pub(super) fn apply(
     store: &Store,
 ) -> Plan {
     let mut plan = Plan::default();
-    let (recent, cutoff) = boundaries(original);
-    // Suggestions protect recent evidence and decisions. Never silently
-    // override an explicit restore or an existing accepted exclusion.
+    // Protect the most recent *visible* evidence, even after exclusions.
+    let visible_ids: HashSet<_> = visible.iter().map(|m| m.id).collect();
+    let recent = original
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == MessageRole::Tool && visible_ids.contains(&m.id))
+        .nth(RECENT - 1)
+        .map_or(0, |(i, _)| i);
     let mut answers = 0;
     for block in blocks.iter().rev() {
+        if !visible_ids.contains(&original[block.range.start].id) {
+            continue;
+        }
         let keep = if block.label == "assistant" {
             answers += 1;
             answers <= 2
@@ -94,6 +137,7 @@ pub(super) fn apply(
             plan.keep.insert(block.range.start);
         }
     }
+    drop(visible_ids);
     let counts = blocks::counts(original);
     let pairs = blocks::exchanges(original, &counts);
     let previous = store.short_reads();
@@ -103,7 +147,7 @@ pub(super) fn apply(
         .iter()
         .rposition(|m| m.role != MessageRole::Tool)
         .map_or(0, |i| i + 1);
-    let closed = blocks::completed(original, &pairs);
+    let mut singles = reread::Singles::default();
     let mut rows: HashMap<_, _> = visible
         .iter_mut()
         .filter(|m| m.role == MessageRole::Tool)
@@ -118,9 +162,14 @@ pub(super) fn apply(
             continue;
         }
         let meta = &result.metadata;
+        // A later poll can make the *block* removable, but cannot rewrite
+        // the launch. A failed or timed-out command retains its diagnostics.
+        if meta["timed_out"] == true || meta["exit_code"].as_i64().is_some_and(|n| n != 0) {
+            continue;
+        }
         let settled = meta["exited"] == true && meta["session_id"].is_null();
         let complete = match pair.call.name.as_str() {
-            "exec_command" | "write_stdin" => settled || closed.contains(&pair.end),
+            "exec_command" | "write_stdin" => settled,
             "read_file" | "grep_files" | "list_dir" | "shell" | "shell_command" | "bash" => {
                 meta["session_id"].is_null()
                     && meta["exited"] != false
@@ -140,42 +189,40 @@ pub(super) fn apply(
         };
         let read = reads.consider(original, pair);
         let recovered = read.as_ref().is_some_and(|r| r.matches);
-        // Old results are compact. Keep a generous, stable first view, even
-        // when the latest call belongs to a large parallel batch.
-        let side = if pair.end < cutoff && bytes > 4096 {
-            768
-        } else if bytes > 24 * 1024 {
-            8192
-        } else {
-            // A recent copy can fit naturally even if the old one was cut.
-            plan.recovered |= recovered && pair.end >= tail;
-            continue;
-        };
         // Excluded rows (including indexed placeholders) never need an archive here.
         while groups.peek().is_some_and(|b| b.range.end <= pair.end) {
             groups.next();
         }
         let group = groups.peek().filter(|b| b.range.contains(&pair.end));
+        if !blocks.is_empty()
+            && let Some(read) = &read
+        {
+            singles.observe(read, pair, group.copied(), original);
+        }
+        if bytes > MAX_OUTPUT_BYTES {
+            plan.unavailable += 1;
+            continue;
+        }
+        let Some(side) = first_view(original, pair, read.is_some()) else {
+            continue;
+        };
         let id = archive_id(&result.output);
         let receipt = read.as_ref().and_then(|r| r.receipt(&result.call_id, &id));
         let published = receipt.as_ref().is_some_and(|key| previous.contains(key));
         // Once a reread was shown whole, do not cut it again merely because
-        // the earlier excerpt was excluded. Age it with the other recent rows.
+        // the earlier excerpt was excluded or the read has aged.
         // A hint cannot restore hidden rows or opt a different payload in.
         let full = receipt.as_ref().map(|key| format!("full:{key}"));
         let retained =
             bytes <= reread::MAX_BYTES && full.as_ref().is_some_and(|key| previous.contains(key));
-        if pair.end >= cutoff && (recovered || retained) && !published {
+        if (recovered || retained) && !published {
             if let Some(key) = full {
                 receipts.insert(key);
             }
             plan.recovered |= pair.end >= tail;
             continue;
         }
-        if bytes > remaining
-            || bytes > MAX_OUTPUT_BYTES
-            || store.archive_output(&id, &result.output).is_err()
-        {
+        if bytes > remaining || store.archive_output(&id, &result.output).is_err() {
             plan.unavailable += 1;
             continue;
         }
@@ -198,6 +245,7 @@ pub(super) fn apply(
         plan.count += 1;
         row.parts = vec![part].into();
     }
+    plan.eligible = singles.into_candidates(&plan);
     plan.short_reads = (previous != receipts).then_some(receipts);
     plan.repeated = !plan.recovered && super::overlap::repeated(original, &pairs);
     plan

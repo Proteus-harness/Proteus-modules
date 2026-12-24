@@ -7,6 +7,7 @@ mod excerpts;
 mod index;
 mod overlap;
 mod reread;
+mod review;
 mod steps;
 mod store;
 
@@ -393,7 +394,7 @@ fn project(
     let (mut messages, hidden, note_at) =
         visible(&request.messages, blocks, &store.memory.exclude, note_at);
     let bounded = request.metadata[excerpts::CAPABILITY] == true;
-    let plan = if bounded {
+    let mut plan = if bounded {
         excerpts::apply(&request.messages, &mut messages, blocks, store)
     } else {
         excerpts::Plan {
@@ -452,7 +453,26 @@ fn project(
     // decide whether to suggest an edit.
     let selectable_tokens =
         u32::try_from(crate::budget::estimate_text_bytes(selectable)).unwrap_or(u32::MAX);
-    let advice = previous.budget(window, target, baseline, approx, selectable_tokens);
+    let mut advice = previous.budget(window, target, baseline, approx, selectable_tokens);
+    let review = review::select(
+        &mut plan,
+        &request.messages,
+        blocks,
+        &messages,
+        estimate,
+        &advice,
+        target,
+    );
+    // Do not push a generic prune just because repeated reads crossed a
+    // soft band. A missing usage receipt is not evidence of a cold prefix.
+    // Preserve the safety path and a backstop for providers without a limit.
+    if bounded && advice.window_band == 0 && advice.notice.is_some() {
+        if let Some(review) = &review {
+            advice.notice = Some(review.reminder());
+        } else if window.is_some() || advice.projected < target.saturating_mul(2) {
+            previous.defer_review(&mut advice, window);
+        }
+    }
     let usage = if journal.is_some() {
         reading.map(
             |(id, r)| json!({"resultId":id,"inputTokens":r.input,"cachedInputTokens":r.cached}),
@@ -463,7 +483,7 @@ fn project(
     let meter = json!({
         "model": request.model, "targetTokens":target, "stepMeters":step_count,
         "visibleCount":visible_count,"lastMessageId":last_message_id,
-        "projectedInputTokens":advice.projected, "estimatedGrowthTokens":advice.growth,
+        "cacheReview":review, "projectedInputTokens":advice.projected, "estimatedGrowthTokens":advice.growth,
         "softBatchTokens":advice.batch, "targetBand":advice.target_band,
         "warningBand":advice.window_band,"repeatedCheck":repeat.is_some(),
         "excerptedResults":plan.count, "excerptSavedBytes":plan.bytes, "excerptUnavailable":plan.unavailable,
