@@ -54,6 +54,11 @@ pub(crate) fn run_lines_limited(
     Ok((output, count, byte_limited))
 }
 
+#[cfg(test)]
+thread_local! {
+    static JSON_BODY_BYTES_COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn collect_lines(
     reader: impl BufRead,
     max_results: usize,
@@ -72,8 +77,16 @@ fn collect_lines(
         MAX_JSON_OUTPUT_BYTES,
         |line| {
             let line = render_line(line);
+            let separator = 2 * usize::from(rows != 0);
+            // JSON escaping cannot shrink UTF-8. A row whose raw bytes
+            // already exceed the remaining budget needs no encoding pass.
+            if encoded + separator + line.len() > MAX_JSON_OUTPUT_BYTES {
+                return ControlFlow::Break(());
+            }
+            #[cfg(test)]
+            JSON_BODY_BYTES_COUNTED.with(|count| count.set(count.get() + line.len()));
             let body = serialized_json_len(&line).expect("counting JSON bytes") - 2;
-            let next = encoded + body + 2 * usize::from(rows != 0);
+            let next = encoded + body + separator;
             if next > MAX_JSON_OUTPUT_BYTES {
                 return ControlFlow::Break(());
             }
@@ -128,6 +141,39 @@ mod tests {
         let (output, rows, capped) =
             collect_lines(Cursor::new(format!("{full}\nx\n")), 9, |line| line).unwrap();
         assert_eq!((output.as_str(), rows, capped), (OUTPUT_TRUNCATED, 0, true));
+    }
+
+    #[test]
+    fn later_overlong_row_can_be_rejected_before_counting_json_escapes() {
+        use super::{JSON_BODY_BYTES_COUNTED, OUTPUT_TRUNCATED};
+
+        let first = "abc🙂".repeat(86_000);
+        let second = "з".repeat(305_000);
+        let input = format!("{first}\n{second}\n");
+        JSON_BODY_BYTES_COUNTED.with(|count| count.set(0));
+        let (output, count, capped) = collect_lines(Cursor::new(input), 9, |line| line).unwrap();
+        assert_eq!((count, capped), (1, true));
+        assert!(output == format!("{first}\n{OUTPUT_TRUNCATED}"));
+        let visited = JSON_BODY_BYTES_COUNTED.with(std::cell::Cell::get);
+        println!("bytes offered to exact JSON escape counter: {visited}");
+        assert_eq!(visited, first.len());
+    }
+
+    #[test]
+    fn normalized_rows_still_count_real_json_expansion() {
+        use super::{MAX_JSON_OUTPUT_BYTES, OUTPUT_TRUNCATED};
+
+        let first = "a".repeat(MAX_JSON_OUTPUT_BYTES / 2);
+        // It would fit counting decoded UTF-8 alone; it does not fit after
+        // accounting for the JSON escapes and existing output.
+        let second = "\u{0001}".repeat(MAX_JSON_OUTPUT_BYTES / 8);
+        let input = format!("{first}\n./{second}\n");
+        let (output, count, capped) = collect_lines(Cursor::new(input), 9, |line| {
+            line.strip_prefix("./").unwrap_or(line)
+        })
+        .unwrap();
+        assert_eq!((count, capped), (1, true));
+        assert!(output == format!("{first}\n{OUTPUT_TRUNCATED}"));
     }
 
     #[test]

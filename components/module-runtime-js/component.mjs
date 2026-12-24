@@ -149,19 +149,14 @@ export async function runComponent(factory) {
         active.set(id, controller);
         const context = { signal: controller.signal, invocationId: id,
             hostCall: (callback, args) => hostCall(id, controller.signal, callback, args) };
+        // Cancellation owns the terminal reply. Do not inspect or encode
+        // late adapter results or their potentially large failure data.
+        const canceledReply = () => terminal(id, () => ({ error: rpcError(controller.signal.reason, -32800) }), true);
         // Only the initial microtask needs the payload. A pending callback
         // must not pin the whole request after the handler releases it.
         Promise.resolve(params.params).then(payload => handler.invoke(method, payload, context)).then(
-            result => {
-                if (!controller.signal.aborted) return terminal(id, () => ({ result }));
-                // Some handlers cannot stop an in-flight read. The host
-                // already canceled it; do not encode a potentially large reply.
-                terminal(id, () => ({ error: rpcError(controller.signal.reason, -32800) }), true);
-            },
-            error => {
-                const canceled = controller.signal.aborted;
-                terminal(id, () => ({ error: rpcError(error, canceled ? -32800 : -32000) }), canceled);
-            },
+            result => controller.signal.aborted ? canceledReply() : terminal(id, () => ({ result })),
+            error => controller.signal.aborted ? canceledReply() : terminal(id, () => ({ error: rpcError(error, -32000) })),
         ).finally(() => active.delete(id));
     }
     const iterator = frameLines(process.stdin);

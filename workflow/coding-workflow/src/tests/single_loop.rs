@@ -143,3 +143,43 @@ fn single_loop_final_errors_when_model_calls_tool() {
     );
     assert_no_executed_calls(&host);
 }
+
+#[test]
+fn stop_during_nonstreaming_sample_discards_late_reply_before_checkpoint() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_from_model = Arc::clone(&stop);
+    let mut host = FakeHost {
+        cancelled: Some(stop),
+        observe_rows: Some(Box::new(move |phase, _| {
+            if phase == "model" {
+                stop_from_model.store(true, Ordering::SeqCst);
+            }
+        })),
+        ..FakeHost::default()
+    };
+
+    let failure = CodingSingleLoopWorkflow::default()
+        .run(
+            workflow_input("stop while provider is completing"),
+            &mut host,
+        )
+        .expect_err("a late answer cannot finish a stopped turn");
+    assert_eq!(failure.message.as_str(), "turn canceled by client");
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    let events = host.events.lock().unwrap();
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        Event::ModelResponseReceived { .. } | Event::TurnFinished { .. }
+    )));
+    let checkpoints = host.checkpoints.lock().unwrap();
+    assert!(
+        checkpoints.iter().all(|checkpoint| checkpoint
+            .history
+            .new_messages
+            .iter()
+            .all(|message| message.role != MessageRole::Assistant)),
+        "the late assistant reply must not be written to history"
+    );
+}

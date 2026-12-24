@@ -154,7 +154,7 @@ impl PinnedLfFrames {
         Ok((source, version))
     }
     /// Visit a prefix of the pinned extent, preserving the buffered cursor.
-    pub fn visit_prefix(&self, length: u64, mut visit: impl FnMut(&[u8])) -> Result<()> {
+    pub fn visit_prefix(&self, length: u64, visit: impl FnMut(&[u8])) -> Result<()> {
         ensure!(
             length <= self.length,
             "journal prefix exceeds pinned extent"
@@ -167,31 +167,21 @@ impl PinnedLfFrames {
             file.metadata()?.len() >= length,
             "journal shortened below snapshot prefix"
         );
-        let mut offset = 0;
-        let mut block = [0_u8; 64 * 1024];
+        #[cfg(unix)]
+        let mut read = |block: &mut [u8], offset| {
+            use std::os::unix::fs::FileExt;
+            file.read_at(block, offset)
+        };
         #[cfg(not(unix))]
         let mut fallback = file.try_clone()?;
         #[cfg(not(unix))]
         let saved_position = fallback.stream_position()?;
-        let verification = (|| {
-            while offset < length {
-                let count = (length - offset).min(block.len() as u64) as usize;
-                #[cfg(unix)]
-                let read = {
-                    use std::os::unix::fs::FileExt;
-                    file.read_at(&mut block[..count], offset)?
-                };
-                #[cfg(not(unix))]
-                let read = {
-                    fallback.seek(SeekFrom::Start(offset))?;
-                    fallback.read(&mut block[..count])?
-                };
-                ensure!(read > 0, "journal shortened during prefix verification");
-                visit(&block[..read]);
-                offset += read as u64;
-            }
-            Ok(())
-        })();
+        #[cfg(not(unix))]
+        let mut read = |block: &mut [u8], offset| {
+            fallback.seek(SeekFrom::Start(offset))?;
+            fallback.read(block)
+        };
+        let verification = visit_prefix_blocks(length, &mut read, visit);
         #[cfg(not(unix))]
         fallback.seek(SeekFrom::Start(saved_position))?;
         verification
@@ -241,10 +231,22 @@ impl PinnedLfFrames {
         max_frame_bytes: usize,
         decode_frame: impl FnOnce(&[u8], &[u8]) -> Result<T>,
     ) -> Result<ReadFrame<T>> {
+        self.next_checked(line, max_frame_bytes, None, decode_frame)
+    }
+
+    /// Check each buffered read. A caller that stops mid-frame must discard
+    /// this source or restore a known position before attempting another read.
+    pub fn next_checked<T>(
+        &mut self,
+        line: &mut Vec<u8>,
+        max_frame_bytes: usize,
+        check: Option<&dyn Fn() -> std::io::Result<()>>,
+        decode_frame: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+    ) -> Result<ReadFrame<T>> {
         let Some(reader) = &mut self.file else {
             return Ok(ReadFrame::Absent);
         };
-        let frame = with_bounded_lf_frame(reader, line, max_frame_bytes, |line| {
+        let decode = |line: &[u8]| {
             ensure!(
                 line.len() <= max_frame_bytes,
                 "journal line exceeds maximum"
@@ -254,7 +256,17 @@ impl PinnedLfFrames {
             };
             self.consumed += line.len() as u64;
             decode_frame(line, payload)
-        })?;
+        };
+        let frame = if let Some(check) = check {
+            with_bounded_lf_frame(
+                &mut CheckedFrameReader { reader, check },
+                line,
+                max_frame_bytes,
+                decode,
+            )
+        } else {
+            with_bounded_lf_frame(reader, line, max_frame_bytes, decode)
+        }?;
         match frame {
             Some(decoded) => Ok(ReadFrame::Decoded(decoded)),
             None => {
@@ -266,6 +278,119 @@ impl PinnedLfFrames {
             }
         }
     }
+}
+
+struct CheckedFrameReader<'a, R> {
+    reader: &'a mut R,
+    check: &'a dyn Fn() -> std::io::Result<()>,
+}
+
+impl<R: Read> Read for CheckedFrameReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        (self.check)()?;
+        self.reader.read(buffer)
+    }
+}
+
+impl<R: BufRead> BufRead for CheckedFrameReader<'_, R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        (self.check)()?;
+        self.reader.fill_buf()
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.reader.consume(count);
+    }
+}
+
+fn visit_prefix_blocks(
+    length: u64,
+    mut read_at: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    mut visit: impl FnMut(&[u8]),
+) -> Result<()> {
+    let mut offset = 0;
+    let mut block = [0_u8; 64 * 1024];
+    while offset < length {
+        let count = (length - offset).min(block.len() as u64) as usize;
+        let read = match read_at(&mut block[..count], offset) {
+            // A transient signal did not supply bytes. Retry the same portion
+            // without advancing the position or revisiting any earlier bytes.
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        ensure!(read > 0, "journal shortened during prefix verification");
+        visit(&block[..read]);
+        offset += read as u64;
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_prefix_retries_interrupted_reads_at_the_same_offset() {
+    use std::io::{Error, ErrorKind};
+
+    let data: Vec<u8> = (0..190_000).map(|i| (i % 251) as u8).collect();
+    let mut previous = None;
+    let mut attempts = 0;
+    let mut observed = Vec::new();
+    visit_prefix_blocks(
+        data.len() as u64,
+        |buffer, offset| {
+            attempts += 1;
+            if previous != Some(offset) {
+                previous = Some(offset);
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let n = buffer.len().min(23_000);
+            let start = offset as usize;
+            buffer[..n].copy_from_slice(&data[start..start + n]);
+            Ok(n)
+        },
+        |bytes| observed.extend_from_slice(bytes),
+    )
+    .unwrap();
+    assert_eq!(observed, data);
+    assert_eq!(attempts, 18);
+    eprintln!(
+        "copied {} pinned bytes across {attempts} read attempts",
+        observed.len()
+    );
+
+    let fail = visit_prefix_blocks(
+        1,
+        |_, _| Err(Error::other("disk failure")),
+        |_| unreachable!(),
+    )
+    .unwrap_err();
+    assert_eq!(fail.to_string(), "disk failure");
+    let short = visit_prefix_blocks(1, |_, _| Ok(0), |_| unreachable!()).unwrap_err();
+    assert_eq!(
+        short.to_string(),
+        "journal shortened during prefix verification"
+    );
+}
+
+#[test]
+fn a_prefix_visit_leaves_the_live_reader_at_its_buffered_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    std::fs::write(&path, b"first\nsecond\n").unwrap();
+    let (mut source, _) = PinnedLfFrames::pin(&path, None, |_| Ok(())).unwrap();
+    let mut scratch = Vec::new();
+    let row = source
+        .next(&mut scratch, 64, |_, payload| Ok(payload.to_vec()))
+        .unwrap();
+    assert!(matches!(row, ReadFrame::Decoded(bytes) if bytes == b"first"));
+    let mut visited = Vec::new();
+    source
+        .visit_prefix(13, |bytes| visited.extend_from_slice(bytes))
+        .unwrap();
+    assert_eq!(visited, b"first\nsecond\n");
+    assert_eq!(source.offset(), 6);
+    let row = source
+        .next(&mut scratch, 64, |_, payload| Ok(payload.to_vec()))
+        .unwrap();
+    assert!(matches!(row, ReadFrame::Decoded(bytes) if bytes == b"second"));
 }
 
 #[test]
@@ -336,4 +461,62 @@ fn torn_tail_recovery_batches_reads_without_widening_small_pins() {
             reader.widest
         );
     }
+}
+
+#[test]
+fn canceled_pinned_frame_stops_reading_before_visiting_a_wide_row() {
+    use std::cell::Cell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut bytes = vec![b'x'; 3 * 1024 * 1024];
+    bytes.extend_from_slice(b"\nnext\n");
+    std::fs::write(&path, &bytes).unwrap();
+    let (mut source, _) = PinnedLfFrames::pin(&path, None, |_| Ok(())).unwrap();
+    let polls = Cell::new(2);
+    let check = || {
+        if polls.get() == 0 {
+            return Err(std::io::Error::other("display snapshot capture canceled"));
+        }
+        polls.set(polls.get() - 1);
+        Ok(())
+    };
+    let mut scratch = Vec::new();
+    let decoded = Cell::new(false);
+    // At the codec boundary cancellation must still prohibit a partial result.
+    let result = source.next_checked(&mut scratch, bytes.len(), Some(&check), |_, _| {
+        decoded.set(true);
+        if polls.get() == 0 {
+            Err(anyhow::anyhow!("display snapshot capture canceled"))
+        } else {
+            Err(anyhow::anyhow!(
+                "wide row reached decoder before it could observe Stop"
+            ))
+        }
+    });
+    let error = match result {
+        Err(error) => error,
+        Ok(ReadFrame::<()>::Absent | ReadFrame::End | ReadFrame::Decoded(_)) => {
+            panic!("missing Stop")
+        }
+    };
+    let read = source
+        .file
+        .as_mut()
+        .unwrap()
+        .get_mut()
+        .get_mut()
+        .stream_position()
+        .unwrap();
+    eprintln!("physical bytes before Stop: {read}");
+    assert!(read <= 2 * 64 * 1024);
+    assert_eq!(error.to_string(), "display snapshot capture canceled");
+    assert_eq!(source.offset(), 0);
+    assert!(scratch.capacity() <= 128 * 1024);
+    assert!(!decoded.get());
+    source.position(0).unwrap();
+    let row = source
+        .next(&mut scratch, bytes.len(), |_, payload| Ok(payload.len()))
+        .unwrap();
+    assert!(matches!(row, ReadFrame::Decoded(n) if n == 3 * 1024 * 1024));
 }

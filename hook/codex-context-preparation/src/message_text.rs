@@ -1,10 +1,14 @@
 //! Shared text representation for compaction, independent of selection and model calls.
 use std::{borrow::Cow, fmt, io, io::Write, path::Path};
 
-use proteus_contracts::model_standard::{CanonicalMessage, ContentPart};
+use proteus_contracts::{
+    domain::{HostedToolActivity, ToolCall},
+    model_standard::{CanonicalMessage, ContentPart},
+};
 
 /// OpenAI Codex summary prefix, pinned at 67cc3c318dc8b5532db6ade4182b1dc6f3870889.
 pub(crate) const SUMMARY_PREFIX: &str = include_str!("upstream/summary_prefix.md");
+const UNAVAILABLE_ACTIVITY: &str = "<unavailable>";
 
 fn message_text_pieces(
     message: &CanonicalMessage,
@@ -46,6 +50,25 @@ fn part_text_len(part: &ContentPart) -> Option<usize> {
             with_file_ref_text(path, content.as_ref()?, |args| count.write_fmt(args))
         }
         ContentPart::ToolResult { result } => result.write_text_or_status(&mut count),
+        ContentPart::ToolCall { call } => {
+            // Calls can include an entire edit. Count the exact display JSON
+            // without owning a second copy during compaction preflight.
+            with_tool_call_text(call, |args| count.write_fmt(args))
+        }
+        ContentPart::HostedToolActivity { activity } => {
+            // The hosted file-search record can contain large excerpts.
+            // Count its JSON bytes without materializing the rendered body.
+            let mut body = TextByteCount(0);
+            let bytes = if serde_json::to_writer(&mut body, activity).is_ok() {
+                body.0
+            } else {
+                UNAVAILABLE_ACTIVITY.len()
+            };
+            with_activity_label(activity, |label| count.write_fmt(label))
+                .expect("counting rendered text cannot fail");
+            count.0 = count.0.checked_add(bytes).expect("capacity overflow");
+            Ok(())
+        }
         _ => return part_text(part).map(|text| text.len()),
     }
     .expect("counting rendered text cannot fail");
@@ -72,6 +95,20 @@ fn with_file_ref_text<T>(
     consume: impl FnOnce(fmt::Arguments<'_>) -> T,
 ) -> T {
     consume(format_args!("{}:\n{content}", path.display()))
+}
+
+fn with_tool_call_text<T>(call: &ToolCall, consume: impl FnOnce(fmt::Arguments<'_>) -> T) -> T {
+    consume(format_args!("tool call {} {}", call.name, call.args))
+}
+
+fn with_activity_label<T>(
+    activity: &HostedToolActivity,
+    consume: impl FnOnce(fmt::Arguments<'_>) -> T,
+) -> T {
+    consume(format_args!(
+        "provider-hosted tool {}: ",
+        activity.kind().as_str()
+    ))
 }
 
 pub(crate) fn message_text(message: &CanonicalMessage) -> Option<Cow<'_, str>> {
@@ -103,18 +140,17 @@ pub(crate) fn part_text(part: &ContentPart) -> Option<Cow<'_, str>> {
         ContentPart::FileRef { path, content } => content
             .as_ref()
             .map(|content| Cow::Owned(with_file_ref_text(path, content, fmt::format))),
-        ContentPart::ToolCall { call } => {
-            Some(Cow::Owned(format!("tool call {} {}", call.name, call.args)))
-        }
+        ContentPart::ToolCall { call } => Some(Cow::Owned(with_tool_call_text(call, fmt::format))),
         ContentPart::ToolResult { result } => Some(Cow::Owned(result.text_or_status())),
         ContentPart::Patch { patch } => Some(Cow::Borrowed(patch.content.as_str())),
         ContentPart::ReasoningSummary { text } => Some(Cow::Borrowed(text.as_str())),
         ContentPart::Reasoning { .. } => None,
-        ContentPart::HostedToolActivity { activity } => Some(Cow::Owned(format!(
-            "provider-hosted tool {}: {}",
-            activity.kind().as_str(),
-            serde_json::to_string(activity).unwrap_or_else(|_| "<unavailable>".to_owned())
-        ))),
+        ContentPart::HostedToolActivity { activity } => {
+            let body = serde_json::to_string(activity);
+            Some(Cow::Owned(with_activity_label(activity, |label| {
+                format!("{label}{}", body.as_deref().unwrap_or(UNAVAILABLE_ACTIVITY))
+            })))
+        }
         // The cited assistant text is already present in the adjacent Text
         // part; annotations do not add model-visible prose to summarize.
         ContentPart::Citation { .. } => None,
@@ -144,6 +180,29 @@ mod tests {
         file_reference_matches_display(PathBuf::new(), None);
         file_reference_matches_display(PathBuf::new(), Some(String::new()));
         file_reference_matches_display(PathBuf::from("α/файл"), Some("漢字\n🙂".repeat(64 * 1024)));
+    }
+
+    #[test]
+    fn tool_call_count_agrees_with_the_exact_rendered_json_and_join() {
+        use proteus_contracts::model_standard::MessageRole;
+        let args = serde_json::json!({"edit": "\n\t\"путь 🦀".repeat(24_000),
+            "coordinates": [1, -1, 2.5], "extra":[true,null]});
+        let expected = format!("first\ntool call example {args}\nlast");
+        let call = ToolCall::new("call", "example", args);
+        let message = CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![
+                ContentPart::Text {
+                    text: "first".into(),
+                },
+                ContentPart::ToolCall { call },
+                ContentPart::Text {
+                    text: "last".into(),
+                },
+            ],
+        );
+        assert!(message_text(&message).as_deref() == Some(expected.as_str()));
+        assert_eq!(message_text_len(&message), Some(expected.len()));
     }
 
     #[cfg(unix)]

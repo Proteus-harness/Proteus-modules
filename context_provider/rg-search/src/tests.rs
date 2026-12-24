@@ -580,6 +580,9 @@ fn selective_rg_projection_agrees_with_the_full_json_wire_reader() {
         r#"{"type":"match","data":{"path":{"text":"src/lib.rs"},"lines":{"text":"test"},"line_number":2,"submatches":{"k":[ ]]}}}"#,
         r#"{"type":"match","data":{"path":{"text":"src/lib.rs"},"lines":{"text":"test"},"line_number":2}} true"#,
         r#"{"type":"match","data":[]}"#,
+        r#"{"type":"match","data":{"path":{"text":"src/lib.rs","text":{"wrong":"shape"}},"lines":{"text":"needle"},"line_number":2}}"#,
+        r#"{"data":{"path":{"text":"src/lib.rs"},"lines":{"text":"one","ignored":[true, null],"text":"two\r\n"},"line_number":2},"type":"match"}"#,
+        r#"{"data":{"path":{"text":"src/lib.rs"},"lines":{"text":"needle"},"line_number":2.0},"type":"match"}"#,
         r#"{"type":"summary","data":{"elapsed_total":{"human":"0.1s"}}}"#,
     ];
     for line in cases {
@@ -592,4 +595,84 @@ fn selective_rg_projection_agrees_with_the_full_json_wire_reader() {
             "{line}"
         );
     }
+}
+
+#[test]
+fn rg_overlong_text_is_omitted_without_an_owned_wire_line() {
+    let body = "needle ".repeat(96 * 1024);
+    let input = format!(
+        r#"{{"type":"match","data":{{"path":{{"text":"./src/test.rs"}},"lines":{{"text":"{body}"}},"line_number":8}}}}
+"#
+    );
+    let query = SearchQuery::new("needle", ".".into(), 2);
+    let (result, allocated) = allocations::measure(|| read_rg_matches(input.as_bytes(), &query));
+    let (rows, limited) = result.unwrap();
+    assert!(!limited);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].content, "[Omitted long matching line]");
+    assert_eq!(rows[0].path.as_deref(), Some(Path::new("src/test.rs")));
+    assert_eq!(rows[0].metadata["line"], 8);
+    assert!(
+        allocated < 64 * 1024,
+        "rg reader allocated {allocated} bytes for an omitted 672 KiB line"
+    );
+}
+
+#[test]
+fn consecutive_matches_do_not_repeat_a_large_path_filter() {
+    const HITS: usize = 2000;
+    let suffixes: Vec<_> = (0..512)
+        .map(|index| format!(".unused{index}"))
+        .chain([".rs".to_owned()])
+        .collect();
+    let query =
+        SearchQuery::new("needle", ".".into(), HITS + 1).with_path_filters(["src/"], suffixes);
+    let mut input = String::new();
+    for (path, count) in [
+        ("./outside/test.rs", 1),
+        ("./src/test.rs", HITS / 2),
+        ("src/test.rs", HITS / 2),
+        ("./src/filtered.txt", 1),
+        ("./src/test.rs", 1),
+    ] {
+        let row = format!(
+            "{{\"type\":\"match\",\"data\":{{\"path\":{{\"text\":\"{path}\"}},\"lines\":{{\"text\":\"needle\"}},\"line_number\":8}}}}\n"
+        );
+        for _ in 0..count {
+            input.push_str(&row);
+        }
+    }
+
+    PATH_FILTER_CHECKS.with(|checks| checks.set(0));
+    let (rows, limited) = read_rg_matches(input.as_bytes(), &query).unwrap();
+    assert!(limited);
+    assert_eq!(rows.len(), HITS + 1);
+    assert!(rows.iter().all(|row| {
+        row.path.as_deref() == Some(Path::new("src/test.rs"))
+            && row.content == "needle"
+            && row.metadata["line"] == 8
+    }));
+    assert_eq!(PATH_FILTER_CHECKS.with(std::cell::Cell::get), 4);
+}
+
+#[test]
+fn plain_rg_hits_do_not_allocate_json_object_trees() {
+    const COUNT: usize = 1000;
+    let input = r#"{"type":"match","data":{"path":{"text":"src/café.rs"},"lines":{"text":"needle"},"line_number":123,"submatches":[{"match":{"text":"needle"},"start":0,"end":6}]}}"#;
+    let (rows, allocated) = allocations::measure(|| {
+        (0..COUNT)
+            .filter_map(|_| parse_rg_match(input, |_| true))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(rows.len(), COUNT);
+    assert!(rows.iter().all(|row| {
+        row.path.as_deref() == Some(Path::new("src/café.rs"))
+            && row.content == "needle"
+            && row.metadata["line"] == 123
+    }));
+    eprintln!("rg decoded {COUNT} hits, cumulative requested allocation bytes: {allocated}");
+    assert!(
+        allocated < 1_200_000,
+        "allocated {allocated} bytes for {COUNT} ordinary hits"
+    );
 }

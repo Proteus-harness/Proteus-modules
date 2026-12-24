@@ -3,6 +3,7 @@
 use super::path;
 use serde::Deserialize;
 use std::{
+    borrow::Cow,
     collections::HashSet,
     ffi::{OsStr, OsString},
     path::Path,
@@ -14,35 +15,55 @@ const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
 
 // Skip the usage ledger and all payloads. Unknown layouts fall back to age.
 #[derive(Deserialize)]
-struct Envelope {
-    value: Index,
+struct Envelope<'a> {
+    #[serde(borrow)]
+    value: Index<'a>,
 }
 
 #[derive(Deserialize)]
-struct Index {
-    transcript: Section,
-    conversation: Section,
-    context: Section,
+struct Index<'a> {
+    #[serde(borrow)]
+    transcript: Section<'a>,
+    #[serde(borrow)]
+    conversation: Section<'a>,
+    #[serde(borrow)]
+    context: Section<'a>,
 }
 
 #[derive(Deserialize)]
-struct Section {
-    pages: Vec<Leaf>,
-    #[serde(default)]
-    packs: Vec<Leaf>,
+struct Section<'a> {
+    #[serde(borrow)]
+    pages: Vec<Leaf<'a>>,
+    #[serde(default, borrow)]
+    packs: Vec<Leaf<'a>>,
 }
 
 #[derive(Deserialize)]
-struct Leaf {
-    hash: String,
+struct Leaf<'a> {
+    #[serde(borrow)]
+    hash: Cow<'a, str>,
 }
 
-impl Section {
+impl Section<'_> {
     fn names(self) -> impl Iterator<Item = OsString> {
-        self.pages.into_iter().chain(self.packs).filter_map(|leaf| {
-            let hash = leaf.hash;
-            crate::io::is_sha256_hex(&hash).then(|| name(&format!("display-data-{hash}")))
-        })
+        const PREFIX: &str = "display-data-";
+        // Borrow ordinary hashes from the index and keep one transient key
+        // per section. The returned set still owns exactly the cache names.
+        let mut key = String::new();
+        self.pages
+            .into_iter()
+            .chain(self.packs)
+            .filter_map(move |leaf| {
+                if !crate::io::is_sha256_hex(&leaf.hash) {
+                    return None;
+                }
+                key.truncate(PREFIX.len());
+                if key.is_empty() {
+                    key.push_str(PREFIX);
+                }
+                key.push_str(&leaf.hash);
+                Some(name(&key))
+            })
     }
 }
 
@@ -90,4 +111,40 @@ impl Display {
             0
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retention_hints_keep_escaped_hash_spelling_and_publication_priority() {
+    let root = tempfile::tempdir().unwrap();
+    let transcript = "A".repeat(64);
+    let conversation = "b".repeat(64);
+    let escaped = format!(r"\u0041{}", &transcript[1..]);
+    let body = format!(
+        r#"{{"value":{{"transcript":{{"pages":[{{"hash":"{escaped}"}}]}},
+        "conversation":{{"pages":[],"packs":[{{"hash":"{conversation}"}}]}},
+        "context":{{"pages":[{{"hash":"invalid"}}]}}}}}}"#
+    );
+    let head = path(root.path(), HEAD);
+    std::fs::write(&head, body).unwrap();
+    let display = Display::read(root.path()).unwrap();
+    let old = SystemTime::UNIX_EPOCH;
+    assert_eq!(
+        display.priority(&name(&format!("display-data-{transcript}")), old),
+        2
+    );
+    assert_eq!(
+        display.priority(&name(&format!("display-data-{conversation}")), old),
+        1
+    );
+    assert_eq!(display.priority(&name("display-data-invalid"), old), 0);
+    assert_eq!(display.priority(&name("unlisted"), display.published), 1);
+
+    std::fs::write(
+        head,
+        r#"{"value":{"transcript":{"pages":[{"hash":42}]},
+        "conversation":{"pages":[]},"context":{"pages":[]}}}"#,
+    )
+    .unwrap();
+    assert!(Display::read(root.path()).is_none());
 }

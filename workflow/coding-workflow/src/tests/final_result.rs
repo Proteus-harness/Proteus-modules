@@ -181,3 +181,66 @@ fn stock_codex_stays_strict_with_a_current_tool_result() {
     check_result(Export::Codex, vec![text("")], true, PLACEHOLDER);
     check_result(Export::Codex, vec![text(PLACEHOLDER)], true, PLACEHOLDER);
 }
+
+#[test]
+fn empty_final_checkpoint_borrows_a_large_model_suffix_without_materializing_it() {
+    use crate::{
+        sampling::checkpoint_output_text,
+        scaffold::{MODEL_MATERIALIZATIONS, TurnScaffold},
+    };
+    let mut input = workflow_input("inspect result");
+    let user = input.history.pop().unwrap();
+    input.history = (0..12_000)
+        .map(|_| CanonicalMessage::text(MessageRole::Assistant, "history"))
+        .chain([user])
+        .collect();
+    let mut host = FakeHost::default();
+    let mut turn = TurnScaffold::begin(&mut host, &mut input).unwrap();
+    turn.append_shared_messages([crate::history::tool_result_message(ToolResult::ok(
+        "accepted".to_owned(),
+        "canonical result",
+    ))]);
+    turn.append_private([crate::history::tool_result_message(ToolResult::ok(
+        "local".to_owned(),
+        "latest model-only result",
+    ))]);
+    MODEL_MATERIALIZATIONS.with(|count| count.set(0));
+    let output = checkpoint_output_text(
+        &mut turn,
+        &mut host,
+        stop(CanonicalMessage::new(MessageRole::Assistant, Vec::new())),
+        Ok(None),
+    )
+    .unwrap();
+    assert_eq!(output, format!("{FALLBACK_HEADER}latest model-only result"));
+    assert_eq!(host.checkpoints.lock().unwrap().len(), 1);
+    assert_eq!(
+        host.checkpoints.lock().unwrap()[0]
+            .history
+            .new_messages
+            .len(),
+        2
+    );
+    MODEL_MATERIALIZATIONS.with(|count| assert_eq!(count.get(), 0));
+}
+
+#[test]
+fn reversed_suffix_matches_projected_order_at_every_boundary() {
+    use crate::scaffold::TurnScaffold;
+    let mut input = workflow_input("query");
+    let user = input.history.pop().unwrap();
+    let row = |text| CanonicalMessage::text(MessageRole::Assistant, text);
+    input.history = vec![row("older"), row("newer"), user];
+    let mut host = FakeHost::default();
+    let mut turn = TurnScaffold::begin_without_context(&mut host, &mut input).unwrap();
+    turn.insert_model_rows(0, [row("prefix first"), row("prefix second")]);
+    turn.insert_model_rows(3, [row("between")]);
+    turn.append_private([row("trailing first"), row("trailing second")]);
+    let materialized = turn.model_snapshot();
+    for start in 0..=materialized.len() {
+        assert!(
+            turn.model_suffix_rev(start)
+                .eq(materialized[start..].iter().rev())
+        );
+    }
+}

@@ -192,3 +192,23 @@ fn cancelled_recall_stops_between_expensive_metadata_normalizations() {
         assert_eq!(store.recall(&query).unwrap(), vec![item.clone(); 24]);
     }
 }
+
+#[test]
+fn sqlite_memory_prepares_note_and_search_without_owning_the_connection() {
+    let store = SqliteMemoryStore { conn: fresh_conn() };
+    let note = MemoryItem::new(
+        "note",
+        "deployment records",
+        serde_json::json!({
+            "remarks": "details ".repeat(24_576),
+        }),
+    );
+    SQLITE_LOCKED_LOCAL_PREPARATIONS.with(|count| count.set(0));
+    store.remember(&note).unwrap();
+    let results = store
+        .recall(&MemoryQuery::new("deployment record", 1))
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0] == note);
+    SQLITE_LOCKED_LOCAL_PREPARATIONS.with(|count| assert_eq!(count.get(), 0));
+}

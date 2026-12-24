@@ -6,9 +6,10 @@ export { usage };
 
 // Model input binds calls across complete rows, including calls after a result.
 // Workflow history instead stops indexing each row at the first result.
-export function piModelProjector(model) {
+export function piModelProjector(model, { omitDisplayOnly = false } = {}) {
     const names = new Map();
-    return (message, onLocalUserImage) => piMessage(message, model, names, onLocalUserImage, true);
+    return (message, onLocalUserImage) =>
+        piMessage(message, model, names, onLocalUserImage, true, omitDisplayOnly);
 }
 
 // Each chronological projection owns only the calls seen so far.
@@ -24,8 +25,10 @@ export function piMessages(messages, model) {
 // Build default counters only if the native header did not supply usage.
 const missingUsage = Symbol();
 
-export function piMessage(message, model, names, onLocalUserImage, indexCompleteRow = false) {
+export function piMessage(message, model, names, onLocalUserImage, indexCompleteRow = false,
+    omitDisplayOnly = false) {
     const content = [];
+    let displayRecords = 0;
     let hasToolCall = false;
     const native = message.role === "Assistant" ? message.metadata?.pi_native : null;
     for (const [i, { payload }] of message.parts.entries()) {
@@ -74,6 +77,7 @@ export function piMessage(message, model, names, onLocalUserImage, indexComplete
             });
         } else if (isAssistantDisplayRecord(message, payload)) {
             // Canonical display records are not replayed as model content.
+            displayRecords++;
             continue;
         } else if (payload.Opaque) {
             // Redacted Pi thinking is provider replay data, not displayable
@@ -102,6 +106,9 @@ export function piMessage(message, model, names, onLocalUserImage, indexComplete
         return { role: "system", content: content.map((c) => c.text).join("\n"), timestamp: 0 };
     if (message.role === "User") return { role: "user", content, timestamp: 0 };
     if (message.role === "Assistant") {
+        // Only model sampling omits the whole row. A truly empty assistant
+        // or a row containing other omitted native state retains its position.
+        if (omitDisplayOnly && displayRecords !== 0 && displayRecords === message.parts.length) return;
         const counters = message.metadata?.pi_usage;
         const row = {
             role: "assistant",

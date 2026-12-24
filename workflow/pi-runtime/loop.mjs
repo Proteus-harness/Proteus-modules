@@ -11,6 +11,7 @@ import { resolveModel } from "./model-catalog.mjs";
 import { usage as piUsage } from "../../components/pi-runtime-js/assistant-header.mjs";
 import { piPromptMarker } from "../../components/pi-runtime-js/prompt-chunk.mjs";
 import { executionCall } from "./tool-arguments.mjs";
+import { toolLookup } from "../../components/module-runtime-js/tool-lookup.mjs";
 import * as workflowEvents from "../../components/module-runtime-js/workflow-events.mjs";
 import { appendModelReply, appendToolResult, beforeModelTools, preparedHistory, reserveToolResult, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
 import { assistant, finishedStream, piHistoryProjector, piMessages } from "../../components/pi-runtime-js/messages.mjs";
@@ -42,19 +43,26 @@ function piRetryDelay(failure, attempt) {
 async function initialLoopHistory(history, model, prompt, signal) {
     signal.throwIfAborted();
     const project = piHistoryProjector(model);
-    let first = [];
-    for (let index = 0; index < history.length; index++) {
+    const length = history.length;
+    // The SDK history starts with the system prompt and takes a separate
+    // prompt tail. The estimator needs neither rewrite. Fill both views while
+    // projecting instead of copying and shifting the completed SDK array.
+    let first = new Array(length);
+    const initial = new Array(Math.max(1, length));
+    initial[0] = { role: "system", content: prompt, timestamp: 0 };
+    const tail = [];
+    for (let index = 0; index < length; index++) {
         // An abort might be sitting on the component's stdin. Let it arrive
         // before the initial projection consumes the rest of a long session.
         if (index !== 0 && index % 1024 === 0) {
             await yieldIO();
             signal.throwIfAborted();
         }
-        first.push(project(history[index]));
+        const row = project(history[index]);
+        first[index] = row;
+        if (index + 1 < length) initial[index + 1] = row;
+        else tail.push(row);
     }
-    const initial = first.slice(0, -1);
-    initial.unshift({ role: "system", content: prompt, timestamp: 0 });
-    const tail = first.slice(-1);
 
     function estimateHistoryTokens(messages, usageAnchor) {
         // Do not reuse the initial projection if the history changed before sampling.
@@ -81,13 +89,16 @@ async function initialLoopHistory(history, model, prompt, signal) {
 
 export async function workflow({ task, runtime, history }, { hostCall, signal, catalogProvider }) {
     let progress = initialProgress(runtime);
-    let messages = [...history];
+    // The imported canonical history is read-only until we append the first answer.
+    let messages = history;
+    let borrowed = true;
     const pending = new Map();
     const results = new Map();
     async function checkpoint(bindings, target) {
         const ack = await hostCall("host.history.checkpoint", checkpointInput(progress, bindings, target));
         if (ack.revision !== null) {
             progress = ack.history;
+            borrowed &&= ack.messages === messages;
             messages = ack.messages;
         }
     }
@@ -140,6 +151,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
                 return piResultFields(result, "live");
             },
         }));
+        const resolveTool = toolLookup(tools);
         const previousUsage = runtime.model_context?.at(-1);
         let usageAnchor =
             previousUsage?.kind === "usage"
@@ -164,6 +176,7 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             const p = prepared.output;
             if (p.changed) {
                 progress = preparedHistory(progress, messages, p, "pi_before_sampling");
+                borrowed &&= p.messages === messages;
                 messages = p.messages;
                 await checkpoint([], prepared.target);
             }
@@ -174,11 +187,16 @@ export async function workflow({ task, runtime, history }, { hostCall, signal, c
             if (answer.stopReason === "error")
                 throw new Error("Pi model stopped with " + reply.finish_reason);
             usageAnchor = { id: reply.messages.at(-1)?.id, tokens: answer.usage.totalTokens };
+            // A preparation/checkpoint that replaced history already detached it.
+            if (borrowed) {
+                messages = messages.slice();
+                borrowed = false;
+            }
             messages = appendModelReply(messages, progress, reply);
             for (const call of reply.tool_calls)
                 pending.set(call.id, reserveToolResult(
                     call.id,
-                    executionCall(call, tools.find(t => t.name === call.name)),
+                    executionCall(call, resolveTool(call.name)),
                 ));
             await checkpoint([...pending.values()]);
             return finishedStream(answer);

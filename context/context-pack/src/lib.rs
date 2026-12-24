@@ -153,6 +153,7 @@ fn build_ordered_context(
                 cwd,
                 profile,
                 project_instruction_root,
+                &|| check_context_cancelled(host),
             )?),
             ("environment", Repo(_)) => candidates.push(environment_chunk(cwd)),
             ("environment", Codex(_)) => candidates
@@ -167,6 +168,7 @@ fn build_ordered_context(
                 cwd,
                 setting!(manifest_files),
                 *setting!(max_bytes_per_file),
+                &|| check_context_cancelled(host),
             )?),
             ("git_status", _) => candidates.extend(git_status_chunks(cwd)?),
             ("repo_tree", _) => candidates.extend(repo_tree_chunks(
@@ -218,9 +220,10 @@ fn project_instruction_chunks(
     cwd: &Path,
     profile: ProjectProfile<'_>,
     resolve_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+    cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     let root = resolve_root(cwd)?;
-    let mut chunks = project_instruction_chunks_from_root(cwd, &root, profile)?;
+    let mut chunks = project_instruction_chunks_from_root(cwd, &root, profile, cancelled)?;
     if let ProjectProfile::Codex(_) = profile {
         for chunk in &mut chunks {
             codex::shape_codex_project_instructions(chunk, &root);
@@ -244,6 +247,7 @@ fn project_instruction_chunks_from_root(
     cwd: &Path,
     root: &Path,
     profile: ProjectProfile<'_>,
+    cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     use ProjectProfile::{Codex, Repo};
 
@@ -262,13 +266,12 @@ fn project_instruction_chunks_from_root(
             // Repo's limit is per file. Only Codex spends a shared budget,
             // including any bytes dropped from an incomplete UTF-8 suffix.
             let read = match profile {
-                Repo(_) => {
-                    read_bounded_workspace_utf8_file(&root, &path, limit)?.map(|text| (text, 0))
-                }
-                Codex(_) => {
-                    workspace_files::read_bounded_workspace_utf8_prefix(&root, &path, limit)?
-                        .map(|prefix| (prefix.content, prefix.bytes_read))
-                }
+                Repo(_) => read_bounded_workspace_utf8_file(&root, &path, limit, cancelled)?
+                    .map(|text| (text, 0)),
+                Codex(_) => workspace_files::read_bounded_workspace_utf8_prefix(
+                    &root, &path, limit, cancelled,
+                )?
+                .map(|prefix| (prefix.content, prefix.bytes_read)),
             };
             let Some((content, spent)) = read.filter(|(text, _)| !text.trim().is_empty()) else {
                 continue;
@@ -314,6 +317,7 @@ fn manifest_chunks(
     cwd: &Path,
     manifest_files: &[String],
     max_bytes_per_file: usize,
+    cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     let mut chunks = Vec::new();
     for file in manifest_files {
@@ -321,7 +325,8 @@ fn manifest_chunks(
             continue;
         };
         let path = cwd.join(&relative_path);
-        let Some(content) = read_bounded_workspace_utf8_file(cwd, &path, max_bytes_per_file)?
+        let Some(content) =
+            read_bounded_workspace_utf8_file(cwd, &path, max_bytes_per_file, cancelled)?
         else {
             continue;
         };

@@ -130,7 +130,10 @@ fn captured_git_output_keeps_lossy_decoding_and_channel_separator() {
         (&b"out\xf0\x9f"[..], &b""[..], "out�"),
         (&b"out\xff"[..], &b"err\xff"[..], "out�\nerr�"),
     ] {
-        assert_eq!(render_git_output(stdout.to_vec(), stderr), expected);
+        assert_eq!(
+            render_git_output(stdout.to_vec(), stderr.to_vec()),
+            expected
+        );
     }
 }
 
@@ -339,4 +342,75 @@ fn canceled_git_status_returns_no_stale_output_and_next_call_succeeds() {
     let next = invoke("git_status", dir.path(), json!({}));
     assert_eq!(next["ok"], true);
     assert!(next["output"].as_str().unwrap().contains("note.txt"));
+}
+
+#[test]
+fn git_render_moves_stderr_only_output_and_sizes_mixed_output_once() {
+    let diagnostic = "подробности ⚙\n".repeat(8_000).into_bytes();
+    let bytes = diagnostic.len();
+    let ptr = diagnostic.as_ptr();
+    let only_error = render_git_output(Vec::new(), diagnostic);
+    println!(
+        "stderr-only output buffer reused: {}",
+        std::ptr::eq(only_error.as_ptr(), ptr)
+    );
+    assert_eq!(only_error.len(), bytes);
+    assert!(only_error.starts_with("подробности ⚙"));
+
+    let raw = vec![b'x'; 88_000];
+    let warning = b"warning: ordinary line ending";
+    let mixed = render_git_output(raw, warning.to_vec());
+    assert_eq!(mixed.len(), 88_000 + 1 + warning.len());
+    assert!(mixed.ends_with("\nwarning: ordinary line ending"));
+    println!("mixed output capacity: {}", mixed.capacity());
+    assert!(std::ptr::eq(only_error.as_ptr(), ptr));
+    assert_eq!(mixed.capacity(), mixed.len());
+}
+
+#[test]
+fn stop_after_git_exit_discards_captured_status_without_leaving_stale_output() {
+    if !git_available() {
+        return;
+    }
+    use std::cell::Cell;
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("visible.txt"), "ordinary notes").unwrap();
+    let finished = || {
+        let mut child = Command::new("git")
+            .args(["status", "--short"])
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        child
+    };
+    let polls = Cell::new(0);
+    let stopped = wait_with_timeout(finished(), Duration::ZERO, 1024, || {
+        polls.set(polls.get() + 1);
+        Ok(true)
+    });
+    println!(
+        "post-exit stop polls: {}; stale result was returned: {}",
+        polls.get(),
+        stopped.is_ok()
+    );
+    let error = stopped
+        .err()
+        .expect("a stopped caller must not receive the stale status");
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(error.to_string(), "git command canceled");
+    assert_eq!(polls.get(), 1);
+
+    let (output, timed_out) =
+        wait_with_timeout(finished(), Duration::ZERO, 1024, || Ok(false)).unwrap();
+    assert!(!timed_out);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout.bytes)
+            .unwrap()
+            .contains("?? visible.txt")
+    );
 }

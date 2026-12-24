@@ -50,7 +50,11 @@ impl Generation {
                 e.bytes
                     .filter(|_| e.donor && e.last_generation == Some(index))
             };
-            for image in artifact.source_images(dir)? {
+            const CHECK_EVERY: usize = 128;
+            for (position, image) in artifact.source_images(dir)?.iter().enumerate() {
+                if position % CHECK_EVERY == 0 {
+                    catalog::check_cancelled(cancelled)?;
+                }
                 ensure!(
                     paired(&image.sha256) == Some(image.bytes),
                     "missing original Conversation attachment"
@@ -59,12 +63,15 @@ impl Generation {
             if active {
                 // Handback also needs every donor file, even a hash with no
                 // typed reference. The active journal was already replayed.
-                ensure!(
-                    images
-                        .values()
-                        .all(|e| !e.donor || e.last_generation == Some(index)),
-                    "legacy attachment inventory diverged"
-                );
+                for (position, evidence) in images.values().enumerate() {
+                    if position % CHECK_EVERY == 0 {
+                        catalog::check_cancelled(cancelled)?;
+                    }
+                    ensure!(
+                        !evidence.donor || evidence.last_generation == Some(index),
+                        "legacy attachment inventory diverged"
+                    );
+                }
                 return Ok(());
             }
             let expected = artifact.retired_revision()?;
@@ -77,13 +84,13 @@ impl Generation {
             // and check each later typed reference against its own directory.
             let fold = conversation::replay_fold(&owner, id, cancelled, |fold, record| {
                 attachments::visit_messages(&record.entry, |_, messages| {
-                    for image in messages.iter().flat_map(CanonicalMessage::image_refs) {
+                    visit_image_references(messages, cancelled, |image| {
                         ensure!(
                             paired(&image.id).is_some(),
                             "missing retired Conversation attachment"
                         );
-                    }
-                    Ok(())
+                        Ok(())
+                    })
                 })?;
                 fold.apply_validated_owned(id, record)
             })?;

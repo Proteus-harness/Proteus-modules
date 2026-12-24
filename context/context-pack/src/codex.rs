@@ -167,6 +167,7 @@ mod tests {
                 assert_eq!(requested_cwd, cwd.as_path());
                 Ok(root.clone())
             },
+            &|| Ok(()),
         )
         .expect("instructions");
 
@@ -208,6 +209,7 @@ mod tests {
             dir.path(),
             dir.path(),
             ProjectProfile::Codex(&config_or_default(Value::Null).unwrap()),
+            &|| Ok(()),
         )
         .expect("chunks");
 
@@ -225,6 +227,7 @@ mod tests {
             dir.path(),
             dir.path(),
             ProjectProfile::Codex(&config_or_default(Value::Null).unwrap()),
+            &|| Ok(()),
         )
         .expect("chunks");
 
@@ -248,9 +251,13 @@ mod tests {
             ..config_or_default(Value::Null).unwrap()
         };
 
-        let chunks =
-            project_instruction_chunks_from_root(&cwd, dir.path(), ProjectProfile::Codex(&config))
-                .expect("chunks");
+        let chunks = project_instruction_chunks_from_root(
+            &cwd,
+            dir.path(),
+            ProjectProfile::Codex(&config),
+            &|| Ok(()),
+        )
+        .expect("chunks");
 
         assert_eq!(
             chunks
@@ -285,6 +292,7 @@ mod tests {
             dir.path(),
             dir.path(),
             ProjectProfile::Codex(&config),
+            &|| Ok(()),
         )
         .expect("chunks");
 
@@ -303,9 +311,13 @@ mod tests {
             ..config_or_default(Value::Null).unwrap()
         };
 
-        let chunks =
-            project_instruction_chunks_from_root(&cwd, dir.path(), ProjectProfile::Codex(&config))
-                .expect("chunks");
+        let chunks = project_instruction_chunks_from_root(
+            &cwd,
+            dir.path(),
+            ProjectProfile::Codex(&config),
+            &|| Ok(()),
+        )
+        .expect("chunks");
 
         assert_eq!(chunks[0].content, "При");
         assert_eq!(
@@ -355,9 +367,13 @@ mod tests {
             project_doc_max_bytes: body.len() + 2,
             ..config_or_default(Value::Null).unwrap()
         };
-        let chunks =
-            project_instruction_chunks(&root, ProjectProfile::Codex(&cfg), |_| Ok(root.clone()))
-                .unwrap();
+        let chunks = project_instruction_chunks(
+            &root,
+            ProjectProfile::Codex(&cfg),
+            |_| Ok(root.clone()),
+            &|| Ok(()),
+        )
+        .unwrap();
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].content.contains(&body));
         assert!(!chunks[0].content.contains('🦀'));

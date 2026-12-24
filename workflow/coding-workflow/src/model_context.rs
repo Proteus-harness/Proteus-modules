@@ -9,22 +9,35 @@ pub(crate) fn preflight_estimate_hint(observations: &[ModelContextObservation]) 
         Usage { last_tokens, .. } => Some(last_tokens),
         HistoryCompacted => None,
         ContextWindowExceeded { max_input_tokens } => {
-            let mut accounted = 0u64;
-            for observation in prior.iter().rev() {
-                match *observation {
-                    Usage { total_tokens, .. } => {
-                        accounted = accounted.saturating_add(total_tokens);
-                    }
-                    HistoryCompacted => {}
-                    ContextWindowExceeded { max_input_tokens } => {
-                        accounted = accounted.saturating_add(usable_window(max_input_tokens));
-                        break;
-                    }
-                }
-            }
-            Some(usable_window(max_input_tokens).saturating_sub(accounted) as u32)
+            Some(overflow_remaining(max_input_tokens, prior.iter().rev()))
         }
     }
+}
+
+fn overflow_remaining<'a>(
+    max_input_tokens: u32,
+    prior: impl Iterator<Item = &'a ModelContextObservation>,
+) -> u32 {
+    let mut remaining = usable_window(max_input_tokens);
+    if remaining == 0 {
+        return 0;
+    }
+    for observation in prior {
+        match *observation {
+            Usage { total_tokens, .. } => {
+                // Older usage cannot increase the remaining window.
+                if total_tokens >= remaining {
+                    return 0;
+                }
+                remaining -= total_tokens;
+            }
+            HistoryCompacted => {}
+            ContextWindowExceeded { max_input_tokens } => {
+                return remaining.saturating_sub(usable_window(max_input_tokens)) as u32;
+            }
+        }
+    }
+    remaining as u32
 }
 
 // The result is at most max_input_tokens, so an overflow hint fits in u32.
@@ -102,6 +115,34 @@ mod tests {
             }]),
             Some(150),
         );
+    }
+
+    #[test]
+    fn saturated_overflow_ignores_older_usage_and_compaction_records() {
+        let usage = Usage {
+            total_tokens: 500,
+            last_tokens: 500,
+        };
+        let recent = [HistoryCompacted, usage.clone(), usage.clone()];
+        let reads = std::cell::Cell::new(0);
+        let prior = recent
+            .iter()
+            .chain(std::iter::repeat(&usage).take(65_536))
+            .inspect(|_| reads.set(reads.get() + 1));
+        assert_eq!(overflow_remaining(1_000, prior), 0);
+        assert_eq!(reads.get(), recent.len());
+
+        let prior = std::iter::once(&usage).inspect(|_| reads.set(reads.get() + 1));
+        assert_eq!(overflow_remaining(1, prior), 0);
+        assert_eq!(reads.get(), recent.len());
+
+        let last = ContextWindowExceeded {
+            max_input_tokens: 1_000,
+        };
+        let history = std::iter::repeat_n(usage, 65_538)
+            .chain([last])
+            .collect::<Vec<_>>();
+        assert_eq!(preflight_estimate_hint(&history), Some(0));
     }
 
     #[test]

@@ -146,9 +146,14 @@ fn visit_candidate_paths(
 }
 
 impl StorageService {
-    fn prioritize_catalog_paths(&self, paths: &mut [PathBuf], audit: bool) {
+    fn prioritize_catalog_paths(
+        &self,
+        paths: &mut [PathBuf],
+        audit: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         if audit || paths.len() <= MAX_CATALOG_ENTRIES {
-            return;
+            return Ok(());
         }
         // Process possible hits before misses can evict them. This advisory
         // snapshot never skips a path or substitutes for catalog validation.
@@ -158,15 +163,19 @@ impl StorageService {
             .map(|state| state.resident_catalog_paths())
             .unwrap_or_default();
         if resident.is_empty() {
-            return;
+            return Ok(());
         }
         let mut next = 0;
         for index in 0..paths.len() {
+            if index % 128 == 0 {
+                catalog::check_cancelled(cancelled)?;
+            }
             if resident.contains(&paths[index]) {
                 paths.swap(next, index);
                 next += 1;
             }
         }
+        Ok(())
     }
 
     pub(super) fn list(
@@ -184,7 +193,8 @@ impl StorageService {
             paths.push(path);
             Ok(())
         })?;
-        self.prioritize_catalog_paths(&mut paths, audit);
+        self.prioritize_catalog_paths(&mut paths, audit, cancelled)?;
+        catalog::check_cancelled(cancelled)?;
         let mut result = Vec::new();
         for path in paths {
             let summary = self.catalog_summary(&path, audit, cancelled);
@@ -421,12 +431,25 @@ mod tests {
             .collect();
         paths.push(cached.clone());
         let original = paths.clone();
-        f.service.prioritize_catalog_paths(&mut paths, true);
+        f.service
+            .prioritize_catalog_paths(&mut paths, true, &|| false)
+            .unwrap();
         assert_eq!(paths, original, "audit preserves discovery order");
-        f.service.prioritize_catalog_paths(&mut paths[1..], false);
+        f.service
+            .prioritize_catalog_paths(&mut paths[1..], false, &|| false)
+            .unwrap();
         assert_eq!(paths, original, "in-capacity scan needs no scheduling");
 
-        f.service.prioritize_catalog_paths(&mut paths, false);
+        let error = f
+            .service
+            .prioritize_catalog_paths(&mut paths, false, &|| true)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "storage catalog scan canceled");
+        assert_eq!(paths, original, "cancellation precedes advisory reordering");
+
+        f.service
+            .prioritize_catalog_paths(&mut paths, false, &|| false)
+            .unwrap();
         assert_eq!(paths[0], cached);
         paths.sort();
         let mut expected = original;

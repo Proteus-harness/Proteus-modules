@@ -156,3 +156,186 @@ fn policy_or_tool_failure_does_not_get_reinterpreted_by_the_model() {
             if finished == &output.output
     ));
 }
+
+#[test]
+fn model_free_failure_report_reuses_the_completed_test_output_buffer() {
+    let mut input = workflow_input("check local project");
+    input.runtime.model_ref = None;
+    let diagnostic = "test failed 🦀\n".repeat(65_536);
+    let mut log = String::with_capacity(diagnostic.len() + 1_024);
+    log.push_str(&diagnostic);
+    let ptr = log.as_ptr();
+    let completed = ToolResult::new(
+        String::new(),
+        false,
+        log,
+        Vec::new(),
+        Some("process exited with code 101".into()),
+        json!({"exit_code": 101, "timed_out": false}),
+    );
+    let mut host = FakeHost::default().with_tool_results(vec![
+        successful_tool("## main", json!({})),
+        successful_tool("file\tCargo.toml", json!({})),
+        completed,
+    ]);
+    let output = run_project_check(input, &mut host);
+    assert!(host.requests.lock().unwrap().is_empty());
+    assert_eq!(output.output.metadata["project_check"]["status"], "failed");
+    assert_eq!(output.output.metadata["project_check"]["exit_code"], 101);
+    let ContentPart::Text { text } = &output.new_messages[0].parts[0].payload else {
+        panic!("expected canonical check report");
+    };
+    assert!(text == &output.output.text);
+    assert!(text.starts_with("Проверка проекта завершилась ошибкой.\n"));
+    assert!(text.ends_with(&diagnostic));
+    assert_eq!(text.as_ptr(), ptr);
+}
+
+#[test]
+fn failure_explanation_uses_one_sized_prompt_for_large_original_task() {
+    use proteus_contracts::model_standard::ContentPart;
+    let task = format!(
+        "{}\nVerify the project.",
+        "large task where details matter\n".repeat(32_768)
+    );
+    let log = "🦀".repeat(12_001);
+    let expected = format!(
+        "Original task:\n{task}\n\nProject kind: rust\nMarker: Cargo.toml\nCommand: cargo test\nGit working tree: чистое\nTool error: process exited with code 101\n\nCommand output:\n{}\n[diagnostics truncated]",
+        "🦀".repeat(12_000)
+    );
+    let expected = std::sync::Arc::new(expected);
+    let observe = std::sync::Arc::clone(&expected);
+    let mut host = FakeHost::default().with_tool_results(vec![
+        successful_tool("## main", json!({})),
+        successful_tool("file\tCargo.toml", json!({})),
+        failed_test(&log, 101),
+    ]);
+    host.observe_rows = Some(Box::new(move |phase, rows| {
+        if phase != "model" {
+            return;
+        }
+        let ContentPart::Text { text } = &rows[0].parts[0].payload else {
+            panic!("diagnostic prompt is text");
+        };
+        assert!(text.as_str() == observe.as_str());
+        assert_eq!(
+            text.capacity(),
+            text.len(),
+            "diagnostic retained excess capacity"
+        );
+    }));
+
+    let output = run_project_check(workflow_input(&task), &mut host);
+    assert_eq!(output.output.metadata["project_check"]["model_calls"], 1);
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn project_check_discards_a_late_test_result_after_stop() {
+    use proteus_contracts::contracts::{
+        ContextPreparationResult, ToolSelectionRequest, ToolSelectionSnapshot,
+        WorkflowCheckpointAck, WorkflowHistoryCheckpoint, WorkflowModelStreamCursor,
+        WorkflowModelStreamItem,
+    };
+
+    struct StopOnTest {
+        base: FakeHost,
+        stop: std::sync::atomic::AtomicBool,
+    }
+
+    impl WorkflowModuleHost for StopOnTest {
+        fn checkpoint_history(
+            &self,
+            checkpoint: &WorkflowHistoryCheckpoint,
+        ) -> Result<WorkflowCheckpointAck, ProcessModuleError> {
+            self.base.checkpoint_history(checkpoint)
+        }
+        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+            Ok(self.stop.load(Ordering::SeqCst))
+        }
+        fn queued_user_messages(&self) -> Result<u32, ProcessModuleError> {
+            self.base.queued_user_messages()
+        }
+        fn build_context(&self, _: &AgentTask) -> Result<ContextBundle, ProcessModuleError> {
+            unreachable!()
+        }
+        fn start_model_stream(
+            &self,
+            _: &CanonicalModelRequest,
+        ) -> Result<WorkflowModelStreamCursor, ProcessModuleError> {
+            unreachable!()
+        }
+        fn next_model_stream(
+            &self,
+            _: &WorkflowModelStreamCursor,
+        ) -> Result<WorkflowModelStreamItem, ProcessModuleError> {
+            unreachable!()
+        }
+        fn complete_model(
+            &self,
+            _: &CanonicalModelRequest,
+        ) -> Result<CanonicalModelResponse, ProcessModuleError> {
+            unreachable!()
+        }
+        fn prepare_context(
+            &self,
+            _: &ContextPreparationInput,
+        ) -> Result<ContextPreparationResult, ProcessModuleError> {
+            unreachable!()
+        }
+        fn visible_tools(&self, _: &std::path::Path) -> Result<Vec<ToolSpec>, ProcessModuleError> {
+            unreachable!()
+        }
+        fn select_tools(
+            &self,
+            _: &ToolSelectionRequest,
+        ) -> Result<ToolSelectionSnapshot, ProcessModuleError> {
+            unreachable!()
+        }
+        fn execute_tool(
+            &self,
+            task: &AgentTask,
+            call: &ToolCall,
+        ) -> Result<ToolResult, ProcessModuleError> {
+            let result = self.base.execute_tool(task, call);
+            if call.name == "shell" {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+            result
+        }
+        fn execute_tools(
+            &self,
+            _: &AgentTask,
+            _: &[ToolCall],
+        ) -> Result<Vec<ToolResult>, ProcessModuleError> {
+            unreachable!()
+        }
+        fn emit_event(&self, event: &Event) -> Result<(), ProcessModuleError> {
+            self.base.emit_event(event)
+        }
+    }
+
+    let mut host = StopOnTest {
+        base: FakeHost::default().with_tool_results(vec![
+            successful_tool("## main", json!({})),
+            successful_tool("file\tCargo.toml", json!({})),
+            successful_tool("test result: ok", json!({"exit_code":0})),
+        ]),
+        stop: false.into(),
+    };
+    let failure = CodingProjectCheckWorkflow
+        .run(workflow_input("verify project"), &mut host)
+        .expect_err("a stopped check must not settle as a success");
+    assert_eq!(failure.message.as_str(), "turn canceled by client");
+    assert_eq!(host.base.executed_calls.lock().unwrap().len(), 3);
+    assert!(
+        !host
+            .base
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, Event::TurnFinished { .. }))
+    );
+    assert!(host.base.checkpoints.lock().unwrap().is_empty());
+}

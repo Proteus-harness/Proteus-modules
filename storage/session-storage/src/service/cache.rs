@@ -354,10 +354,76 @@ fn evict(dir: &Path, keep: &Path) -> Result<()> {
     evict_oldest(dir, total, files)
 }
 
+fn eviction_order<T, K: Ord>(
+    files: &[T],
+    mut key: impl FnMut(&T) -> K,
+) -> impl Iterator<Item = usize> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+
+    // Build in linear time. A small quota overage may remove just one page;
+    // only order the entries actually pulled. Index breaks ties as stable
+    // sorting did, even when file timestamps have coarse granularity.
+    let mut queue: BinaryHeap<_> = files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| Reverse((key(file), index)))
+        .collect();
+    std::iter::from_fn(move || queue.pop().map(|Reverse((_, index))| index))
+}
+
+#[test]
+fn small_cache_excess_does_not_order_the_whole_inventory() {
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Eq, PartialEq)]
+    struct Counted((u8, u64), Rc<Cell<usize>>);
+
+    impl Ord for Counted {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.1.set(self.1.get() + 1);
+            self.0.cmp(&other.0)
+        }
+    }
+
+    impl PartialOrd for Counted {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let files: Vec<_> = (0..8192)
+        .map(|i| ((i % 3) as u8, ((i * 7_919) % 16_381) as u64))
+        .collect();
+    let mut expected: Vec<_> = (0..files.len()).collect();
+    expected.sort_by_key(|&index| files[index]);
+    let comparisons = Rc::new(Cell::new(0));
+    let mut evaluations = 0;
+    let actual: Vec<_> = eviction_order(&files, |value| {
+        evaluations += 1;
+        Counted(*value, comparisons.clone())
+    })
+    .take(4)
+    .collect();
+    eprintln!(
+        "eviction comparisons for four of {} files: {}",
+        files.len(),
+        comparisons.get()
+    );
+    assert_eq!(actual, expected[..4]);
+    assert_eq!(evaluations, files.len());
+    assert!(comparisons.get() < files.len() * 3);
+
+    let ties = [(2, 0), (0, 0), (1, 0), (0, 0), (1, 0)];
+    assert_eq!(
+        eviction_order(&ties, |key| *key).collect::<Vec<_>>(),
+        [1, 3, 2, 4, 0]
+    );
+}
+
 fn evict_oldest(
     dir: &Path,
     mut total: u64,
-    mut files: Vec<(std::time::SystemTime, std::ffi::OsString, u64)>,
+    files: Vec<(std::time::SystemTime, std::ffi::OsString, u64)>,
 ) -> Result<()> {
     if total <= CACHE_QUOTA_BYTES {
         return Ok(());
@@ -366,16 +432,15 @@ fn evict_oldest(
     // Evicting solely by age makes the start of the active chat disappear
     // before obsolete revisions, including while a repair is publishing.
     let active = retention::Display::read(dir);
-    files.sort_by_cached_key(|(modified, name, _)| {
+    let mut order = eviction_order(&files, |(modified, name, _)| {
         (
             active.as_ref().map(|view| view.priority(name, *modified)),
             *modified,
         )
     });
-    for (_, name, bytes) in files {
-        if total <= CACHE_QUOTA_BYTES {
-            break;
-        }
+    while total > CACHE_QUOTA_BYTES {
+        let Some(index) = order.next() else { break };
+        let (_, name, bytes) = &files[index];
         match std::fs::remove_file(dir.join(name)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -383,7 +448,7 @@ fn evict_oldest(
         }
         // The inventory included this page. If a peer already removed it,
         // its bytes are gone just as surely as after our own unlink.
-        total = total.saturating_sub(bytes);
+        total = total.saturating_sub(*bytes);
     }
     Ok(())
 }

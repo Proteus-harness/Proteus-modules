@@ -83,3 +83,30 @@ test('terminal provider failure releases incomplete response buffers before stre
         assert.equal(collector.providerMetadata, undefined);
     }
 });
+
+test('premature stream EOF closes and releases partial native output', () => {
+    for (const stream of [true, false]) {
+        const collector = new NativeResponseCollector('response');
+        const accept = stream
+            ? event => collector.accept(event, true)
+            : event => collector.acceptFinal(event);
+        const partial = 'A long incomplete model response, с текстом 🧭.\n'.repeat(25_000);
+        accept({ type: 'text-delta', id: 'partial', text: partial });
+        accept({ type: 'step-finish', usage: { inputTokens: 10, outputTokens: 3 },
+            providerMetadata: { status: 'incomplete' } });
+        let eof;
+        assert.throws(() => collector.finish(), error => {
+            eof = error;
+            return error.code === 'OPENCODE_PREMATURE_EOF';
+        });
+        assert.equal(collector.started, true);
+        assert.deepEqual(collector.completedMessages, []);
+        const retained = [...collector.blocks.values()].reduce((n, block) => n + Buffer.byteLength(block.text ?? ''), 0);
+        console.log('actual premature-EOF incomplete text: ' + Buffer.byteLength(partial) + ' -> ' + retained + '; stream=' + stream);
+        assert.equal(retained, 0);
+        assert.equal(collector.usage, undefined);
+        assert.equal(collector.providerMetadata, undefined);
+        assert.throws(() => accept({ type: 'text-delta', id: 'partial', text: 'late callback' }), error => error === eof);
+        assert.throws(() => collector.finish(), error => error === eof);
+    }
+});

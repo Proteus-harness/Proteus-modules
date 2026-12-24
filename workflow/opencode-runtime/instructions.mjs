@@ -1,3 +1,4 @@
+import { setImmediate as yieldIO } from "node:timers/promises";
 import { instructionId } from "./projection-id.mjs";
 import { nativeModelRef } from "./native-identity.mjs";
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message";
@@ -6,7 +7,7 @@ import { requestContextPart } from "../../components/module-runtime-js/canonical
 const KEY = "opencode/synthetic";
 const PROJECTED = "opencode/instruction_projection";
 
-function collectInstructionEvents(message, events, durable = false) {
+function collectInstructionEvents(message, events, durable = false, visitParts) {
     if (!durable && message.metadata?.[PROJECTED]) {
         events.push(message.metadata[PROJECTED]);
         return;
@@ -18,14 +19,16 @@ function collectInstructionEvents(message, events, durable = false) {
         if (originals != null && !Array.isArray(originals)) originals = [...(message.metadata?.[KEY] ?? [])];
     }
     for (const event of (durable ? originals : message.metadata?.[KEY]) ?? []) events.push(event);
-    message.parts.forEach(part => {
+    const collectPart = part => {
         const records = part.payload.ToolResult?.result.metadata?.[KEY];
         // Match the one-level flatMap of ToolResult records, including sparse arrays.
         if (Array.isArray(records)) {
             for (let i = 0, length = records.length; i < length; i++)
                 if (i in records) events.push(records[i]);
         } else if (records != null) events.push(records);
-    });
+    };
+    if (visitParts) return visitParts(message.parts, collectPart);
+    message.parts.forEach(collectPart);
 }
 
 // Checkpoints retain original records, never the temporary request projection.
@@ -43,7 +46,10 @@ export function instructionEvents(messages = []) {
     return events;
 }
 
-export function projectInstructions(messages, model, { omitUnchanged = false } = {}) {
+export async function projectInstructions(messages, model, { omitUnchanged = false, signal } = {}) {
+    signal?.throwIfAborted();
+    const projectionBatch = 1024;
+    let budget = projectionBatch;
     // Rebuild the derived projection so a repeated BeforeModel is idempotent.
     let source = omitUnchanged ? undefined : [];
     let prefix = 0;
@@ -51,21 +57,26 @@ export function projectInstructions(messages, model, { omitUnchanged = false } =
     const events = [];
     const eligible = message => !message.metadata?.[PROJECTED];
     // Preserve top-level shape errors before translating any event.
-    if (!Array.isArray(messages) || messages.some(message => message == null)) {
-        return messages.filter(eligible);
-    }
-    const append = (message, index) => {
-        // Keep the dense unchanged prefix in the original history. Sparse
-        // input or the first edit makes the replacement array necessary.
-        if (!source && index !== prefix) source = messages.slice(0, prefix);
-        if (!eligible(message)) {
-            source ??= messages.slice(0, index);
-            return;
+    if (!Array.isArray(messages)) return messages.filter(eligible);
+    for (let index = 0, length = messages.length; index < length; index++) {
+        if (signal && budget-- === 0) {
+            await yieldIO();
+            signal.throwIfAborted();
+            budget = projectionBatch - 1;
         }
-        if (source) source.push(message);
-        else prefix++;
-        events.length = 0;
-        collectInstructionEvents(message, events);
+        if (index in messages && messages[index] == null) return messages.filter(eligible);
+    }
+    async function visitWideParts(parts, collect) {
+        for (let part = 0, length = parts.length; part < length; part++) {
+            if (budget-- === 0) {
+                await yieldIO();
+                signal.throwIfAborted();
+                budget = projectionBatch - 1;
+            }
+            if (part in parts) collect(parts[part]);
+        }
+    }
+    function publishEvents(message) {
         for (const [index, event] of events.entries()) {
             const paths = event.metadata?.instruction?.paths ?? [];
             if (paths.every(path => seen.has(path))) continue;
@@ -82,8 +93,38 @@ export function projectInstructions(messages, model, { omitUnchanged = false } =
                 metadata: { [PROJECTED]: event },
             });
         }
+    }
+    const append = (message, index) => {
+        // Keep the dense unchanged prefix in the original history. Sparse
+        // input or the first edit makes the replacement array necessary.
+        if (!source && index !== prefix) source = messages.slice(0, prefix);
+        if (!eligible(message)) {
+            source ??= messages.slice(0, index);
+            return;
+        }
+        if (source) source.push(message);
+        else prefix++;
+        events.length = 0;
+        if (signal && Array.isArray(message.parts) && message.parts.length > projectionBatch) {
+            return collectInstructionEvents(message, events, false, visitWideParts).then(() => publishEvents(message));
+        }
+        collectInstructionEvents(message, events);
+        publishEvents(message);
     };
-    messages.forEach(append);
+    for (let index = 0, length = messages.length; index < length; index++) {
+        // Include sparse slots in the budget: a mostly empty history can
+        // still spend a long time scanning without processing a message.
+        if (signal && budget-- === 0) {
+            await yieldIO();
+            signal.throwIfAborted();
+            budget = projectionBatch - 1;
+        }
+        if (index in messages) {
+            const pending = append(messages[index], index);
+            if (pending) await pending;
+        }
+    }
+    signal?.throwIfAborted();
     // A trailing hole also shortens the replacement supplied by forEach.
     return source ?? (prefix === messages.length ? undefined : messages.slice(0, prefix));
 }

@@ -20,6 +20,16 @@ function block(value) {
     ["batchTopic", "compressCallId"].every((key) => !(key in value) || string(value[key])) &&
     (!("deactivatedAt" in value) || number(value.deactivatedAt)) && (!("deactivatedByBlockId" in value) || id(value.deactivatedByBlockId));
 }
+function blocks(table) {
+  if (!object(table)) return false;
+  // Validate each stored block and its index key together. A large table
+  // needs neither an array of records nor a second array of [key, value] pairs.
+  for (const key of Object.keys(table)) {
+    const value = table[key];
+    if (!block(value) || String(value.blockId) !== key) return false;
+  }
+  return true;
+}
 export function validateEnvelope(envelope) {
   const state = envelope?.state;
   const prune = state?.prune;
@@ -32,8 +42,7 @@ export function validateEnvelope(envelope) {
     exact(messages, ["byMessageId", "blocksById", "activeBlockIds", "activeByAnchorMessageId", "nextBlockId", "nextRunId"]) &&
     id(messages.nextBlockId) && id(messages.nextRunId) && array(messages.activeBlockIds, id) && record(messages.activeByAnchorMessageId, id) &&
     record(messages.byMessageId, (entry) => exact(entry, ["tokenCount", "allBlockIds", "activeBlockIds"]) &&
-      number(entry.tokenCount) && array(entry.allBlockIds, id) && array(entry.activeBlockIds, id)) && record(messages.blocksById, block) &&
-    Object.entries(messages.blocksById).every(([key, value]) => String(value.blockId) === key);
+      number(entry.tokenCount) && array(entry.allBlockIds, id) && array(entry.activeBlockIds, id)) && blocks(messages.blocksById);
   if (!valid) throw new Error("invalid DCP persisted state");
   return state;
 }

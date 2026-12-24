@@ -143,12 +143,16 @@ async function jsonGet(url, apiKey, signal) {
         try {
             for (;;) {
                 const { done, value } = await reader.read();
+                // Stop before draining any more buffered chunks if this
+                // read raced with cancellation.
+                signal.throwIfAborted();
                 if (done) break;
                 size += value.byteLength;
                 if (size > 1_048_576) throw new Error("Quota response too large");
                 chunks.push(value);
             }
         } finally { await reader.cancel().catch(() => {}); }
+        signal.throwIfAborted();
         return JSON.parse(quotaBytes(chunks).toString("utf8"));
     } catch { signal.throwIfAborted(); throw new Error("Invalid OpenCode quota JSON"); }
 }

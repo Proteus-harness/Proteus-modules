@@ -1,4 +1,7 @@
-use std::{fmt::Write as _, path::Path};
+use std::{
+    fmt::{self, Write as _},
+    path::Path,
+};
 
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
@@ -37,7 +40,39 @@ pub(crate) struct DiagnosticReport {
     diagnostics: Vec<RustDiagnostic>,
 }
 
+struct BoundedLine<'a>(&'a mut String);
+
+impl fmt::Write for BoundedLine<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if text.len() > MAX_OUTPUT_BYTES.saturating_sub(self.0.len()) {
+            return Err(fmt::Error);
+        }
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
 impl RustDiagnostic {
+    fn write_line(&self, path: &Path, line: &mut impl fmt::Write) -> fmt::Result {
+        line.write_str(self.severity)?;
+        if let Some(code) = display_label(self.code.as_deref()) {
+            write!(line, "[{code}]")?;
+        }
+        write!(
+            line,
+            " {}:{}:{}-{}:{}",
+            path.display(),
+            self.range.start.line + 1,
+            self.range.start.character + 1,
+            self.range.end.line + 1,
+            self.range.end.character + 1,
+        )?;
+        if let Some(source) = display_label(self.source.as_deref()) {
+            write!(line, " ({source})")?;
+        }
+        writeln!(line, ": {}", self.message)
+    }
+
     fn into_metadata(self) -> Value {
         Value::Object(
             [
@@ -66,35 +101,19 @@ impl DiagnosticReport {
             self.diagnostic_count
         );
         let mut rendered = 0usize;
-        // One reusable candidate line keeps the whole-line output bound.
-        let mut line = String::new();
         for diagnostic in &self.diagnostics {
-            line.clear();
-            line.push_str(diagnostic.severity);
-            if let Some(code) = display_label(diagnostic.code.as_deref()) {
-                write!(line, "[{code}]").expect("writing to a String");
-            }
-            write!(
-                line,
-                " {}:{}:{}-{}:{}",
-                path.display(),
-                diagnostic.range.start.line + 1,
-                diagnostic.range.start.character + 1,
-                diagnostic.range.end.line + 1,
-                diagnostic.range.end.character + 1,
-            )
-            .expect("writing to a String");
-            if let Some(source) = display_label(diagnostic.source.as_deref()) {
-                write!(line, " ({source})").expect("writing to a String");
-            }
-            writeln!(line, ": {}", diagnostic.message).expect("writing to a String");
-            if output.len().saturating_add(line.len()) > MAX_OUTPUT_BYTES {
+            let start = output.len();
+            if diagnostic
+                .write_line(path, &mut BoundedLine(&mut output))
+                .is_err()
+            {
+                // Keep whole-line output without a second string or an
+                // allocation for a code/source that cannot fit the budget.
+                output.truncate(start);
                 break;
             }
-            output.push_str(&line);
             rendered += 1;
         }
-        drop(line);
         let omitted = self.diagnostic_count.saturating_sub(rendered);
         if omitted > 0 {
             writeln!(
@@ -267,19 +286,49 @@ fn render_code(value: &Value) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LARGEST_NORMALIZATION_SCAN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn normalize_message(message: &str) -> String {
     let mut output = String::new();
-    for word in message.split_whitespace() {
+    if message.len() <= MAX_MESSAGE_BYTES {
+        // Joining words can only contract the source in this case.
+        for word in message.split_whitespace() {
+            if !output.is_empty() {
+                output.push(' ');
+            }
+            output.push_str(word);
+        }
+        return output;
+    }
+    let mut rest = message.trim_start();
+    while !rest.is_empty() {
         if !output.is_empty() && output.len() < MAX_MESSAGE_BYTES {
             output.push(' ');
         }
-        let remaining = MAX_MESSAGE_BYTES - output.len();
-        if word.len() > remaining {
-            output.push_str(&word[..word.floor_char_boundary(remaining)]);
-            output.push_str("...");
-            break;
+        let available = MAX_MESSAGE_BYTES - output.len();
+        let end = rest.floor_char_boundary(available.min(rest.len()));
+        let (candidate, after) = rest.split_at(end);
+        #[cfg(test)]
+        LARGEST_NORMALIZATION_SCAN.with(|largest| largest.set(largest.get().max(candidate.len())));
+        // Unlike split_whitespace().next(), this need not discover the end
+        // of a diagnostic word that already extends beyond the returned text.
+        if let Some(space) = candidate.find(char::is_whitespace) {
+            output.push_str(&candidate[..space]);
+            rest = rest[space..].trim_start();
+        } else {
+            output.push_str(candidate);
+            if after.starts_with(char::is_whitespace) {
+                rest = after.trim_start();
+            } else {
+                if !after.is_empty() {
+                    output.push_str("...");
+                }
+                break;
+            }
         }
-        output.push_str(word);
     }
     output
 }
@@ -396,6 +445,32 @@ mod tests {
     }
 
     #[test]
+    fn oversized_diagnostic_does_not_publish_a_partial_line_or_drop_metadata() {
+        let position = json!({"line": 0, "character": 0});
+        let ordinary = json!({
+            "severity": 2,
+            "range": {"start": position, "end": position},
+            "message": "detail",
+        });
+        let source = "rust analyzer source λ ".repeat(32_768);
+        let mut huge = ordinary.clone();
+        huge["source"] = json!(source);
+        let notification = json!({
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": "doc", "diagnostics": [ordinary, huge, ordinary]},
+        });
+        let report = parse_publish_diagnostics(&notification, "doc", 1)
+            .unwrap()
+            .unwrap();
+        let path = Path::new("lib.rs");
+        assert_eq!(
+            report.render(path),
+            "Rust diagnostics for lib.rs (3):\nwarning lib.rs:1:1-1:1: detail\n... 2 diagnostic(s) omitted by output bounds."
+        );
+        assert!(report.metadata(path, "doc")["diagnostics"][1]["source"] == source);
+    }
+
+    #[test]
     fn diagnostic_message_preserves_normalized_utf8_prefix() {
         let full = "a".repeat(MAX_MESSAGE_BYTES);
         let near = &full[..MAX_MESSAGE_BYTES - 1];
@@ -407,6 +482,13 @@ mod tests {
             (format!("{full} \tb"), format!("{full}...")),
             (format!("{near}\u{2003}🦀"), format!("{near} ...")),
             (format!("{near}é"), format!("{near}...")),
+            (format!("{near}\u{2003}   "), near.to_owned()),
+            (format!("{near}\u{2003}   x"), format!("{near} ...")),
+            (format!("{full}\u{2003}   x"), format!("{full}...")),
+            (
+                format!("{}short", "\u{2003}".repeat(MAX_MESSAGE_BYTES)),
+                "short".to_owned(),
+            ),
             (format!("{short}界"), format!("{short}界")),
             (format!("{short}界!"), format!("{short}界...")),
             (format!("{short}🦀"), format!("{short}...")),
@@ -419,6 +501,32 @@ mod tests {
             });
             assert_eq!(parse_diagnostic(&diagnostic).unwrap().message, expected);
         }
+    }
+
+    #[test]
+    fn long_diagnostic_word_is_not_scanned_past_the_renderable_prefix() {
+        let path = Path::new("src/lib.rs");
+        let id = "doc";
+        let position = json!({"line": 0, "character": 0});
+        let notification = json!({
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": id, "diagnostics": [{
+                "range": {"start": position, "end": position},
+                "message": format!("  note\u{2003}{} CONTEXT", "ж".repeat(800_000)),
+            }]},
+        });
+        LARGEST_NORMALIZATION_SCAN.with(|largest| largest.set(0));
+        let report = parse_publish_diagnostics(&notification, id, 1)
+            .unwrap()
+            .unwrap();
+        let expected = format!(
+            "note {}...",
+            "ж".repeat((MAX_MESSAGE_BYTES - "note ".len()) / 2)
+        );
+        assert!(report.metadata(path, id)["diagnostics"][0]["message"] == expected);
+        let visited = LARGEST_NORMALIZATION_SCAN.with(std::cell::Cell::get);
+        println!("largest diagnostic word scan: {visited} bytes");
+        assert!(visited <= MAX_MESSAGE_BYTES);
     }
 
     #[test]

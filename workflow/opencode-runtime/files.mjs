@@ -116,13 +116,17 @@ export async function executeNativeFile(input, signal, snapshot) {
         const content = [];
         let output = blocks;
         if (typeof blocks !== "string") {
+            const text = [];
             for (const block of blocks) {
-                if (block.type === "text") continue;
+                if (block.type === "text") {
+                    text.push(block.text);
+                    continue;
+                }
                 const match = inlineFileMatch(block.uri);
                 if (!match) throw new Error("OpenCode returned an unsupported external file attachment");
                 content.push({ type: match[1].startsWith("image/") ? "image" : "binary", mime_type: match[1], data: match[2] });
             }
-            output = blocks.filter(block => block.type === "text").map(block => block.text).join("\n");
+            output = text.join("\n");
         }
         return { call_id: input.call.id, ok: true, output,
             content, error: null, metadata: { "opencode/output": native.output ?? null, "opencode/metadata": native.metadata ?? null, "opencode/synthetic": synthetic } };

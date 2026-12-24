@@ -8,7 +8,9 @@ const changed = (part, payload) => JSON.stringify(part.payload) === JSON.stringi
 
 // Bookkeeping projection only. Unknown/provider parts remain canonical and immutable.
 export function project(native, durable, session, model = {}, observations = []) {
-  const ids = new Set(durable.map((message) => message.id));
+  // A durable-only projection already visits exactly the shared history.
+  // Only a distinct request history needs the durable membership index.
+  const ids = native === durable ? null : new Set(durable.map((message) => message.id));
   const results = new Map();
   const owners = new Map();
   const links = new Map();
@@ -25,7 +27,7 @@ export function project(native, durable, session, model = {}, observations = [])
     if (part.payload.ToolCall) owners.set(part.payload.ToolCall.call.id, message.id);
   }
   for (const [index, message] of native.entries()) {
-    if (!ids.has(message.id) || !["User", "Assistant"].includes(message.role)) continue;
+    if ((ids && !ids.has(message.id)) || !["User", "Assistant"].includes(message.role)) continue;
     const base = { sessionID: session, messageID: message.id };
     const parts = [];
     const metadata = info(message, index);
@@ -48,7 +50,7 @@ export function project(native, durable, session, model = {}, observations = [])
     messages.push(projected);
     originals.set(message.id, projected);
   }
-  {
+  if (results.size) {
     // A parallel batch can return one result for every tool in the same
     // owner. Index dense owners once rather than rescanning for each result.
     const toolIndexes = new Map();
@@ -76,11 +78,19 @@ export function project(native, durable, session, model = {}, observations = [])
       }
     }
   }
-  const facts = observations.slice(observations.findLastIndex((fact) => fact.kind === "history_compacted") + 1);
-  const lastUsage = facts.findLast((fact) => fact.kind === "usage");
-  const lastAssistant = messages.findLast((message) => message.info.role === "assistant" && !message.info.summary);
-  // Only aggregate canonical usage is available; upstream consumes its sum.
-  if (lastUsage && lastAssistant) lastAssistant.info.tokens.output = lastUsage.last_tokens;
+  // Find the most recent applicable usage without copying the retained
+  // observation suffix. The last checkpoint still fences older usage.
+  let lastUsage;
+  for (let index = observations.length - 1; index >= 0; index--) {
+    const fact = observations[index];
+    if (fact.kind === "history_compacted") break;
+    if (lastUsage === undefined && fact.kind === "usage") lastUsage = fact;
+  }
+  if (lastUsage) {
+    const lastAssistant = messages.findLast((message) => message.info.role === "assistant" && !message.info.summary);
+    // Only aggregate canonical usage is available; upstream consumes its sum.
+    if (lastAssistant) lastAssistant.info.tokens.output = lastUsage.last_tokens;
+  }
 
   function restore() {
     const retained = new Set(messages.map((message) => message.info.id));
@@ -105,8 +115,15 @@ export function project(native, durable, session, model = {}, observations = [])
         const owner = result && owners.get(result.call_id);
         if (result && originals.has(owner) && !retained.has(owner)) continue;
         const edit = links.get(part);
-        if (part.payload.Text && edit?.type === "text") parts.push(changed(part, { Text: { text: edit.text } }));
-        else if (part.payload.ToolCall && edit?.type === "tool") {
+        if (part.payload.Text && edit?.type === "text") {
+          const original = part.payload.Text;
+          if (typeof original.text === "string" && typeof edit.text === "string" &&
+            Object.keys(part.payload).length === 1 && Object.keys(original).length === 1) {
+            // The canonical envelope contains only a string. Compare values
+            // instead of encoding both copies of potentially large text.
+            parts.push(original.text === edit.text ? part : requestPart(part, { Text: { text: edit.text } }));
+          } else parts.push(changed(part, { Text: { text: edit.text } }));
+        } else if (part.payload.ToolCall && edit?.type === "tool") {
           const call = part.payload.ToolCall.call;
           const altered = JSON.stringify(call.args) !== JSON.stringify(edit.state.input);
           if (!altered && Object.keys(part.payload).length === 1 && Object.keys(part.payload.ToolCall).length === 1) {

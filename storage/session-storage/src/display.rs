@@ -336,6 +336,7 @@ impl DisplayWriter {
                 Box::new(LargeStageLines {
                     lengths: self.large_lines,
                     offset: 0,
+                    next: 0,
                 })
             }),
             last_staged_seq: self.last_staged_seq,
@@ -516,9 +517,12 @@ fn display_checkpoint_staging_keeps_changed_messages_and_resets_at_barriers() {
     display.reader.rewind().unwrap();
     let mut scratch = Vec::new();
     for record in expected {
-        assert_eq!(display.next(&mut scratch).unwrap().unwrap().0, record);
+        assert_eq!(
+            display.next(&mut scratch, &|| false).unwrap().unwrap().0,
+            record
+        );
     }
-    assert!(display.next(&mut scratch).unwrap().is_none());
+    assert!(display.next(&mut scratch, &|| false).unwrap().is_none());
 }
 
 #[cfg(test)]
@@ -687,9 +691,70 @@ fn projection_finish_checks_exact_byte_boundary_and_does_not_flush_discard() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LARGE_HINT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct LargeStageLines {
     lengths: Vec<(u64, usize)>,
     offset: u64,
+    next: usize,
+}
+
+impl LargeStageLines {
+    fn seek(&mut self, offset: u64) {
+        self.offset = offset;
+        self.next = self.lengths.partition_point(|&(start, _)| start < offset);
+    }
+
+    fn next_start(&self) -> Option<(u64, usize)> {
+        let hint = self.lengths.get(self.next).copied()?;
+        #[cfg(test)]
+        LARGE_HINT_PROBES.with(|count| count.set(count.get() + 1));
+        Some(hint)
+    }
+
+    fn advance(&mut self, bytes: usize) {
+        self.offset = self.offset.saturating_add(bytes as u64);
+        // Normal playback consumes at most one indexed row at a time.
+        while self
+            .next_start()
+            .is_some_and(|(start, _)| start < self.offset)
+        {
+            self.next += 1;
+        }
+    }
+}
+
+// This wrapper only covers a record that crosses the stage buffer. Keep
+// BufRead's EOF and Interrupted behavior while allowing Stop before refills.
+struct CheckedStageRead<'a> {
+    reader: &'a mut BufReader<File>,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl io::Read for CheckedStageRead<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let available = self.fill_buf()?;
+        let count = available.len().min(bytes.len());
+        bytes[..count].copy_from_slice(&available[..count]);
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl BufRead for CheckedStageRead<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if (self.cancelled)() {
+            return Err(io::Error::other("storage read canceled"));
+        }
+        self.reader.fill_buf()
+    }
+
+    fn consume(&mut self, bytes: usize) {
+        self.reader.consume(bytes);
+    }
 }
 
 pub(crate) struct DisplayRecords {
@@ -705,22 +770,23 @@ pub(crate) struct DisplayRecords {
 impl DisplayRecords {
     fn advance_large_line_offset(&mut self, bytes: usize) {
         if let Some(lines) = &mut self.large_lines {
-            lines.offset = lines.offset.saturating_add(bytes as u64);
+            lines.advance(bytes);
         }
     }
 
     // Offsets come from this immutable private stage, never the canonical journal.
     fn large_line_at_cursor(&self) -> Option<(u64, usize)> {
         let lines = self.large_lines.as_ref()?;
-        let start = lines.offset;
-        let index = lines
-            .lengths
-            .binary_search_by_key(&start, |&(offset, _)| offset)
-            .ok()?;
-        Some(lines.lengths[index])
+        lines
+            .next_start()
+            .filter(|&(start, _)| start == lines.offset)
     }
 
-    fn next(&mut self, line: &mut Vec<u8>) -> Result<Option<(JournalRecord, usize)>> {
+    fn next(
+        &mut self,
+        line: &mut Vec<u8>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(JournalRecord, usize)>> {
         fn decode(line: &[u8]) -> Result<(JournalRecord, usize)> {
             ensure!(line.ends_with(b"\n"), "incomplete display staging record");
             let bytes = line.len() - 1;
@@ -765,11 +831,17 @@ impl DisplayRecords {
         // Copy it once and search for the delimiter only in the remaining bytes.
         line.extend_from_slice(&self.reader.buffer()[..scanned]);
         self.reader.consume(scanned);
-        let read = scanned + self.reader.read_until(b'\n', line)?;
+        let read = scanned
+            + CheckedStageRead {
+                reader: &mut self.reader,
+                cancelled,
+            }
+            .read_until(b'\n', line)?;
         self.advance_large_line_offset(read);
         if read == 0 {
             return Ok(None);
         }
+        ensure!(!cancelled(), "storage read canceled");
         let decoded = decode(line)?;
         if line.capacity() > MAX_REUSABLE_LINE_CAPACITY {
             // Large rows still release their temporary bytes before page assembly.
@@ -806,7 +878,7 @@ impl DisplayRecords {
                 self.reader.seek(SeekFrom::Start(offset))?;
                 self.pending = None;
                 if let Some(lines) = &mut self.large_lines {
-                    lines.offset = offset;
+                    lines.seek(offset);
                 }
             }
         }
@@ -827,7 +899,7 @@ impl DisplayRecords {
             }
             let next = match self.pending.take() {
                 Some(record) => Some(record),
-                None => self.next(&mut line)?,
+                None => self.next(&mut line, cancelled)?,
             };
             let Some((record, record_bytes)) = next else {
                 finished = true;
@@ -1014,7 +1086,7 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
     reader.reader.rewind().unwrap();
     let mut scratch = Vec::new();
     for expected in 1..=2 {
-        let (record, bytes) = reader.next(&mut scratch).unwrap().unwrap();
+        let (record, bytes) = reader.next(&mut scratch, &|| false).unwrap().unwrap();
         assert_eq!(record.session_seq, expected);
         assert_eq!(bytes, serde_json::to_vec(&record).unwrap().len());
         assert_eq!(scratch.capacity(), 0, "complete buffered row needs no copy");
@@ -1025,11 +1097,11 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
     // This test moves the reader manually, outside page()'s seek path. Reset
     // the byte cursor as well so row one cannot inherit row three's capacity.
     if let Some(lines) = &mut reader.large_lines {
-        lines.offset = 0;
+        lines.seek(0);
     }
     let mut small_capacity = None;
     for expected in 1..=4 {
-        let (record, bytes) = reader.next(&mut scratch).unwrap().unwrap();
+        let (record, bytes) = reader.next(&mut scratch, &|| false).unwrap().unwrap();
         assert_eq!(record.session_seq, expected);
         assert_eq!(bytes, serde_json::to_vec(&record).unwrap().len());
         if expected == 3 {
@@ -1047,7 +1119,7 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
             }
         }
     }
-    assert!(reader.next(&mut scratch).unwrap().is_none());
+    assert!(reader.next(&mut scratch, &|| false).unwrap().is_none());
 }
 
 #[cfg(test)]
@@ -1107,4 +1179,57 @@ fn known_empty_display_tail_does_not_move_an_existing_reader() {
     let (rows, next) = stage.page(7, 2, 1, &|| false).unwrap();
     assert_eq!(rows[0].session_seq, 4);
     assert_eq!(next, Some(4));
+}
+
+#[cfg(test)]
+#[test]
+fn dense_short_rows_do_not_binary_search_sparse_large_display_hints() {
+    const GROUPS: u64 = 512;
+    const SMALL: usize = 128;
+    const LARGE: usize = 64 * 1024;
+    const COUNT: u64 = 16;
+    const STRIDE: u64 = LARGE as u64 + SMALL as u64 * COUNT;
+    let lengths = (0..GROUPS)
+        .map(|group| (group * STRIDE + SMALL as u64 * COUNT, LARGE))
+        .collect();
+    let mut stage = DisplayRecords {
+        reader: BufReader::new(tempfile::tempfile().unwrap()),
+        bytes: GROUPS * STRIDE,
+        after: None,
+        pending: None,
+        seek_points: Box::new([]),
+        large_lines: Some(Box::new(LargeStageLines {
+            lengths,
+            offset: 0,
+            next: 0,
+        })),
+        last_staged_seq: GROUPS * (COUNT + 1),
+    };
+    LARGE_HINT_PROBES.with(|count| count.set(0));
+    for group in 0..GROUPS {
+        for _ in 0..COUNT {
+            assert_eq!(stage.large_line_at_cursor(), None);
+            stage.advance_large_line_offset(SMALL);
+        }
+        assert_eq!(
+            stage.large_line_at_cursor(),
+            Some((group * STRIDE + SMALL as u64 * COUNT, LARGE))
+        );
+        stage.advance_large_line_offset(LARGE);
+    }
+    let probes = LARGE_HINT_PROBES.with(std::cell::Cell::get);
+    eprintln!("hint comparisons for sequential stage rows: {probes}");
+    assert!(probes <= 2 * GROUPS as usize * (COUNT + 1) as usize + GROUPS as usize);
+    assert_eq!(stage.large_line_at_cursor(), None);
+    for group in [19, 1, 511, 0] {
+        let offset = group * STRIDE + SMALL as u64 * COUNT;
+        stage
+            .large_lines
+            .as_mut()
+            .unwrap()
+            .seek(offset - SMALL as u64);
+        assert_eq!(stage.large_line_at_cursor(), None);
+        stage.advance_large_line_offset(SMALL);
+        assert_eq!(stage.large_line_at_cursor(), Some((offset, LARGE)));
+    }
 }

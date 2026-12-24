@@ -7,12 +7,27 @@ pub(crate) fn decode_read_bytes(
     bytes: &[u8],
     at_budget_boundary: bool,
 ) -> Result<&str, std::str::Utf8Error> {
-    match std::str::from_utf8(bytes) {
-        Err(error) if at_budget_boundary && error.error_len().is_none() => {
-            std::str::from_utf8(&bytes[..error.valid_up_to()])
+    if at_budget_boundary {
+        // An incomplete UTF-8 scalar occupies at most three trailing bytes.
+        // Probe only that suffix before validating the (possibly large) prefix.
+        let suffix_start = bytes.len().saturating_sub(3);
+        if let Some(last) = bytes[suffix_start..]
+            .iter()
+            .rposition(|byte| byte & 0xc0 != 0x80)
+        {
+            let split = suffix_start + last;
+            let suffix = &bytes[split..];
+            if suffix[0] >= 0xc2
+                && validate(suffix).is_err_and(|error| error.error_len().is_none())
+                && let Ok(prefix) = validate(&bytes[..split])
+            {
+                return Ok(prefix);
+            }
         }
-        result => result,
     }
+    // If the prefix was itself invalid, use the full input to preserve the
+    // error length even when the first malformed scalar straddled the split.
+    validate(bytes)
 }
 
 #[cfg(test)]
@@ -52,5 +67,46 @@ mod tests {
             assert_eq!(text, "a😀z");
             assert_eq!(text.as_ptr(), bytes.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static VALIDATED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn validate(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    #[cfg(test)]
+    VALIDATED_BYTES.with(|n| n.set(n.get() + bytes.len()));
+    std::str::from_utf8(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn budget_cut_checks_the_large_prefix_only_once() {
+    let mut bytes = vec![b'x'; 1024 * 1024];
+    bytes.extend_from_slice(&"😀".as_bytes()[..3]);
+    VALIDATED_BYTES.set(0);
+    assert_eq!(decode_read_bytes(&bytes, true).unwrap().len(), 1024 * 1024);
+    assert_eq!(VALIDATED_BYTES.get(), bytes.len());
+}
+
+#[cfg(test)]
+#[test]
+fn budget_cut_does_not_change_the_original_utf8_error() {
+    let alphabet = [b'a', 0x80, 0xbf, 0xc0, 0xc2, 0xe0, 0xed, 0xf0, 0xf4, 0xff];
+    for mut i in 0..10_000 {
+        let mut bytes = [0; 4];
+        for byte in &mut bytes {
+            *byte = alphabet[i % 10];
+            i /= 10;
+        }
+        let expected = match std::str::from_utf8(&bytes) {
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()])
+            }
+            result => result,
+        };
+        assert_eq!(decode_read_bytes(&bytes, true), expected, "{bytes:x?}");
     }
 }

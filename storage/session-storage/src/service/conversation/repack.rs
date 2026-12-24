@@ -114,6 +114,61 @@ fn pack(entry: JournalEntry, prior: &Fold, stats: &mut RepackReport) -> Result<J
     })
 }
 
+#[derive(Default)]
+struct RepackRecordBytes {
+    bytes: Vec<u8>,
+}
+
+impl RepackRecordBytes {
+    fn encode(&mut self, record: &impl serde::Serialize) -> serde_json::Result<&[u8]> {
+        self.bytes.clear();
+        serde_json::to_writer(&mut self.bytes, record)?;
+        Ok(&self.bytes)
+    }
+
+    fn finish(&mut self) {
+        // An occasional wide row must not pin its staging allocation
+        // across the remainder of the offline export.
+        const MAX_RETAINED_BYTES: usize = 128 * 1024;
+        if self.bytes.capacity() > MAX_RETAINED_BYTES {
+            self.bytes = Vec::new();
+        }
+    }
+}
+
+#[test]
+fn offline_repack_reuses_small_record_bytes_and_releases_outliers() {
+    use serde_json::json;
+
+    let mut output = RepackRecordBytes::default();
+    let small = json!({"record":"ordinary", "text":"escaped \" and UTF-8 🧭\n"});
+    let expected = serde_json::to_vec(&small).unwrap();
+    let first = output.encode(&small).unwrap();
+    assert_eq!(first, expected);
+    let pointer = first.as_ptr();
+    output.finish();
+    let retained = output.bytes.capacity();
+    eprintln!("retained ordinary record scratch: {retained}");
+    assert!(retained >= expected.len() && retained <= 128 * 1024);
+    for _ in 0..1024 {
+        let next = output.encode(&small).unwrap();
+        assert_eq!(next, expected);
+        assert_eq!(next.as_ptr(), pointer);
+        output.finish();
+    }
+
+    let outlier = json!({"record":"wide", "text":"old checkpoint".repeat(50_000)});
+    let expected = serde_json::to_vec(&outlier).unwrap();
+    assert_eq!(output.encode(&outlier).unwrap(), expected);
+    assert!(output.bytes.capacity() > 128 * 1024);
+    output.finish();
+    assert_eq!(output.bytes.capacity(), 0);
+    assert_eq!(
+        output.encode(&small).unwrap(),
+        serde_json::to_vec(&small).unwrap()
+    );
+}
+
 /// Build an independent, validated SQLite file. Never overwrite a source, a
 /// lease inode, an active WAL, or an existing export. Use an offline copy.
 pub fn export_repacked(source: &Path, destination: &Path) -> Result<RepackReport> {
@@ -144,6 +199,7 @@ pub fn export_repacked(source: &Path, destination: &Path) -> Result<RepackReport
     let mut original = Fold::default();
     let mut packed = Fold::default();
     let mut expected = HashContext::new();
+    let mut encoded = RepackRecordBytes::default();
     let (_, source_tail) = replay_rows(
         &owner,
         id,
@@ -157,7 +213,7 @@ pub fn export_repacked(source: &Path, destination: &Path) -> Result<RepackReport
             let previous = position(packed.revision());
             if seq > base.session_seq {
                 record.entry = pack(record.entry, &packed, &mut stats)?;
-                let bytes = serde_json::to_vec(&record)?;
+                let bytes = encoded.encode(&record)?;
                 let record_id = record.record_id;
                 packed
                     .apply_replayed(id, record.into(), |_| {})
@@ -175,12 +231,13 @@ pub fn export_repacked(source: &Path, destination: &Path) -> Result<RepackReport
                     record_id,
                     previous,
                     current: position(packed.revision()),
-                    body: &bytes,
+                    body: bytes,
                 })?;
                 stats.records += 1;
                 stats.logical_bytes += bytes.len() as u64;
                 stats.largest_record = stats.largest_record.max(bytes.len());
-                expected.update(&bytes);
+                expected.update(bytes);
+                encoded.finish();
             } else {
                 packed.apply_replayed(id, record.into(), |_| {})?;
             }

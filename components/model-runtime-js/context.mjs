@@ -15,7 +15,12 @@ export function fileReferenceText(file) {
 
 // Canonical observations are retained by the journal, not replayed as tools.
 export function isAssistantDisplayRecord(message, payload) {
-    if (message.role !== "Assistant" || Object.keys(payload).length !== 1) return false;
+    if (message.role !== "Assistant") return false;
+    // Most assistant parts carry actual model content, not an observation.
+    // Only candidates need an allocated key list to confirm their shape.
+    if (payload !== null && typeof payload === "object" &&
+        !("Citation" in payload) && !("HostedToolActivity" in payload)) return false;
+    if (Object.keys(payload).length !== 1) return false;
     const citation = payload.Citation?.citation;
     if (citation !== null && typeof citation === "object") return true;
     const activity = payload.HostedToolActivity?.activity;

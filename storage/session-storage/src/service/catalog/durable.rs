@@ -9,6 +9,7 @@ const FILE: &str = ".storage-catalog-v1.json";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const SMALL_INDEX_HINT: usize = 16 * 1024;
 const MAX_BLOBS: usize = 16_384;
+const INVENTORY_SETUP_BATCH: usize = 128;
 const STREAM_CHECKSUM_AT_CAPACITY: usize = 64 * 1024;
 const CHECKSUM_BUFFER_BYTES: usize = 4 * 1024;
 pub(in crate::service) type BlobStamps = BTreeMap<PathBuf, FileStamp>;
@@ -54,7 +55,7 @@ pub(in crate::service) fn blob_stamps_with_cancellation(
     let mut stamps = BTreeMap::new();
     walk_blob_stamps(dir, cancelled, |name, stamp| {
         stamps.insert(name.to_owned(), stamp);
-        stamps.len()
+        Some(stamps.len())
     })?;
     Some(stamps)
 }
@@ -64,7 +65,7 @@ pub(in crate::service) fn blob_stamps_with_cancellation(
 fn walk_blob_stamps(
     dir: &Path,
     cancelled: &dyn Fn() -> bool,
-    mut observe: impl FnMut(&Path, FileStamp) -> usize,
+    mut observe: impl FnMut(&Path, FileStamp) -> Option<usize>,
 ) -> Option<()> {
     // Visit the root directly. Flat or absent inventories need no work stack.
     let mut path = PathBuf::new();
@@ -104,7 +105,7 @@ fn walk_blob_stamps(
             } else if !meta.is_file() {
                 return None;
             }
-            observed = observe(&relative, file_stamp(&meta).ok()?);
+            observed = observe(&relative, file_stamp(&meta).ok()?)?;
             relative.pop();
         }
         next = pending.pop();
@@ -151,7 +152,7 @@ fn matches_with_cancellation(
                 unexpected.insert(name.to_owned());
             }
         }
-        seen + unexpected.len()
+        Some(seen + unexpected.len())
     })?;
     Some(
         unexpected.is_empty()
@@ -182,13 +183,23 @@ struct BlobRefresh<'a> {
 }
 
 impl<'a> BlobRefresh<'a> {
-    fn new(previous: &'a BlobStamps) -> Self {
-        Self {
+    fn new(previous: &'a BlobStamps, cancelled: &dyn Fn() -> bool) -> Option<Self> {
+        if cancelled() {
+            return None;
+        }
+        let mut unseen = HashMap::with_capacity(previous.len());
+        for (index, (path, stamp)) in previous.iter().enumerate() {
+            if index != 0 && index % INVENTORY_SETUP_BATCH == 0 && cancelled() {
+                return None;
+            }
+            unseen.insert(InventoryKey(path), stamp);
+        }
+        Some(Self {
             previous,
-            unseen: previous.iter().map(|(p, s)| (InventoryKey(p), s)).collect(),
+            unseen,
             changed: BlobStamps::new(),
             extra: 0,
-        }
+        })
     }
 
     fn observe(&mut self, path: &Path, stamp: FileStamp) -> usize {
@@ -203,6 +214,20 @@ impl<'a> BlobRefresh<'a> {
             self.extra += 1;
         }
         self.previous.len() - self.unseen.len() + self.extra
+    }
+
+    fn rebuild_remaining(mut self, cancelled: &dyn Fn() -> bool) -> Option<BlobStamps> {
+        // The current observation already owns every changed or added path.
+        // Copy the few unchanged survivors, not all the retired keys.
+        for (index, (path, stamp)) in self.previous.iter().enumerate() {
+            if index % INVENTORY_SETUP_BATCH == 0 && cancelled() {
+                return None;
+            }
+            if !self.unseen.contains_key(path.as_path()) && !self.changed.contains_key(path) {
+                self.changed.insert(path.clone(), stamp.clone());
+            }
+        }
+        Some(self.changed)
     }
 
     fn finish(self) -> Option<(Vec<PathBuf>, BlobStamps)> {
@@ -224,14 +249,33 @@ pub(super) fn refresh_blob_stamps(
     previous: &mut BlobStamps,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<bool> {
-    let mut refresh = BlobRefresh::new(previous);
-    walk_blob_stamps(dir, cancelled, |path, stamp| refresh.observe(path, stamp))?;
+    // An absent or empty inventory needs no auxiliary map of retired paths.
+    // In the nonempty case, let Stop interrupt indexing while State is locked.
+    let mut refresh = None;
+    walk_blob_stamps(dir, cancelled, |path, stamp| {
+        let refresh = match &mut refresh {
+            Some(refresh) => refresh,
+            None => refresh.insert(BlobRefresh::new(previous, cancelled)?),
+        };
+        Some(refresh.observe(path, stamp))
+    })?;
+    let Some(refresh) = refresh else {
+        let unchanged = previous.is_empty();
+        previous.clear();
+        return Some(unchanged);
+    };
     if refresh.unseen.len() == previous.len() {
         // No old path survived. The changed map already owns the entire
         // observed inventory; do not clone missing keys or reinsert new ones.
         let unchanged = previous.is_empty() && refresh.changed.is_empty();
         *previous = refresh.changed;
         return Some(unchanged);
+    }
+    // Keep in-place edits for normal churn. After a major contraction,
+    // rebuilding owns fewer paths and does not repeatedly erase the old map.
+    if refresh.unseen.len() > previous.len() / 2 {
+        *previous = refresh.rebuild_remaining(cancelled)?;
+        return Some(false);
     }
     let Some((missing, changed)) = refresh.finish() else {
         return Some(true);
@@ -368,6 +412,49 @@ pub(in crate::service) fn matches_display_snapshot(
     })
 }
 
+fn read_index_bytes(dir: &Path, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+    let bytes = record_store::object_io::cancellable_bounded_read(
+        &dir.join(FILE),
+        MAX_BYTES,
+        SMALL_INDEX_HINT,
+        cancelled,
+    )
+    .ok()?;
+    // Stop may arrive after the final read; do not decode that index either.
+    (!cancelled()).then_some(bytes)
+}
+
+#[test]
+fn catalog_stop_abandons_a_wide_index_before_decoding() {
+    use std::cell::Cell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(FILE);
+    let body = vec![b'x'; 3 * 1024 * 1024];
+    std::fs::write(&file, &body).unwrap();
+    let polls = Cell::new(0);
+    let canceled = read_index_bytes(dir.path(), &|| {
+        polls.set(polls.get() + 1);
+        polls.get() >= 5
+    });
+    eprintln!(
+        "index bytes returned on Stop: {}; polls: {}",
+        canceled.as_ref().map_or(0, Vec::len),
+        polls.get()
+    );
+    assert!(canceled.is_none());
+    assert_eq!(polls.get(), 5);
+    assert_eq!(read_index_bytes(dir.path(), &|| false), Some(body));
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(MAX_BYTES as u64 + 1)
+        .unwrap();
+    assert!(read_index_bytes(dir.path(), &|| false).is_none());
+}
+
 fn verified_index(
     kind: BackendKind,
     dir: &Path,
@@ -375,9 +462,7 @@ fn verified_index(
     stamps: &SourceStamp,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Index> {
-    let bytes =
-        crate::io::bounded_read_with_size_hint(&dir.join(FILE), MAX_BYTES, SMALL_INDEX_HINT)
-            .ok()?;
+    let bytes = read_index_bytes(dir, cancelled)?;
     let Envelope {
         checksum: expected,
         data: index,
@@ -685,7 +770,7 @@ mod refresh_tests {
                 false,
             ),
         ] {
-            let mut refresh = BlobRefresh::new(&previous);
+            let mut refresh = BlobRefresh::new(&previous, &|| false).unwrap();
             let mut expected = BlobStamps::new();
             for ((path, n), count) in observations.into_iter().zip(distinct) {
                 assert_eq!(refresh.observe(Path::new(path), stamp(n)), count);
@@ -706,6 +791,37 @@ mod refresh_tests {
             assert!(updated == expected);
             assert_eq!(blob_stamp_digest(&updated), blob_stamp_digest(&expected));
         }
+    }
+
+    #[test]
+    fn stop_during_inventory_setup_preserves_the_previous_map() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("blobs");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("present"), b"one extant blob").unwrap();
+        let fresh = blob_stamps(t.path()).unwrap();
+        let mut previous: BlobStamps = (0..MAX_BLOBS)
+            .map(|i| (format!("retired-{i}").into(), stamp(i as u64)))
+            .collect();
+        let polls = std::cell::Cell::new(0);
+        let outcome = refresh_blob_stamps(t.path(), &mut previous, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 4
+        });
+        eprintln!(
+            "catalog inventory setup: {outcome:?}, polls={}, retained={}",
+            polls.get(),
+            previous.len()
+        );
+        assert_eq!(outcome, None);
+        assert_eq!(polls.get(), 4);
+        assert_eq!(previous.len(), MAX_BLOBS);
+        assert_eq!(previous.get(Path::new("retired-0")).map(|s| s.len), Some(0));
+        assert_eq!(
+            refresh_blob_stamps(t.path(), &mut previous, &|| false),
+            Some(false)
+        );
+        assert!(previous == fresh);
     }
 
     #[test]

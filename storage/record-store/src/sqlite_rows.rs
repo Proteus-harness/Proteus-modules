@@ -68,7 +68,7 @@ pub fn visit_strict_prefix(
         !conn.is_autocommit(),
         "SQLite ordered prefix requires a transaction"
     );
-    let mut stmt = conn.prepare(match projection {
+    let mut stmt = conn.prepare_cached(match projection {
         PrefixRows::PayloadThroughHead | PrefixRows::ProbePayloadThroughHead => {
             "SELECT sequence,payload FROM journal WHERE sequence<=?1 ORDER BY sequence"
         }
@@ -145,12 +145,13 @@ pub fn configure_writer(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+const HEAD_SQL: &str = "SELECT coalesce(max(sequence),0) FROM journal";
+
 pub fn max_sequence(conn: &Connection) -> Result<u64> {
-    Ok(u64::try_from(conn.query_row(
-        "SELECT coalesce(max(sequence),0) FROM journal",
-        [],
-        |r| r.get::<_, i64>(0),
-    )?)?)
+    let sequence = conn
+        .prepare_cached(HEAD_SQL)?
+        .query_row([], |r| r.get::<_, i64>(0))?;
+    Ok(u64::try_from(sequence)?)
 }
 
 /// Bind stored metadata to the real head under the existing transaction.
@@ -198,10 +199,11 @@ pub fn insert_next(
 ) -> Result<()> {
     let actual = max_sequence(tx)?;
     ensure!(sequence == actual + 1, "SQLite append sequence conflict");
-    tx.execute(
-        INSERT_ROW,
-        params![i64::try_from(sequence)?, record_id, payload],
-    )?;
+    tx.prepare_cached(INSERT_ROW)?.execute(params![
+        i64::try_from(sequence)?,
+        record_id,
+        payload
+    ])?;
     Ok(())
 }
 
@@ -287,4 +289,76 @@ fn strict_prefix_preserves_columns_and_distinguishes_incomplete_or_invalid_order
             PrefixStatus::InvalidSequence
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn consecutive_journal_appends_reuse_the_checked_sql_statements() {
+    use rusqlite::StatementStatus;
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(WRITER_JOURNAL_SCHEMA).unwrap();
+    for sequence in 1..=256 {
+        let tx = conn.transaction().unwrap();
+        insert_next(&tx, sequence, &format!("row-{sequence}"), b"ordinary body").unwrap();
+        tx.commit().unwrap();
+    }
+    {
+        let tx = conn.transaction().unwrap();
+        assert!(insert_next(&tx, 258, "gap", b"not appended").is_err());
+        tx.rollback().unwrap();
+    }
+    assert_eq!(max_sequence(&conn).unwrap(), 256);
+    let insert_runs = conn
+        .prepare_cached(INSERT_ROW)
+        .unwrap()
+        .get_status(StatementStatus::Run);
+    let head_runs = conn
+        .prepare_cached(HEAD_SQL)
+        .unwrap()
+        .get_status(StatementStatus::Run);
+    assert_eq!((insert_runs, head_runs), (256, 258));
+}
+
+#[cfg(test)]
+#[test]
+fn successive_prefix_reads_reuse_only_their_distinct_sql_projections() {
+    use rusqlite::StatementStatus;
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(WRITER_JOURNAL_SCHEMA).unwrap();
+    let tx = conn.transaction().unwrap();
+    for sequence in 1..=8 {
+        insert_next(&tx, sequence, &format!("row-{sequence}"), b"body").unwrap();
+    }
+    tx.commit().unwrap();
+    for head in 1..=8 {
+        let tx = conn.transaction().unwrap();
+        for projection in [PrefixRows::PayloadThroughHead, PrefixRows::LimitedWithKey] {
+            let mut observed = 0;
+            assert_eq!(
+                visit_strict_prefix(&tx, head, projection, |sequence, row| {
+                    let column = if matches!(projection, PrefixRows::LimitedWithKey) {
+                        2
+                    } else {
+                        1
+                    };
+                    assert_eq!(payload_bytes(row, column)?, b"body");
+                    observed = sequence;
+                    Ok(())
+                })
+                .unwrap(),
+                PrefixStatus::Complete
+            );
+            assert_eq!(observed, head);
+        }
+        tx.commit().unwrap();
+    }
+    let payload_runs = conn
+        .prepare_cached("SELECT sequence,payload FROM journal WHERE sequence<=?1 ORDER BY sequence")
+        .unwrap()
+        .get_status(StatementStatus::Run);
+    let keyed_runs = conn
+        .prepare_cached("SELECT sequence,record_id,payload FROM journal ORDER BY sequence LIMIT ?1")
+        .unwrap()
+        .get_status(StatementStatus::Run);
+    assert_eq!((payload_runs, keyed_runs), (8, 8));
 }

@@ -7,7 +7,7 @@ use proteus_contracts::{
 };
 
 use crate::{
-    budget::{estimate_text_tokens, truncate_to_tokens},
+    budget::{estimate_text_bytes, estimate_text_tokens, truncate_to_tokens},
     history::{SelectedUserMessages, is_real_user_message},
     message_text::part_text,
 };
@@ -70,31 +70,49 @@ fn part_tokens(part: &ContentPart) -> usize {
                 .as_deref()
                 .filter(|text| !text.is_empty())
                 .or_else(|| (!result.output.is_empty()).then_some(result.output.as_str()));
-            let text_tokens = text.map(estimate_text_tokens).unwrap_or_else(|| {
-                // Non-text placeholders are small; avoid copying a large
-                // textual or JSON tool payload merely to count it.
-                if result.content.is_empty() {
-                    return estimate_text_tokens("(no output)");
-                }
-                result.content.iter().fold(0usize, |total, content| {
-                    total.saturating_add(match content {
-                        ToolContent::Text { text } => estimate_text_tokens(text),
-                        ToolContent::Json { value } => serialized_tokens(value),
-                        ToolContent::Image { mime_type, .. } => {
-                            estimate_text_tokens(&format!("[image tool content: {mime_type}]"))
-                        }
-                        ToolContent::Binary { mime_type, .. } => {
-                            estimate_text_tokens(&format!("[binary tool content: {mime_type}]"))
-                        }
-                        _ => 0,
+            let (text_tokens, images) = if let Some(text) = text {
+                let images = result
+                    .content
+                    .iter()
+                    .filter(|content| matches!(content, ToolContent::Image { .. }))
+                    .count();
+                (estimate_text_tokens(text), images)
+            } else if result.content.is_empty() {
+                (estimate_text_tokens("(no output)"), 0)
+            } else {
+                // Count each media label and image surcharge in the same
+                // pass. The caption's byte length does not need formatting.
+                result
+                    .content
+                    .iter()
+                    .fold((0usize, 0usize), |(total, images), content| {
+                        let (tokens, add_image) = match content {
+                            ToolContent::Text { text } => (estimate_text_tokens(text), 0),
+                            ToolContent::Json { value } => (serialized_tokens(value), 0),
+                            ToolContent::Image { mime_type, .. } => (
+                                estimate_text_bytes(
+                                    "[image tool content: ]"
+                                        .len()
+                                        .saturating_add(mime_type.len()),
+                                ),
+                                1,
+                            ),
+                            ToolContent::Binary { mime_type, .. } => (
+                                estimate_text_bytes(
+                                    "[binary tool content: ]"
+                                        .len()
+                                        .saturating_add(mime_type.len()),
+                                ),
+                                0,
+                            ),
+                            _ => (0, 0),
+                        };
+                        (
+                            total.saturating_add(tokens),
+                            images.saturating_add(add_image),
+                        )
                     })
-                })
-            });
-            let images = result
-                .content
-                .iter()
-                .filter(|content| matches!(content, ToolContent::Image { .. }))
-                .count();
+            };
             text_tokens.saturating_add(images.saturating_mul(AUTO_IMAGE_TOKENS))
         }
         ContentPart::Image { .. } => AUTO_IMAGE_TOKENS,
@@ -253,4 +271,34 @@ fn truncate_image_message(parts: &[CanonicalPart], mut remaining: usize) -> Vec<
     }
     reversed.reverse();
     reversed
+}
+
+#[cfg(test)]
+#[test]
+fn compact_tool_media_estimates_agree_with_rendered_label_lengths() {
+    use proteus_contracts::domain::ToolResult;
+
+    let image = "image/🧭";
+    let binary = "application/octet-stream";
+    let content = vec![
+        ToolContent::Image {
+            mime_type: image.into(),
+            data: String::new(),
+        },
+        ToolContent::Binary {
+            mime_type: binary.into(),
+            data: String::new(),
+        },
+        ToolContent::Text {
+            text: "plain text".into(),
+        },
+    ];
+    let expected = AUTO_IMAGE_TOKENS
+        + estimate_text_tokens(&format!("[image tool content: {image}]"))
+        + estimate_text_tokens(&format!("[binary tool content: {binary}]"))
+        + estimate_text_tokens("plain text");
+    let payload = ContentPart::ToolResult {
+        result: ToolResult::ok("call-1".into(), "").with_content(content),
+    };
+    assert_eq!(part_tokens(&payload), expected);
 }

@@ -108,7 +108,11 @@ pub(crate) fn discover_skills(
         };
         for entry in entries {
             let result = (|| {
-                let directory = entry.map_err(|error| error.to_string())?.path();
+                let entry = entry.map_err(|error| error.to_string())?;
+                if !could_be_skill_directory(&entry) {
+                    return Ok(None);
+                }
+                let directory = entry.path();
                 let path = directory.join("SKILL.md");
                 if !directory.is_dir() || !path.is_file() {
                     return Ok(None);
@@ -131,14 +135,19 @@ pub(crate) fn discover_skills(
                 Ok(Some(skill))
             })();
             match result {
-                Ok(Some(skill)) => skills.push(skill),
+                Ok(Some(skill)) => {
+                    // Plugin skills only append to this catalog. Once a valid
+                    // entry would exceed the cap, later files cannot change
+                    // the error or make the accumulated warnings observable.
+                    if skills.len() == MAX_SKILLS {
+                        return Err(format!("skill discovery exceeds {MAX_SKILLS} skills"));
+                    }
+                    skills.push(skill);
+                }
                 Ok(None) => {}
                 Err(error) => warnings.push(plugin_warning(&package.id, format_args!("{error}"))),
             }
         }
-    }
-    if skills.len() > MAX_SKILLS {
-        return Err(format!("skill discovery exceeds {MAX_SKILLS} skills"));
     }
     for skill in &mut skills {
         skill.enabled &= !settings.disabled.contains(&skill.id);
@@ -191,6 +200,26 @@ pub(crate) fn discover_from_roots(
     Ok(skills.into_values().collect())
 }
 
+fn could_be_skill_directory(entry: &fs::DirEntry) -> bool {
+    // A known non-directory cannot contain SKILL.md. Preserve links and
+    // unknown types for the existing is_dir and canonical-path checks.
+    !entry
+        .file_type()
+        .is_ok_and(|kind| !kind.is_dir() && !kind.is_symlink())
+}
+
+fn ordered_candidate_names(entries: fs::ReadDir) -> io::Result<Vec<PathBuf>> {
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if could_be_skill_directory(&entry) {
+            candidates.push(PathBuf::from(entry.file_name()));
+        }
+    }
+    candidates.sort();
+    Ok(candidates)
+}
+
 fn insert_root(
     skills: &mut BTreeMap<String, SkillDocument>,
     root: &Path,
@@ -212,17 +241,12 @@ fn insert_root(
     let canonical_root = root
         .canonicalize()
         .map_err(|error| format!("failed to resolve skills root {}: {error}", root.display()))?;
-    // The sort only needs each child name; keep the shared root once.
-    let mut candidates = entries
-        .map(|entry| entry.map(|entry| PathBuf::from(entry.file_name())))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            format!(
-                "failed to enumerate skills root {}: {error}",
-                root.display()
-            )
-        })?;
-    candidates.sort();
+    let candidates = ordered_candidate_names(entries).map_err(|error| {
+        format!(
+            "failed to enumerate skills root {}: {error}",
+            root.display()
+        )
+    })?;
 
     let mut directory = PathBuf::new();
     for name in candidates {
@@ -484,6 +508,25 @@ mod tests {
             ),
         )
         .expect("skill file");
+    }
+
+    #[test]
+    fn skill_roots_sort_only_possible_directories() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["zeta", "alpha"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        for index in 0..128 {
+            fs::File::create(root.path().join(format!("extra-{index}.txt"))).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("alpha", root.path().join("alias")).unwrap();
+
+        let names = ordered_candidate_names(fs::read_dir(root.path()).unwrap()).unwrap();
+        let mut expected = vec![PathBuf::from("alpha"), PathBuf::from("zeta")];
+        #[cfg(unix)]
+        expected.insert(0, PathBuf::from("alias"));
+        assert_eq!(names, expected);
     }
 
     #[test]

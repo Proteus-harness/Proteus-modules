@@ -225,7 +225,7 @@ fn recall_lines(
     query: &MemoryQuery,
 ) -> Result<Vec<MemoryItem>> {
     let mut items = Vec::new();
-    let mut line = String::new();
+    let mut line = Vec::new();
     for line_number in 1usize.. {
         match next_recall_line(&mut reader, &mut line, path, &query.text, line_number)? {
             RecallLine::End => break,
@@ -237,7 +237,7 @@ fn recall_lines(
         }
         // Never retain a large outlier as scratch for all following records.
         if line.capacity() > reader.capacity() {
-            line = String::new();
+            line = Vec::new();
         } else {
             line.clear();
         }
@@ -252,14 +252,20 @@ enum RecallLine {
 }
 
 fn next_recall_line(
-    reader: &mut BufReader<impl Read>,
-    scratch: &mut String,
+    reader: &mut impl BufRead,
+    scratch: &mut Vec<u8>,
     path: &Path,
     query: &str,
     line_number: usize,
 ) -> Result<RecallLine> {
     let read_context = || format!("failed to read JSONL memory line {line_number}");
-    loop {
+    let decode_utf8 = |_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    };
+    let scanned = loop {
         let buffer = match reader.fill_buf() {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             result => result.with_context(read_context)?,
@@ -268,17 +274,15 @@ fn next_recall_line(
             return Ok(RecallLine::End);
         }
         let Some(end) = memchr::memchr(b'\n', buffer) else {
-            break;
+            // The bytes before this boundary have already been scanned.
+            // Keep them once, and resume looking for LF in the next buffer.
+            scratch.extend_from_slice(buffer);
+            break buffer.len();
         };
         // Complete rows are already contiguous. Decode directly from the
         // reader, moving only the matching item's fields into the reply.
         let text = std::str::from_utf8(&buffer[..end])
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "stream did not contain valid UTF-8",
-                )
-            })
+            .map_err(decode_utf8)
             .with_context(read_context)?;
         let row = parse_recall_row(
             text.strip_suffix('\r').unwrap_or(text),
@@ -288,16 +292,19 @@ fn next_recall_line(
         );
         reader.consume(end + 1);
         return row;
-    }
-    // A row crossing the current buffer boundary still needs scratch.
-    let bytes_read = reader.read_line(scratch).with_context(read_context)?;
-    if bytes_read == 0 {
-        return Ok(RecallLine::End);
-    }
-    // Match BufRead::lines: an unpaired CR at EOF is not a delimiter.
-    let text = match scratch.strip_suffix('\n') {
+    };
+    reader.consume(scanned);
+    reader
+        .read_until(b'\n', scratch)
+        .with_context(read_context)?;
+    // A UTF-8 character can straddle the read boundary. Check the complete
+    // row once, just as BufRead::read_line did.
+    let text = std::str::from_utf8(scratch)
+        .map_err(decode_utf8)
+        .with_context(read_context)?;
+    let text = match text.strip_suffix('\n') {
         Some(text) => text.strip_suffix('\r').unwrap_or(text),
-        None => scratch,
+        None => text,
     };
     parse_recall_row(text, path, query, line_number)
 }
@@ -443,13 +450,72 @@ mod tests {
     }
 
     #[test]
+    fn split_memory_rows_do_not_scan_the_buffered_prefix_twice() {
+        struct Observed<R> {
+            reader: R,
+            exposed: usize,
+        }
+
+        impl<R: Read> Read for Observed<R> {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                self.reader.read(output)
+            }
+        }
+
+        impl<R: BufRead> BufRead for Observed<R> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                let bytes = self.reader.fill_buf()?;
+                self.exposed += bytes.len();
+                Ok(bytes)
+            }
+
+            fn consume(&mut self, amount: usize) {
+                self.reader.consume(amount);
+            }
+        }
+
+        let row = MemoryItem::new("fact", "x".repeat(4096) + "🙂 target", Value::Null);
+        let json = serde_json::to_string(&row).unwrap();
+        let prefix = json.find('🙂').unwrap() + 2;
+        let input = format!("{json}\r\n");
+        let path = Path::new("fixture.jsonl");
+        let mut reader = Observed {
+            reader: BufReader::with_capacity(prefix, input.as_bytes()),
+            exposed: 0,
+        };
+        let mut scratch = Vec::new();
+        let found = next_recall_line(&mut reader, &mut scratch, path, "target", 1).unwrap();
+        assert!(matches!(found, RecallLine::Matched(found) if found == row));
+        eprintln!(
+            "bytes offered to the split-line scanners: {} (line {})",
+            reader.exposed,
+            input.len()
+        );
+        assert_eq!(reader.exposed, input.len(), "prefix was exposed twice");
+
+        let mut invalid = input.into_bytes();
+        invalid[prefix] = 0xff;
+        scratch.clear();
+        let mut reader = BufReader::with_capacity(prefix, invalid.as_slice());
+        let error = match next_recall_line(&mut reader, &mut scratch, path, "target", 3) {
+            Err(error) => error,
+            Ok(_) => panic!("invalid UTF-8 was accepted"),
+        };
+        assert_eq!(error.to_string(), "failed to read JSONL memory line 3");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn complete_buffered_rows_need_no_line_scratch() {
         let note = MemoryItem::new("fact", "fixture text 🙂", Value::Null);
         let row = serde_json::to_string(&note).unwrap();
         let input = format!("{row}\r\n").repeat(64);
         assert!(input.len() < 8192);
         let mut reader = BufReader::new(input.as_bytes());
-        let mut scratch = String::new();
+        let mut scratch = Vec::new();
         for index in 1..=64 {
             let item = next_recall_line(
                 &mut reader,

@@ -164,3 +164,53 @@ fn literal_matches_keep_unicode_and_obey_cancel_result_and_byte_limits() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].content, "needle");
 }
+
+#[test]
+fn sparse_archive_matches_skip_per_line_literal_setup() {
+    let store = tempfile::tempdir().unwrap();
+    let project = store.path().join("project");
+    let file = blocks(&project).join(NAME);
+    let body = format!(
+        "{}\r\nпервый needle needle\r\n{}last needle\r",
+        "ordinary row\n".repeat(16_384),
+        "another row\r\n".repeat(16_384),
+    );
+    fs::write(file, body).unwrap();
+
+    LITERAL_PROBES.with(|probes| probes.set(0));
+    let (hits, partial) = scan(&project, "needle", 5, &Host(false)).unwrap();
+    assert!(!partial);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.content.as_str(), hit.metadata["line"].as_u64().unwrap()))
+            .collect::<Vec<_>>(),
+        [("первый needle needle", 16_386), ("last needle\r", 32_771)]
+    );
+    assert!(hits.iter().all(|hit| hit.metadata["excerpt"] == false));
+    assert_eq!(LITERAL_PROBES.with(std::cell::Cell::get), 2);
+}
+
+#[test]
+fn stop_during_archive_block_read_does_not_finish_reading_the_block() {
+    struct StopOnRead;
+    impl ToolModuleHost for StopOnRead {
+        fn is_cancelled(&self) -> ProcessModuleResult<bool> {
+            Ok(ARCHIVE_BYTES_READ.get() >= 64 * 1024)
+        }
+    }
+    let store = tempfile::tempdir().unwrap();
+    let project = store.path().join("project");
+    let file = blocks(&project).join(NAME);
+    fs::write(
+        file,
+        format!("{}needle\n", "ordinary archive row\n".repeat(50_000)),
+    )
+    .unwrap();
+    ARCHIVE_BYTES_READ.set(0);
+
+    // Limit 1 means the old scan completed immediately after the full read,
+    // without reaching a subsequent directory cancellation check.
+    let error = scan(&project, "needle", 1, &StopOnRead).unwrap_err();
+    assert_eq!(error.to_string(), "search was canceled");
+    assert!((64 * 1024..=128 * 1024).contains(&ARCHIVE_BYTES_READ.get()));
+}

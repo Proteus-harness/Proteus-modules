@@ -102,14 +102,26 @@ export function modelExport(binding, dependencies = {}) {
                 const resolved = await runtime.resolve(r.model.model, r.reasoning.effort, await credential(signal, r.model.model), signal);
                 const request = await toNativeRequest(r, resolved.model, { signal, modelInfo: resolved.modelInfo });
                 await stream(request, signal, async event => {
+                    // A native callback can already be queued when Stop arrives.
+                    signal?.throwIfAborted();
                     if (streamOverride == null && !params.stream) collector.acceptFinal(event);
                     else {
                         const events = collector.accept(event, params.stream);
-                        if (params.stream) for (const frame of events) await delivery.emit(frame);
+                        if (params.stream) for (const frame of events) {
+                            // One native finish can yield several host frames.
+                            // Recheck between acknowledgements, not just between events.
+                            signal?.throwIfAborted();
+                            await delivery.emit(frame);
+                        }
                     }
                 });
+                signal?.throwIfAborted();
                 return { event_count: delivery.count, terminal: { kind: 'response', response: collector.finish() } };
             } catch (error) {
+                // The transport may retain its event callback after rejecting.
+                // Retire partial output without keeping the native error or
+                // discarding completed messages used by failure recovery.
+                collector?.closeIncomplete();
                 const started = collector?.started ?? false;
                 const failure = modelFailure(error, { signal, started });
                 if (collector) failure.completed_messages = collector.completedMessages;

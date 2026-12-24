@@ -6,6 +6,34 @@ use std::path::PathBuf;
 use super::*;
 
 #[test]
+fn complete_and_split_crlf_lines_have_the_same_output_and_error_locations() {
+    let mut parser = StreamingPatchParser::default();
+    parser
+        .push_delta("*** Begin Patch\r\n*** Add File: draft.txt\r")
+        .unwrap();
+    parser.push_delta("\n+перв").unwrap();
+    parser.push_delta("ая строка\r\n+甲\r").unwrap();
+    parser.push_delta("\n*** End Patch").unwrap();
+    let patch = parser.finish().unwrap();
+    assert_eq!(
+        patch.hunks,
+        vec![AddFile {
+            path: PathBuf::from("draft.txt"),
+            contents: "первая строка\n甲\n".to_string(),
+        }]
+    );
+
+    let mut parser = StreamingPatchParser::default();
+    parser
+        .push_delta("*** Begin Patch\n*** Delete File: draft.txt\r")
+        .unwrap();
+    assert!(matches!(
+        parser.push_delta("\ninvalid line\r\n"),
+        Err(InvalidHunkError { line_number: 3, .. })
+    ));
+}
+
+#[test]
 fn test_streaming_patch_parser_streams_complete_lines_before_end_patch() {
     let mut parser = StreamingPatchParser::default();
     assert_eq!(

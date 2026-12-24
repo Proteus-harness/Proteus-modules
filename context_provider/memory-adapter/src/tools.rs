@@ -57,22 +57,79 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
         host: &mut dyn ToolModuleHost,
     ) -> ProcessModuleResult<String> {
         let (id, args) = invocation_args(call_json, context_json)?;
-        if host.is_cancelled()? {
-            return Err(ProcessModuleError::new("memory tool was canceled"));
-        }
+        check_cancelled(&|| host.is_cancelled())?;
         let result = if self.remember {
             let item = memory_item(args)?;
             self.store.remember(&item)?;
             ToolResult::ok(id, format!("Remembered ({}): {}", item.kind, item.content))
         } else {
+            let cancelled = || host.is_cancelled();
             let items = self
                 .store
-                .recall_cancellable(&memory_query(args)?, &|| host.is_cancelled())?;
-            let (output, metadata) = project_recalled_items(items);
-            ToolResult::ok(id, output).with_metadata(metadata)
+                .recall_cancellable(&memory_query(args)?, &cancelled)?;
+            let (output, metadata) = project_recalled_items(items, &cancelled)?;
+            return encode_recall(
+                &ToolResult::ok(id, output).with_metadata(metadata),
+                &cancelled,
+            );
         };
         serde_json::to_string(&result).map_err(error)
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static ENCODED_RECALL_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn encode_recall(
+    result: &ToolResult,
+    cancelled: &dyn Fn() -> ProcessModuleResult<bool>,
+) -> ProcessModuleResult<String> {
+    const ENCODE_INTERVAL: usize = 512 * 1024;
+
+    struct RecallResponseWriter<'a> {
+        bytes: Vec<u8>,
+        remaining: usize,
+        cancelled: &'a dyn Fn() -> ProcessModuleResult<bool>,
+        failure: Option<ProcessModuleError>,
+    }
+    impl std::io::Write for RecallResponseWriter<'_> {
+        fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                if let Err(failure) = check_cancelled(self.cancelled) {
+                    self.failure = Some(failure);
+                    return Err(std::io::Error::other("memory recall response stopped"));
+                }
+                self.remaining = ENCODE_INTERVAL;
+            }
+            // Serde can write a whole long string at once. A partial write
+            // lets write_all poll between slices without modifying its JSON.
+            let written = self.remaining.min(input.len());
+            self.bytes.extend_from_slice(&input[..written]);
+            self.remaining -= written;
+            #[cfg(test)]
+            ENCODED_RECALL_BYTES.with(|count| count.set(count.get() + written));
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = RecallResponseWriter {
+        bytes: Vec::new(),
+        remaining: ENCODE_INTERVAL,
+        cancelled,
+        failure: None,
+    };
+    let encoded = serde_json::to_writer(&mut writer, result);
+    if let Some(failure) = writer.failure {
+        return Err(failure);
+    }
+    encoded.map_err(error)?;
+    check_cancelled(cancelled)?;
+    String::from_utf8(writer.bytes).map_err(|error| ProcessModuleError::new(error.to_string()))
 }
 
 // Validate both wire envelopes before consulting the host. Storage only needs the
@@ -125,9 +182,46 @@ fn memory_query(mut args: Value) -> ProcessModuleResult<MemoryQuery> {
     Ok(MemoryQuery::new(query, limit))
 }
 
+fn check_cancelled(cancelled: &dyn Fn() -> ProcessModuleResult<bool>) -> ProcessModuleResult<()> {
+    if cancelled()? {
+        return Err(ProcessModuleError::new("memory tool was canceled"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static PROJECTED_RECALL_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+const RECALL_PROJECTION_BUDGET: usize = 512 * 1024;
+
+// An individual note can consume many polling intervals. Preserve every
+// byte of verbatim text and only split the transient copy on UTF-8 boundaries.
+fn append_recall_field(
+    output: &mut String,
+    mut field: &str,
+    cancelled: &dyn Fn() -> ProcessModuleResult<bool>,
+) -> ProcessModuleResult<()> {
+    while field.len() > RECALL_PROJECTION_BUDGET {
+        let boundary = field.floor_char_boundary(RECALL_PROJECTION_BUDGET);
+        let (piece, tail) = field.split_at(boundary);
+        output.push_str(piece);
+        check_cancelled(cancelled)?;
+        field = tail;
+    }
+    output.push_str(field);
+    Ok(())
+}
+
 // Emit both views from the same ordered store result. Each row moves its
 // owned strings and metadata into the public wire shape after writing its text.
-fn project_recalled_items(items: Vec<MemoryItem>) -> (String, Value) {
+fn project_recalled_items(
+    items: Vec<MemoryItem>,
+    cancelled: &dyn Fn() -> ProcessModuleResult<bool>,
+) -> ProcessModuleResult<(String, Value)> {
+    const MIN_ITEM_COST: usize = 4 * 1024;
+    check_cancelled(cancelled)?;
     let bytes = items
         .iter()
         .try_fold(items.len().saturating_sub(1), |total, item| {
@@ -143,23 +237,39 @@ fn project_recalled_items(items: Vec<MemoryItem>) -> (String, Value) {
         String::with_capacity(bytes)
     };
     let mut rows = Vec::with_capacity(items.len());
+    let mut projected = 0usize;
     for (index, item) in items.into_iter().enumerate() {
+        if projected >= RECALL_PROJECTION_BUDGET {
+            check_cancelled(cancelled)?;
+            projected = 0;
+        }
+        projected = projected.saturating_add(
+            item.content
+                .len()
+                .saturating_add(item.kind.len())
+                .max(MIN_ITEM_COST),
+        );
         if index != 0 {
             output.push('\n');
         }
-        output.push_str(&item.kind);
+        append_recall_field(&mut output, &item.kind, cancelled)?;
         output.push_str(": ");
-        output.push_str(&item.content);
+        append_recall_field(&mut output, &item.content, cancelled)?;
 
         let mut row = serde_json::Map::with_capacity(3);
         row.insert("kind".into(), Value::String(item.kind));
         row.insert("content".into(), Value::String(item.content));
         row.insert("metadata".into(), item.metadata);
         rows.push(Value::Object(row));
+        #[cfg(test)]
+        PROJECTED_RECALL_ROWS.with(|count| count.set(count.get() + 1));
     }
     let mut metadata = serde_json::Map::with_capacity(1);
     metadata.insert("items".into(), Value::Array(rows));
-    (output, Value::Object(metadata))
+    // Stop before serializing the entire response, including a small batch
+    // whose last row did not cross the polling budget.
+    check_cancelled(cancelled)?;
+    Ok((output, Value::Object(metadata)))
 }
 
 fn error(error: serde_json::Error) -> ProcessModuleError {
@@ -212,13 +322,36 @@ mod tests {
     }
 
     #[test]
+    fn stops_before_finishing_one_large_recalled_item() {
+        let item = || MemoryItem::new("note", format!("x{}", "🙂".repeat(800_000)), Value::Null);
+        PROJECTED_RECALL_ROWS.set(0);
+        let polls = std::cell::Cell::new(0);
+        let result = project_recalled_items(vec![item()], &|| {
+            polls.set(polls.get() + 1);
+            Ok(polls.get() >= 2)
+        });
+        let rows = PROJECTED_RECALL_ROWS.get();
+        eprintln!(
+            "large recall stop: polls={}, completed rows={rows}",
+            polls.get()
+        );
+        assert_eq!(result.unwrap_err().message, "memory tool was canceled");
+        assert_eq!(rows, 0);
+
+        let expected = item();
+        let (text, metadata) = project_recalled_items(vec![item()], &|| Ok(false)).unwrap();
+        assert_eq!(&text[6..], expected.content);
+        assert_eq!(metadata, json!({"items":[expected]}));
+    }
+
+    #[test]
     fn metadata_preserves_the_serialized_memory_item_shape() {
         let items = vec![
             MemoryItem::new("факт", "line\n🙂", json!({"z": [2, null], "a": {}})),
             MemoryItem::new("", "", Value::Null),
         ];
         let expected = serde_json::to_string(&json!({"items": items})).unwrap();
-        let (_, metadata) = project_recalled_items(items);
+        let (_, metadata) = project_recalled_items(items, &|| Ok(false)).unwrap();
         let actual = serde_json::to_string(&metadata).unwrap();
         assert_eq!(actual, expected);
     }
@@ -231,11 +364,11 @@ mod tests {
             MemoryItem::new("second", "中文🙂", Value::Null),
         ];
         assert_eq!(
-            project_recalled_items(items).0,
+            project_recalled_items(items, &|| Ok(false)).unwrap().0,
             "факт:   first\nline  \n: \nsecond: 中文🙂"
         );
         assert_eq!(
-            project_recalled_items(Vec::new()),
+            project_recalled_items(Vec::new(), &|| Ok(false)).unwrap(),
             ("(no memory entries returned)".into(), json!({"items": []}))
         );
     }
@@ -289,5 +422,113 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.message, "backend saw cancellation");
+    }
+
+    #[test]
+    fn stopped_recall_tool_drops_a_partially_projected_batch() {
+        struct BatchStore;
+        impl crate::MemoryStore for BatchStore {
+            fn remember(&self, _: &MemoryItem) -> ProcessModuleResult<()> {
+                unreachable!()
+            }
+            fn recall(&self, query: &MemoryQuery) -> ProcessModuleResult<Vec<MemoryItem>> {
+                assert_eq!(query.limit, 24);
+                Ok((0..query.limit)
+                    .map(|i| {
+                        MemoryItem::new(
+                            "note",
+                            format!("{i}: {}", "x".repeat(256 * 1024)),
+                            Value::Null,
+                        )
+                    })
+                    .collect())
+            }
+        }
+        struct StopAfterProjection;
+        impl ToolModuleHost for StopAfterProjection {
+            fn is_cancelled(&self) -> ProcessModuleResult<bool> {
+                PROJECTED_RECALL_ROWS.with(|count| Ok(count.get() != 0))
+            }
+        }
+        let tool = MemoryTool {
+            store: Arc::new(BatchStore),
+            remember: false,
+        };
+        let call = json!({"id":"call","name":"recall_memory","surface":"function","raw_arguments":null,"args":{"query":"note","limit":24}});
+        let context = ToolModuleInvocationContext {
+            cwd: ".".into(),
+            config: json!({}),
+            skills: Default::default(),
+            attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
+                proteus_contracts::domain::new_execution_id(),
+            ),
+        };
+        PROJECTED_RECALL_ROWS.with(|count| count.set(0));
+        let result = tool.invoke_json(
+            call.to_string(),
+            serde_json::to_string(&context).unwrap(),
+            &mut StopAfterProjection,
+        );
+        let rows = PROJECTED_RECALL_ROWS.with(|count| count.get());
+        assert_eq!(rows, 2);
+        assert_eq!(
+            result.err().expect("no partial reply").message,
+            "memory tool was canceled"
+        );
+    }
+    #[test]
+    fn memory_recall_stop_during_encoding_does_not_finish_the_reply() {
+        struct Store;
+        impl crate::MemoryStore for Store {
+            fn remember(&self, _: &MemoryItem) -> ProcessModuleResult<()> {
+                unreachable!()
+            }
+            fn recall(&self, query: &MemoryQuery) -> ProcessModuleResult<Vec<MemoryItem>> {
+                assert_eq!(query.limit, 4);
+                Ok((0..query.limit)
+                    .map(|_| MemoryItem::new("note", "r".repeat(256 * 1024), Value::Null))
+                    .collect())
+            }
+        }
+        struct StopDuringEncode;
+        impl ToolModuleHost for StopDuringEncode {
+            fn is_cancelled(&self) -> ProcessModuleResult<bool> {
+                ENCODED_RECALL_BYTES.with(|count| Ok(count.get() > 0))
+            }
+        }
+        let tool = MemoryTool {
+            store: Arc::new(Store),
+            remember: false,
+        };
+        let call = json!({"id":"call","name":"recall_memory","surface":"function","raw_arguments":null,"args":{"query":"note","limit":4}});
+        let context = ToolModuleInvocationContext {
+            cwd: ".".into(),
+            config: json!({}),
+            skills: Default::default(),
+            attribution: proteus_contracts::contracts::ExecutionAttribution::detached(
+                proteus_contracts::domain::new_execution_id(),
+            ),
+        };
+        ENCODED_RECALL_BYTES.with(|count| count.set(0));
+        let reply = tool.invoke_json(
+            call.to_string(),
+            serde_json::to_string(&context).unwrap(),
+            &mut StopDuringEncode,
+        );
+        ENCODED_RECALL_BYTES.with(|count| assert_eq!(count.get(), 512 * 1024));
+        assert_eq!(
+            reply.err().expect("stopped reply").message,
+            "memory tool was canceled"
+        );
+    }
+
+    #[test]
+    fn complete_recall_encoding_keeps_exact_tool_result_json() {
+        let output = "visible 🦀\n\"quoted\"\t".repeat(40_000);
+        let result = ToolResult::ok("fixture".into(), output).with_metadata(json!({
+            "items":[{"kind":"note", "content":"ä雪", "metadata":{"path":"a/b"}, "score":0}]
+        }));
+        let actual = encode_recall(&result, &|| Ok(false)).unwrap();
+        assert!(actual == serde_json::to_string(&result).unwrap());
     }
 }

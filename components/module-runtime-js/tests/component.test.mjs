@@ -8,7 +8,7 @@ function startWorker(t) {
     const runtime = new URL("../component.mjs", import.meta.url);
     const child = spawn(process.execPath, ["--input-type=module", "--eval", `
         import { runComponent } from ${JSON.stringify(runtime.href)};
-        let finishRead, serializations = 0;
+        let finishRead, failRead, serializations = 0;
         await runComponent(binding => ({
             manifest: binding,
             invoke(method, payload, context) {
@@ -17,6 +17,16 @@ function startWorker(t) {
                 if (method === "non-json-error") throw Object.assign(new Error("handler failed"), { data: { processed: 5n } });
                 if (method === "success") return { processed: 5 };
                 if (method === "slow-read") return new Promise(resolve => { finishRead = resolve; });
+                if (method === "slow-failure") return new Promise((_, reject) => { failRead = reject; });
+                if (method === "failure-is-pending") return Boolean(failRead);
+                if (method === "finish-failure") {
+                    const reject = failRead;
+                    failRead = undefined;
+                    const error = new Error("late provider error");
+                    error.data = { toJSON() { serializations++; return { detail: "x".repeat(1024 * 1024) }; } };
+                    reject(error);
+                    return null;
+                }
                 if (method === "read-is-pending") return Boolean(finishRead);
                 if (method === "finish-read") {
                     const complete = finishRead;
@@ -117,7 +127,7 @@ for (const method of ["non-json-result", "non-json-error"]) {
     });
 }
 
-test("a late successful read is not serialized after cancellation", { timeout: 10000 }, async t => {
+test("neither late read results nor late failure data are serialized after cancellation", { timeout: 10000 }, async t => {
     const { child, write, read, unexpected, closed } = startWorker(t);
     const binding = { slot: "tool", module_id: "fixture" };
     const ready = read("h:7:0");
@@ -154,6 +164,16 @@ test("a late successful read is not serialized after cancellation", { timeout: 1
     // or affect the next invocation on the same process.
     write({ jsonrpc: "2.0", method: "$/cancelRequest", params: { invocation_id: "h:7:5", cause: "user" } });
     assert.deepEqual((await invoke("h:7:9", "success")).result, { processed: 5 });
+    const canceledFailure = invoke("h:7:10", "slow-failure");
+    assert.equal((await invoke("h:7:11", "failure-is-pending")).result, true);
+    write({ jsonrpc: "2.0", method: "$/cancelRequest", params: { invocation_id: "h:7:10", cause: "timeout" } });
+    assert.equal((await invoke("h:7:12", "finish-failure")).result, null);
+    const late = await canceledFailure;
+    const afterFailure = (await invoke("h:7:13", "serialization-count")).result;
+    t.diagnostic(`late canceled error detail encodes: ${afterFailure - 1}`);
+    assert.equal(afterFailure, 1, "the worker serialized error data after cancellation");
+    assert.deepEqual(late.error, { code: -32800, message: "Invocation canceled: timeout" });
+    assert.deepEqual((await invoke("h:7:14", "success")).result, { processed: 5 });
     child.stdin.end();
     assert.deepEqual(await closed, [0, null]);
     assert.deepEqual(unexpected, []);

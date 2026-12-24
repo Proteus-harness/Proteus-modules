@@ -190,8 +190,8 @@ pub(super) fn search_best_effort(
     max_results: usize,
     use_case: &str,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    let query = SearchQuery::new(text, task.cwd.clone(), max_results).with_use_case(use_case);
-    match provider_chunks(task, host, provider_id, serde_json::to_value(query)?) {
+    let query = SearchQuery::new("", task.cwd.clone(), max_results).with_use_case(use_case);
+    match provider_chunks(task, host, provider_id, query_metadata(query, text)?) {
         Ok(chunks) => Ok(chunks),
         Err(error) => {
             // A normal provider failure stays best-effort. Don't turn Stop
@@ -222,8 +222,21 @@ pub(super) fn recall_memory(
     let Some(provider_id) = provider_id else {
         return Ok(Vec::new());
     };
-    let query = MemoryQuery::new(task.text.clone(), limit);
-    provider_chunks(task, host, provider_id, serde_json::to_value(query)?)
+    let query = MemoryQuery::new("", limit);
+    provider_chunks(task, host, provider_id, query_metadata(query, &task.text)?)
+}
+
+// The provider wire requires separate task and query text fields. Serialize
+// the typed query with an empty text slot, then populate that slot once so
+// the full text never goes through owned String -> Serialize -> owned Value.
+fn query_metadata(query_without_text: impl serde::Serialize, text: &str) -> anyhow::Result<Value> {
+    let mut query = serde_json::to_value(query_without_text)?;
+    let slot = query
+        .get_mut("text")
+        .filter(|slot| slot.is_string())
+        .ok_or_else(|| anyhow::anyhow!("provider query is missing its text field"))?;
+    *slot = Value::String(text.to_owned());
+    Ok(query)
 }
 
 #[test]

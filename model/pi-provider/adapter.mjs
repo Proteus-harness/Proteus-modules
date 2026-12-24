@@ -11,7 +11,6 @@ import {
 } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/index.js";
 import { MAX_PROVIDER_ERROR_BODY_CHARS, truncateErrorText } from "../../tool/pi-tools/node_modules/@earendil-works/pi-ai/dist/utils/error-body.js";
 import { DEFAULT_AGENT_IDENTITY } from "../../tool/pi-tools/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js";
-import { isAssistantDisplayRecord } from "../../components/model-runtime-js/context.mjs";
 import { piModelProjector } from "../../components/pi-runtime-js/messages.mjs";
 import { hasVisibleText, reasoningDelta, textDelta } from "../../components/model-runtime-js/visible-delta.mjs";
 import { canonicalAnswer } from "./response.mjs";
@@ -41,7 +40,7 @@ const historyProjectionBatch = 1024;
 async function context(request, model, signal) {
     signal?.throwIfAborted();
     const history = [];
-    const project = piModelProjector(model);
+    const project = piModelProjector(model, { omitDisplayOnly: true });
     let visited = 0;
     for (const m of request.messages) {
         if (signal && visited++ === historyProjectionBatch) {
@@ -56,9 +55,7 @@ async function context(request, model, signal) {
         const native = project(m, (block, path) => {
             (localImages ??= []).push([block, path]);
         });
-        // Keep observation-only rows in the journal, not in the provider request.
-        if (native.role === "assistant" && native.content.length === 0 && m.parts.length > 0 &&
-            m.parts.every(({ payload }) => isAssistantDisplayRecord(m, payload))) continue;
+        if (native === undefined) continue;
         if (native.role === "user" && localImages) {
             for (const [block, path] of localImages) {
                 const bytes = await readFile(path, { signal });
@@ -185,6 +182,23 @@ class VisibleDeltas {
     }
 }
 
+// End the worker's wait independently of the native producer's cleanup.
+async function waitForTerminal(stream, signal) {
+    signal?.throwIfAborted();
+    const result = stream.result();
+    if (!signal) return result;
+    const { promise, reject } = Promise.withResolvers();
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+        if (signal.aborted) abort();
+        // Keep rejection observed if the provider reports a late failure.
+        return await Promise.race([result, promise]);
+    } finally {
+        signal.removeEventListener("abort", abort);
+    }
+}
+
 export function modelExport(binding) {
     if (
         binding.module_id !== "pi_codex" ||
@@ -246,6 +260,9 @@ export function modelExport(binding) {
                 });
                 let visibleText, visibleThinking;
                 for await (const e of stream) {
+                    // The SDK can yield an event that was queued before Stop.
+                    // Do not send it after the caller has canceled.
+                    signal?.throwIfAborted();
                     if (e.type === "start") started = true;
                     if (!params.stream) continue;
                     let event;
@@ -286,10 +303,13 @@ export function modelExport(binding) {
                         }
                     }
                 }
-                const message = await stream.result();
+                const message = await waitForTerminal(stream, signal);
                 nativeMessage = message;
                 if (message.stopReason === "error" || message.stopReason === "aborted")
                     throw new Error(message.errorMessage ?? message.stopReason);
+                // The provider may finish successfully after our caller
+                // stopped waiting. Do not canonicalize or publish that reply.
+                signal?.throwIfAborted();
                 return {
                     event_count: delivery.count,
                     terminal: { kind: "response", response: canonicalAnswer(message, id) },

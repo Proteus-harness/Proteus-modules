@@ -328,6 +328,21 @@ impl SnapshotState {
         // A warm snapshot is only a cheap provisional descriptor. Validate its
         // complete fixed prefix once before exposing any canonical records.
         let before = self.source.source_version()?;
+        if after == self.identity.revision.session_seq
+            && self.verified
+            && before == self.verified_version
+            && self.source.confirm_verified_data()?
+        {
+            // A confirmed pinned tip cannot have a newer row. In particular,
+            // do not rewind an inline JSONL journal just to discard its
+            // entire prefix or disturb another in-progress page cursor.
+            let observed = self.source.source_version()?;
+            if observed != before {
+                self.recheck_version(observed, true)?;
+            }
+            ensure!(!cancelled(), "storage read canceled");
+            return Ok((Vec::new(), None));
+        }
         let mut terminal = None;
         if !self.verified || before != self.verified_version {
             let capture =

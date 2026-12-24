@@ -99,23 +99,25 @@ impl Jsonl {
         let mut line = Vec::new();
         let mut cache = ReplayReadCache::default();
         let mut sequence = 0;
-        while let Some(record) = source.next_decoding(&mut line, |dir, id, payload| {
-            ensure!(!cancelled(), "display snapshot capture canceled");
-            let header: Header = serde_json::from_slice(payload)?;
-            sequence += 1;
-            ensure!(
-                header.session_seq == sequence,
-                "unexpected sequence in display source"
-            );
-            if header.kind.is_display_record() {
-                let (record, _) = codec::decode_replaying(dir, id, payload, &mut cache)?;
-                Ok((Some(record), true))
-            } else {
-                // The catalog already verified this row. Its bytes still
-                // contribute to the pinned journal digest.
-                Ok((None, true))
-            }
-        })? {
+        while let Some(record) =
+            source.next_decoding(&mut line, Some(cancelled), |dir, id, payload| {
+                ensure!(!cancelled(), "display snapshot capture canceled");
+                let header: Header = serde_json::from_slice(payload)?;
+                sequence += 1;
+                ensure!(
+                    header.session_seq == sequence,
+                    "unexpected sequence in display source"
+                );
+                if header.kind.is_display_record() {
+                    let (record, _) = codec::decode_replaying(dir, id, payload, &mut cache)?;
+                    Ok((Some(record), true))
+                } else {
+                    // The catalog already verified this row. Its bytes still
+                    // contribute to the pinned journal digest.
+                    Ok((None, true))
+                }
+            })?
+        {
             if let Some(record) = record {
                 observe(record)?;
             }
@@ -241,9 +243,10 @@ impl JsonlSnapshot {
     fn next_decoding<T>(
         &mut self,
         line: &mut Vec<u8>,
+        cancelled: Option<&dyn Fn() -> bool>,
         decode_record: impl FnOnce(&Path, SessionId, &[u8]) -> Result<(T, bool)>,
     ) -> Result<Option<T>> {
-        let decoded = self.frames.next(line, |payload| {
+        let decoded = self.frames.next(line, cancelled, |payload| {
             let (record, external) = decode_record(&self.dir, self.id, payload)?;
             self.has_external_payloads |= external;
             Ok(record)
@@ -310,7 +313,7 @@ impl RecordSnapshot for JsonlSnapshot {
         self.next_with_scratch(&mut Vec::new())
     }
     fn next_with_scratch(&mut self, line: &mut Vec<u8>) -> Result<Option<JournalRecord>> {
-        self.next_decoding(line, |dir, id, payload| {
+        self.next_decoding(line, None, |dir, id, payload| {
             codec::decode(dir, id, payload, None)
         })
     }
@@ -319,7 +322,7 @@ impl RecordSnapshot for JsonlSnapshot {
         line: &mut Vec<u8>,
         cache: &mut ReplayReadCache,
     ) -> Result<Option<JournalReadRecord>> {
-        self.next_decoding(line, |dir, id, payload| {
+        self.next_decoding(line, None, |dir, id, payload| {
             codec::decode_replaying(dir, id, payload, cache)
         })
     }
@@ -328,7 +331,7 @@ impl RecordSnapshot for JsonlSnapshot {
         line: &mut Vec<u8>,
         witness: &mut Option<codec::ExternalWitness>,
     ) -> Result<Option<JournalRecord>> {
-        self.next_decoding(line, |dir, id, payload| {
+        self.next_decoding(line, None, |dir, id, payload| {
             codec::decode(dir, id, payload, Some(witness))
         })
     }
@@ -337,7 +340,7 @@ impl RecordSnapshot for JsonlSnapshot {
         witness: codec::ExternalWitness,
         record: JournalRecord,
     ) -> Result<Option<JournalRecord>> {
-        self.next_decoding(&mut Vec::new(), |dir, id, payload| {
+        self.next_decoding(&mut Vec::new(), None, |dir, id, payload| {
             if witness.reauthenticate(dir, payload)? {
                 return Ok((record, true));
             }

@@ -101,18 +101,57 @@ impl ToolModule for SearchTool {
                 format_search_output(&chunks),
                 Vec::new(),
                 None,
-                json!({"results": chunks.len(), "chunks": chunks}),
+                workspace_metadata(chunks)?,
             )
         };
         serde_json::to_string(&result).map_err(error)
     }
 }
 
+fn workspace_metadata(chunks: Vec<ContextChunk>) -> ProcessModuleResult<Value> {
+    let results = chunks.len();
+    let chunks = chunks
+        .into_iter()
+        .map(|mut chunk| {
+            // Workspace snippets already have bounded spare capacity. Let Serde
+            // define the DTO shape, but do not clone the snippet into its slot.
+            let text = std::mem::take(&mut chunk.content);
+            let mut value = serde_json::to_value(chunk).map_err(error)?;
+            let slot = value
+                .get_mut("content")
+                .filter(|slot| slot.as_str() == Some(""))
+                .ok_or_else(|| {
+                    ProcessModuleError::new("serialized search chunk omitted its content slot")
+                })?;
+            *slot = Value::String(text);
+            Ok(value)
+        })
+        .collect::<ProcessModuleResult<Vec<_>>>()?;
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("results".into(), results.into());
+    metadata.insert("chunks".into(), Value::Array(chunks));
+    Ok(Value::Object(metadata))
+}
+
 pub(super) fn format_search_output(chunks: &[ContextChunk]) -> String {
     if chunks.is_empty() {
         return "(no search results returned)".to_owned();
     }
-    let mut output = String::new();
+    // Size the retained display view from borrowed hits before adding
+    // many near-limit snippets. The same formatter serves archive and rg.
+    let bytes = chunks.iter().fold(chunks.len() - 1, |bytes, chunk| {
+        let path = chunk
+            .path
+            .as_ref()
+            .map_or(chunk.source.len(), |path| path.to_string_lossy().len());
+        let line = chunk
+            .metadata
+            .get("line")
+            .and_then(Value::as_u64)
+            .map_or(0, |line| 2 + line.checked_ilog10().unwrap_or(0) as usize);
+        bytes + path + line + 2 + chunk.content.trim().len()
+    });
+    let mut output = String::with_capacity(bytes);
     for (index, chunk) in chunks.iter().enumerate() {
         if index != 0 {
             output.push('\n');
@@ -182,4 +221,48 @@ fn search_text_empty_result_does_not_claim_the_query_ran() {
     // Blank queries and queries with max_results = 0 can produce the same
     // empty vector as a completed search with no matches.
     assert_eq!(format_search_output(&[]), "(no search results returned)");
+}
+
+#[test]
+fn detailed_search_output_does_not_retain_a_second_page_of_slack() {
+    let content = format!("needle {}", "я".repeat(1992));
+    assert_eq!(content.chars().count(), 1999);
+    let chunks = (1..=64)
+        .map(|line| {
+            ContextChunk::new("rg", &content)
+                .with_path("src/café.rs".into())
+                .with_metadata(json!({"line": line}))
+        })
+        .collect::<Vec<_>>();
+    let expected = (1..=64)
+        .map(|line| format!("src/café.rs:{line}: {content}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let result = format_search_output(&chunks);
+    assert!(result == expected);
+    assert_eq!(
+        result.capacity(),
+        result.len(),
+        "formatted search output has excess capacity"
+    );
+}
+
+#[test]
+fn workspace_tool_reply_moves_search_chunks_into_metadata() {
+    let chunks: Vec<_> = (0..64)
+        .map(|line| {
+            ContextChunk::new("rg", "needle 🙂".repeat(200))
+                .with_path("src/café.rs".into())
+                .with_metadata(json!({"line":line, "nested":[true, 17, null]}))
+        })
+        .collect();
+    let expected = json!({"results": chunks.len(), "chunks": chunks});
+    let ptr = chunks[30].content.as_ptr();
+    let actual = workspace_metadata(chunks).unwrap();
+    assert!(serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&expected).unwrap());
+    assert_eq!(
+        actual["chunks"][30]["content"].as_str().unwrap().as_ptr(),
+        ptr
+    );
 }

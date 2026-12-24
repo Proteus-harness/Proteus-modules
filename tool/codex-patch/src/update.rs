@@ -17,6 +17,20 @@ pub(super) fn contents(
         lines.pop();
     }
     let replacements = replacements(&lines, path, chunks)?;
+    if let Some(capacity) = forward_capacity(lines.len(), &replacements) {
+        // Repeated length changes in the middle would each shift the
+        // untouched suffix. Walk disjoint ranges in stable ascending order.
+        let mut updated = Vec::with_capacity(capacity);
+        let mut next = 0;
+        for (start, old_len, new_lines) in replacements {
+            updated.extend_from_slice(&lines[next..start]);
+            updated.extend(new_lines.iter().map(String::as_str));
+            next = start + old_len;
+        }
+        updated.extend_from_slice(&lines[next..]);
+        drop(lines);
+        return Ok(join_lines(updated));
+    }
     // Descending order keeps the original indices valid, including equal-index
     // insertion chunks. Do not apply chunks eagerly to the changing file.
     for (start, old_len, new_lines) in replacements.into_iter().rev() {
@@ -24,10 +38,39 @@ pub(super) fn contents(
         let end = (start + old_len).min(lines.len());
         lines.splice(start..end, new_lines.iter().map(String::as_str));
     }
+    Ok(join_lines(lines))
+}
+
+fn join_lines(mut lines: Vec<&str>) -> String {
     if !lines.last().is_some_and(|line| line.is_empty()) {
         lines.push("");
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
+}
+
+fn forward_capacity(len: usize, replacements: &[Replacement<'_>]) -> Option<usize> {
+    // Leave short patches and cheap same-length rewrites on the in-place path.
+    if replacements.len() < 8 {
+        return None;
+    }
+    let (mut next, mut removed, mut inserted, mut shifts) = (0, 0_usize, 0_usize, 0_usize);
+    for &(start, old_len, new_lines) in replacements {
+        let end = start.checked_add(old_len)?;
+        if start < next || end > len {
+            // Keep the pinned reverse-splice semantics for overlapping EOF hunks.
+            return None;
+        }
+        next = end;
+        removed += old_len;
+        inserted = inserted.checked_add(new_lines.len())?;
+        if old_len != new_lines.len() {
+            shifts = shifts.saturating_add(len - end);
+        }
+    }
+    if shifts < len.saturating_mul(4).max(1) {
+        return None;
+    }
+    (len - removed).checked_add(inserted)?.checked_add(1)
 }
 
 fn replacements<'a>(

@@ -207,13 +207,12 @@ def _reuse_artifacts(selected, profile="release", root=ROOT, *, verify_source=Tr
 def provenance_files(root):
     """Look for shipped notices, without building paths for unrelated source files."""
     names = {"LICENSE", "NOTICE", "UPSTREAM.md", "PROVENANCE.md"}
-    if not hasattr(Path, "walk"):
-        yield from (path for path in root.rglob("*") if path.name in names)
-        return
-    for directory, _, files in root.walk():
+    # Python 3.11 has no Path.walk(); os.walk gives us the same filtered
+    # enumeration on every supported interpreter. Do not follow directory links.
+    for directory, _, files in os.walk(root):
         for name in files:
             if name in names:
-                yield directory / name
+                yield Path(directory) / name
 
 
 def _stage_module(package, binary, destination, root, allocate, expected_sha256):

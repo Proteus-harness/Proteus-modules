@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -11,9 +11,10 @@ pub(crate) fn read_bounded_workspace_utf8_file(
     root: &Path,
     path: &Path,
     max_bytes: usize,
+    cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<String>> {
     Ok(
-        read_bounded_workspace_bytes(root, path, max_bytes)?.map(|bytes| {
+        read_bounded_workspace_bytes(root, path, max_bytes, cancelled)?.map(|bytes| {
             match String::from_utf8(bytes) {
                 Ok(text) => text,
                 Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
@@ -39,8 +40,9 @@ pub(crate) fn read_bounded_workspace_utf8_prefix(
     root: &Path,
     path: &Path,
     max_bytes: usize,
+    cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<BoundedUtf8Prefix>> {
-    let Some(bytes) = read_bounded_workspace_bytes(root, path, max_bytes)? else {
+    let Some(bytes) = read_bounded_workspace_bytes(root, path, max_bytes, cancelled)? else {
         return Ok(None);
     };
     let bytes_read = bytes.len();
@@ -72,12 +74,43 @@ pub(crate) fn read_bounded_workspace_utf8_prefix(
     }))
 }
 
-/// The two text policies share the same confinement check and raw-byte limit.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static WORKSPACE_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+const WORKSPACE_READ_INTERVAL: usize = 64 * 1024;
+
+struct WorkspaceRead<'a> {
+    file: std::fs::File,
+    remaining: usize,
+    cancelled: &'a dyn Fn() -> anyhow::Result<()>,
+}
+
+impl Read for WorkspaceRead<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            // Interrupted would tell read_to_end to retry rather than stop.
+            (self.cancelled)().map_err(std::io::Error::other)?;
+            self.remaining = WORKSPACE_READ_INTERVAL;
+        }
+        let limit = self.remaining.min(buffer.len());
+        let size = self.file.read(&mut buffer[..limit])?;
+        self.remaining -= size;
+        #[cfg(test)]
+        WORKSPACE_READ_BYTES.with(|bytes| bytes.set(bytes.get() + size));
+        Ok(size)
+    }
+}
+
+// The two text policies share the same confinement check and raw-byte limit.
 fn read_bounded_workspace_bytes(
     root: &Path,
     path: &Path,
     max_bytes: usize,
+    cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<Vec<u8>>> {
+    cancelled()?;
     let root = root.canonicalize()?;
     let resolved = match path.canonicalize() {
         Ok(path) => path,
@@ -98,10 +131,14 @@ fn read_bounded_workspace_bytes(
         .min(max_bytes as u64)
         .min(SMALL_WORKSPACE_FILE_BYTES as u64) as usize;
     let mut bytes = Vec::with_capacity(capacity);
-    let mut file = std::fs::File::open(resolved)?;
-    file.by_ref()
-        .take(max_bytes as u64)
-        .read_to_end(&mut bytes)?;
+    WorkspaceRead {
+        file: std::fs::File::open(resolved)?,
+        remaining: WORKSPACE_READ_INTERVAL,
+        cancelled,
+    }
+    .take(max_bytes as u64)
+    .read_to_end(&mut bytes)?;
+    cancelled()?;
     Ok(Some(bytes))
 }
 
@@ -133,12 +170,13 @@ pub(crate) fn render_workspace_tree(
     check_cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
     let mut tree = TreeEntries::default();
+    let skip_entries = TreeSkipEntries::new(skip_entries);
     append_tree_directory(
         root,
         root,
         max_entries,
         max_depth,
-        skip_entries,
+        &skip_entries,
         &mut tree,
         check_cancelled,
     )?;
@@ -157,7 +195,7 @@ fn append_tree_directory(
     current: &Path,
     max_entries: usize,
     remaining_depth: usize,
-    skip_entries: &[String],
+    skip_entries: &TreeSkipEntries<'_>,
     tree: &mut TreeEntries,
     check_cancelled: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -198,7 +236,7 @@ fn append_tree_directory(
         } else {
             relative
         };
-        if should_skip_tree_entry(skip_entries, &name.to_string_lossy(), &relative) {
+        if skip_entries.matches(&name.to_string_lossy(), &relative) {
             continue;
         }
         let file_type = child.file_type();
@@ -250,10 +288,46 @@ fn append_tree_directory(
     Ok(())
 }
 
-fn should_skip_tree_entry(skip_entries: &[String], file_name: &str, relative: &str) -> bool {
-    skip_entries
-        .iter()
-        .any(|skip| skip == file_name || skip == relative)
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static TREE_SKIP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+enum TreeSkipEntries<'a> {
+    Small(&'a [String]),
+    Indexed(HashSet<&'a str>),
+}
+
+impl<'a> TreeSkipEntries<'a> {
+    fn new(entries: &'a [String]) -> Self {
+        // The default profiles only have a handful of skips. Very large
+        // lists share one borrowed exact-match index across directories.
+        if entries.len() <= 16 {
+            Self::Small(entries)
+        } else {
+            Self::Indexed(entries.iter().map(String::as_str).collect())
+        }
+    }
+
+    fn matches(&self, file_name: &str, relative: &str) -> bool {
+        let probe = || {
+            #[cfg(test)]
+            TREE_SKIP_PROBES.with(|count| count.set(count.get() + 1));
+        };
+        match self {
+            Self::Small(entries) => entries.iter().any(|skip| {
+                probe();
+                skip == file_name || skip == relative
+            }),
+            Self::Indexed(entries) => {
+                let contains = |key: &str| {
+                    probe();
+                    entries.contains(key)
+                };
+                contains(file_name) || (file_name != relative && contains(relative))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -316,10 +390,10 @@ mod read_tests {
             (5, "A🦀", "A🦀"),
             (99, "A🦀Z", "A🦀Z"),
         ] {
-            let decoded = read_bounded_workspace_utf8_file(root.path(), &file, limit)
+            let decoded = read_bounded_workspace_utf8_file(root.path(), &file, limit, &|| Ok(()))
                 .unwrap()
                 .unwrap();
-            let bounded = read_bounded_workspace_utf8_prefix(root.path(), &file, limit)
+            let bounded = read_bounded_workspace_utf8_prefix(root.path(), &file, limit, &|| Ok(()))
                 .unwrap()
                 .unwrap();
             assert_eq!(decoded, lossy);
@@ -327,10 +401,10 @@ mod read_tests {
             assert_eq!(bounded.bytes_read, limit.min(6));
         }
         std::fs::write(&file, b"A\xffZ").unwrap();
-        let decoded = read_bounded_workspace_utf8_file(root.path(), &file, 99)
+        let decoded = read_bounded_workspace_utf8_file(root.path(), &file, 99, &|| Ok(()))
             .unwrap()
             .unwrap();
-        let bounded = read_bounded_workspace_utf8_prefix(root.path(), &file, 99)
+        let bounded = read_bounded_workspace_utf8_prefix(root.path(), &file, 99, &|| Ok(()))
             .unwrap()
             .unwrap();
         assert_eq!(decoded, "A�Z");
@@ -338,12 +412,12 @@ mod read_tests {
         assert_eq!(bounded.bytes_read, 3);
         let missing = root.path().join("missing.txt");
         assert!(
-            read_bounded_workspace_utf8_file(root.path(), &missing, 32)
+            read_bounded_workspace_utf8_file(root.path(), &missing, 32, &|| Ok(()))
                 .unwrap()
                 .is_none()
         );
         assert!(
-            read_bounded_workspace_utf8_prefix(root.path(), &missing, 32)
+            read_bounded_workspace_utf8_prefix(root.path(), &missing, 32, &|| Ok(()))
                 .unwrap()
                 .is_none()
         );
@@ -360,7 +434,7 @@ mod read_tests {
         );
         std::fs::write(&file, body.as_bytes()).unwrap();
         let budget = text.len() + 2;
-        let result = read_bounded_workspace_utf8_prefix(root.path(), &file, budget)
+        let result = read_bounded_workspace_utf8_prefix(root.path(), &file, budget, &|| Ok(()))
             .unwrap()
             .unwrap();
         assert_eq!(result.content, text);
@@ -376,9 +450,10 @@ mod read_tests {
         let mut bytes = vec![b'a'; 125 * 1024];
         bytes[1] = 0xff;
         std::fs::write(&file, &bytes).unwrap();
-        let result = read_bounded_workspace_utf8_prefix(root.path(), &file, bytes.len())
-            .unwrap()
-            .unwrap();
+        let result =
+            read_bounded_workspace_utf8_prefix(root.path(), &file, bytes.len(), &|| Ok(()))
+                .unwrap()
+                .unwrap();
         assert_eq!(result.content, "a");
         assert_eq!(result.bytes_read, bytes.len());
         assert_eq!(result.content.capacity(), 1);

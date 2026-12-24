@@ -8,11 +8,18 @@ use serde_json::{Value, json};
 use crate::util::{err_result, ok_result, parse_invocation, workspace_path};
 
 const MAX_ENTRIES: usize = 4096;
+const CANCEL_CHECK_INTERVAL: usize = 128;
 const MAX_JSON_OUTPUT_BYTES: usize = 1024 * 1024;
 const TRUNCATION: &str =
     "[Directory listing truncated. Use find_files with a narrower pattern or list a subdirectory.]";
 
 type Row = (&'static str, String);
+
+#[cfg(test)]
+thread_local! {
+    static RENDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENTRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub struct ListDirTool;
 
@@ -49,9 +56,13 @@ impl ToolModule for ListDirTool {
         &self,
         call_json: String,
         context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
+        host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
         let (call, context) = parse_invocation(call_json, context_json)?;
+        let canceled = || err_result(&call.id, &call.name, "list_dir canceled".to_owned());
+        if host.is_cancelled()? {
+            return canceled();
+        }
 
         let path_str = call.args.get("path").and_then(Value::as_str).unwrap_or(".");
         let cwd_path = context.cwd.as_path();
@@ -78,7 +89,7 @@ impl ToolModule for ListDirTool {
             );
         }
 
-        let entries = match std::fs::read_dir(&target_path) {
+        let mut entries = match std::fs::read_dir(&target_path) {
             Ok(e) => e,
             Err(e) => {
                 return err_result(
@@ -92,7 +103,17 @@ impl ToolModule for ListDirTool {
         let mut rows = Vec::new();
         let mut largest_first = None::<BinaryHeap<Row>>;
         let mut count = 0usize;
-        for entry in entries {
+        loop {
+            // Even a capped listing enumerates every entry for the sorted
+            // prefix and total count. Stop before requesting the next batch.
+            if count != 0 && count % CANCEL_CHECK_INTERVAL == 0 && host.is_cancelled()? {
+                return canceled();
+            }
+            let Some(entry) = entries.next() else {
+                break;
+            };
+            #[cfg(test)]
+            ENTRY_VISITS.with(|count| count.set(count.get() + 1));
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -106,31 +127,22 @@ impl ToolModule for ListDirTool {
                     );
                 }
             };
-            let name = entry
-                .file_name()
-                .into_string()
-                .unwrap_or_else(|name| name.to_string_lossy().into_owned());
             let kind = match entry.file_type() {
                 Ok(ft) if ft.is_dir() => "dir",
                 Ok(ft) if ft.is_symlink() => "symlink",
                 Ok(_) => "file",
                 Err(_) => "unknown",
             };
-            let row = (kind, name);
             count += 1;
-            // Most directories keep the original vector/sort path. After
-            // hitting the cap, retain exactly the first rows in that ordering.
-            if rows.len() == MAX_ENTRIES {
-                largest_first = Some(BinaryHeap::from(std::mem::take(&mut rows)));
-            }
-            if let Some(heap) = &mut largest_first {
-                let mut largest = heap.peek_mut().expect("nonempty capped directory listing");
-                if row < *largest {
-                    *largest = row;
-                }
-            } else {
-                rows.push(row);
-            }
+            retain_directory_row(&mut rows, &mut largest_first, kind, || {
+                entry
+                    .file_name()
+                    .into_string()
+                    .unwrap_or_else(|name| name.to_string_lossy().into_owned())
+            });
+        }
+        if host.is_cancelled()? {
+            return canceled();
         }
         // Kinds are distinct fixed tokens, so (kind, name) has the same
         // ordering as the formatted rows. Equal rows have identical text.
@@ -141,7 +153,12 @@ impl ToolModule for ListDirTool {
                 rows
             }
         };
-        let (output, returned) = render_listing(rows, count);
+        let Some((output, returned)) = render_listing(rows, count, || host.is_cancelled())? else {
+            return canceled();
+        };
+        if host.is_cancelled()? {
+            return canceled();
+        }
         let mut result_metadata = json!({
             "path": target_path.display().to_string(),
             "entry_count": count,
@@ -152,6 +169,63 @@ impl ToolModule for ListDirTool {
         }
         ok_result(&call.id, &call.name, output, result_metadata)
     }
+}
+
+fn retain_directory_row(
+    rows: &mut Vec<Row>,
+    largest_first: &mut Option<BinaryHeap<Row>>,
+    kind: &'static str,
+    name: impl FnOnce() -> String,
+) {
+    // Most directories keep the original vector/sort path. After
+    // hitting the cap, retain exactly the first rows in that ordering.
+    if rows.len() == MAX_ENTRIES {
+        *largest_first = Some(BinaryHeap::from(std::mem::take(rows)));
+    }
+    if let Some(heap) = largest_first {
+        let mut largest = heap.peek_mut().expect("nonempty capped directory listing");
+        // The kind is the primary sort key. A later kind cannot win no
+        // matter what its filename is; do not copy that filename.
+        if kind > largest.0 {
+            return;
+        }
+        let row = (kind, name());
+        if row < *largest {
+            *largest = row;
+        }
+    } else {
+        rows.push((kind, name()));
+    }
+}
+
+#[test]
+fn capped_directory_never_stages_names_ordered_after_every_retained_row() {
+    let mut rows = Vec::new();
+    let mut heap = None;
+    for i in 0..MAX_ENTRIES {
+        retain_directory_row(&mut rows, &mut heap, "dir", || format!("retained-{i:04}"));
+    }
+    let mut skipped_name_copies = 0;
+    for i in 0..20_000 {
+        let kind = match i % 3 {
+            0 => "file",
+            1 => "symlink",
+            _ => "unknown",
+        };
+        retain_directory_row(&mut rows, &mut heap, kind, || {
+            skipped_name_copies += 1;
+            format!("later-{i:04}")
+        });
+    }
+    // A better name of the same kind must still displace the previous tail.
+    retain_directory_row(&mut rows, &mut heap, "dir", || "earlier".to_owned());
+    let rendered = heap.unwrap().into_sorted_vec();
+    assert_eq!(rendered.len(), MAX_ENTRIES);
+    assert_eq!(rendered.first().unwrap().1, "earlier");
+    assert_eq!(rendered.last().unwrap().1, "retained-4094");
+    assert!(rendered.iter().all(|row| row.0 == "dir"));
+    eprintln!("constructed discarded directory names: {skipped_name_copies}");
+    assert_eq!(skipped_name_copies, 0);
 }
 
 /// Count serde_json's actual string escapes without allocating a second copy
@@ -176,13 +250,24 @@ fn json_body_bytes(text: &str) -> usize {
     count.0 - 2
 }
 
-fn render_listing(rows: Vec<Row>, entry_count: usize) -> (String, usize) {
+fn render_listing(
+    rows: Vec<Row>,
+    entry_count: usize,
+    mut is_cancelled: impl FnMut() -> Result<bool, ProcessModuleError>,
+) -> Result<Option<(String, usize)>, ProcessModuleError> {
     let note = json_body_bytes(TRUNCATION);
     let mut encoded = 2; // JSON string quotes
     let mut raw = 0;
     let mut prefix = (0, 0);
     let mut with_note = (0, 0);
     for (index, (kind, name)) in rows.iter().enumerate() {
+        // Escape-heavy names can require scanning nearly the whole output
+        // budget. Do not wait for render completion to observe Stop.
+        if index != 0 && index % CANCEL_CHECK_INTERVAL == 0 && is_cancelled()? {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        RENDER_VISITS.with(|count| count.set(count.get() + 1));
         let new_line = usize::from(index != 0);
         // Tab and LF are two bytes each in a JSON string.
         encoded += kind.len() + 2 + json_body_bytes(name) + 2 * new_line;
@@ -219,12 +304,99 @@ fn render_listing(rows: Vec<Row>, entry_count: usize) -> (String, usize) {
         }
         output.push_str(TRUNCATION);
     }
-    (output, returned)
+    Ok(Some((output, returned)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_dir_stop_discards_a_wide_directory_before_scanning_all_entries() {
+        use proteus_contracts::{
+            contracts::ExecutionAttribution,
+            domain::new_execution_id,
+            process_module::{ToolModuleHost, ToolModuleInvocationContext},
+        };
+        use std::{
+            cell::Cell,
+            sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        struct Probe(AtomicUsize, usize);
+        impl ToolModuleHost for Probe {
+            fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+                Ok(self.0.fetch_add(1, Relaxed) + 1 >= self.1)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let count = 513;
+        for index in (0..count).rev() {
+            std::fs::write(dir.path().join(format!("notes-{index:03}.txt")), "").unwrap();
+        }
+        let call = json!({"id": "list", "name": "list_dir", "args": {"path": "."}});
+        let context = ToolModuleInvocationContext {
+            cwd: dir.path().to_path_buf(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            config: json!({}),
+            skills: Default::default(),
+        };
+        let run = |stop_at| {
+            RENDER_VISITS.with(|count| count.set(0));
+            ENTRY_VISITS.with(|count| count.set(0));
+            let mut host = Probe(AtomicUsize::new(0), stop_at);
+            let result = ListDirTool
+                .invoke_json(
+                    call.to_string(),
+                    serde_json::to_string(&context).unwrap(),
+                    &mut host,
+                )
+                .unwrap();
+            (
+                serde_json::from_str::<Value>(&result).unwrap(),
+                ENTRY_VISITS.with(Cell::get),
+            )
+        };
+        let (stopped, visits) = run(2);
+        println!("enumerated {visits} of {count} entries after Stop");
+        assert_eq!(stopped["ok"], false);
+        assert_eq!(visits, 128);
+        assert!(
+            stopped["error"]
+                .as_str()
+                .unwrap()
+                .contains("list_dir canceled")
+        );
+        assert!(!stopped["output"].as_str().unwrap().contains("notes-"));
+
+        let (early, visits) = run(1);
+        assert_eq!(early["ok"], false);
+        assert_eq!(visits, 0);
+        let (during_render, visits) = run(7);
+        assert_eq!(during_render["ok"], false);
+        assert_eq!(visits, count);
+        let render_visits = RENDER_VISITS.with(Cell::get);
+        println!("encoded {render_visits} of {count} row lengths after Stop");
+        assert_eq!(render_visits, 128);
+        assert_eq!(during_render["output"], "");
+
+        let (late, visits) = run(6);
+        assert_eq!(late["ok"], false);
+        assert_eq!(visits, count);
+        let (ordinary, visits) = run(usize::MAX);
+        assert_eq!(ordinary["ok"], true);
+        assert_eq!(visits, count);
+        assert_eq!(ordinary["metadata"]["entry_count"], count);
+        assert_eq!(
+            ordinary["output"].as_str().unwrap().lines().next(),
+            Some("file\tnotes-000.txt")
+        );
+        assert_eq!(
+            ordinary["output"].as_str().unwrap().lines().last(),
+            Some("file\tnotes-512.txt")
+        );
+    }
 
     #[test]
     fn listing_budget_accounts_for_each_json_escape() {
@@ -233,7 +405,9 @@ mod tests {
             .map(|n| ("file", format!("{n:04}: {}", "\"🦀".repeat(44))))
             .collect();
         let expected = rows.clone();
-        let (output, returned) = render_listing(rows, MAX_ENTRIES);
+        let (output, returned) = render_listing(rows, MAX_ENTRIES, || Ok(false))
+            .unwrap()
+            .unwrap();
         assert!(returned > 0 && returned < MAX_ENTRIES);
         let encoded = serde_json::to_string(&output).unwrap();
         assert!(encoded.len() <= MAX_JSON_OUTPUT_BYTES);

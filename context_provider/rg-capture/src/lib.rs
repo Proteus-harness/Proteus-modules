@@ -32,20 +32,55 @@ pub fn visit_bounded_lines_until(
     let mut line = String::new();
     let mut accepted = 0;
     while accepted < max_results {
-        if line.capacity() > retained_line_capacity {
-            line = String::new();
-        } else {
-            line.clear();
-        }
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        // Match BufRead::lines: CR is stripped only immediately before LF.
-        let text = match line.strip_suffix('\n') {
-            Some(text) => text.strip_suffix('\r').unwrap_or(text),
-            None => line.as_str(),
+        // Most rg rows fit the BufRead window. Give the visitor that
+        // exact slice rather than copying it through a scratch String.
+        let buffered = loop {
+            match reader.fill_buf() {
+                Ok([]) => return Ok((accepted, false)),
+                Ok(bytes) => {
+                    break memchr::memchr(b'\n', bytes).map(|end| {
+                        let data = &bytes[..end];
+                        let data = data.strip_suffix(b"\r").unwrap_or(data);
+                        let visited = std::str::from_utf8(data).map(&mut accept).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "stream did not contain valid UTF-8",
+                            )
+                        });
+                        (end + 1, visited)
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
         };
-        match accept(text) {
+        let decision = if let Some((bytes, visited)) = buffered {
+            reader.consume(bytes);
+            visited?
+        } else {
+            // Cross-buffer or unterminated lines keep the previous scratch
+            // policy and BufRead's UTF-8 validation.
+            if line.capacity() > retained_line_capacity {
+                line = String::new();
+            } else {
+                line.clear();
+            }
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let text = match line.strip_suffix('\n') {
+                Some(text) => text.strip_suffix('\r').unwrap_or(text),
+                None => line.as_str(),
+            };
+            let decision = accept(text);
+            // Release oversized scratch even if subsequent complete lines
+            // stay on the borrowed path.
+            if line.capacity() > retained_line_capacity {
+                line = String::new();
+            }
+            decision
+        };
+        match decision {
             ControlFlow::Continue(include) => accepted += usize::from(include),
             ControlFlow::Break(()) => return Ok((accepted, true)),
         }
@@ -194,6 +229,15 @@ fn capture_with_interval<T: Send + 'static>(
     let stderr = stderr_reader
         .join()
         .map_err(|_| io::Error::other("rg stderr reader panicked"))??;
+    // The reader can finish draining after the last wait-loop probe. A Stop
+    // in that interval retires a successful result, but does not replace a
+    // process or parser failure that already won.
+    let result = result.and_then(|chunks| {
+        if cancelled()? {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "rg canceled"));
+        }
+        Ok(chunks)
+    });
     result.map_err(|error| {
         if stderr.is_empty() {
             error
@@ -217,6 +261,66 @@ fn completed_capture<T>(status: ExitStatus, chunks: T) -> io::Result<T> {
 
 #[cfg(all(test, unix))]
 mod tests {
+
+    #[test]
+    fn complete_search_lines_are_borrowed_from_the_reader() {
+        let wire = "a/one.rs\r\nβ/two.rs\nend\r";
+        let mut source = std::io::Cursor::new(wire.as_bytes());
+        let offsets = [0, "a/one.rs\r\n".len()];
+        let expected = ["a/one.rs", "β/two.rs", "end\r"];
+        let mut index = 0;
+        let counts = visit_bounded_lines_until(&mut source, 5, 32, |line| {
+            assert_eq!(line, expected[index]);
+            if index < 2 {
+                assert_eq!(line.as_ptr(), wire.as_bytes()[offsets[index]..].as_ptr());
+            }
+            index += 1;
+            ControlFlow::Continue(true)
+        })
+        .unwrap();
+        assert_eq!(counts, (3, false));
+        assert_eq!(source.position(), wire.len() as u64);
+    }
+
+    #[test]
+    fn split_utf8_lines_preserve_eof_and_early_stop_positions() {
+        let input = "abcé/one.rs\r\nβ/two.rs\nend\r";
+        for capacity in [1, 4, 8, 128] {
+            let mut reader = BufReader::with_capacity(capacity, input.as_bytes());
+            let mut lines = Vec::new();
+            let counts = visit_bounded_lines_until(&mut reader, 3, 8, |line| {
+                lines.push(line.to_owned());
+                if lines.len() == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(true)
+                }
+            })
+            .unwrap();
+            assert_eq!(counts, (1, true));
+            assert_eq!(lines, ["abcé/one.rs", "β/two.rs"]);
+            let mut remaining = String::new();
+            reader.read_to_string(&mut remaining).unwrap();
+            assert_eq!(remaining, "end\r");
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_line_reports_the_same_error_in_borrowed_and_split_paths() {
+        let input = b"some invalid \xff row\nvalid row\n";
+        for capacity in [2, 128] {
+            let mut reader = BufReader::with_capacity(capacity, input.as_slice());
+            let error = visit_bounded_lines(&mut reader, 1, 8, |_| {
+                panic!("an invalid line must not reach its visitor")
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let mut remaining = String::new();
+            reader.read_to_string(&mut remaining).unwrap();
+            assert_eq!(remaining, "valid row\n");
+        }
+    }
+
     use super::*;
     use std::io::BufRead;
 

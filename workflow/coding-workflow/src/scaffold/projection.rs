@@ -3,6 +3,11 @@
 use super::*;
 use crate::history::is_request_only;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static MODEL_MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Default)]
 pub(super) struct ModelDelta {
     // Sorted by gap in the accepted vector. Equal gaps retain prompt order.
@@ -24,18 +29,29 @@ impl ModelDelta {
         base + self.inserts.partition_point(|entry| entry.before <= base)
     }
 
+    fn insertion_slot(&self, position: usize) -> usize {
+        // Each previous insertion adds its index to the same accepted gap.
+        // Model coordinates therefore increase even across equal gaps.
+        let mut first = 0;
+        let mut end = self.inserts.len();
+        while first < end {
+            let mid = first + (end - first) / 2;
+            if self.inserts[mid].before + mid < position {
+                first = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        first
+    }
+
     pub(super) fn insert(
         &mut self,
         position: usize,
         rows: impl IntoIterator<Item = CanonicalMessage>,
     ) {
         // The public position is in model coordinates, including prior insertions.
-        let at = self
-            .inserts
-            .iter()
-            .enumerate()
-            .position(|(i, entry)| entry.before + i >= position)
-            .unwrap_or(self.len());
+        let at = self.insertion_slot(position);
         let before = position - at;
         self.inserts.splice(
             at..at,
@@ -111,6 +127,8 @@ impl ModelDelta {
 
     fn materialize(&mut self, base: &mut Vec<CanonicalMessage>) {
         if !self.inserts.is_empty() {
+            #[cfg(test)]
+            MODEL_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
             base.reserve_exact(self.len());
             base.extend(
                 self.inserts
@@ -288,6 +306,23 @@ impl TurnScaffold {
 
     pub(crate) fn model_len(&self) -> usize {
         self.persistent_messages.len() + self.model_delta.len()
+    }
+
+    /// Read the current model suffix from newest to oldest without lending or
+    /// rotating accepted history. Equal-gap insertions unwind in reverse order.
+    pub(crate) fn model_suffix_rev(&self, start: usize) -> impl Iterator<Item = &CanonicalMessage> {
+        let len = self.model_len();
+        assert!(start <= len);
+        let mut base = self.persistent_messages.len();
+        let mut extras = self.model_delta.inserts.iter().rev().peekable();
+        std::iter::from_fn(move || {
+            if extras.peek().is_some_and(|entry| entry.before == base) {
+                return Some(extras.next().unwrap().row.as_ref().unwrap());
+            }
+            base = base.checked_sub(1)?;
+            self.persistent_messages.get(base)
+        })
+        .take(len - start)
     }
 
     pub(crate) fn model_token_estimate(&self) -> u32 {

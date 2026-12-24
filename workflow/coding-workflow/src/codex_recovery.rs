@@ -49,6 +49,7 @@ fn marker(id: TurnId) -> CanonicalMessage {
 
 #[cfg(test)]
 std::thread_local! {
+    static RECOVERY_ROWS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EMISSION_ANCHORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -61,22 +62,39 @@ fn insert_many(
     #[derive(Default)]
     struct Anchor {
         present: bool,
+        is_marker: bool,
         children: Vec<TurnId>,
     }
     let mut anchors = std::collections::HashMap::new();
+    let mut missing_markers = 0;
     for fact in interruptions {
-        for id in [fact.after_message_id, fact.turn_id] {
-            anchors.entry(id).or_insert_with(Anchor::default);
+        let marker = anchors.entry(fact.turn_id).or_insert_with(Anchor::default);
+        if !marker.is_marker {
+            marker.is_marker = true;
+            missing_markers += 1;
         }
+        anchors
+            .entry(fact.after_message_id)
+            .or_insert_with(Anchor::default);
     }
     // Remember the first canonical position of only the relevant IDs.
     // Emission can then skip unrelated history and keeps first-duplicate order.
     let mut canonical = Vec::new();
     for (position, row) in messages.iter().enumerate() {
+        #[cfg(test)]
+        RECOVERY_ROWS_VISITED.update(|count| count + 1);
         if let Some(anchor) = anchors.get_mut(&row.id)
             && !anchor.present
         {
             anchor.present = true;
+            if anchor.is_marker {
+                missing_markers -= 1;
+                // Every interruption already has its marker. Missing anchors
+                // and remaining history cannot change the empty result.
+                if missing_markers == 0 {
+                    return Vec::new();
+                }
+            }
             canonical.push((position, row.id));
         }
     }
@@ -276,5 +294,38 @@ mod tests {
             ]
         );
         EMISSION_ANCHORS.with(|count| assert_eq!(count.get(), 2));
+    }
+
+    #[test]
+    fn warm_interruptions_stop_when_all_distinct_markers_are_present() {
+        let messages: Vec<_> = (0..50_000)
+            .map(|_| CanonicalMessage::text(MessageRole::Assistant, "a"))
+            .collect();
+        // Projected or compacted history may no longer carry an anchor.
+        let anchor = new_turn_id();
+        let first = WorkflowHistoryInterruption {
+            turn_id: messages[0].id,
+            after_message_id: anchor,
+        };
+        let second = WorkflowHistoryInterruption {
+            turn_id: messages[1].id,
+            after_message_id: first.turn_id,
+        };
+        RECOVERY_ROWS_VISITED.set(0);
+        assert!(
+            interruption_markers(
+                &messages,
+                &[
+                    WorkflowHistoryInterruption {
+                        turn_id: first.turn_id,
+                        after_message_id: anchor
+                    },
+                    first,
+                    second
+                ]
+            )
+            .is_empty()
+        );
+        assert_eq!(RECOVERY_ROWS_VISITED.get(), 2);
     }
 }

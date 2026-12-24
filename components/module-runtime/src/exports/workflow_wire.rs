@@ -1,6 +1,8 @@
 //! Success settlement borrows the canonical wire shape, not its payloads.
 use anyhow::Result;
-use proteus_canonical_wire::{restore_messages, restore_string, slot_at, take_compact_string};
+use proteus_canonical_wire::{
+    CompactMetadataStrings, restore_messages, restore_string, slot_at, take_compact_string,
+};
 use proteus_contracts::contracts::{ProcessWorkflowResponse, WorkflowOutput};
 use serde_json::Value;
 use std::mem;
@@ -10,6 +12,7 @@ pub(super) fn finish(mut result: WorkflowOutput) -> Result<Value> {
     // Keep the Option tag: Some([]) is a deliberate replacement.
     let replacement = result.history_replacement.as_mut().map(mem::take);
     let text = take_compact_string(&mut result.output.text);
+    let metadata_text = CompactMetadataStrings::take(&mut result.output.metadata);
     let mut envelope = serde_json::to_value(ProcessWorkflowResponse::new(result))?;
     if let Some(text) = text {
         restore_string(
@@ -19,6 +22,7 @@ pub(super) fn finish(mut result: WorkflowOutput) -> Result<Value> {
             "serialized workflow output text slot changed",
         )?;
     }
+    metadata_text.restore(slot_at(&mut envelope, &["result", "output", "metadata"]))?;
     restore_messages(
         &mut envelope,
         (
@@ -48,6 +52,33 @@ mod tests {
         model_standard::{CanonicalMessage, ContentPart, MessageRole},
     };
     use serde_json::json;
+
+    #[test]
+    fn workflow_reply_moves_compact_metadata_text_without_changing_its_wire_shape() {
+        let text = "workflow evidence 🧪\n"
+            .repeat(32_768)
+            .into_boxed_str()
+            .into_string();
+        let ptr = text.as_ptr();
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("large_report".into(), Value::String(text));
+        metadata.insert("z".into(), json!({"nested": [false, null], "future": 42}));
+        metadata.insert("a".into(), Value::String("short text".into()));
+        let result = WorkflowOutput::new(
+            AgentOutput::new("done", Value::Object(metadata)),
+            Vec::new(),
+        );
+        let expected = serde_json::to_value(ProcessWorkflowResponse::new(result.clone())).unwrap();
+        let actual = finish(result).unwrap();
+        assert!(serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&expected).unwrap());
+        assert_eq!(
+            actual["result"]["output"]["metadata"]["large_report"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            ptr,
+        );
+    }
 
     #[test]
     fn workflow_reply_preserves_terminal_text_and_append_or_replacement_shape() {

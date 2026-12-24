@@ -108,6 +108,7 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
     const plan = prepareCompaction(entries, DEFAULT_COMPACTION_SETTINGS);
     if (!plan) return unchanged;
     const streamFn = async (_, ctx, options) => {
+        signal?.throwIfAborted();
         const instructions = [];
         const history = [];
         for (const m of ctx.messages) {
@@ -128,6 +129,9 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
                 metadata: { suppress_stream_deltas: true },
             },
         });
+        // A host callback may resolve while the stopped invocation unwinds.
+        // Leave its reply untouched; it must not become a checkpoint summary.
+        signal?.throwIfAborted();
         return finishedStream(assistant(reply, model));
     };
     const summary = await compact(
@@ -140,6 +144,7 @@ async function prepare(params, { hostCall, signal, catalogProvider }, jsonLineIn
         request.reasoning.effort,
         streamFn,
     );
+    signal?.throwIfAborted();
     const text = COMPACTION_SUMMARY_PREFIX + summary.summary + COMPACTION_SUMMARY_SUFFIX;
     const compacted = canonical("User", { Text: { text } }, "compactor");
     compacted.metadata = { pi_compaction: summary };

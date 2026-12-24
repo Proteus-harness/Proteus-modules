@@ -17,6 +17,7 @@ const MAX_BLOCK: usize = 16384;
 const KEY: usize = 32;
 const FANOUT: usize = 32;
 const MAX_DEPTH: u8 = 9;
+const MAX_BODY_GROWTH_SLACK: usize = 4 * 1024 * 1024;
 pub(super) const ROOT: usize = 4 + 1 + KEY;
 
 const fn gear() -> [u64; 256] {
@@ -156,6 +157,9 @@ pub(super) fn length(root: &[u8]) -> Result<usize> {
 #[derive(Default)]
 pub(super) struct Reader {
     body: Vec<u8>,
+    // Depth and fanout admission already bound this traversal stack. Keep
+    // its backing storage across rows of the same pinned replay.
+    pending: Vec<(u8, [u8; KEY])>,
     blocks: hashlink::LinkedHashMap<[u8; KEY], Box<[u8]>>,
     used: usize,
     cache_budget: usize,
@@ -193,8 +197,20 @@ impl Reader {
         let out = &mut self.body;
         let len = length(root)?;
         out.clear();
-        out.try_reserve(len)?;
-        let mut pending = vec![(root[4], <[u8; KEY]>::try_from(&root[5..])?)];
+        let capacity = out.capacity();
+        if capacity < len {
+            // Small rows still grow geometrically. Do not double a large
+            // buffer just to admit a slightly larger Conversation row.
+            let reusable = capacity
+                .saturating_add(capacity.min(MAX_BODY_GROWTH_SLACK))
+                .min(MAX_BODY);
+            out.try_reserve_exact(len.max(reusable))?;
+        }
+        let pending = &mut self.pending;
+        // A failed read may leave siblings queued. Never carry them into a
+        // retry or another record.
+        pending.clear();
+        pending.push((root[4], <[u8; KEY]>::try_from(&root[5..])?));
         let mut read = db.prepare_cached(
             "SELECT body FROM conversation_chunks WHERE key=?1 AND length(body) BETWEEN 1 AND ?2",
         )?;

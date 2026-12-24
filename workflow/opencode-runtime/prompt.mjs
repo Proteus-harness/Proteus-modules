@@ -17,7 +17,8 @@ export function createPromptExport(binding) {
             signal.throwIfAborted();
             const text = await nativeSystemPrompt(request.model, request.tools.map(tool => tool.name), binding.module_config.agent_system);
             signal.throwIfAborted();
-            const messages = projectInstructions(request.messages, request.model, { omitUnchanged: true });
+            const messages = await projectInstructions(request.messages, request.model, { omitUnchanged: true, signal });
+            signal.throwIfAborted();
             const instructions = [...request.instructions, nativeSystemInstruction(text)];
             // Core already owns the same history. Only return the large
             // context frame when this hook inserts or drops projected rows.

@@ -121,6 +121,64 @@ fn block(parent: &OwnedFd, name: &str) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LITERAL_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn find_literal(text: &str, query: &str) -> Option<usize> {
+    #[cfg(test)]
+    LITERAL_PROBES.with(|probes| probes.set(probes.get() + 1));
+    text.find(query)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static ARCHIVE_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_block(
+    input: impl Read,
+    data: &mut Vec<u8>,
+    host: &dyn ToolModuleHost,
+) -> io::Result<usize> {
+    const CHECK_INTERVAL: usize = 64 * 1024;
+    let check = || {
+        if host.is_cancelled().map_err(io::Error::other)? {
+            Err(io::Error::other("search was canceled"))
+        } else {
+            Ok(())
+        }
+    };
+    struct Reader<R, C> {
+        input: R,
+        check: C,
+        remaining: usize,
+    }
+    impl<R: Read, C: Fn() -> io::Result<()>> Read for Reader<R, C> {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                (self.check)()?;
+                self.remaining = CHECK_INTERVAL;
+            }
+            let cap = data.len().min(self.remaining);
+            let count = self.input.read(&mut data[..cap])?;
+            self.remaining -= count;
+            #[cfg(test)]
+            ARCHIVE_BYTES_READ.update(|bytes| bytes + count);
+            Ok(count)
+        }
+    }
+    let count = Reader {
+        input,
+        check: &check,
+        remaining: 0,
+    }
+    .read_to_end(data)?;
+    check()?;
+    Ok(count)
+}
+
 fn scan(
     project: &Path,
     query: &str,
@@ -185,7 +243,7 @@ fn scan(
             };
             data.clear();
             let cap = remaining.min(BLOCK_BYTES);
-            let n = file.take(cap).read_to_end(&mut data)?;
+            let n = read_block(file.take(cap), &mut data, host)?;
             remaining -= n as u64;
             partial |= n as u64 == cap;
             // A byte cutoff may bisect the last character of an otherwise valid block.
@@ -199,19 +257,40 @@ fn scan(
                     continue;
                 }
             };
-            for (i, line) in text.lines().enumerate() {
-                let Some(at) = line.find(query) else { continue };
+            let mut rest = text;
+            let mut number = 1;
+            while !rest.is_empty() {
+                // Archive queries cannot contain line breaks. Search the
+                // remaining block once instead of starting a finder per line.
+                let Some(at) = find_literal(rest, query) else {
+                    break;
+                };
+                let line_start = rest[..at].rfind('\n').map_or(0, |newline| newline + 1);
+                number += rest[..line_start].split_terminator('\n').count();
+                let (line, next) = match rest[at..].split_once('\n') {
+                    Some((tail, next)) => {
+                        let line = &rest[line_start..at + tail.len()];
+                        // str::lines removes an adjacent CR only for a CRLF pair.
+                        (line.strip_suffix('\r').unwrap_or(line), next)
+                    }
+                    None => (&rest[line_start..], ""),
+                };
+                let at = at - line_start;
                 let start = line.floor_char_boundary(at.saturating_sub(160));
                 let end = line.ceil_char_boundary((at + query.len() + 160).min(line.len()));
                 let snippet = &line[start..end];
                 chunks.push(
                     ContextChunk::new("project_archive", snippet)
                         .with_path(format!("{path}/{name}").into())
-                        .with_metadata(json!({"line": i+1, "excerpt": snippet.len() < line.len()})),
+                        .with_metadata(
+                            json!({"line": number, "excerpt": snippet.len() < line.len()}),
+                        ),
                 );
                 if chunks.len() >= limit {
                     return Ok((chunks, true));
                 }
+                number += 1;
+                rest = next;
             }
         }
     }

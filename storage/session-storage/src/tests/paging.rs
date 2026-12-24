@@ -374,3 +374,37 @@ fn canceled_cold_open_abandons_replay_and_can_retry() {
     assert_eq!(snapshot.revision, pinned.revision);
     assert_eq!(snapshot.content_sha256, pinned.content_sha256);
 }
+
+#[test]
+fn verified_inline_jsonl_tip_probe_preserves_an_interior_cursor() {
+    let mut f = Fixture::new(BackendKind::Jsonl);
+    for row in 0..64 {
+        f.append_owned(vec![text(&format!("inline row {row}"))]);
+    }
+    let snapshot = f.snapshot();
+    let read = |after_seq, limit| {
+        let SessionStorageResponse::Records { page } = f
+            .service
+            .execute(SessionStorageRequest::ReadRecords {
+                snapshot: snapshot.clone(),
+                after_seq,
+                limit,
+            })
+            .unwrap()
+        else {
+            panic!("expected records");
+        };
+        page
+    };
+    assert_eq!(read(0, 65).records.len(), 64);
+    assert_eq!(read(0, 1).next_after_seq, Some(1));
+    crate::diagnostics::reset();
+    let empty = read(64, 1);
+    assert!(empty.records.is_empty());
+    assert_eq!(empty.next_after_seq, None);
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    let second = read(1, 1);
+    assert_eq!(second.records[0].session_seq, 2);
+    assert_eq!(second.next_after_seq, Some(2));
+    assert_eq!(crate::diagnostics::get().decoded, 1);
+}

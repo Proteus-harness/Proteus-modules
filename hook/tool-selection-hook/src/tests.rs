@@ -645,3 +645,133 @@ fn selector_reports_the_last_ranked_reason_without_deduplicating_rows() {
         json!({"duplicate": "all_candidates_fit", "other": "all_candidates_fit"})
     );
 }
+
+#[test]
+fn selector_ranks_only_the_needed_prefix_of_a_large_catalog() {
+    let tools: Vec<_> = (0..4096)
+        .map(|i| {
+            let id = (i * 1553) % 4096;
+            spec(&format!("catalog_{id:04}"), "needle", ToolSafety::ReadOnly)
+        })
+        .collect();
+    let request = ToolSelectionRequest::new(AgentTask::new("needle", ".".into()))
+        .with_query("needle")
+        .with_max_tools(5);
+    let config = DynamicSelectionConfig::from_value(&json!({"always_include":[]})).unwrap();
+    RANK_COMPARISONS.set(0);
+    let output = select_tools(&request, &tools, &config);
+    assert_eq!(
+        output
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "catalog_0000",
+            "catalog_0001",
+            "catalog_0002",
+            "catalog_0003",
+            "catalog_0004"
+        ]
+    );
+    let comparisons = RANK_COMPARISONS.get();
+    eprintln!("ranking comparisons: {comparisons}");
+    assert!(comparisons < 20_000);
+}
+
+#[test]
+fn selector_indexes_a_large_required_name_list_without_changing_order() {
+    let tools: Vec<_> = (0..4096)
+        .map(|i| {
+            spec(
+                &format!("tool_{i:04}"),
+                "catalog tool",
+                ToolSafety::ReadOnly,
+            )
+        })
+        .collect();
+    let required: Vec<_> = tools[3968..]
+        .iter()
+        .rev()
+        .map(|tool| tool.name.clone())
+        .collect();
+    let request = ToolSelectionRequest::new(AgentTask::new("select tools", ".".into()))
+        .with_max_tools(required.len());
+    let config = DynamicSelectionConfig::from_value(&json!({"always_include": required})).unwrap();
+    REQUIRED_PROBES.set(0);
+    let output = select_tools(&request, &tools, &config);
+    assert!(
+        output
+            .tools
+            .iter()
+            .map(|tool| &tool.name)
+            .eq(required.iter())
+    );
+    let probes = REQUIRED_PROBES.get();
+    eprintln!("required-name probes: {probes}");
+    assert!(probes <= 8192);
+}
+
+#[test]
+fn owned_tool_selection_does_not_copy_large_selected_schema() {
+    let body = "documentation text 🙂\n".repeat(32_768);
+    let preferred = ToolSpec::new(
+        "preferred",
+        "needle",
+        json!({"description": body}),
+        ToolSafety::ReadOnly,
+    );
+    let pointer = preferred.input_schema["description"]
+        .as_str()
+        .unwrap()
+        .as_ptr();
+    let tools = vec![spec("later", "", ToolSafety::ReadOnly), preferred];
+    let request = ToolSelectionRequest::new(AgentTask::new("needle", ".".into()))
+        .with_query("needle")
+        .with_max_tools(1);
+    let config = DynamicSelectionConfig::from_value(&json!({"always_include":[]})).unwrap();
+    let expected = select_tools(&request, &tools, &config);
+    let actual = select_owned_tools(&request, tools, &config);
+    assert!(actual == expected);
+    assert_eq!(
+        actual.tools[0].input_schema["description"]
+            .as_str()
+            .unwrap()
+            .as_ptr(),
+        pointer
+    );
+}
+
+#[test]
+fn selector_reuses_required_name_index_when_the_budget_must_expand() {
+    let tools: Vec<_> = (0..4096)
+        .map(|i| {
+            spec(
+                &format!("tool_{i:04}"),
+                "catalog tool",
+                ToolSafety::ReadOnly,
+            )
+        })
+        .collect();
+    let required: Vec<_> = tools[3968..]
+        .iter()
+        .rev()
+        .map(|tool| tool.name.clone())
+        .collect();
+    let request =
+        ToolSelectionRequest::new(AgentTask::new("select tools", ".".into())).with_max_tools(2);
+    let config = DynamicSelectionConfig::from_value(&json!({"always_include": required})).unwrap();
+    REQUIRED_PROBES.set(0);
+    let output = select_tools(&request, &tools, &config);
+    assert_eq!(output.metadata["max_tools"], 128);
+    assert!(
+        output
+            .tools
+            .iter()
+            .map(|tool| &tool.name)
+            .eq(required.iter())
+    );
+    let probes = REQUIRED_PROBES.get();
+    eprintln!("expanded-budget required-name probes: {probes}");
+    assert!(probes <= 8192);
+}

@@ -10,8 +10,12 @@ use proteus_contracts::{
 use serde_json::{Value, json};
 
 use crate::{
-    host::execute_tool, metadata::with_workflow_phase, output_text::into_message_text,
-    sampling::sample_prepared, scaffold::TurnScaffold, validation::into_response_output_message,
+    host::{ensure_not_cancelled, execute_tool},
+    metadata::with_workflow_phase,
+    output_text::into_message_text,
+    sampling::sample_prepared,
+    scaffold::TurnScaffold,
+    validation::into_response_output_message,
 };
 
 pub(crate) const PROJECT_CHECK_MODULE_ID: &str = "coding.project_check";
@@ -161,9 +165,9 @@ fn check_project(
     let Some(model_ref) = input.runtime.model_ref.clone() else {
         return Ok(test_report(
             "failed",
-            format!(
-                "Проверка проекта завершилась ошибкой.\n{}",
-                test_result.output
+            prefix_report(
+                "Проверка проекта завершилась ошибкой.\n",
+                test_result.output,
             ),
         ));
     };
@@ -196,20 +200,17 @@ fn check_project(
     };
     let explanation = into_message_text(into_response_output_message(PHASE, response)?);
 
-    let mut report = test_report(
-        "failed",
-        format!(
-            "Проверка проекта завершилась ошибкой.\n\n- Тип: `{}` (`{}`)\n- Команда: `{}`\n- Exit code: {}\n- Рабочее дерево: {}\n\nОбъяснение модели:\n{}",
-            project.kind,
-            project.marker,
-            project.command,
-            exit_code
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "нет".to_owned()),
-            git_state(git_dirty),
-            explanation,
-        ),
+    let header = format!(
+        "Проверка проекта завершилась ошибкой.\n\n- Тип: `{}` (`{}`)\n- Команда: `{}`\n- Exit code: {}\n- Рабочее дерево: {}\n\nОбъяснение модели:\n",
+        project.kind,
+        project.marker,
+        project.command,
+        exit_code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "нет".to_owned()),
+        git_state(git_dirty),
     );
+    let mut report = test_report("failed", prefix_report(&header, explanation));
     report.model_calls = 1;
     report.model_finish_reason = model_finish_reason;
     Ok(report)
@@ -231,7 +232,11 @@ fn run_tool(
         "project-check-{}-{attempt}-{stage}",
         input.runtime.execution_id
     );
-    execute_tool(host, input, &ToolCall::new(call_id, name, args))
+    let result = execute_tool(host, input, &ToolCall::new(call_id, name, args))?;
+    // Stop may arrive while the host is running a check. Never present
+    // an abandoned result as a new successful or blocked check report.
+    ensure_not_cancelled(host)?;
+    Ok(result)
 }
 
 fn detect_project(listing: &str) -> Option<ProjectDefinition> {
@@ -269,6 +274,25 @@ fn git_state(dirty: bool) -> &'static str {
     }
 }
 
+fn prefix_report(header: &str, mut body: String) -> String {
+    let len = header.len() + body.len();
+    if body
+        .capacity()
+        .checked_sub(len)
+        .is_some_and(|spare| spare <= 8 * 1024)
+    {
+        // The report body already owns a buffer that fits the header.
+        // Do not create another full diagnostic before checkpointing it.
+        body.insert_str(0, header);
+        body
+    } else {
+        let mut report = String::with_capacity(len);
+        report.push_str(header);
+        report.push_str(&body);
+        report
+    }
+}
+
 fn diagnostic_prompt(
     input: &WorkflowModuleInput,
     project: ProjectDefinition,
@@ -277,19 +301,26 @@ fn diagnostic_prompt(
 ) -> String {
     let error = result.error.as_deref().unwrap_or("<none>");
     let (output, suffix) = bounded_text(&result.output, MAX_DIAGNOSTIC_CHARS);
-    let mut prompt = format!(
-        "Original task:\n{}\n\nProject kind: {}\nMarker: {}\nCommand: {}\nGit working tree: {}\nTool error: {}\n\nCommand output:\n",
-        input.task.text,
+    // Size the prompt from borrowed fragments once. The original task may
+    // be much larger than the fixed header and bounded diagnostic excerpt.
+    [
+        "Original task:\n",
+        input.task.text.as_str(),
+        "\n\nProject kind: ",
         project.kind,
+        "\nMarker: ",
         project.marker,
+        "\nCommand: ",
         project.command,
+        "\nGit working tree: ",
         git_state(git_dirty),
+        "\nTool error: ",
         error,
-    );
-    prompt.reserve_exact(output.len() + suffix.len());
-    prompt.push_str(output);
-    prompt.push_str(suffix);
-    prompt
+        "\n\nCommand output:\n",
+        output,
+        suffix,
+    ]
+    .concat()
 }
 
 fn bounded_text(text: &str, max_chars: usize) -> (&str, &'static str) {

@@ -36,29 +36,16 @@ pub fn restore_string(
     Ok(())
 }
 
-// A malformed provider payload can be a bare string, and free-form or
-// patch calls often have one string field. Rebuild the object (including
-// its key) with Serde; don't carry any spare map capacity into the queue.
-fn single_argument(args: &mut Value) -> Option<&mut Value> {
-    match args {
-        Value::String(_) => Some(args),
-        Value::Object(fields) if fields.len() == 1 => fields.values_mut().next(),
-        _ => None,
-    }
-}
-
 pub struct ToolCallPayload {
     raw: Option<String>,
-    argument: Option<String>,
+    argument: Option<CompactJsonText>,
 }
 
 impl ToolCallPayload {
     pub fn take(call: &mut ToolCall) -> Option<Self> {
         let raw = call.raw_arguments.as_mut().and_then(take_compact_string);
-        let argument = match single_argument(&mut call.args) {
-            Some(Value::String(text)) => take_compact_string(text),
-            _ => None,
-        };
+        // Keep bare-string arguments and tight leaves from ordinary objects.
+        let argument = CompactJsonText::take(&mut call.args);
         (raw.is_some() || argument.is_some()).then_some(Self { raw, argument })
     }
 
@@ -72,10 +59,9 @@ impl ToolCallPayload {
                 "serialized tool call original arguments changed",
             )?;
         }
-        if let Some(text) = self.argument {
-            restore_string(
-                call.get_mut("args").and_then(single_argument),
-                text,
+        if let Some(argument) = self.argument {
+            argument.restore(
+                call.get_mut("args"),
                 "serialized tool call omitted its argument",
                 "serialized tool call argument changed",
             )?;
@@ -84,7 +70,82 @@ impl ToolCallPayload {
     }
 }
 
-pub struct ToolResultPayload([Option<String>; 2], Vec<ToolContent>);
+enum CompactJsonText {
+    String(String),
+    Fields(CompactMetadataStrings),
+}
+
+impl CompactJsonText {
+    fn take(value: &mut Value) -> Option<Self> {
+        if let Value::String(text) = value {
+            return take_compact_string(text).map(Self::String);
+        }
+        let fields = CompactMetadataStrings::take(value);
+        (!fields.0.is_empty()).then_some(Self::Fields(fields))
+    }
+
+    fn restore(
+        self,
+        value: Option<&mut Value>,
+        missing: &'static str,
+        changed: &'static str,
+    ) -> Result<()> {
+        match self {
+            Self::String(text) => restore_string(value, text, missing, changed),
+            Self::Fields(fields) => fields.restore_fields(value, missing, changed),
+        }
+    }
+}
+
+/// Move only already compact, top-level JSON object text. Serde retains
+/// authority over the enclosing field, metadata keys and their order.
+pub struct CompactMetadataStrings(Vec<(String, String)>);
+
+impl CompactMetadataStrings {
+    pub fn take(value: &mut Value) -> Self {
+        let mut strings = Vec::new();
+        if let Some(metadata) = value.as_object_mut() {
+            for (key, value) in metadata {
+                if let Value::String(text) = value
+                    && let Some(text) = take_compact_string(text)
+                {
+                    strings.push((key.clone(), text));
+                }
+            }
+        }
+        Self(strings)
+    }
+
+    pub fn restore(self, value: Option<&mut Value>) -> Result<()> {
+        self.restore_fields(
+            value,
+            "serialized response omitted a metadata string",
+            "serialized response metadata string slot changed",
+        )
+    }
+
+    fn restore_fields(
+        self,
+        value: Option<&mut Value>,
+        missing: &'static str,
+        changed: &'static str,
+    ) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let value = value.context(missing)?;
+        for (key, text) in self.0 {
+            restore_string(value.get_mut(&key), text, missing, changed)?;
+        }
+        Ok(())
+    }
+}
+
+pub struct ToolResultPayload(
+    [Option<String>; 2],
+    Vec<ToolContent>,
+    CompactMetadataStrings,
+);
 
 impl ToolResultPayload {
     pub fn take(result: &mut ToolResult) -> Self {
@@ -94,11 +155,12 @@ impl ToolResultPayload {
                 result.error.as_mut().and_then(take_compact_string),
             ],
             mem::take(&mut result.content),
+            CompactMetadataStrings::take(&mut result.metadata),
         )
     }
 
     pub fn restore(self, envelope: &mut Value, path: &[&str]) -> Result<()> {
-        if self.0.iter().all(Option::is_none) && self.1.is_empty() {
+        if self.0.iter().all(Option::is_none) && self.1.is_empty() && self.2.0.is_empty() {
             return Ok(());
         }
         let result = slot_at(envelope, path)
@@ -113,6 +175,7 @@ impl ToolResultPayload {
                 )?;
             }
         }
+        self.2.restore(result.get_mut("metadata"))?;
         if !self.1.is_empty() {
             let content = result
                 .get_mut("content")
@@ -123,19 +186,21 @@ impl ToolResultPayload {
                 // Lift only already-compact strings, using the same field
                 // ordering emitted by the canonical DTO for each content item.
                 let moved = match &mut item {
-                    ToolContent::Text { text } => {
-                        take_compact_string(text).map(|text| ("text", text))
-                    }
+                    ToolContent::Text { text } => take_compact_string(text)
+                        .map(|text| ("text", CompactJsonText::String(text))),
                     ToolContent::Image { data, .. } | ToolContent::Binary { data, .. } => {
-                        take_compact_string(data).map(|data| ("data", data))
+                        take_compact_string(data)
+                            .map(|data| ("data", CompactJsonText::String(data)))
+                    }
+                    ToolContent::Json { value } => {
+                        CompactJsonText::take(value).map(|text| ("value", text))
                     }
                     _ => None,
                 };
                 let mut value = serde_json::to_value(item)?;
                 if let Some((field, text)) = moved {
-                    restore_string(
+                    text.restore(
                         value.get_mut(field),
-                        text,
                         "serialized display tool content omitted its payload slot",
                         "serialized display tool content payload slot changed",
                     )?;
@@ -189,6 +254,10 @@ impl PartPayload {
             ContentPart::Text { text } if text.len() == text.capacity() => {
                 Self::Text(mem::take(text), &["payload", "Text", "text"])
             }
+            ContentPart::Patch { patch } => Self::Text(
+                take_compact_string(&mut patch.content)?,
+                &["payload", "Patch", "patch", "content"],
+            ),
             ContentPart::Context { chunk } => Self::Text(
                 take_compact_string(&mut chunk.content)?,
                 &["payload", "Context", "chunk", "content"],
@@ -279,4 +348,136 @@ pub fn restore_parts(value: &mut Value, parts: Vec<CanonicalPart>) -> Result<()>
         serialized_parts.push(value);
     }
     Ok(())
+}
+
+#[test]
+fn native_message_reply_keeps_large_patch_buffer() {
+    use proteus_contracts::{domain::Patch, model_standard::MessageRole};
+
+    let content = "+обычное изменение\n"
+        .repeat(65_536)
+        .into_boxed_str()
+        .into_string();
+    let pointer = content.as_ptr();
+    let row = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![ContentPart::Patch {
+            patch: Patch::new(content),
+        }],
+    );
+    let expected = serde_json::to_value(&row).unwrap();
+    let mut reply = serde_json::json!({"messages":[]});
+    restore_messages(&mut reply, (vec![row], &["messages"], "missing")).unwrap();
+    assert!(reply["messages"][0] == expected);
+    assert_eq!(
+        reply["messages"][0]["parts"][0]["payload"]["Patch"]["patch"]["content"]
+            .as_str()
+            .unwrap()
+            .as_ptr(),
+        pointer
+    );
+}
+
+#[test]
+fn display_tool_result_moves_its_compact_large_text_metadata() {
+    use proteus_contracts::model_standard::MessageRole;
+    let text = "plain tool detail 🧪\n"
+        .repeat(65_536)
+        .into_boxed_str()
+        .into_string();
+    let pointer = text.as_ptr();
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("detail".into(), Value::String(text));
+    metadata.insert(
+        "source".into(),
+        serde_json::json!({"kind":"local", "extra": false}),
+    );
+    let result = ToolResult::ok("fixture".into(), "done").with_metadata(Value::Object(metadata));
+    let row = CanonicalMessage::new(MessageRole::Tool, vec![ContentPart::ToolResult { result }]);
+    let expected = serde_json::to_value(&row).unwrap();
+    let mut reply = serde_json::json!({"messages":[]});
+    restore_messages(&mut reply, (vec![row], &["messages"], "missing")).unwrap();
+    assert!(reply["messages"][0] == expected);
+    assert_eq!(
+        reply["messages"][0]["parts"][0]["payload"]["ToolResult"]["result"]["metadata"]["detail"]
+            .as_str()
+            .unwrap()
+            .as_ptr(),
+        pointer
+    );
+}
+
+#[test]
+fn native_message_reply_moves_large_text_from_a_multifield_tool_call() {
+    use proteus_contracts::model_standard::MessageRole;
+
+    let text = "notes with Unicode 🧭, escapes \" \n"
+        .repeat(40_000)
+        .into_boxed_str()
+        .into_string();
+    let mut args = serde_json::json!({
+        "path": "draft.md",
+        "options": {"encoding":"utf-8", "force":false},
+    });
+    let ptr = text.as_ptr();
+    args["content"] = Value::String(text);
+    let row = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![ContentPart::ToolCall {
+            call: ToolCall::new("call", "write_file", args),
+        }],
+    );
+    let expected = serde_json::to_value(&row).unwrap();
+    let mut reply = serde_json::json!({"messages":[]});
+    restore_messages(&mut reply, (vec![row], &["messages"], "missing")).unwrap();
+    assert!(reply["messages"][0] == expected);
+    let content =
+        reply["messages"][0]["parts"][0]["payload"]["ToolCall"]["call"]["args"]["content"]
+            .as_str()
+            .unwrap();
+    eprintln!(
+        "{} tool argument bytes moved: {}",
+        content.len(),
+        std::ptr::eq(content.as_ptr(), ptr)
+    );
+    assert!(std::ptr::eq(content.as_ptr(), ptr));
+}
+
+#[test]
+fn native_tool_result_moves_compact_structured_text_without_changing_sibling_json() {
+    use proteus_contracts::model_standard::MessageRole;
+
+    let text = "structured output λ 🧭 \"\n"
+        .repeat(50_000)
+        .into_boxed_str()
+        .into_string();
+    let ptr = text.as_ptr();
+    let mut structured =
+        serde_json::json!({"source":"fixture", "nested":[{"state":"ready"},false]});
+    structured["detail"] = Value::String(text);
+    let result = ToolResult::new(
+        "fixture".into(),
+        true,
+        "done".into(),
+        vec![ToolContent::Json { value: structured }],
+        None,
+        Value::Null,
+    );
+    let message =
+        CanonicalMessage::new(MessageRole::Tool, vec![ContentPart::ToolResult { result }]);
+    let expected = serde_json::to_value(&message).unwrap();
+    let mut reply = serde_json::json!({"messages":[]});
+    restore_messages(&mut reply, (vec![message], &["messages"], "missing")).unwrap();
+    assert!(reply["messages"][0] == expected);
+    let text =
+        reply["messages"][0]["parts"][0]["payload"]["ToolResult"]["result"]["content"][0]["value"]
+            ["detail"]
+            .as_str()
+            .unwrap();
+    eprintln!(
+        "{} structured result bytes moved: {}",
+        text.len(),
+        std::ptr::eq(text.as_ptr(), ptr)
+    );
+    assert!(std::ptr::eq(text.as_ptr(), ptr));
 }

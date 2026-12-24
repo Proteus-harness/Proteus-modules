@@ -343,7 +343,7 @@ fn bounded_workspace_read_reads_only_limit() {
     let path = dir.path().join("large.txt");
     std::fs::write(&path, "abcdef").expect("large file");
 
-    let content = read_bounded_workspace_utf8_file(dir.path(), &path, 3)
+    let content = read_bounded_workspace_utf8_file(dir.path(), &path, 3, &|| Ok(()))
         .expect("bounded read")
         .expect("content");
 
@@ -360,7 +360,8 @@ fn bounded_workspace_read_rejects_symlink_escape() {
     let link = dir.path().join("AGENTS.md");
     std::os::unix::fs::symlink(&outside_file, &link).expect("symlink");
 
-    let content = read_bounded_workspace_utf8_file(dir.path(), &link, 100).expect("bounded read");
+    let content =
+        read_bounded_workspace_utf8_file(dir.path(), &link, 100, &|| Ok(())).expect("bounded read");
 
     assert!(content.is_none());
 }
@@ -379,8 +380,9 @@ fn project_instruction_chunks_layer_root_to_cwd_and_use_override_first() {
         .expect("cwd override");
     let config = config_or_default(Value::Null).unwrap();
 
-    let chunks = project_instruction_chunks_from_root(&cwd, root, ProjectProfile::Repo(&config))
-        .expect("chunks");
+    let chunks =
+        project_instruction_chunks_from_root(&cwd, root, ProjectProfile::Repo(&config), &|| Ok(()))
+            .expect("chunks");
 
     assert_eq!(
         chunks
@@ -413,9 +415,13 @@ fn project_instruction_chunks_skip_empty_override_for_fallback_file() {
     std::fs::write(dir.path().join("AGENTS.md"), "fallback rules\n").expect("agents");
     let config = config_or_default(Value::Null).unwrap();
 
-    let chunks =
-        project_instruction_chunks_from_root(dir.path(), dir.path(), ProjectProfile::Repo(&config))
-            .expect("chunks");
+    let chunks = project_instruction_chunks_from_root(
+        dir.path(),
+        dir.path(),
+        ProjectProfile::Repo(&config),
+        &|| Ok(()),
+    )
+    .expect("chunks");
 
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].path.as_deref(), Some(Path::new("AGENTS.md")));
@@ -678,6 +684,12 @@ fn search_terms_keep_request_order_and_utf8_fallback() {
         }
     }
 }
+std::thread_local! {
+    static COUNT_EXACT_ALLOCATIONS: std::cell::Cell<(usize, usize)> = const {
+        std::cell::Cell::new((0, 0))
+    };
+}
+
 #[test]
 fn unfit_context_payloads_are_released_before_the_next_provider() {
     use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
@@ -694,6 +706,12 @@ fn unfit_context_payloads_are_released_before_the_next_provider() {
     // Track only the fixture string's own allocation, not process or suite heap.
     unsafe impl GlobalAlloc for ProbeAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = COUNT_EXACT_ALLOCATIONS.try_with(|tracked| {
+                let (size, count) = tracked.get();
+                if size == layout.size() {
+                    tracked.set((size, count + 1));
+                }
+            });
             unsafe { System.alloc(layout) }
         }
 
@@ -801,4 +819,134 @@ fn unfit_context_payloads_are_released_before_the_next_provider() {
             }
         }
     }
+}
+
+#[test]
+fn wide_workspace_tree_uses_bounded_skip_lookup_with_exact_basename_and_path_rules() {
+    struct NoContextHost;
+    impl proteus_contracts::process_module::ContextBuilderModuleHost for NoContextHost {
+        fn context_provider_json(
+            &self,
+            _: String,
+            _: String,
+        ) -> Result<String, ProcessModuleError> {
+            unreachable!("only local tree is enabled")
+        }
+    }
+    use proteus_contracts::{contracts::ExecutionAttribution, domain::new_execution_id};
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    for name in [
+        "src/hidden.rs",
+        "src/keep.rs",
+        "hidden.rs",
+        "omit-anywhere.rs",
+        "src/omit-anywhere.rs",
+    ] {
+        std::fs::write(root.join(name), "").unwrap();
+    }
+    let mut expected = vec!["hidden.rs".to_owned()];
+    for index in 0..512 {
+        let name = format!("item-{index:04}.rs");
+        std::fs::write(root.join(&name), "").unwrap();
+        expected.push(name);
+    }
+    expected.extend(["src/".to_owned(), "src/keep.rs".to_owned()]);
+    let mut skips: Vec<_> = (0..1024).map(|i| format!("absent-{i:04}")).collect();
+    skips.extend(["src/hidden.rs".to_owned(), "omit-anywhere.rs".to_owned()]);
+    for builder in [ContextBuilder::RepoAware, ContextBuilder::Codex] {
+        let input = serde_json::to_string(&ContextBuilderModuleInput {
+            task: AgentTask::new("inspect tree", root.into()),
+            config: json!({
+                "providers": ["repo_tree"],
+                "repo_tree_max_entries": 1024,
+                "repo_tree_skip_entries": skips
+            }),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+        })
+        .unwrap();
+        workspace_files::TREE_SKIP_PROBES.with(|count| count.set(0));
+        let output = builder.build_json(input, &mut NoContextHost).unwrap();
+        let output: Value = serde_json::from_str(&output).unwrap();
+        let tree = output["chunks"][0]["content"].as_str().unwrap();
+        assert!(tree.lines().eq(expected.iter().map(String::as_str)));
+        workspace_files::TREE_SKIP_PROBES.with(|count| assert_eq!(count.get(), 520));
+    }
+}
+
+#[test]
+fn memory_provider_allocates_query_text_once_with_its_exact_wire_shape() {
+    use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
+
+    const SIZE: usize = 1024 * 1024 + 357;
+    struct MemoryHost;
+    impl ContextBuilderModuleHost for MemoryHost {
+        fn context_provider_json(&self, _: String, _: String) -> ProcessModuleResult<String> {
+            unreachable!("typed callback")
+        }
+        fn context_provider_chunks(
+            &self,
+            request: ProcessContextProviderInput,
+        ) -> ProcessModuleResult<Vec<ContextChunk>> {
+            assert_eq!(request.provider_id, "memory-provider");
+            assert_eq!(request.task.text.len(), SIZE);
+            assert!(request.metadata["text"].as_str() == Some(&request.task.text));
+            assert_eq!(request.metadata["limit"], 5);
+            assert_eq!(request.metadata.as_object().unwrap().len(), 2);
+            let query: proteus_contracts::domain::MemoryQuery =
+                serde_json::from_value(request.metadata).unwrap();
+            assert!(query.text == request.task.text);
+            assert_eq!(query.limit, 5);
+            Ok(Vec::new())
+        }
+    }
+
+    let task = AgentTask::new("x".repeat(SIZE), ".".into());
+    COUNT_EXACT_ALLOCATIONS.with(|count| count.set((SIZE, 0)));
+    let result = recall_memory(&task, &mut MemoryHost, Some("memory-provider"), 5);
+    let (_, allocations) = COUNT_EXACT_ALLOCATIONS.with(|count| count.replace((0, 0)));
+    assert!(result.unwrap().is_empty());
+    assert_eq!(allocations, 2);
+}
+
+#[test]
+fn workspace_search_provider_does_not_copy_the_whole_query_twice() {
+    use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
+    const SIZE: usize = 2 * 1024 * 1024 + 349;
+    struct SearchHost;
+    impl ContextBuilderModuleHost for SearchHost {
+        fn context_provider_json(&self, _: String, _: String) -> ProcessModuleResult<String> {
+            unreachable!("typed callback")
+        }
+        fn context_provider_chunks(
+            &self,
+            request: ProcessContextProviderInput,
+        ) -> ProcessModuleResult<Vec<ContextChunk>> {
+            assert_eq!(request.provider_id, "search-fixture");
+            assert_eq!(request.metadata.as_object().unwrap().len(), 6);
+            let query: SearchQuery = serde_json::from_value(request.metadata).unwrap();
+            assert_eq!(query.text.len(), SIZE);
+            assert!(query.text == request.task.text);
+            assert_eq!(query.max_results, 11);
+            assert_eq!(query.cwd, request.task.cwd);
+            assert_eq!(query.use_case.as_deref(), Some("simple_context"));
+            assert!(query.starts_with.is_empty() && query.ends_with.is_empty());
+            Ok(Vec::new())
+        }
+    }
+
+    let task = AgentTask::new("a".repeat(SIZE), ".".into());
+    COUNT_EXACT_ALLOCATIONS.with(|count| count.set((SIZE, 0)));
+    let result = search_best_effort(
+        &task,
+        &mut SearchHost,
+        "search-fixture",
+        &task.text,
+        11,
+        "simple_context",
+    );
+    let (_, allocations) = COUNT_EXACT_ALLOCATIONS.with(|count| count.replace((0, 0)));
+    assert!(result.unwrap().is_empty());
+    assert_eq!(allocations, 2);
 }

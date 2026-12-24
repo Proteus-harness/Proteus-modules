@@ -39,10 +39,21 @@ export function toolBarrier(specs, signal) {
         }
         // Later fences already wait for this batch through the new fence.
         // Keep only parallel calls submitted after it in the pending set.
-        const pending = [fence, ...parallel];
+        // A fence waits only for settlement, not for the earlier results.
+        // Promise.all would retain a finished large result until the last
+        // tool settles, even after its original caller consumed it.
+        const before = parallel.size ? new Promise(resolve => {
+            let remaining = parallel.size + 1;
+            const settled = () => { if (--remaining === 0) resolve(); };
+            fence.then(settled, settled);
+            for (const task of parallel) task.then(settled, settled);
+        }) : fence;
         parallel.clear();
-        const task = schedule(Promise.all(pending.map(promise => promise.catch(() => {}))), effect);
-        fence = task.catch(() => {});
+        const task = schedule(before, effect);
+        // Later callers wait for settlement, not for this tool's output.
+        // Drop successful values here as well as failures.
+        const settled = () => {};
+        fence = task.then(settled, settled);
         return task;
     };
 }

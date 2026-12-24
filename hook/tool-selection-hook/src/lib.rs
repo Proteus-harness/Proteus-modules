@@ -3,7 +3,7 @@
 //! This stable hot-set and optional intent-ranking strategy is not upstream
 //! Codex parity. It only narrows the preceding policy-visible tools.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use proteus_contracts::{
     contracts::{HookEvent, HookInput, HookResponse, ToolSelectionOutput, ToolSelectionRequest},
@@ -96,7 +96,7 @@ impl HookModule for DynamicToolSelectionHook {
             HookEvent::BeforeToolSelection { input, output } => {
                 drop(input.candidates);
                 HookResponse::ToolSelection {
-                    output: select_tools(&input.request, &output.tools, &self.config),
+                    output: select_owned_tools(&input.request, output.tools, &self.config),
                 }
             }
             _ => HookResponse::Continue,
@@ -105,11 +105,79 @@ impl HookModule for DynamicToolSelectionHook {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static RANK_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static REQUIRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn required_candidate(candidates: &[&ToolSpec], name: &str) -> Option<usize> {
+    candidates.iter().position(|tool| {
+        #[cfg(test)]
+        REQUIRED_PROBES.update(|count| count + 1);
+        tool.name == name
+    })
+}
+
+fn select_owned_tools(
+    request: &ToolSelectionRequest,
+    tools: Vec<ToolSpec>,
+    config: &DynamicSelectionConfig,
+) -> ToolSelectionOutput {
+    let plan = plan_selection(request, &tools, config);
+    let mut tools: Vec<_> = tools.into_iter().map(Some).collect();
+    let selected = plan
+        .indices
+        .iter()
+        .map(|&i| tools[i].take().expect("candidate selected only once"))
+        .collect();
+    drop(tools);
+    plan.finish(selected)
+}
+
 fn select_tools(
     request: &ToolSelectionRequest,
     tools: &[ToolSpec],
     config: &DynamicSelectionConfig,
 ) -> ToolSelectionOutput {
+    let plan = plan_selection(request, tools, config);
+    let selected = plan.indices.iter().map(|&i| tools[i].clone()).collect();
+    plan.finish(selected)
+}
+
+struct SelectionPlan {
+    indices: Vec<usize>,
+    candidate_count: usize,
+    max_tools: usize,
+    query: String,
+    phase: Option<String>,
+    omitted_tokens: usize,
+    reasons: Map<String, Value>,
+}
+
+impl SelectionPlan {
+    fn finish(self, selected: Vec<ToolSpec>) -> ToolSelectionOutput {
+        output(
+            selected,
+            self.candidate_count,
+            self.max_tools,
+            self.query,
+            self.phase,
+            self.omitted_tokens,
+            self.reasons,
+        )
+    }
+}
+
+fn plan_selection(
+    request: &ToolSelectionRequest,
+    tools: &[ToolSpec],
+    config: &DynamicSelectionConfig,
+) -> SelectionPlan {
     let candidate_count = tools.len();
     let configured_max_tools = request.max_tools.unwrap_or(config.max_hot_tools).max(1);
     let phase = request.phase.clone();
@@ -120,32 +188,74 @@ fn select_tools(
         .unwrap_or_default()
         .to_owned();
     let mut omitted_tokens = 0;
+    let mut ordinals = Vec::new();
     let candidates = tools
         .iter()
-        .filter(|&tool| {
+        .enumerate()
+        .filter_map(|(index, tool)| {
             let allowed = phase_allows(tool, phase.as_deref());
             if !allowed {
                 omitted_tokens += estimate_tool_schema_tokens([tool]);
             }
-            allowed
+            if allowed {
+                ordinals.push(index);
+            }
+            allowed.then_some(tool)
         })
         .collect::<Vec<_>>();
-    let max_tools = selection_limit(&candidates, configured_max_tools, &config.always_include);
+    // Small hot sets keep their allocation-free scan. For a large list,
+    // index only the configured names, preserving each first allowed row.
+    // Quota expansion and final selection use the same lazy index.
+    let required_index = std::cell::OnceCell::new();
+    let find_required = |name: &str| {
+        if config.always_include.len() <= 16 {
+            return required_candidate(&candidates, name);
+        }
+        let index = required_index.get_or_init(|| {
+            let mut index: HashMap<_, Option<usize>> = config
+                .always_include
+                .iter()
+                .map(|name| (name.as_str(), None))
+                .collect();
+            let mut missing = index.len();
+            for (ordinal, tool) in candidates.iter().enumerate() {
+                #[cfg(test)]
+                REQUIRED_PROBES.update(|count| count + 1);
+                if let Some(slot @ None) = index.get_mut(tool.name.as_str()) {
+                    *slot = Some(ordinal);
+                    missing -= 1;
+                    if missing == 0 {
+                        break;
+                    }
+                }
+            }
+            index
+        });
+        #[cfg(test)]
+        REQUIRED_PROBES.update(|count| count + 1);
+        index.get(name).copied().flatten()
+    };
+    let max_tools = selection_limit(
+        &candidates,
+        configured_max_tools,
+        &config.always_include,
+        &find_required,
+    );
 
     if candidates.len() <= max_tools {
         let reasons = candidates
             .iter()
             .map(|tool| (tool.name.clone(), Value::from("all_candidates_fit")))
             .collect();
-        return output(
-            candidates.into_iter().cloned().collect(),
+        return SelectionPlan {
+            indices: ordinals,
             candidate_count,
             max_tools,
             query,
             phase,
             omitted_tokens,
             reasons,
-        );
+        };
     }
 
     let mut selected_indices = Vec::new();
@@ -164,12 +274,14 @@ fn select_tools(
             break;
         }
 
-        if let Some((index, tool)) = candidates
-            .iter()
-            .enumerate()
-            .find(|(_, tool)| tool.name == name.as_str())
-        {
-            select_required(&mut selected_indices, index, tool, "always_include");
+        let ordinal = find_required(name);
+        if let Some(index) = ordinal {
+            select_required(
+                &mut selected_indices,
+                index,
+                candidates[index],
+                "always_include",
+            );
         }
     }
 
@@ -205,49 +317,56 @@ fn select_tools(
 
         // The original ordinal preserves the stable order of equal names
         // and scores without an auxiliary buffer for the ranked list.
-        ranked.sort_unstable_by(|(left_score, _, left), (right_score, _, right)| {
+        let compare = |(left_score, _, left): &(f32, &'static str, usize),
+                       (right_score, _, right): &(f32, &'static str, usize)| {
+            #[cfg(test)]
+            RANK_COMPARISONS.update(|count| count + 1);
             right_score
                 .partial_cmp(left_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| candidates[*left].name.cmp(&candidates[*right].name))
                 .then_with(|| left.cmp(right))
-        });
+        };
+        if ranked.len() > remaining {
+            // Preserve the exact sorted prefix while avoiding a full order
+            // for candidates that cannot enter the result.
+            ranked.select_nth_unstable_by(remaining, compare);
+            ranked.truncate(remaining);
+        }
+        ranked.sort_unstable_by(compare);
 
         // Ranked rows may share a name. Keep both rows and the last reason.
-        for (_, reason, index) in ranked.into_iter().take(remaining) {
+        for (_, reason, index) in ranked {
             reasons.insert(candidates[index].name.clone(), reason.into());
             selected_indices.push(index);
         }
     }
 
-    // Clone only the schemas selected for the new response.
     let mut slots = candidates.into_iter().map(Some).collect::<Vec<_>>();
-    let selected = selected_indices
+    let indices = selected_indices
         .into_iter()
         .map(|index| {
-            slots[index]
-                .take()
-                .expect("candidate selected only once")
-                .clone()
+            slots[index].take().expect("candidate selected only once");
+            ordinals[index]
         })
         .collect();
     omitted_tokens += estimate_tool_schema_tokens(slots.into_iter().flatten());
-
-    output(
-        selected,
+    SelectionPlan {
+        indices,
         candidate_count,
         max_tools,
         query,
         phase,
         omitted_tokens,
         reasons,
-    )
+    }
 }
 
 fn selection_limit(
     candidates: &[&ToolSpec],
     configured_max_tools: usize,
     always_include: &[String],
+    find_required: &impl Fn(&str) -> Option<usize>,
 ) -> usize {
     // Root-owned collaboration tools form one protocol: exposing spawn but
     // hiding wait/follow-up (or vice versa) leaves the model with a broken
@@ -280,7 +399,7 @@ fn selection_limit(
     }
     let required_names = always_include
         .iter()
-        .filter(|name| candidates.iter().any(|tool| tool.name == name.as_str()))
+        .filter(|name| find_required(name).is_some())
         .map(String::as_str)
         .chain(control_names.iter().copied())
         .chain(hosted_names.iter().copied())

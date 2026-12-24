@@ -3,7 +3,7 @@
 import { historyFields } from './part-fields.mjs';
 import { readFile } from 'node:fs/promises';
 import { setImmediate as yieldIo } from 'node:timers/promises';
-import { modelToolContent, nativeToolDefinition } from '../../components/model-runtime-js/opencode/tools.mjs';
+import { modelToolContent, modelToolContentWithCheckpoints, nativeToolDefinition } from '../../components/model-runtime-js/opencode/tools.mjs';
 import { contextText, fileReferenceText, isAssistantDisplayRecord } from '../../components/model-runtime-js/context.mjs';
 import { LLM, Media } from '../../workflow/opencode-runtime/node_modules/@opencode/ai/dist/index.js';
 import { nativeRoles } from '../../components/model-runtime-js/opencode/roles.mjs';
@@ -34,8 +34,7 @@ async function imagePart(image, signal) {
     return { type: 'media', media: new Media.Asset({ source }) };
 }
 
-function toolResult(result) {
-    const content = modelToolContent(result, unsupported);
+function toolResult(result, content) {
     if (!result.ok) return { type: 'error', value: {
         error: { message: result.error ?? 'Tool failed' }, content,
     } };
@@ -51,18 +50,19 @@ function toolDefinition(tool) {
 
 // AbortSignal events arrive via worker stdin. Polling alone cannot observe a
 // new cancel while projecting a large all-text history without an I/O turn.
+const projectionBatch = 1024;
 function projectionCheckpoint(signal) {
-    let remaining = 1024;
+    let remaining = projectionBatch;
     return () => {
         if (!signal || --remaining !== 0) return;
-        remaining = 1024;
+        remaining = projectionBatch;
         return yieldIo().then(() => signal.throwIfAborted());
     };
 }
 
 async function toolCallNames(messages, checkpoint) {
     const names = new Map();
-    let renamed;
+    let renamed, row = 0, lastRenameRow = 0;
     for (const message of messages) {
         const paused = checkpoint();
         if (paused) await paused;
@@ -72,15 +72,20 @@ async function toolCallNames(messages, checkpoint) {
             if (!part.payload.ToolCall) continue;
             const call = part.payload.ToolCall.call;
             const id = call.id, name = call.name;
-            if (names.has(id) && names.get(id) !== name) (renamed ??= new Set()).add(id);
+            if (names.has(id) && names.get(id) !== name) {
+                (renamed ??= new Set()).add(id);
+                lastRenameRow = row;
+            }
             names.set(id, name);
         }
+        row++;
     }
     if (!renamed) return { names };
     // Most histories need only the normal name index. For an ID reused across
     // turns, bind each result to its latest preceding call, not a later tool.
     const previous = new Map(), olderNames = new Map();
     let position = 0;
+    row = 0;
     for (const message of messages) {
         const paused = checkpoint();
         if (paused) await paused;
@@ -94,6 +99,9 @@ async function toolCallNames(messages, checkpoint) {
                 olderNames.set(position, previous.get(id));
             position++;
         }
+        // Beyond the final name change, every renamed ID already has its
+        // final name. The complete first scan still checked the suffix.
+        if (row++ === lastRenameRow) break;
     }
     return { names, olderNames };
 }
@@ -232,7 +240,12 @@ export async function toNativeRequest(request, model, { signal, modelInfo } = {}
                 names ??= await toolCallNames(request.messages, checkpoint);
                 const name = names.olderNames?.get(position) ?? names.names.get(result.call_id) ?? message.name;
                 if (!name) unsupported('Tool result has no matching tool name');
-                native = { type: 'tool-result', id: result.call_id, name, result: toolResult(result) };
+                // A single part can carry more blocks than the rest of the request.
+                // Keep the small-result path synchronous.
+                const blocks = signal && result.content?.length >= projectionBatch
+                    ? await modelToolContentWithCheckpoints(result, unsupported, checkpoint)
+                    : modelToolContent(result, unsupported);
+                native = { type: 'tool-result', id: result.call_id, name, result: toolResult(result, blocks) };
             } else unsupported('Unsupported canonical model content: ' + Object.keys(payload).join(','));
             const extra = nativeExtras(message, index, native.type);
             // nativeExtras owns its filtered object; canonical fields still win on overlap.

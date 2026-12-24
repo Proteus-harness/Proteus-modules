@@ -1,9 +1,10 @@
 //! Lossless physical compaction of archived JSONL payloads under the writer lease.
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader, Read},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use ::record_store::jsonl_frames::with_bounded_lf_frame;
@@ -28,18 +29,21 @@ pub struct ArchiveCompaction {
 }
 
 #[derive(Deserialize)]
-struct Envelope {
-    payload: Payload,
+struct Envelope<'a> {
+    #[serde(borrow)]
+    payload: Payload<'a>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "storage", rename_all = "snake_case")]
-enum Payload {
+enum Payload<'a> {
     Inline {},
     Blob {
-        sha256: String,
+        #[serde(borrow)]
+        sha256: Cow<'a, str>,
         bytes: u64,
-        relative_path: PathBuf,
+        #[serde(borrow)]
+        relative_path: Cow<'a, str>,
     },
 }
 
@@ -53,15 +57,57 @@ fn archive_reader<R: Read>(input: R, journal_bytes: u64) -> BufReader<R> {
     }
 }
 
-fn read_envelope(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<Envelope>> {
+fn read_envelope<T>(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    visit: impl FnOnce(Envelope<'_>) -> Result<T>,
+) -> Result<Option<T>> {
     const MAX_LINE: usize = MAX_PAYLOAD_BYTES * 2;
     with_bounded_lf_frame(reader, line, MAX_LINE, |frame| {
         ensure!(
             frame.len() <= MAX_LINE && frame.ends_with(b"\n"),
             "archive contains an incomplete or oversized journal record"
         );
-        Ok(serde_json::from_slice(frame)?)
+        visit(serde_json::from_slice(frame)?)
     })
+}
+
+fn archive_payloads(reader: &mut impl BufRead) -> Result<BTreeMap<String, u64>> {
+    let mut payloads = BTreeMap::new();
+    let mut line = Vec::new();
+    while read_envelope(reader, &mut line, |envelope| {
+        if let Payload::Blob {
+            sha256,
+            bytes,
+            relative_path,
+        } = envelope.payload
+        {
+            ensure!(
+                crate::io::is_sha256_hex(&sha256),
+                "invalid archive payload hash"
+            );
+            ensure!(
+                crate::io::journal_blob_stem(Path::new(relative_path.as_ref()))
+                    == Some(sha256.as_bytes()),
+                "archive payload path differs from its hash"
+            );
+            ensure!(
+                bytes <= MAX_PAYLOAD_BYTES as u64,
+                "archive payload exceeds maximum"
+            );
+            // Long archived journals can reference the same payload many times.
+            // Own the plain decoded spelling only on the first observed reference.
+            if let Some(previous) = payloads.get(sha256.as_ref()) {
+                ensure!(*previous == bytes, "archive payload has conflicting sizes");
+            } else {
+                payloads.insert(sha256.into_owned(), bytes);
+            }
+        }
+        Ok(())
+    })?
+    .is_some()
+    {}
+    Ok(payloads)
 }
 
 /// Rewrite each referenced blob atomically while preserving journal bytes and payload hashes.
@@ -79,35 +125,9 @@ pub fn compact_jsonl_archive(session: &Path) -> Result<ArchiveCompaction> {
     let input = File::open(&journal)?;
     let journal_bytes = input.metadata().map_or(0, |metadata| metadata.len());
     let mut reader = archive_reader(input, journal_bytes);
-    let mut payloads = BTreeMap::new();
-    let mut line = Vec::new();
-    while let Some(envelope) = read_envelope(&mut reader, &mut line)? {
-        if let Payload::Blob {
-            sha256,
-            bytes,
-            relative_path,
-        } = envelope.payload
-        {
-            ensure!(
-                crate::io::is_sha256_hex(&sha256),
-                "invalid archive payload hash"
-            );
-            ensure!(
-                crate::io::journal_blob_stem(&relative_path) == Some(sha256.as_bytes()),
-                "archive payload path differs from its hash"
-            );
-            ensure!(
-                bytes <= MAX_PAYLOAD_BYTES as u64,
-                "archive payload exceeds maximum"
-            );
-            if let Some(previous) = payloads.insert(sha256, bytes) {
-                ensure!(previous == bytes, "archive payload has conflicting sizes");
-            }
-        }
-    }
-    // Do not retain scan buffers while loading and repacking payload blobs.
+    let payloads = archive_payloads(&mut reader)?;
+    // Do not retain the scan buffer while loading and repacking payload blobs.
     drop(reader);
-    drop(line);
     let mut report = ArchiveCompaction::default();
     for (hash, expected_bytes) in payloads {
         let path = session.join("blobs").join(format!("{hash}.json"));
@@ -167,17 +187,67 @@ mod tests {
         let mut spill = Vec::new();
         for _ in 0..2 {
             assert!(matches!(
-                read_envelope(&mut reader, &mut spill).unwrap(),
-                Some(Envelope {
-                    payload: Payload::Inline {}
-                })
+                read_envelope(&mut reader, &mut spill, |envelope| Ok(matches!(
+                    envelope.payload,
+                    Payload::Inline {}
+                )))
+                .unwrap(),
+                Some(true)
             ));
         }
-        assert!(read_envelope(&mut reader, &mut spill).unwrap().is_none());
+        assert!(
+            read_envelope(&mut reader, &mut spill, |_| Ok(()))
+                .unwrap()
+                .is_none()
+        );
         let reads = reader.get_ref().reads;
         assert!(reads <= 18, "archive needed {reads} physical reads");
         let small = archive_reader(small.as_bytes(), small.len() as u64);
         assert_eq!(small.capacity(), BufReader::new(&b""[..]).capacity());
+    }
+
+    #[test]
+    fn repeated_archive_references_borrow_plain_fields_and_keep_escaped_forms() {
+        let hash = "a".repeat(64);
+        let plain = format!(
+            "{{\"payload\":{{\"storage\":\"blob\",\"sha256\":\"{hash}\",\"bytes\":123,\"relative_path\":\"blobs/{hash}.json\"}}}}\n"
+        );
+        let copies = plain.repeat(4096);
+        let mut reader = BufReader::new(copies.as_bytes());
+        let mut spill = Vec::new();
+        let mut borrowed = 0;
+        while let Some(pair) = read_envelope(&mut reader, &mut spill, |envelope| {
+            let Payload::Blob {
+                sha256,
+                relative_path,
+                ..
+            } = envelope.payload
+            else {
+                panic!("expected blob");
+            };
+            Ok(usize::from(matches!(sha256, Cow::Borrowed(_)))
+                + usize::from(matches!(relative_path, Cow::Borrowed(_))))
+        })
+        .unwrap()
+        {
+            borrowed += pair;
+        }
+        eprintln!("borrowed plain archive reference fields: {borrowed}");
+        assert_eq!(borrowed, 8192);
+
+        let escaped = plain.replace("blobs/", "blobs\\u002f");
+        let mixed = format!("{copies}{escaped}");
+        assert_eq!(
+            archive_payloads(&mut BufReader::new(mixed.as_bytes())).unwrap(),
+            BTreeMap::from([(hash, 123)])
+        );
+        let conflict = format!("{plain}{}", escaped.replace(":123", ":124"));
+        assert!(
+            archive_payloads(&mut BufReader::new(conflict.as_bytes()))
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting sizes")
+        );
     }
 
     use crate::{BackendKind, StorageService};

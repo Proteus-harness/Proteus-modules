@@ -188,6 +188,27 @@ async fn pages_use_unicode_offsets_in_the_converted_text() {
 }
 
 #[test]
+fn download_buffers_do_not_reserve_past_the_document_limit() {
+    let mut data = Vec::new();
+    let chunk = vec![b'x'; 12 * 1024];
+    for _ in 0..160 {
+        append_chunk(&mut data, &chunk).unwrap();
+    }
+    assert_eq!(data.len(), 160 * chunk.len());
+    assert!(data.iter().all(|&byte| byte == b'x'));
+    let capacity = data.capacity();
+    println!("accepted body buffer capacity: {capacity}");
+    assert!(capacity <= MAX_BYTES);
+
+    let tail = vec![b'y'; MAX_BYTES - data.len()];
+    append_chunk(&mut data, &tail).unwrap();
+    assert_eq!(data.len(), MAX_BYTES);
+    assert_eq!(&data[MAX_BYTES - tail.len()..], tail);
+    assert!(append_chunk(&mut data, b"too long").is_err());
+    assert_eq!(data.len(), MAX_BYTES);
+}
+
+#[test]
 fn unknown_length_body_stops_before_the_overflowing_chunk() {
     let mut data = vec![b'x'; MAX_BYTES - 2];
     append_chunk(&mut data, b"ok").unwrap();

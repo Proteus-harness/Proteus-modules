@@ -1,5 +1,6 @@
 import { fixedManifest } from "./manifest.mjs";
 import { randomUUID } from "node:crypto";
+import { setImmediate as yieldIO } from "node:timers/promises";
 import { Effect, Layer, Stream } from "effect";
 import { AIError, InvalidRequestError, LLMClient, LLMEvent, LLMRequest } from "@opencode/ai";
 import { Service as Compaction, layer as compactionLayer, estimatePrompt } from "@opencode/core/session/compaction";
@@ -12,51 +13,12 @@ import { Service as Config } from "@opencode/core/config";
 import { Plugin as CompactionConfig } from "@opencode/core/config/plugin/compaction";
 import { summaryFinish } from "../../components/model-runtime-js/opencode/finish.mjs";
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message";
-import { inlineFileMatch } from "../../components/model-runtime-js/opencode/inline-attachment.mjs";
+import { canonicalToolResult } from "./canonical-tool-result.mjs";
 import { canonical, canonicalMessage, conversationPart, nativeSystemInstruction } from "../../components/module-runtime-js/canonical.mjs";
 import { nativeContext, textParts } from "./context-projection.mjs";
 import { checkpointInstructions } from "./instructions.mjs";
 import { configSchema, validateConfig } from "./compaction-config.mjs";
 import { canonicalRoles } from "../../components/model-runtime-js/opencode/roles.mjs";
-
-function canonicalToolResult(part) {
-    const value = part.result.value;
-    const failed = part.result.type === "error";
-    const envelope = failed && value !== null && typeof value === "object"
-        && Object.hasOwn(value, "error") && Array.isArray(value.content);
-    const blocks = part.result.type === "content" ? value : envelope ? value.content : null;
-    let output;
-    let error = null;
-    let content = [];
-    if (blocks !== null) {
-        // Only a leading text block can become output without reordering media.
-        const leadingText = blocks[0]?.type === "text";
-        output = leadingText ? blocks[0].text : "";
-        if (leadingText && Array.isArray(blocks)) {
-            const end = blocks.length;
-            content = new Array(end - 1);
-            for (let i = 1; i < end; i++)
-                if (i in blocks) content[i - 1] = canonicalToolResultBlock(blocks[i]);
-        } else {
-            content = (leadingText ? blocks.slice(1) : blocks).map(canonicalToolResultBlock);
-        }
-        if (failed) error = typeof value.error?.message === "string" ? value.error.message
-            : typeof value.error === "string" ? value.error : JSON.stringify(value.error) ?? output;
-    } else {
-        output = typeof value === "string" ? value : JSON.stringify(value);
-        error = failed ? JSON.stringify(value) : null;
-    }
-    return { ToolResult: { result: { call_id: part.id, ok: !failed, output, content, error, metadata: null } } };
-}
-
-function canonicalToolResultBlock(item) {
-    if (item.type === "text") return { type: "text", text: item.text };
-    const match = item.type === "file" && inlineFileMatch(item.uri);
-    if (!match || match[1] !== item.mime || !/^image\//i.test(item.mime)) {
-        throw new Error("Unsupported native OpenCode tool-result attachment; expected an inline image");
-    }
-    return { type: "image", mime_type: item.mime, data: match[2] };
-}
 
 function canonicalPrompt(message) {
     const parts = message.content.map(part => {
@@ -77,8 +39,26 @@ function canonicalPrompt(message) {
     return canonicalMessage(id, role, parts);
 }
 
+const summaryBatch = 1024;
+
+// The stock broker supplies detached response rows. Yield during unusually
+// wide replies, without changing the callback API's direct projection.
+async function assembleWideSummary(messages, signal) {
+    const fragments = [];
+    for (let row = 0; row < messages.length; row++) {
+        if (row !== 0 && row % summaryBatch === 0) {
+            await yieldIO();
+            signal.throwIfAborted();
+        }
+        if (row in messages && messages[row].role === "Assistant")
+            fragments.push(textParts(messages[row]));
+    }
+    return fragments.join("");
+}
+
 /** Run the pinned complete service, redirecting every external effect to Core. */
-export async function runNativeCompaction(context, template, config, { hostCall, signal }, reason = "auto") {
+export async function runNativeCompaction(context, template, config, { hostCall, signal }, reason = "auto",
+    { jsonLineInput = false } = {}) {
     let completed, triggerTokens, callbackFailureData;
     let prepared = false;
     const llm = {
@@ -95,7 +75,9 @@ export async function runNativeCompaction(context, template, config, { hostCall,
             } });
             signal.throwIfAborted();
             if (response.tool_calls?.length) throw new Error("OpenCode compaction model attempted tool calls");
-            const text = response.messages.filter(message => message.role === "Assistant").map(textParts).join("");
+            const text = jsonLineInput && Array.isArray(response.messages) && response.messages.length > summaryBatch
+                ? await assembleWideSummary(response.messages, signal)
+                : response.messages.filter(message => message.role === "Assistant").map(textParts).join("");
             const finish = summaryFinish[response.finish_reason];
             if (!finish) throw new Error(`OpenCode compaction unsupported model finish ${response.finish_reason}`);
             return Stream.fromIterable([LLMEvent.textDelta({ id: "summary", text }), LLMEvent.finish({ reason: { normalized: finish } })]);
@@ -170,7 +152,7 @@ export function createCompactionExport(binding, { jsonLineInput = false } = {}) 
             const nativeEstimates = jsonLineInput && input.token_estimate == null && reason === "auto"
                 && config.auto !== false && !context.messages.some(message => message.type === "compaction" || message.tokens !== undefined);
             const before = nativeEstimates ? undefined : estimatePrompt(context);
-            const { outcome, completed, triggerTokens } = await runNativeCompaction(context, input.request, config, invocation, reason);
+            const { outcome, completed, triggerTokens } = await runNativeCompaction(context, input.request, config, invocation, reason, { jsonLineInput });
             if (outcome.status === "skipped") return { result: { action: "continue" } };
             if (!completed || !completed.text.trim()) throw new Error("Native provider compaction requires a provider-context operation; no local summary was substituted");
             const promptEstimate = before ?? estimatePrompt(context);

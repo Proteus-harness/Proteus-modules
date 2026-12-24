@@ -80,13 +80,6 @@ impl ToolModule for ReadManyFilesTool {
             Ok(paths) => paths,
             Err(e) => return err_result(&call.id, &call.name, e),
         };
-        if paths.len() > MAX_FILES {
-            return err_result(
-                &call.id,
-                &call.name,
-                format!("tool '{}' accepts at most {MAX_FILES} paths", call.name),
-            );
-        }
         let max_bytes_total =
             match optional_positive_usize(&call.args, "max_bytes_total", &call.name) {
                 Ok(value) => value
@@ -238,14 +231,21 @@ fn required_paths<'a>(args: &'a Value, tool_name: &str) -> Result<Vec<&'a str>, 
     if paths.is_empty() {
         return Err(format!("tool '{tool_name}' requires at least one path"));
     }
+    let not_string =
+        || format!("tool '{tool_name}' requires array arg 'paths' to contain only strings");
+    if paths.len() > MAX_FILES {
+        // Keep the type diagnostic ahead of the count error, without building
+        // a second array of paths we already know cannot reach file reads.
+        if paths.iter().any(|path| !path.is_string()) {
+            return Err(not_string());
+        }
+        return Err(format!(
+            "tool '{tool_name}' accepts at most {MAX_FILES} paths"
+        ));
+    }
     let mut result = Vec::with_capacity(paths.len());
     for path in paths {
-        let Some(path) = path.as_str() else {
-            return Err(format!(
-                "tool '{tool_name}' requires array arg 'paths' to contain only strings"
-            ));
-        };
-        result.push(path);
+        result.push(path.as_str().ok_or_else(not_string)?);
     }
     Ok(result)
 }
@@ -259,9 +259,12 @@ fn read_text_prefix<'a>(
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     bytes.clear();
-    bytes.reserve_exact(limit.saturating_add(1));
+    let read_limit = limit.saturating_add(1);
+    // Metadata is a capacity hint only. A growing file must still be read
+    // through the actual budget probe, while tiny files need little scratch.
+    bytes.reserve_exact(original_bytes.min(read_limit));
     file.by_ref()
-        .take(limit.saturating_add(1) as u64)
+        .take(read_limit as u64)
         .read_to_end(bytes)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let at_budget_boundary = bytes.len() > limit;
@@ -403,4 +406,28 @@ mod cancellation_tests {
         );
         assert_eq!(result["metadata"]["file_count"], 2);
     }
+}
+
+#[test]
+fn oversized_batch_rejects_before_staging_paths_with_the_same_type_error_priority() {
+    let mut args = json!({ "paths": vec!["notes.txt"; 100_000] });
+    let oversize = required_paths(&args, "read_many_files");
+    let staged = oversize.as_ref().map_or(0, Vec::capacity);
+    eprintln!("staged path slots for rejected batch: {staged}");
+    assert_eq!(staged, 0);
+    assert_eq!(
+        oversize.unwrap_err(),
+        "tool 'read_many_files' accepts at most 20 paths"
+    );
+
+    args["paths"][95_000] = json!({"path": "not a string"});
+    assert_eq!(
+        required_paths(&args, "read_many_files").unwrap_err(),
+        "tool 'read_many_files' requires array arg 'paths' to contain only strings",
+    );
+    let valid = json!({"paths": vec!["notes.txt"; MAX_FILES]});
+    assert_eq!(
+        required_paths(&valid, "read_many_files").unwrap(),
+        vec!["notes.txt"; MAX_FILES]
+    );
 }

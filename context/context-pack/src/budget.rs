@@ -1,6 +1,11 @@
 use proteus_contracts::domain::ContextChunk;
 use std::cmp::Ordering;
 
+#[cfg(test)]
+thread_local! {
+    static RANK_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Admit only evidence that could fit the complete budget in isolation.
 pub(super) struct ContextCandidates {
     pub(super) chunks: Vec<ContextChunk>,
@@ -87,6 +92,31 @@ pub(super) fn apply_byte_budget(
     } else {
         max_context_bytes - used
     };
+    // Skipping an individually impossible chunk can leave enough room for
+    // every other candidate. Scores cannot affect admission in that case.
+    if !has_unordered_score
+        && let Some((_, estimate)) = chunks.iter().zip(&selected).try_fold(
+            (largest_optional, estimate),
+            |(left, estimate), (chunk, selected)| {
+                let bytes = chunk.content.len();
+                if *selected || bytes > largest_optional {
+                    Some((left, estimate))
+                } else {
+                    Some((
+                        left.checked_sub(bytes)?,
+                        estimate + super::chunk_token_estimate(bytes),
+                    ))
+                }
+            },
+        )
+    {
+        let mut required = selected.into_iter();
+        chunks.retain(|chunk| {
+            required.next() == Some(true) || chunk.content.len() <= largest_optional
+        });
+        chunks.shrink_to_fit();
+        return Ok((chunks, estimate as u32));
+    }
     let ranked = rank_optional_chunks(&chunks, &selected, largest_optional);
     for index in ranked {
         let bytes = chunks[index].content.len();
@@ -117,6 +147,8 @@ fn rank_optional_chunks(
         })
         .collect();
     ranked.sort_by(|&left, &right| {
+        #[cfg(test)]
+        RANK_COMPARISONS.with(|count| count.set(count.get() + 1));
         chunks[right]
             .score
             .unwrap_or(0.0)
@@ -160,4 +192,31 @@ fn ranking_ignores_evidence_larger_than_post_instruction_budget() {
         ["instructions", "first", "empty", "second"],
     );
     assert_eq!(estimate, super::token_estimate(&retained));
+}
+
+#[test]
+fn ranking_is_unneeded_when_all_individually_eligible_chunks_fit() {
+    use serde_json::json;
+    let count = 8192;
+    let bytes = count * 3;
+    let mut chunks = vec![
+        ContextChunk::new("instructions", "rule")
+            .with_metadata(json!({"provider": "project_instructions"})),
+        ContextChunk::new("oversized", "x".repeat(bytes + 1)).with_score(1.0),
+    ];
+    chunks
+        .extend((0..count).map(|i| {
+            ContextChunk::new(i.to_string(), "cat").with_score(((i * 31) % count) as f32)
+        }));
+    RANK_COMPARISONS.with(|count| count.set(0));
+    let (selected, estimate) = apply_byte_budget(chunks, bytes + 4).unwrap();
+    let comparisons = RANK_COMPARISONS.with(std::cell::Cell::get);
+    eprintln!("optional score comparisons: {comparisons}");
+    assert_eq!(selected.len(), count + 1);
+    assert_eq!(selected[0].source, "instructions");
+    for (i, chunk) in selected[1..].iter().enumerate() {
+        assert_eq!(chunk.source, i.to_string());
+    }
+    assert_eq!(estimate, super::token_estimate(&selected));
+    assert_eq!(comparisons, 0);
 }

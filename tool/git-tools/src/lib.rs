@@ -278,7 +278,7 @@ fn finish_git_result(
     max_bytes: usize,
 ) -> String {
     let ok = output.status.success() && !timed_out;
-    let mut rendered = render_git_output(output.stdout.bytes, &output.stderr.bytes);
+    let mut rendered = render_git_output(output.stdout.bytes, output.stderr.bytes);
     if rendered.is_empty() && ok {
         rendered = match command_kind {
             GitCommand::Status => "(clean working tree)".to_owned(),
@@ -311,16 +311,24 @@ fn finish_git_result(
     tool_result(&call.id, &call.name, ok, rendered, error, metadata).to_string()
 }
 
-fn render_git_output(stdout: Vec<u8>, stderr: &[u8]) -> String {
-    let mut rendered = match String::from_utf8(stdout) {
+fn render_git_output(stdout: Vec<u8>, stderr: Vec<u8>) -> String {
+    let through_lossy = |bytes| match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     };
+    // A failed command often has only diagnostics. The captured input
+    // already owns those bytes; move its allocation into the reply.
+    if stdout.is_empty() {
+        return through_lossy(stderr);
+    }
+    let mut rendered = through_lossy(stdout);
     if !stderr.is_empty() {
-        if !rendered.is_empty() {
-            rendered.push('\n');
-        }
-        rendered.push_str(&String::from_utf8_lossy(stderr));
+        let diagnostic = String::from_utf8_lossy(&stderr);
+        // Reserve before the newline rather than doubling a full stdout
+        // buffer for one separator and a short diagnostic.
+        rendered.reserve_exact(1 + diagnostic.len());
+        rendered.push('\n');
+        rendered.push_str(&diagnostic);
     }
     rendered
 }
@@ -404,6 +412,33 @@ struct GitOutput {
     stderr: BoundedBuffer,
 }
 
+type CaptureReader = JoinHandle<std::io::Result<BoundedBuffer>>;
+
+fn start_pipe_reader(
+    mut pipe: impl Read + Send + 'static,
+    max_bytes: usize,
+) -> std::io::Result<CaptureReader> {
+    std::thread::Builder::new().spawn(move || read_limited(&mut pipe, max_bytes))
+}
+
+fn start_pipe_readers(child: &mut Child, max_bytes: usize) -> std::io::Result<[CaptureReader; 2]> {
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let result = (|| {
+        Ok([
+            start_pipe_reader(stdout, max_bytes)?,
+            start_pipe_reader(stderr, max_bytes)?,
+        ])
+    })();
+    if result.is_err() {
+        // The child already exists. Resource exhaustion must not panic past
+        // its owner or leave a running Git command behind this failed request.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 fn wait_with_timeout(
     mut child: Child,
     timeout: Duration,
@@ -411,10 +446,7 @@ fn wait_with_timeout(
     cancelled: impl Fn() -> std::io::Result<bool>,
 ) -> std::io::Result<(GitOutput, bool)> {
     let exit_wait = exit_wait::ChildExitWait::new(child.id());
-    let mut stdout = child.stdout.take().expect("stdout pipe");
-    let mut stderr = child.stderr.take().expect("stderr pipe");
-    let stdout_handle = std::thread::spawn(move || read_limited(&mut stdout, max_bytes));
-    let stderr_handle = std::thread::spawn(move || read_limited(&mut stderr, max_bytes));
+    let [stdout_handle, stderr_handle] = start_pipe_readers(&mut child, max_bytes)?;
     let start = Instant::now();
     let mut timed_out = false;
     let mut cancellation = None;
@@ -435,6 +467,9 @@ fn wait_with_timeout(
     if let Some(error) = cancellation {
         return Err(error);
     }
+    // Exit readiness can win before the wait-loop probe, or Stop can
+    // arrive while the captured pipes finish. Never publish that stale reply.
+    check_cancelled(cancelled)?;
     Ok((
         GitOutput {
             status,

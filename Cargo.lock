@@ -2928,6 +2928,7 @@ dependencies = [
 name = "rg-capture"
 version = "0.2.0"
 dependencies = [
+ "memchr",
  "proteus-child-exit-wake",
 ]
 

@@ -20,23 +20,36 @@ const omittedPdf = () => text("[PDF attachment retained in the tool result but o
 
 
 // Model history validates every entry and renders JSON as text.
+function modelToolBlock(block, unsupported) {
+    if (block.type === "text") return text(block.text);
+    if (block.type === "json") return text(JSON.stringify(block.value));
+    if (block.type === "image") return inlineFilePart(block);
+    if (pdfResult(block)) return omittedPdf();
+    return unsupported("Unsupported model tool-result content: " + block.type);
+}
+
 export const modelToolContent = (result, unsupported) => {
     const projected = [text(result.output)];
-    for (const block of result.content ?? []) {
-        if (block.type === "text") projected.push(text(block.text));
-        else if (block.type === "json") projected.push(text(JSON.stringify(block.value)));
-        else if (block.type === "image") projected.push(inlineFilePart(block));
-        else if (pdfResult(block)) projected.push(omittedPdf());
-        else projected.push(unsupported("Unsupported model tool-result content: " + block.type));
-    }
+    for (const block of result.content ?? []) projected.push(modelToolBlock(block, unsupported));
     return projected;
 };
 
+export async function modelToolContentWithCheckpoints(result, unsupported, checkpoint) {
+    const projected = [text(result.output)];
+    for (const block of result.content ?? []) {
+        const paused = checkpoint();
+        if (paused) await paused;
+        projected.push(modelToolBlock(block, unsupported));
+    }
+    return projected;
+}
+
 // The native history projection skips holes. As on the sampling path, JSON
 // is text only in this copy; the canonical tool result still owns the JSON.
-export const compactionToolContent = result => {
+export const compactionToolContent = (result, visit) => {
     const projected = [text(result.output)];
-    (result.content ?? []).forEach(block => {
+    const blocks = result.content ?? [];
+    const append = block => {
         if (block.type === "text") projected.push(text(block.text));
         else if (block.type === "json" && Object.hasOwn(block, "value")) {
             const json = JSON.stringify(block.value);
@@ -46,6 +59,8 @@ export const compactionToolContent = result => {
             /^image\//i.test(block.mime_type) && typeof block.data === "string") projected.push(inlineFilePart(block));
         else if (pdfResult(block)) projected.push(omittedPdf());
         else throw new Error("Unsupported canonical OpenCode tool-result content; only text, JSON, and inline images are bridged");
-    });
+    };
+    if (visit) return visit(blocks, append).then(() => projected);
+    blocks.forEach(append);
     return projected;
 };

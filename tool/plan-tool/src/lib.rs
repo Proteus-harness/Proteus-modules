@@ -74,12 +74,18 @@ impl ToolModule for PlanTool {
         &self,
         call_json: String,
         context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
+        host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
         if let Err(error) = parse_invocation_context(context_json.as_str()) {
             return Err(ProcessModuleError::new(error));
         }
-        invoke_impl(call_json).map_err(ProcessModuleError::new)
+        invoke_impl(call_json, || {
+            if host.is_cancelled()? {
+                Err(ProcessModuleError::new("update_plan canceled"))
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 
@@ -132,9 +138,13 @@ impl PlanStepStatus {
     const SPEC_OPTIONS: [Self; 3] = [Self::Pending, Self::InProgress, Self::Completed];
 }
 
-fn invoke_impl(call_json: String) -> Result<String, String> {
+fn invoke_impl(
+    call_json: String,
+    mut check: impl FnMut() -> Result<(), ProcessModuleError>,
+) -> Result<String, ProcessModuleError> {
+    check()?;
     let mut call: Value = serde_json::from_str(&call_json)
-        .map_err(|error| format!("invalid ToolCall JSON: {error}"))?;
+        .map_err(|error| ProcessModuleError::new(format!("invalid ToolCall JSON: {error}")))?;
     drop(call_json);
     let args = call.get_mut("args").map(Value::take).unwrap_or(Value::Null);
     let call_id = match call.get_mut("id").map(Value::take) {
@@ -144,17 +154,43 @@ fn invoke_impl(call_json: String) -> Result<String, String> {
     // The reply only needs args and id. Drop the unused envelope (which
     // can include the provider's original argument text) before building it.
     drop(call);
-    serde_json::to_string(&evaluate_plan(call_id, args)).map_err(|error| error.to_string())
+    check()?;
+    let reply = evaluate_plan_checked(call_id, args, &mut check)?;
+    check()?;
+    serde_json::to_string(&reply).map_err(|error| ProcessModuleError::new(error.to_string()))
 }
 
 /// Evaluate normalized arguments; the caller supplies the invocation's
 /// original CallId and retains authority over protocol admission.
 pub fn evaluate_plan(call_id: CallId, args: Value) -> ToolResult {
-    match validate_plan(args) {
+    evaluate_plan_checked(call_id, args, || Ok::<(), std::convert::Infallible>(()))
+        .unwrap_or_else(|never| match never {})
+}
+
+const PLAN_CHECK_INTERVAL: usize = 512;
+
+#[cfg(test)]
+std::thread_local! {
+    static PROJECTED_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn evaluate_plan_checked<E>(
+    call_id: CallId,
+    args: Value,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<ToolResult, E> {
+    let validated = validate_plan(args);
+    check()?;
+    Ok(match validated {
         Ok(plan_args) => {
             let mut counts = StatusCounts::default();
             let mut plan = Vec::with_capacity(plan_args.plan.len());
-            for step in plan_args.plan {
+            for (index, step) in plan_args.plan.into_iter().enumerate() {
+                if index != 0 && index % PLAN_CHECK_INTERVAL == 0 {
+                    check()?;
+                }
+                #[cfg(test)]
+                PROJECTED_STEPS.update(|count| count + 1);
                 match step.status {
                     PlanStepStatus::Pending => counts.pending += 1,
                     PlanStepStatus::InProgress => counts.in_progress += 1,
@@ -172,7 +208,7 @@ pub fn evaluate_plan(call_id: CallId, args: Value) -> ToolResult {
         }
         // Domain refusal is a normal tool result, not an RPC error.
         Err(problem) => ToolResult::error(call_id, problem).with_metadata(json!({})),
-    }
+    })
 }
 
 #[derive(Default)]
@@ -199,8 +235,55 @@ mod tests {
 
     fn invoke(args: Value) -> Value {
         let call = json!({ "id": "call_plan", "name": "update_plan", "args": args });
-        let result = invoke_impl(call.to_string()).expect("invoke");
+        let result = invoke_impl(call.to_string(), || Ok(())).expect("invoke");
         serde_json::from_str(&result).expect("tool result")
+    }
+
+    #[test]
+    fn stop_during_a_wide_plan_disposes_of_the_unpublished_reply() {
+        use proteus_contracts::{
+            contracts::ExecutionAttribution,
+            domain::new_execution_id,
+            process_module::{ToolModuleHost, ToolModuleInvocationContext},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        struct Probe(AtomicUsize, usize);
+        impl ToolModuleHost for Probe {
+            fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+                Ok(self.0.fetch_add(1, Relaxed) + 1 >= self.1)
+            }
+        }
+
+        let count = 50_000;
+        let call = json!({"id":"wide-plan", "args":{"plan":
+            vec![json!({"step":"Verify the next change", "status":"pending"}); count]
+        }})
+        .to_string();
+        let context = serde_json::to_string(&ToolModuleInvocationContext {
+            cwd: std::env::current_dir().unwrap(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            config: json!({}),
+            skills: Default::default(),
+        })
+        .unwrap();
+        let mut stopped = Probe(AtomicUsize::new(0), 4);
+        PROJECTED_STEPS.set(0);
+        let result = PlanTool.invoke_json(call.clone(), context.clone(), &mut stopped);
+        eprintln!(
+            "wide plan stopped={}, probes={}",
+            result.is_err(),
+            stopped.0.load(Relaxed)
+        );
+        assert_eq!(result.err().unwrap().to_string(), "update_plan canceled");
+        assert_eq!(stopped.0.load(Relaxed), 4);
+        eprintln!("projected before Stop: {}", PROJECTED_STEPS.get());
+        assert_eq!(PROJECTED_STEPS.get(), PLAN_CHECK_INTERVAL);
+        let mut running = Probe(AtomicUsize::new(0), usize::MAX);
+        let reply = PlanTool.invoke_json(call, context, &mut running).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["metadata"]["pending"], count);
+        assert_eq!(reply["metadata"]["plan"].as_array().unwrap().len(), count);
     }
 
     #[test]
@@ -296,22 +379,17 @@ mod tests {
         };
         let call =
             json!({"id":"call-ю", "args":{"plan":[step], "explanation": "\talso"}}).to_string();
-        let legacy = json!({
-            "call_id": "call-ю",
-            "ok": true,
-            "output": "Plan updated",
-            "content": [],
-            "error": null,
-            "metadata": {
-                "plan": [step],
-                "explanation": "\talso",
-                "completed": 0,
-                "in_progress": 1,
-                "pending": 0,
-            }
-        })
-        .to_string();
-        assert_eq!(invoke_impl(call).unwrap(), legacy);
+        // The wire envelope is a struct, not a Map. Match its field order
+        // both with and without serde_json's workspace-wide preserve_order.
+        let legacy = ToolResult::ok("call-ю".into(), "Plan updated").with_metadata(json!({
+            "plan": [step],
+            "explanation": "\talso",
+            "completed": 0,
+            "in_progress": 1,
+            "pending": 0,
+        }));
+        let legacy = serde_json::to_string(&legacy).unwrap();
+        assert_eq!(invoke_impl(call, || Ok(())).unwrap(), legacy);
 
         let failure = invoke(json!({"plan":[{}]}));
         assert_eq!(failure["ok"], false);

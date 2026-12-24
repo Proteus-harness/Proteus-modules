@@ -149,9 +149,19 @@ export class NativeResponseCollector {
         return [{ ToolCallFinished: { call: block.call } }];
     }
 
-    #releaseBlocks() {
+    #releaseAssembly() {
         this.blocks.clear();
         this.#lastBlock = undefined;
+        this.usage = undefined;
+        this.providerMetadata = undefined;
+    }
+
+    #fail(error) {
+        this.failure = error;
+        // A rejected event or premature EOF ends assembly immediately, even
+        // if upstream retains the callback while unwinding.
+        this.#releaseAssembly();
+        return error;
     }
 
     acceptFinal(event) {
@@ -182,8 +192,9 @@ export class NativeResponseCollector {
                 if (event.providerMetadata !== undefined) this.providerMetadata = event.providerMetadata;
                 if (type === 'step-finish') return [];
                 this.response = this.buildResponse(event.reason);
-                // The response owns the final parts; no more events can use the builder.
-                this.#releaseBlocks();
+                // Only canonical counters and selected native metadata belong to the
+                // finished response; do not retain the raw event usage object.
+                this.#releaseAssembly();
                 if (mode === terminalOnly) {
                     this.started = true;
                     return acceptedWithoutFrames;
@@ -194,13 +205,7 @@ export class NativeResponseCollector {
                 events.push({ Done: { finish_reason: this.response.finish_reason } });
             } else throw malformed('Unsupported native model output: ' + type);
         } catch (error) {
-            this.failure = error;
-            // A rejected native event ends assembly immediately, even if the
-            // upstream stream retains its callback while it unwinds.
-            this.#releaseBlocks();
-            this.usage = undefined;
-            this.providerMetadata = undefined;
-            throw error;
+            throw this.#fail(error);
         }
         if (events === acceptedWithoutFrames || events.length) this.started = true;
         return events;
@@ -236,9 +241,14 @@ export class NativeResponseCollector {
     // A transport or host callback can fail after the terminal was built.
     get completedMessages() { return this.response?.messages ?? []; }
 
+    closeIncomplete() {
+        if (!this.response && !this.failure)
+            this.#fail(malformed('Native model stream ended before finish', 'OPENCODE_PREMATURE_EOF'));
+    }
+
     finish() {
+        this.closeIncomplete();
         if (this.failure) throw this.failure;
-        if (!this.response) throw malformed('Native model stream ended before finish', 'OPENCODE_PREMATURE_EOF');
         return this.response;
     }
 }

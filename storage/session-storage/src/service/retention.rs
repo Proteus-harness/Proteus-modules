@@ -34,6 +34,40 @@ struct Inventory {
     open_turns: u64,
 }
 
+// Active and retired generations must inspect the same canonical image
+// parts without loading plain text or pinning decoded paged bodies.
+fn visit_image_references(
+    messages: &[CanonicalMessage],
+    cancelled: &dyn Fn() -> bool,
+    mut visit: impl FnMut(&proteus_contracts::domain::ImageRef) -> Result<()>,
+) -> Result<()> {
+    const CHECK_EVERY: usize = 128;
+    for (row, message) in messages.iter().enumerate() {
+        if row % CHECK_EVERY == 0 {
+            catalog::check_cancelled(cancelled)?;
+        }
+        if message.parts.stored_plain_body_bytes().is_some() {
+            continue;
+        }
+        message.parts.with_parts(|parts| -> Result<()> {
+            // One large journal record may own a single very wide
+            // message. Its part scan needs its own cancellation fence.
+            for (index, part) in parts.iter().enumerate() {
+                if index != 0 && index % CHECK_EVERY == 0 {
+                    catalog::check_cancelled(cancelled)?;
+                }
+                if let proteus_contracts::model_standard::ContentPart::Image { image } =
+                    &part.payload
+                {
+                    visit(image)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 impl Inventory {
     fn image(&mut self, id: &str) -> Result<&mut Evidence> {
         ensure!(
@@ -47,26 +81,19 @@ impl Inventory {
         Ok(self.images.entry(id.to_owned()).or_default())
     }
 
-    fn messages(&mut self, messages: &[CanonicalMessage], root: Root) -> Result<()> {
-        for message in messages {
-            if message.parts.stored_plain_body_bytes().is_some() {
-                continue;
-            }
-            message.parts.with_parts(|parts| -> Result<()> {
-                for part in parts {
-                    if let proteus_contracts::model_standard::ContentPart::Image { image } =
-                        &part.payload
-                    {
-                        self.image(&image.id)?.roots.insert(root);
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
+    fn messages(
+        &mut self,
+        messages: &[CanonicalMessage],
+        root: Root,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        visit_image_references(messages, cancelled, |image| {
+            self.image(&image.id)?.roots.insert(root);
+            Ok(())
+        })
     }
 
-    fn record(&mut self, entry: &JournalEntry) -> Result<()> {
+    fn record(&mut self, entry: &JournalEntry, cancelled: &dyn Fn() -> bool) -> Result<()> {
         // The same replay validates unique turn IDs and matches settlements.
         // Workflow interruption markers alone cover already-canceled turns,
         // and cannot identify an opening whose process died before settlement.
@@ -80,7 +107,9 @@ impl Inventory {
             }
             _ => {}
         }
-        attachments::visit_messages(entry, |root, messages| self.messages(messages, root))
+        attachments::visit_messages(entry, |root, messages| {
+            self.messages(messages, root, cancelled)
+        })
     }
 
     fn directory(
@@ -233,7 +262,7 @@ fn inspect(
             );
             let mut images = Inventory::default();
             let fold = conversation::replay_fold(&owner, id, cancelled, |fold, record| {
-                images.record(&record.entry)?;
+                images.record(&record.entry, cancelled)?;
                 fold.apply_validated_owned(id, record)
             })?;
             (fold, images)
@@ -248,7 +277,7 @@ fn inspect(
             |_| Default::default(),
             |(fold, images), record, _, _| {
                 catalog::check_cancelled(cancelled)?;
-                images.record(&record.entry)?;
+                images.record(&record.entry, cancelled)?;
                 fold.apply_validated_owned(id, record)
             },
         )?;
@@ -259,7 +288,7 @@ fn inspect(
             reason: RetentionHold::Active,
         });
     }
-    inventory.messages(fold.validation.history(), Root::CurrentHistory)?;
+    inventory.messages(fold.validation.history(), Root::CurrentHistory, cancelled)?;
     let revision = fold.revision();
     drop(fold);
     crate::metadata::visit_blob_receipts(&dir, cancelled, |blob| {
@@ -333,10 +362,13 @@ mod tests {
         let exchange_id = new_exchange_id();
         let mut inventory = Inventory::default();
         inventory
-            .record(&JournalEntry::ModelMessageRecorded(ModelMessageRecorded {
-                exchange_id,
-                message: message.clone(),
-            }))
+            .record(
+                &JournalEntry::ModelMessageRecorded(ModelMessageRecorded {
+                    exchange_id,
+                    message: message.clone(),
+                }),
+                &|| false,
+            )
             .unwrap();
         assert_eq!(
             inventory.images[&image.id].roots,
@@ -352,18 +384,43 @@ mod tests {
         ] {
             let mut inventory = Inventory::default();
             inventory
-                .record(&JournalEntry::ModelResponseRecorded(
-                    ModelResponseRecorded {
+                .record(
+                    &JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
                         exchange_id,
                         outcome,
-                    },
-                ))
+                    }),
+                    &|| false,
+                )
                 .unwrap();
             assert_eq!(
                 inventory.images[&image.id].roots,
                 BTreeSet::from([Root::ModelResponse])
             );
         }
+    }
+
+    #[test]
+    fn retention_polls_stop_inside_a_wide_message() {
+        let make_image = |index| ContentPart::Image {
+            image: ImageRef {
+                id: format!("{index:064x}"),
+                path: "ignored".into(),
+                name: "fixture".into(),
+                mime_type: "image/png".into(),
+            },
+        };
+        let message =
+            CanonicalMessage::new(MessageRole::Assistant, (0..512).map(make_image).collect());
+        let checks = std::cell::Cell::new(0);
+        let mut inventory = Inventory::default();
+        let error = inventory
+            .messages(&[message], Root::CurrentHistory, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() == 2
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "storage catalog scan canceled");
+        assert_eq!(inventory.images.len(), 128);
     }
 
     #[test]

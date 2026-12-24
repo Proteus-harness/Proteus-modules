@@ -71,11 +71,11 @@ test("native AGENTS injection survives canonical metadata, projects once and ded
     assert.deepEqual(events[0].metadata, { instruction: { paths: [instructions] } });
     const history = [message(result)];
     assert.equal(instructionEvents(history).length, 1);
-    const projected = projectInstructions(history, { provider: "test", model: "fake" });
+    const projected = await projectInstructions(history, { provider: "test", model: "fake" });
     assert.equal(projected.length, 2);
     assert.equal(projected[1].role, "User");
     assert.equal(projected[1].parts[0].payload.Text.text, events[0].text);
-    assert.deepEqual(projectInstructions(projected, { provider: "test", model: "fake" }), projected);
+    assert.deepEqual(await projectInstructions(projected, { provider: "test", model: "fake" }), projected);
     const again = await executeNativeFile(input(cwd, "read", { path: filePath }, "call-2"), undefined, { message_id: "owner", conversation: { messages: history } });
     assert.equal(again.ok, true);
     assert.deepEqual(again.metadata["opencode/synthetic"], []);

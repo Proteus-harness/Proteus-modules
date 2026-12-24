@@ -20,89 +20,119 @@ pub(crate) fn seek_sequence(
         return Some(start);
     }
 
-    // When the pattern is longer than the available input there is no possible
-    // match. Early‑return to avoid the out‑of‑bounds slice that would occur in
-    // the search loops below (previously caused a panic when
-    // `pattern.len() > lines.len()`).
     if pattern.len() > lines.len() {
         return None;
     }
-    let search_start = if eof && lines.len() >= pattern.len() {
+    let search_start = if eof {
         lines.len() - pattern.len()
     } else {
         start
     };
-    // Exact match first.
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
-        if lines[i..i + pattern.len()] == *pattern {
-            return Some(i);
-        }
-    }
-    // Then rstrip match.
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
-        let mut ok = true;
-        for (p_idx, pat) in pattern.iter().enumerate() {
-            if lines[i + p_idx].trim_end() != pat.trim_end() {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return Some(i);
-        }
-    }
-    // Finally, trim both sides to allow more lenience.
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
-        let mut ok = true;
-        for (p_idx, pat) in pattern.iter().enumerate() {
-            if lines[i + p_idx].trim() != pat.trim() {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return Some(i);
-        }
+    let tail = lines.get(search_start..)?;
+    if tail.len() < pattern.len() {
+        return None;
     }
 
-    // ------------------------------------------------------------------
-    // Final, most permissive pass – attempt to match after *normalising*
-    // common Unicode punctuation to their ASCII equivalents so that diffs
-    // authored with plain ASCII characters can still be applied to source
-    // files that contain typographic dashes / quotes, etc.  This mirrors the
-    // fuzzy behaviour of `git apply` which ignores minor byte-level
-    // differences when locating context lines.
-    // ------------------------------------------------------------------
-
-    fn normalise(s: &str) -> impl Iterator<Item = char> + '_ {
-        s.trim().chars().map(|c| match c {
-            // Various dash / hyphen code-points → ASCII '-'
-            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-            | '\u{2212}' => '-',
-            // Fancy single quotes → '\''
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-            // Fancy double quotes → '"'
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-            // Non-breaking space and other odd spaces → normal space
-            '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2004}' | '\u{2005}' | '\u{2006}'
-            | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
-            | '\u{3000}' => ' ',
-            other => other,
+    // Apply the first successful equivalence, not simply the first window
+    // accepted by any pass. In particular, an exact match later in the
+    // document still wins over an earlier whitespace-normalized match.
+    let mut prefix = Vec::new();
+    search_pass(tail, pattern, &mut prefix, |a, b| a == b)
+        .or_else(|| {
+            search_pass(tail, pattern, &mut prefix, |a, b| {
+                a.trim_end() == b.trim_end()
+            })
         })
+        .or_else(|| search_pass(tail, pattern, &mut prefix, |a, b| a.trim() == b.trim()))
+        .or_else(|| {
+            search_pass(tail, pattern, &mut prefix, |a, b| {
+                normalise(a).eq(normalise(b))
+            })
+        })
+        .map(|offset| search_start + offset)
+}
+
+fn search_pass(
+    lines: &[&str],
+    pattern: &[String],
+    prefix: &mut Vec<usize>,
+    equal: impl Fn(&str, &str) -> bool,
+) -> Option<usize> {
+    // Small hunks and EOF's one candidate need no preprocessing.
+    if pattern.len() < 32 || lines.len() - pattern.len() < 32 {
+        return lines
+            .windows(pattern.len())
+            .position(|window| window.iter().zip(pattern).all(|(a, b)| equal(a, b)));
     }
 
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
-        let mut ok = true;
-        for (p_idx, pat) in pattern.iter().enumerate() {
-            if !normalise(lines[i + p_idx]).eq(normalise(pat)) {
-                ok = false;
-                break;
-            }
+    // Long repeated context must not recheck almost the entire pattern at
+    // each offset. Build the prefix table under the *same* equivalence as
+    // this pass, reusing its allocation for the next tolerance level.
+    prefix.resize(pattern.len(), 0);
+    let advance = |line: &str, mut matched: usize, prefix: &[usize]| loop {
+        if equal(line, &pattern[matched]) {
+            break matched + 1;
         }
-        if ok {
-            return Some(i);
+        if matched == 0 {
+            break 0;
+        }
+        matched = prefix[matched - 1];
+    };
+    for i in 1..pattern.len() {
+        prefix[i] = advance(&pattern[i], prefix[i - 1], prefix);
+    }
+    let mut matched = 0;
+    for (i, line) in lines.iter().enumerate() {
+        matched = advance(line, matched, prefix);
+        if matched == pattern.len() {
+            return Some(i + 1 - matched);
         }
     }
-
     None
+}
+
+// The last pass maps common typographic punctuation to ASCII. Compare the
+// normalized characters lazily rather than allocating normalized copies.
+fn normalise(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.trim().chars().map(|c| match c {
+        // Various dash / hyphen code-points → ASCII '-'
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+        | '\u{2212}' => '-',
+        // Fancy single quotes → '\''
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        // Fancy double quotes → '"'
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        // Non-breaking space and other odd spaces → normal space
+        '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2004}' | '\u{2005}' | '\u{2006}'
+        | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
+        | '\u{3000}' => ' ',
+        other => other,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seek_sequence;
+
+    #[test]
+    fn a_later_exact_wide_match_beats_earlier_normalized_context() {
+        let pattern = vec!["entry".to_owned(); 64];
+        let mut lines = vec!["entry "; 64];
+        lines.extend(["entry"; 64]);
+        assert_eq!(seek_sequence(&lines, &pattern, 0, false), Some(64));
+        assert_eq!(seek_sequence(&lines, &pattern, 1, true), Some(64));
+    }
+
+    #[test]
+    fn wide_fuzzy_search_retains_overlaps_start_and_eof() {
+        let mut pattern = vec!["x-y".to_owned(); 64];
+        pattern.push("end".to_owned());
+        let mut lines = vec!["  x—y  "; 120];
+        lines.extend(["end", "tail"]);
+        assert_eq!(seek_sequence(&lines, &pattern, 0, false), Some(56));
+        assert_eq!(seek_sequence(&lines, &pattern, 56, false), Some(56));
+        assert_eq!(seek_sequence(&lines, &pattern, 57, false), None);
+        assert_eq!(seek_sequence(&lines, &pattern, 0, true), None);
+        assert_eq!(seek_sequence(&lines, &pattern, usize::MAX, false), None);
+    }
 }

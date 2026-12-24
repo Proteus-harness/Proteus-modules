@@ -175,20 +175,30 @@ fn remember_impl(conn: &Mutex<Connection>, payload: &str) -> Result<()> {
     remember_item(conn, &item)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SQLITE_LOCKED_LOCAL_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn observe_local_preparation(conn: &Mutex<Connection>) {
+    SQLITE_LOCKED_LOCAL_PREPARATIONS.with(|count| {
+        count.set(count.get() + usize::from(conn.try_lock().is_err()));
+    });
+}
+
 fn remember_item(conn: &Mutex<Connection>, item: &MemoryItem) -> Result<()> {
     let created_at = chrono::Utc::now().timestamp_millis();
+    // Only SQLite operations need the shared connection. Serialize the
+    // caller-owned note before taking it, even when metadata is large.
+    #[cfg(test)]
+    observe_local_preparation(conn);
+    let metadata = item.metadata.to_string();
     let c = conn.lock().map_err(|_| anyhow!("sqlite mutex poisoned"))?;
     c.prepare_cached(
         "INSERT INTO memory_items (kind, content, metadata, created_at) VALUES (?1, ?2, ?3, ?4)",
     )
-    .and_then(|mut stmt| {
-        stmt.execute(params![
-            item.kind,
-            item.content,
-            item.metadata.to_string(),
-            created_at
-        ])
-    })
+    .and_then(|mut stmt| stmt.execute(params![item.kind, item.content, metadata, created_at]))
     .with_context(|| "failed to insert memory item")?;
     Ok(())
 }
@@ -239,11 +249,16 @@ fn recall_rows_with_cancel(
         return Ok(Vec::new());
     }
     let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
+    // Preparing the literal FTS expression does not access the connection.
+    // Stop before doing it, and again before SQL in lock_for_recall.
+    check_recall(cancelled)?;
+    #[cfg(test)]
+    observe_local_preparation(conn);
+    let match_expr = fts_match_expression(&query.text);
     let c = lock_for_recall(conn, cancelled)?;
 
     // The bound is always an i64. Applying unary + keeps the same limit,
     // without asking SQLite to replan these ordered reads on each rebind.
-    let match_expr = fts_match_expression(&query.text);
     let items: Vec<MemoryItem> = if match_expr.is_empty() {
         let mut stmt = c.prepare_cached(
             "SELECT kind, content, metadata FROM memory_items ORDER BY id DESC LIMIT +?1",

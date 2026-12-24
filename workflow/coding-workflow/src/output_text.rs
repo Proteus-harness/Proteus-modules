@@ -60,17 +60,13 @@ pub(crate) fn rendered_message_text(message: &CanonicalMessage) -> Option<String
 
 #[cfg(test)]
 pub(crate) fn output_text(message: &CanonicalMessage, messages: &[CanonicalMessage]) -> String {
-    output_text_from_rendered(rendered_message_text(message), messages)
+    rendered_message_text(message)
+        .unwrap_or_else(|| fallback_text_from_reversed_messages(messages.iter().rev()))
 }
 
-pub(crate) fn output_text_from_rendered(
-    text: Option<String>,
-    messages: &[CanonicalMessage],
+pub(crate) fn fallback_text_from_reversed_messages<'a>(
+    messages: impl Iterator<Item = &'a CanonicalMessage>,
 ) -> String {
-    if let Some(text) = text {
-        return text;
-    }
-
     let Some(result) = latest_tool_result(messages) else {
         return EMPTY_MODEL_RESPONSE.to_owned();
     };
@@ -130,8 +126,10 @@ fn bounded_field_counts_scalars_and_preserves_exact_boundary() {
     }
 }
 
-fn latest_tool_result(messages: &[CanonicalMessage]) -> Option<&ToolResult> {
-    messages.iter().rev().find_map(|message| {
+fn latest_tool_result<'a>(
+    mut messages: impl Iterator<Item = &'a CanonicalMessage>,
+) -> Option<&'a ToolResult> {
+    messages.find_map(|message| {
         message
             .parts
             .iter()

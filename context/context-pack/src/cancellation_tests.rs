@@ -19,6 +19,7 @@ struct Host {
     fail_on: Option<&'static str>,
     cancel_at_poll: Option<usize>,
     stop_after_search_candidates: Option<usize>,
+    stop_after_workspace_bytes: bool,
     search_fixture_hits: Option<(usize, usize)>,
     polls: AtomicUsize,
     calls: Mutex<Vec<String>>,
@@ -35,6 +36,8 @@ impl ModuleInvocation for Host {
 
     fn is_cancelled(&self) -> bool {
         self.stopped.load(Relaxed)
+            || (self.stop_after_workspace_bytes
+                && workspace_files::WORKSPACE_READ_BYTES.with(|bytes| bytes.get() > 0))
             || self.stop_after_search_candidates.is_some_and(|limit| {
                 retrieval::SEARCH_CANDIDATES_VISITED.with(|count| count.get() >= limit)
             })
@@ -267,6 +270,46 @@ fn canceled_ordered_context_stops_during_duplicate_search_hits() {
             retrieval::SEARCH_CANDIDATES_VISITED.with(|visited| {
                 assert_eq!(visited.get(), max_candidates);
             });
+        }
+    }
+}
+
+#[test]
+fn canceled_context_does_not_finish_reading_large_workspace_documents() {
+    use workspace_files::WORKSPACE_READ_BYTES;
+    let root = tempfile::tempdir().unwrap();
+    let rules = "project rule. ".repeat(49_152);
+    for name in ["AGENTS.md", "Cargo.toml"] {
+        std::fs::write(root.path().join(name), &rules).unwrap();
+    }
+    for builder in [ContextBuilder::RepoAware, ContextBuilder::Codex] {
+        for provider in ["project_instructions", "manifest"] {
+            let mut config = json!({
+                "providers": [provider, "workspace_notes"],
+                "max_bytes_per_file": 1024 * 1024,
+                "manifest_files": ["Cargo.toml"]
+            });
+            if matches!(builder, ContextBuilder::Codex) {
+                config["project_doc_max_bytes"] = json!(1024 * 1024);
+            }
+            let request = serde_json::to_string(&ContextBuilderModuleInput {
+                task: AgentTask::new("read the project", root.path().into()),
+                config,
+                attribution: ExecutionAttribution::detached(new_execution_id()),
+            })
+            .unwrap();
+            let mut host = Host {
+                stop_after_workspace_bytes: true,
+                ..Host::default()
+            };
+            WORKSPACE_READ_BYTES.with(|bytes| bytes.set(0));
+            let result = builder.build_json(request, &mut host);
+            assert_eq!(
+                result.err().expect("canceled build").message,
+                "context build was canceled"
+            );
+            assert!(host.calls.into_inner().unwrap().is_empty());
+            WORKSPACE_READ_BYTES.with(|bytes| assert_eq!(bytes.get(), 64 * 1024));
         }
     }
 }

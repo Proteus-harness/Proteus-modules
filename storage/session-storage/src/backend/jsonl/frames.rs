@@ -81,10 +81,20 @@ impl PinnedFrames {
     pub(super) fn next<T>(
         &mut self,
         line: &mut Vec<u8>,
+        cancelled: Option<&dyn Fn() -> bool>,
         decode_payload: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<ReadFrame<T>> {
-        self.source
-            .next(line, MAX_PAYLOAD_BYTES * 2, |frame, payload| {
+        let check = || {
+            if cancelled.is_some_and(|poll| poll()) {
+                return Err(std::io::Error::other("display snapshot capture canceled"));
+            }
+            Ok(())
+        };
+        self.source.next_checked(
+            line,
+            MAX_PAYLOAD_BYTES * 2,
+            cancelled.map(|_| &check as &dyn Fn() -> std::io::Result<()>),
+            |frame, payload| {
                 crate::diagnostics::replayed_jsonl(frame.len());
                 self.hash.update(frame);
                 ensure!(
@@ -92,7 +102,8 @@ impl PinnedFrames {
                     "journal contains an empty complete line"
                 );
                 decode_payload(payload)
-            })
+            },
+        )
     }
 }
 

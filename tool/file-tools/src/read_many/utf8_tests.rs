@@ -63,3 +63,31 @@ fn batch_prefix_borrows_one_scratch_buffer_across_large_and_small_files() {
         previous = Some(storage);
     }
 }
+
+#[test]
+fn small_batch_files_do_not_reserve_the_whole_input_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.txt");
+    let mut scratch = Vec::new();
+    let text = "short 🦀\n";
+    std::fs::write(&path, text).unwrap();
+    let read = read_text_prefix(&path, 100 * 1024, text.len(), &mut scratch).unwrap();
+    assert_eq!(read.text, text);
+    assert!(!read.truncated);
+    let cap = scratch.capacity();
+    println!("scratch capacity for small file: {cap}");
+    assert!(cap <= 256, "tiny file reserved the input quota: {cap}");
+}
+
+#[test]
+fn a_small_size_hint_does_not_clip_a_file_that_grew() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.txt");
+    let text = "🦀".repeat(64);
+    std::fs::write(&path, &text).unwrap();
+    let mut scratch = Vec::new();
+    let read = read_text_prefix(&path, 65, 1, &mut scratch).unwrap();
+    assert_eq!(read.text, &text[..64]);
+    assert_eq!(read.original_bytes, 1);
+    assert!(read.truncated);
+}

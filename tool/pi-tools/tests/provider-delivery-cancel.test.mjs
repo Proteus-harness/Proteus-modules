@@ -97,3 +97,43 @@ test("caller cancellation reaches Pi and stays typed as interruption", async () 
         assert.equal(source.signals.reason, reason);
     });
 });
+
+test("Pi does not forward native deltas already buffered when the caller stops", async t => {
+    const caller = new AbortController(), frames = [];
+    const reason = new Error("Stop with queued Pi frames");
+    let pulled = 0, closed = false, readTerminal = false;
+    const native = {
+        async *[Symbol.asyncIterator]() {
+            try {
+                yield { type: "start", partial: answer };
+                for (const delta of ["first", "buffered one", "buffered two"]) {
+                    pulled++;
+                    yield { type: "text_delta", contentIndex: 0, delta, partial: answer };
+                }
+            } finally {
+                closed = true;
+            }
+        },
+        async result() { readTerminal = true; return answer; },
+    };
+    // Simulate frames already queued before the SDK receives its abort signal.
+    await withModelStream(() => native, async adapter => {
+        const response = await adapter.invoke("stream", { request, stream: true }, {
+            signal: caller.signal,
+            async hostCall(method, frame) {
+                assert.equal(method, "host.model.emit");
+                frames.push(frame.sequence);
+                if (frames.length === 1) caller.abort(reason);
+            },
+        });
+        t.diagnostic(`host frame count after Stop: ${frames.length}; native frames pulled: ${pulled}`);
+        assert.deepEqual(frames, [0]);
+        assert.equal(response.event_count, 1);
+        assert.equal(response.terminal.kind, "stream_error");
+        assert.equal(response.terminal.failure.kind, "interrupted");
+        assert.equal(response.terminal.failure.message, reason.message);
+        assert.equal(pulled, 2);
+        assert.equal(closed, true);
+        assert.equal(readTerminal, false);
+    });
+});

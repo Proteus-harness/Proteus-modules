@@ -120,12 +120,7 @@ impl Fold {
     /// Move the admitted terminal mutation out only after validating its pinned fold.
     pub(crate) fn restore_terminal_history(self, record: &mut JournalRecord, start: usize) {
         if let JournalEntry::HistoryMutated(row) = &mut record.entry {
-            let mut messages = self.validation.into_history();
-            row.messages = if start == 0 {
-                messages
-            } else {
-                messages.split_off(start)
-            };
+            row.messages = terminal_suffix(self.validation.into_history(), start);
         }
     }
 
@@ -461,4 +456,53 @@ fn replay_observer_only_receives_validated_rows_before_payload_moves() {
     assert_eq!(calls, 1);
     assert_eq!(fold.revision(), history_before);
     assert_eq!(fold.validation.history(), &[message]);
+}
+
+fn terminal_suffix(mut messages: Vec<CanonicalMessage>, start: usize) -> Vec<CanonicalMessage> {
+    if start == 0 {
+        return messages;
+    }
+    let suffix = messages.len().saturating_sub(start);
+    if start <= suffix && messages.capacity() <= suffix.saturating_mul(2) {
+        // The page owns most of this allocation. Drop the earlier rows and
+        // move the suffix in place instead of briefly allocating it twice.
+        messages.drain(..start);
+        messages
+    } else {
+        // A small suffix must not keep the old fold's large allocation alive.
+        messages.split_off(start)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn large_terminal_append_reuses_the_fold_vector_without_retaining_a_large_prefix() {
+    use proteus_contracts::model_standard::MessageRole;
+
+    let rows = || {
+        (0..16_384)
+            .map(|i| CanonicalMessage::text(MessageRole::Assistant, &format!("row {i}")))
+            .collect::<Vec<_>>()
+    };
+    let messages = rows();
+    let address = messages.as_ptr();
+    let expected_first = messages[4096].id;
+    let expected_last = messages.last().unwrap().id;
+    let moved = terminal_suffix(messages, 4096);
+    assert_eq!(moved.len(), 12_288);
+    assert_eq!(moved[0].id, expected_first);
+    assert_eq!(moved.last().unwrap().id, expected_last);
+    let reused = moved.as_ptr() == address;
+    eprintln!("large terminal suffix reused fold vector: {reused}");
+    assert!(reused);
+
+    let messages = rows();
+    let expected_first = messages[16_380].id;
+    let short = terminal_suffix(messages, 16_380);
+    assert_eq!(short.len(), 4);
+    assert_eq!(short[0].id, expected_first);
+    assert!(
+        short.capacity() <= 16,
+        "tiny suffix must not retain the fold allocation"
+    );
 }

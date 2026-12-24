@@ -120,6 +120,18 @@ fn append_chunk(data: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
         chunk.len() <= MAX_BYTES - data.len(),
         "document exceeds 2 MiB"
     );
+    let needed = data.len() + chunk.len();
+    if needed > data.capacity() {
+        // Keep amortized growth without reserving beyond the accepted
+        // document size when a late chunk crosses the final growth step.
+        let capacity = data
+            .capacity()
+            .saturating_mul(2)
+            .max(8)
+            .max(needed)
+            .min(MAX_BYTES);
+        data.reserve_exact(capacity - data.len());
+    }
     data.extend_from_slice(chunk);
     Ok(())
 }

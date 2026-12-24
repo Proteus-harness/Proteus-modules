@@ -1,5 +1,6 @@
 //! Ripgrep implementations of the tool and context-provider contracts.
 
+use std::borrow::Cow;
 use std::{
     io::BufRead,
     path::{Component, Path, PathBuf},
@@ -11,13 +12,17 @@ use proteus_contracts::{
     domain::{ConfigField, ConfigValueSchema, ContextChunk, ModuleConfigSchema, SearchQuery},
     process_module::{ModuleRegistry, ProcessModuleError},
 };
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
 
 #[cfg(target_os = "linux")]
 mod archive;
 mod match_wire;
 mod provider;
 mod tool;
+const MATCH_LINE_MAX_CHARS: usize = 2_000;
+const OMITTED_MATCH_LINE: &str = "[Omitted long matching line]";
 const RG_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
@@ -66,31 +71,66 @@ fn build_rg_command(query: &SearchQuery) -> Command {
     command
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ROOT_DIR_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn existing_search_directory(cwd: &Path, root: &Path) -> bool {
+    #[cfg(test)]
+    ROOT_DIR_PROBES.update(|probes| probes + 1);
+    cwd.join(root).is_dir()
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_root_makes_later_candidate_directory_probes_unnecessary() {
+    let cwd = std::env::current_dir().unwrap();
+    let mut prefixes = vec!["./".to_owned()];
+    prefixes.extend((0..4096).map(|i| format!("src/file-{i}.rs")));
+    let query = SearchQuery::new("needle", cwd, 10).with_path_filters(prefixes, [".rs"]);
+    ROOT_DIR_PROBES.set(0);
+    let command = build_rg_command(&query);
+    assert_eq!(command.get_args().last(), Some(std::ffi::OsStr::new(".")));
+    assert!(query.matches_path("tests/shared.rs"));
+    assert!(!query.matches_path("tests/shared.md"));
+    eprintln!("redundant root directory probes: {}", ROOT_DIR_PROBES.get());
+    assert_eq!(ROOT_DIR_PROBES.get(), 0);
+}
+
 fn search_roots(query: &SearchQuery) -> Vec<PathBuf> {
-    let roots = query
-        .starts_with
-        .iter()
-        .filter_map(|prefix| {
-            let path = safe_relative_root(prefix)?;
-            // A prefix is a predicate, not necessarily an existing path.
-            // Only a trailing slash permits narrowing to that directory;
-            // otherwise siblings with the same filename prefix also match.
-            let mut root = if prefix.ends_with('/') {
-                path.as_path()
-            } else {
-                path.parent()?
-            };
-            while !root.as_os_str().is_empty() && !query.cwd.join(root).is_dir() {
-                root = root.parent()?;
-            }
-            Some(if root.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                root.to_path_buf()
-            })
+    let candidates = query.starts_with.iter().filter_map(|prefix| {
+        let path = safe_relative_root(prefix)?;
+        // A prefix is a predicate, not necessarily an existing path.
+        // Only a trailing slash permits narrowing to that directory;
+        // otherwise siblings with the same filename prefix also match.
+        let mut root = if prefix.ends_with('/') {
+            path.as_path()
+        } else {
+            path.parent()?
+        };
+        while !root.as_os_str().is_empty()
+            && root != Path::new(".")
+            && !existing_search_directory(&query.cwd, root)
+        {
+            root = root.parent()?;
+        }
+        Some(if root.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            root.to_path_buf()
         })
-        .collect::<std::collections::BTreeSet<_>>();
-    if roots.is_empty() || roots.contains(Path::new(".")) {
+    });
+    let mut roots = std::collections::BTreeSet::new();
+    for root in candidates {
+        // All subsequent advisory roots are already covered. Literal
+        // prefix/suffix checks still run independently on each match.
+        if root == Path::new(".") {
+            return vec![root];
+        }
+        roots.insert(root);
+    }
+    if roots.is_empty() {
         return vec![PathBuf::from(".")];
     }
     // Paths sort by component: all descendants of a retained root precede
@@ -154,14 +194,49 @@ fn run_rg_limited(
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static PATH_FILTER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn search_path_matches(query: &SearchQuery, path: &str) -> bool {
+    #[cfg(test)]
+    PATH_FILTER_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    query.matches_path(path)
+}
+
 fn read_rg_matches(
     reader: impl BufRead,
     query: &SearchQuery,
 ) -> std::io::Result<(Vec<ContextChunk>, bool)> {
     let mut chunks = Vec::new();
+    // rg commonly emits a run of matches for the same file. For a large
+    // filter list, remember one verdict per search rather than re-evaluating
+    // every predicate in that run. Short lists need no cache allocation.
+    let cache_paths = query
+        .starts_with
+        .len()
+        .saturating_add(query.ends_with.len())
+        >= 8;
+    let mut previous_path: Option<(String, bool)> = None;
     // Limit scratch retained between reads, not the line being read.
     let count = rg_capture::visit_bounded_lines(reader, query.max_results, 8 * 1024, |line| {
-        let Some(chunk) = parse_rg_match(line, |path| query.matches_path(path)) else {
+        let Some(chunk) = parse_rg_match(line, |path| {
+            if cache_paths && path.len() <= 4096 {
+                if let Some((previous, matched)) = &previous_path
+                    && previous == path
+                {
+                    return *matched;
+                }
+                let matched = search_path_matches(query, path);
+                let slot = previous_path.get_or_insert_with(|| (String::new(), false));
+                slot.0.clear();
+                slot.0.push_str(path);
+                slot.1 = matched;
+                return matched;
+            }
+            search_path_matches(query, path)
+        }) else {
             return false;
         };
         chunks.push(chunk);
@@ -171,9 +246,17 @@ fn read_rg_matches(
 }
 
 fn parse_rg_match(line: &str, matches_path: impl FnOnce(&str) -> bool) -> Option<ContextChunk> {
-    project_rg_match(match_wire::project(line).ok()?, matches_path)
+    let matched = match_wire::project(line).ok()??;
+    build_rg_match(
+        matched.path,
+        matched.line_number,
+        matched.text,
+        matches_path,
+    )
 }
 
+// Full JSON reference, used only by parity tests.
+#[cfg(test)]
 fn project_rg_match(
     mut event: Value,
     matches_path: impl FnOnce(&str) -> bool,
@@ -182,38 +265,55 @@ fn project_rg_match(
         return None;
     }
     let data = event.get_mut("data")?;
-    let Value::String(mut path) = data.get_mut("path")?.get_mut("text")?.take() else {
+    let Value::String(path) = data.get_mut("path")?.get_mut("text")?.take() else {
         return None;
     };
+    let line_number = data.get("line_number")?.as_u64()?;
+    let Value::String(content) = data.get_mut("lines")?.get_mut("text")?.take() else {
+        return None;
+    };
+    build_rg_match(path.into(), line_number, content.into(), matches_path)
+}
+
+fn build_rg_match(
+    path: Cow<'_, str>,
+    line_number: u64,
+    content: Cow<'_, str>,
+    matches_path: impl FnOnce(&str) -> bool,
+) -> Option<ContextChunk> {
     let normalized = normalize_rg_path(&path);
-    // Apply the same path filter before accessing the rest of the match.
     if !matches_path(normalized) {
         return None;
     }
     let prefix = path.len() - normalized.len();
-    let line_number = data.get("line_number")?.as_u64()?;
-    let Value::String(mut content) = data.get_mut("lines")?.get_mut("text")?.take() else {
-        return None;
-    };
-    // The output no longer needs the other JSON fields, such as submatches.
-    drop(event);
     let trimmed = content.trim_end_matches(['\n', '\r']);
-    let content = if trimmed.chars().nth(2000).is_some() {
+    let content = if trimmed.chars().nth(MATCH_LINE_MAX_CHARS).is_some() {
         drop(content);
-        "[Omitted long matching line]".to_owned()
+        OMITTED_MATCH_LINE.to_owned()
     } else {
-        content.truncate(trimmed.len());
-        // Reuse the allocation after stripping a normal LF/CRLF, but never
-        // retain more than two unused bytes in the returned content.
-        if content.capacity() - content.len() > 2 {
-            content.into_boxed_str().into_string()
-        } else {
-            content
+        let trimmed_len = trimmed.len();
+        match content {
+            Cow::Borrowed(_) => trimmed.to_owned(),
+            Cow::Owned(mut text) => {
+                text.truncate(trimmed_len);
+                // Reuse a decoded string after stripping a normal LF/CRLF.
+                if text.capacity() - text.len() > 2 {
+                    text.into_boxed_str().into_string()
+                } else {
+                    text
+                }
+            }
         }
     };
-    if prefix != 0 {
-        drop(path.drain(..prefix));
-    }
+    let path = match path {
+        Cow::Borrowed(_) => normalized.to_owned(),
+        Cow::Owned(mut path) => {
+            if prefix != 0 {
+                drop(path.drain(..prefix));
+            }
+            path
+        }
+    };
     Some(
         ContextChunk::new("rg", content)
             .with_path(path.into())

@@ -136,14 +136,20 @@ impl StreamingPatchParser {
     }
 
     pub fn push_delta(&mut self, delta: &str) -> Result<&[Hunk], ParseError> {
-        for ch in delta.chars() {
-            if ch == '\n' {
-                let mut line = std::mem::take(&mut self.line_buffer);
-                line.truncate(line.strip_suffix('\r').map_or(line.len(), str::len));
-                self.line_number += 1;
-                self.process_line(&line)?;
+        for piece in delta.split_inclusive('\n') {
+            let Some(line) = piece.strip_suffix('\n') else {
+                self.line_buffer.push_str(piece);
+                break;
+            };
+            self.line_number += 1;
+            if self.line_buffer.is_empty() {
+                // Most lines arrive complete. Borrow the delta directly
+                // and allocate scratch only for fragments spanning deltas.
+                self.process_line(line.strip_suffix('\r').unwrap_or(line))?;
             } else {
-                self.line_buffer.push(ch);
+                let mut buffered = std::mem::take(&mut self.line_buffer);
+                buffered.push_str(line);
+                self.process_line(buffered.strip_suffix('\r').unwrap_or(&buffered))?;
             }
         }
 

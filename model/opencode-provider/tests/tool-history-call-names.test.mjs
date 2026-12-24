@@ -80,3 +80,27 @@ test("whole-history call shape is still checked before reading an image", async 
         syncBuiltinESMExports();
     }
 });
+
+test("reused call names do not cause a third pass over a stable long suffix", async t => {
+    const id = "reused";
+    let suffixReads = 0;
+    const suffixCount = 50_000;
+    const stable = [text("unrelated saved turn")];
+    stable[Symbol.iterator] = function () { suffixReads++; return Array.prototype.values.call(this); };
+    const trailing = row("User", stable);
+    const messages = [
+        row("Assistant", [call(id, "read")]),
+        row("Tool", [result(id, "read output")]),
+        row("Assistant", [call(id, "grep")]),
+        row("Tool", [result(id, "grep output")]),
+        ...Array(suffixCount).fill(trailing),
+        row("Assistant", [call(id, "grep")]),
+        row("Tool", [result(id, "late grep output")]),
+    ];
+    const projected = await toNativeRequest({ messages, instructions: [], tools: [],
+        response_format: "Text", tool_choice: "None", limits: {}, sampling: {}, cache: {} }, model);
+    assert.deepEqual(projected.messages.filter(message => message.role === "tool")
+        .flatMap(message => message.content).filter(part => part.type === "tool-result").map(part => part.name), ["read", "grep", "grep"]);
+    t.diagnostic("stable suffix row visits=" + suffixReads);
+    assert.equal(suffixReads, suffixCount); // the initial index still sees every row
+});

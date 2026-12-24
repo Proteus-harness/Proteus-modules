@@ -66,9 +66,13 @@ impl ToolModule for ReadFileTool {
         &self,
         call_json: String,
         context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
+        host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
         let (call, context) = parse_invocation(call_json, context_json)?;
+        let canceled = || err_result(&call.id, &call.name, "read_file canceled".to_owned());
+        if host.is_cancelled()? {
+            return canceled();
+        }
 
         let path_str = match required_string(&call.args, "path", &call.name) {
             Ok(p) => p,
@@ -118,16 +122,17 @@ impl ToolModule for ReadFileTool {
                     ),
                 );
             }
-            let content = match read_full(&path, metadata_res.len()) {
-                Ok(c) => c,
-                Err(e) => {
-                    return err_result(
-                        &call.id,
-                        &call.name,
-                        format!("failed to read {}: {e}", path.display()),
-                    );
-                }
-            };
+            let content =
+                match read_full_cancellable(&path, metadata_res.len(), || host.is_cancelled()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return err_result(
+                            &call.id,
+                            &call.name,
+                            format!("failed to read {}: {e}", path.display()),
+                        );
+                    }
+                };
             let total_lines = content.lines().count();
             (
                 content,
@@ -139,11 +144,14 @@ impl ToolModule for ReadFileTool {
                 }),
             )
         } else {
-            match render_read_output_streaming(&path, options) {
+            match render_read_output_streaming_cancellable(&path, options, || host.is_cancelled()) {
                 Ok(rendered) => rendered,
                 Err(error) => return err_result(&call.id, &call.name, error),
             }
         };
+        if host.is_cancelled()? {
+            return canceled();
+        }
         ok_result(&call.id, &call.name, output, metadata)
     }
 }
@@ -172,26 +180,141 @@ impl ReadOptions {
     }
 }
 
+struct FullReadCheck<F> {
+    file: File,
+    remaining: usize,
+    is_cancelled: F,
+}
+
+const FULL_CANCEL_INTERVAL: usize = 64 * 1024;
+
+impl<F: FnMut() -> Result<bool, ProcessModuleError>> Read for FullReadCheck<F> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        // Bound physical reads even though whole-file mode bypasses BufReader.
+        // Cancellation is not Interrupted: read_to_end would otherwise retry it.
+        if self.remaining == 0 {
+            if (self.is_cancelled)().map_err(std::io::Error::other)? {
+                return Err(std::io::Error::other("read_file canceled"));
+            }
+            self.remaining = FULL_CANCEL_INTERVAL;
+        }
+        let allowed = output.len().min(self.remaining);
+        let bytes = self.file.read(&mut output[..allowed])?;
+        self.remaining -= bytes;
+        #[cfg(test)]
+        FULL_READ_BYTES.with(|count| count.set(count.get() + bytes));
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
 fn read_full(path: &Path, size_hint: u64) -> Result<String, String> {
+    read_full_cancellable(path, size_hint, || Ok(false))
+}
+
+fn read_full_cancellable(
+    path: &Path,
+    size_hint: u64,
+    mut is_cancelled: impl FnMut() -> Result<bool, ProcessModuleError>,
+) -> Result<String, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
-    // The admitted stat size is only an allocation hint. The bounded read
-    // still checks the stream's actual length, including files that grew.
-    let mut bytes = Vec::with_capacity(size_hint.min(MAX_READ_FILE_BYTES) as usize);
-    file.take(MAX_READ_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    let mut checked = FullReadCheck {
+        file,
+        remaining: FULL_CANCEL_INTERVAL,
+        is_cancelled: &mut is_cancelled,
+    }
+    .take(MAX_READ_FILE_BYTES + 1);
+    // Reserve the overflow probe alongside an accurate stat hint so a file
+    // exactly at the limit does not double its allocation to check EOF.
+    let mut bytes = Vec::with_capacity(size_hint.min(MAX_READ_FILE_BYTES) as usize + 1);
+    checked.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_READ_FILE_BYTES {
         return Err("file grew beyond the 2 MiB read budget; use start_line and limit".into());
+    }
+    if is_cancelled().map_err(|e| e.to_string())? {
+        return Err("read_file canceled".into());
     }
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
+#[test]
+fn stop_during_whole_file_read_does_not_finish_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.txt");
+    let expected = "я".repeat(MAX_READ_FILE_BYTES as usize / 2);
+    std::fs::write(&path, &expected).unwrap();
+    FULL_READ_BYTES.with(|count| count.set(0));
+    let error = read_full_cancellable(&path, MAX_READ_FILE_BYTES, || Ok(true)).unwrap_err();
+    let bytes = FULL_READ_BYTES.with(std::cell::Cell::get);
+    eprintln!("whole file bytes read before Stop: {bytes}");
+    assert_eq!(error, "read_file canceled");
+    assert_eq!(bytes, 64 * 1024);
+    let output = read_full(&path, MAX_READ_FILE_BYTES).unwrap();
+    assert_eq!(output, expected);
+    assert!(output.capacity() <= MAX_READ_FILE_BYTES as usize + 1);
+
+    std::fs::write(&path, format!("{expected}!")).unwrap();
+    assert!(
+        read_full(&path, MAX_READ_FILE_BYTES)
+            .unwrap_err()
+            .contains("grew beyond")
+    );
+}
+
+#[cfg(test)]
 fn render_read_output_streaming(
     path: &Path,
     options: ReadOptions,
 ) -> Result<(String, serde_json::Value), String> {
+    render_read_output_streaming_cancellable(path, options, || Ok(false))
+}
+
+const RANGE_CANCEL_INTERVAL: usize = 64 * 1024;
+
+fn render_read_output_streaming_cancellable(
+    path: &Path,
+    options: ReadOptions,
+    is_cancelled: impl FnMut() -> Result<bool, ProcessModuleError>,
+) -> Result<(String, serde_json::Value), String> {
     let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    render_range(BufReader::new(file), path, options)
+
+    struct CheckedReader<F> {
+        file: File,
+        remaining: usize,
+        is_cancelled: F,
+    }
+    impl<F: FnMut() -> Result<bool, ProcessModuleError>> Read for CheckedReader<F> {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                if (self.is_cancelled)().map_err(std::io::Error::other)? {
+                    // Do not use Interrupted: BufRead operations would retry it.
+                    return Err(std::io::Error::other("read_file canceled"));
+                }
+                self.remaining = RANGE_CANCEL_INTERVAL;
+            }
+            let limit = output.len().min(self.remaining);
+            let n = self.file.read(&mut output[..limit])?;
+            self.remaining -= n;
+            #[cfg(test)]
+            RANGE_READ_BYTES.with(|bytes| bytes.set(bytes.get() + n));
+            Ok(n)
+        }
+    }
+    // Check actual file reads so a single long line and skipped prefixes
+    // obey the same cancellation interval.
+    let reader = CheckedReader {
+        file,
+        remaining: RANGE_CANCEL_INTERVAL,
+        is_cancelled,
+    };
+    render_range(BufReader::new(reader), path, options)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PEAK_SELECTED_LINE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RANGE_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn render_range(
@@ -221,30 +344,56 @@ fn render_range(
         let allowance = remaining_scan.min(MAX_READ_FILE_BYTES + 1);
         let read_error = |e| format!("failed to read {}: {e}", path.display());
         if scanned_lines + 1 < start_line {
-            let (read, complete) =
-                skip_range_line(&mut reader, allowance as usize).map_err(read_error)?;
+            let (read, rows, complete) = skip_range_lines(
+                &mut reader,
+                allowance as usize,
+                start_line - scanned_lines - 1,
+            )
+            .map_err(read_error)?;
             scanned_bytes += read as u64;
             if read == 0 {
                 break None;
             }
-            scanned_lines += 1;
+            scanned_lines += rows;
             if !complete {
                 break Some("line_budget");
             }
             continue;
         }
+        if options.line_numbers {
+            prefix.clear();
+            write!(prefix, "{}\t", scanned_lines + 1).expect("writing to String is infallible");
+        }
+        let available = (MAX_READ_FILE_BYTES as usize)
+            .saturating_sub(output.len() + prefix.len() + separator.len());
         line.clear();
-        let read = reader
+        // Keep at most the returnable prefix plus both possible delimiter
+        // bytes. The rest of this line still counts toward the same scan cap.
+        let retained_limit = allowance.min(available as u64 + 2);
+        let prefix_read = reader
             .by_ref()
-            .take(allowance)
+            .take(retained_limit)
             .read_until(b'\n', &mut line)
             .map_err(read_error)?;
+        let (skipped, complete) = if prefix_read as u64 == retained_limit
+            && retained_limit < allowance
+            && !line.ends_with(b"\n")
+        {
+            let (bytes, _, complete) =
+                skip_range_lines(&mut reader, (allowance - retained_limit) as usize, 1)
+                    .map_err(read_error)?;
+            (bytes, complete)
+        } else {
+            (0, line.ends_with(b"\n") || (prefix_read as u64) < allowance)
+        };
+        #[cfg(test)]
+        PEAK_SELECTED_LINE.with(|peak| peak.set(peak.get().max(line.len())));
+        let read = prefix_read + skipped;
         scanned_bytes += read as u64;
         if read == 0 {
             break None;
         }
         scanned_lines += 1;
-        let complete = line.ends_with(b"\n") || read < allowance as usize;
         let line_ending = if line.ends_with(b"\n") {
             line.pop();
             if line.ends_with(b"\r") {
@@ -256,17 +405,11 @@ fn render_range(
         } else {
             ""
         };
-        if options.line_numbers {
-            prefix.clear();
-            write!(prefix, "{scanned_lines}\t").expect("writing to String is infallible");
-        }
-        let available = (MAX_READ_FILE_BYTES as usize)
-            .saturating_sub(output.len() + prefix.len() + separator.len());
         if available == 0 {
             break Some("output_budget");
         }
         let end = line.len().min(available);
-        let text = decode_read_bytes(&line[..end], end < line.len() || !complete)
+        let text = decode_read_bytes(&line[..end], end < line.len() || skipped != 0 || !complete)
             .map_err(|error| format!("invalid UTF-8 in {}: {error}", path.display()))?;
         let end = text.len();
         output.push_str(separator);
@@ -280,7 +423,7 @@ fn render_range(
         } else {
             line_ending
         };
-        if end < line.len() || !complete {
+        if end < line.len() || skipped != 0 || !complete {
             break Some("output_budget");
         }
         // A complete row without LF means read_until already observed EOF.
@@ -315,9 +458,13 @@ fn render_range(
     ))
 }
 
-/// Consume one unselected line without retaining its bytes. Reaching the
-/// allowance without LF is a budget cut even if that byte was also at EOF.
-fn skip_range_line(reader: &mut impl BufRead, allowance: usize) -> std::io::Result<(usize, bool)> {
+/// Skip complete prefix lines without retaining them. If the first line
+/// spans buffers, finish it under the existing single-line allowance.
+fn skip_range_lines(
+    reader: &mut impl BufRead,
+    allowance: usize,
+    row_limit: usize,
+) -> std::io::Result<(usize, usize, bool)> {
     let mut read = 0;
     while read < allowance {
         let available = match reader.fill_buf() {
@@ -326,18 +473,28 @@ fn skip_range_line(reader: &mut impl BufRead, allowance: usize) -> std::io::Resu
             Err(error) => return Err(error),
         };
         if available.is_empty() {
-            return Ok((read, true));
+            return Ok((read, usize::from(read != 0), true));
         }
+        // Restrict the whole batch to one allowance. This preserves both
+        // the scan budget and the per-line maximum for each completed row.
         let bytes = &available[..available.len().min(allowance - read)];
-        let delimiter = memchr::memchr(b'\n', bytes);
+        let (rows, delimiter) = if read == 0 && row_limit > 1 {
+            memchr::memchr_iter(b'\n', bytes)
+                .take(row_limit)
+                .fold((0, None), |(rows, _), end| (rows + 1, Some(end)))
+        } else {
+            let end = memchr::memchr(b'\n', bytes);
+            (usize::from(end.is_some()), end)
+        };
         let consumed = delimiter.map_or(bytes.len(), |end| end + 1);
         reader.consume(consumed);
         read += consumed;
         if delimiter.is_some() {
-            return Ok((read, true));
+            return Ok((read, rows, true));
         }
     }
-    Ok((read, false))
+    // The allowance ended inside a line even if it also happened to be EOF.
+    Ok((read, usize::from(read != 0), false))
 }
 
 #[cfg(test)]

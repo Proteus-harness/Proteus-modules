@@ -37,8 +37,12 @@ pub(super) fn read_blob(
         }
     };
     let (_, path) = locate_blob(&session, &sha256, expected.unwrap_or(0))?;
-    let bytes =
-        crate::io::bounded_read_with_size_hint(&path, maximum as usize, BLOB_READ_HINT_MAX_BYTES)?;
+    let bytes = record_store::object_io::cancellable_bounded_read(
+        &path,
+        maximum as usize,
+        BLOB_READ_HINT_MAX_BYTES,
+        cancelled,
+    )?;
     // Do not hash or encode a payload abandoned during the bounded file read.
     ensure!(!cancelled(), "storage read canceled");
     let len = bytes.len() as u64;
@@ -47,7 +51,7 @@ pub(super) fn read_blob(
         mismatch
     );
     ensure!(!cancelled(), "storage read canceled");
-    let data_base64 = encode_verified_blob(bytes);
+    let data_base64 = encode_verified_blob(bytes, cancelled)?;
     ensure!(!cancelled(), "storage read canceled");
     Ok(SessionStorageResponse::BlobData {
         blob: StorageBlobRef { sha256, bytes: len },
@@ -62,23 +66,34 @@ const BLOB_READ_HINT_MAX_BYTES: usize = 5 * 1024 * 1024;
 const BASE64_REUSE_MIN: usize = 256 * 1024;
 const BASE64_INPUT_BLOCK: usize = 3 * 4096;
 
-fn encode_verified_blob(mut bytes: Vec<u8>) -> String {
+fn encode_verified_blob(mut bytes: Vec<u8>, cancelled: &dyn Fn() -> bool) -> Result<String> {
     let len = bytes.len();
     if len < BASE64_REUSE_MIN {
-        return STANDARD.encode(bytes);
+        return Ok(STANDARD.encode(bytes));
     }
 
     let encoded_len = base64::encoded_len(len, true).expect("bounded blob's Base64 length");
     bytes.reserve_exact(encoded_len - len);
     bytes.resize(encoded_len, 0);
-    encode_prefix(&mut bytes, len);
-    String::from_utf8(bytes.into_boxed_slice().into_vec()).expect("standard Base64 emits ASCII")
+    ensure!(
+        !encode_prefix(&mut bytes, len, cancelled),
+        "storage read canceled"
+    );
+    Ok(
+        String::from_utf8(bytes.into_boxed_slice().into_vec())
+            .expect("standard Base64 emits ASCII"),
+    )
 }
 
-fn encode_prefix(bytes: &mut [u8], len: usize) {
+// False means the complete prefix was encoded. Partial staged bytes are
+// disposable on a canceled ReadBlob; the upload error path never cancels.
+fn encode_prefix(bytes: &mut [u8], len: usize, cancelled: impl Fn() -> bool) -> bool {
     let mut scratch = [0; BASE64_INPUT_BLOCK];
     let mut end = len;
     while end != 0 {
+        if cancelled() {
+            return true;
+        }
         // Aligned input blocks begin on a 3-to-4 boundary. Walk backward so
         // expanding a block never overwrites the remaining input.
         let start = (end - 1) / BASE64_INPUT_BLOCK * BASE64_INPUT_BLOCK;
@@ -95,6 +110,7 @@ fn encode_prefix(bytes: &mut [u8], len: usize) {
         encoded.expect("computed padded Base64 output fits");
         end = start;
     }
+    false
 }
 
 // A PutBlob request already owns a buffer larger than its decoded body.
@@ -128,7 +144,7 @@ fn decode_blob(data: String) -> Result<Vec<u8>, base64::DecodeError> {
             _ => {
                 // Padding is legal only at EOF. Restore the full, unpadded
                 // prefix and let the original decoder report the exact error.
-                encode_prefix(&mut bytes[..start], written);
+                encode_prefix(&mut bytes[..start], written, || false);
                 return STANDARD.decode(bytes);
             }
         }
@@ -383,6 +399,51 @@ mod tests {
     }
 
     #[test]
+    fn blob_read_observes_stop_before_finishing_a_large_file() {
+        let f = Fixture::new(BackendKind::Jsonl);
+        let session = f.descriptor.session.clone();
+        let bytes = vec![b'x'; 4 * 1024 * 1024];
+        let sha = crate::io::sha256_hex(&bytes);
+        let (_, path) = locate_blob(&session, &sha, bytes.len() as u64).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let read = read_blob(
+            session.clone(),
+            sha.clone(),
+            ReadSize::Exact(bytes.len() as u64),
+            &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 6
+            },
+        );
+        eprintln!(
+            "large read canceled={}, polls={}",
+            read.is_err(),
+            polls.get()
+        );
+        assert_eq!(read.err().unwrap().to_string(), "storage read canceled");
+        assert_eq!(polls.get(), 6);
+
+        let read = read_blob(session, sha, ReadSize::Exact(bytes.len() as u64), &|| false).unwrap();
+        let SessionStorageResponse::BlobData { data_base64, .. } = read else {
+            panic!("expected BlobData");
+        };
+        assert_eq!(data_base64, STANDARD.encode(bytes));
+    }
+
+    #[test]
+    fn blob_encoding_checks_stop_between_aligned_blocks() {
+        let polls = std::cell::Cell::new(0);
+        let result = encode_verified_blob(vec![b'x'; 4 * 1024 * 1024], &|| {
+            polls.set(polls.get() + 1);
+            polls.get() == 3
+        });
+        assert_eq!(result.unwrap_err().to_string(), "storage read canceled");
+        assert_eq!(polls.get(), 3);
+    }
+
+    #[test]
     fn reused_base64_matches_standard_across_padding_and_block_boundaries() {
         for len in [
             0,
@@ -398,7 +459,7 @@ mod tests {
             let mut bytes = Vec::with_capacity(2 * len);
             bytes.extend((0..len).map(|index| (index.wrapping_mul(31) % 251) as u8));
             let expected = STANDARD.encode(&bytes);
-            let actual = encode_verified_blob(bytes);
+            let actual = encode_verified_blob(bytes, &|| false).unwrap();
             assert_eq!(actual, expected);
             assert_eq!(
                 decode_blob(expected).unwrap(),

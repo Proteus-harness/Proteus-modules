@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import { getEventListeners } from "node:events";
 import { createHook } from "node:async_hooks";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { toolBarrier } from "../dispatch.mjs";
@@ -133,4 +134,90 @@ test("parallel rejection and later fences still preserve progress and ordering",
     assert.deepEqual(queued, ["earlier", "first", "second", "later", "third", "fourth"]);
     assert.deepEqual(results.map(r => r.status),
         ["rejected", "fulfilled", "rejected", "fulfilled", "fulfilled", "fulfilled"]);
+});
+
+test("a serial fence does not retain a consumed fast tool result while another stays active", () => {
+    const source = new URL("../dispatch.mjs", import.meta.url).href;
+    const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "--eval", `
+        import assert from "node:assert/strict";
+        import { setImmediate as turn } from "node:timers/promises";
+        import { toolBarrier } from ${JSON.stringify(source)};
+        const dispatch = toolBarrier([{name:"parallel", supports_parallel_tool_calls:true}], new AbortController().signal);
+        const gate = Promise.withResolvers();
+        let kept;
+        let serialStarts = 0;
+        const slow = dispatch({ name: "parallel" }, () => gate.promise);
+        let fast = dispatch({ name: "parallel" }, () => {
+            const result = { output: "tool result λ🧭".repeat(500_000) };
+            kept = new WeakRef(result);
+            return result;
+        });
+        const serial = dispatch({ name: "serial" }, () => ++serialStarts);
+        try {
+            assert.ok((await fast).output.startsWith("tool result "));
+            fast = undefined;
+            let collected = false;
+            for (let attempt = 0; attempt < 5; attempt++) {
+                await turn();
+                gc();
+                if (kept.deref() === undefined) { collected = true; break; }
+            }
+            console.log("earlier result collected before slow tool finishes:", collected);
+            assert.equal(serialStarts, 0);
+            assert.ok(collected);
+        } finally {
+            gate.resolve("slow result");
+            assert.equal(await slow, "slow result");
+            assert.equal(await serial, 1);
+        }
+    `], { encoding: "utf8", timeout: 5000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stdout + child.stderr);
+});
+
+test("a finished serial task's value is not retained by an active step fence", t => {
+    const source = new URL("../dispatch.mjs", import.meta.url).href;
+    const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "--eval", `
+        import assert from "node:assert/strict";
+        import { setImmediate as turn } from "node:timers/promises";
+        import { toolBarrier } from ${JSON.stringify(source)};
+        const dispatch = toolBarrier([{name:"parallel", supports_parallel_tool_calls:true}], new AbortController().signal);
+        const ready = Promise.withResolvers();
+        const gate = Promise.withResolvers();
+        let kept;
+        let serial = dispatch({ name: "serial" }, () => {
+            const result = { output: "earlier tool result", body: new Uint8Array(1024 * 1024) };
+            kept = new WeakRef(result);
+            return result;
+        });
+        const active = dispatch({ name: "parallel" }, () => {
+            ready.resolve();
+            return gate.promise;
+        });
+        async function consume(task) {
+            const result = await task;
+            assert.equal(result.output, "earlier tool result");
+            assert.equal(result.body.byteLength, 1024 * 1024);
+        }
+        await consume(serial);
+        serial = undefined;
+        await ready.promise;
+        let collected = false;
+        try {
+            for (let attempt = 0; attempt < 5; attempt++) {
+                await turn();
+                gc();
+                if (kept.deref() === undefined) { collected = true; break; }
+            }
+            console.log("serial result collected while a later call is active:", collected);
+            assert.ok(collected);
+        } finally {
+            gate.resolve("parallel completed");
+            assert.equal(await active, "parallel completed");
+            assert.equal(await dispatch({ name: "serial" }, () => "next serial"), "next serial");
+        }
+    `], { encoding: "utf8", timeout: 5000 });
+    assert.ifError(child.error);
+    t.diagnostic(child.stdout.trim());
+    assert.equal(child.status, 0, child.stdout + child.stderr);
 });

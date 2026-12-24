@@ -16,6 +16,11 @@ use crate::util::{
 
 const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MATERIALIZED_EDIT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub struct EditFileTool;
 
 impl ToolModule for EditFileTool {
@@ -170,10 +175,15 @@ impl ToolModule for EditFileTool {
             Ok(file) => file,
             Err(error) => return err_result(&call.id, &call.name, error),
         };
-        let written = if replacements > 1 && new_string.len() <= old_string.len() {
-            // Для плотных нерастущих замен результат не больше входа; один
-            // write_all оставляет быстрый стандартный replace на этом пути.
-            target.write_all(content.replace(old_string, new_string).as_bytes())
+        // Sparse edits in large documents can write the borrowed spans
+        // directly. Retain the materialized path for dense, non-growing edits.
+        let sparse_large = bytes_written >= 256 * 1024 && replacements <= 32;
+        let written = if replacements > 1 && new_string.len() <= old_string.len() && !sparse_large {
+            // A dense, non-growing edit can efficiently coalesce all its writes.
+            let replaced = content.replace(old_string, new_string);
+            #[cfg(test)]
+            MATERIALIZED_EDIT_BYTES.with(|bytes| bytes.set(replaced.len()));
+            target.write_all(replaced.as_bytes())
         } else {
             write_replacements(
                 &mut target,

@@ -1,6 +1,7 @@
 import { setImmediate as yieldIO } from "node:timers/promises";
 import { LanguageModel } from "@opencode/ai";
 import { nativeModelRef } from "./native-identity.mjs";
+import { compactionToolResultIndex } from "./tool-result-index.mjs";
 import { nativeSystemPrompt } from "./system-prompt.mjs";
 import { isAssistantDisplayRecord } from "../../components/model-runtime-js/context.mjs";
 import { compactionToolContent, nativeToolDefinition } from "../../components/model-runtime-js/opencode/tools.mjs";
@@ -10,18 +11,40 @@ export function textParts(message) {
     const single = Array.isArray(parts) && parts.length === 1 ? parts[0]?.payload?.Text?.text : undefined;
     if (typeof single === "string") return single;
     const fragments = [];
-    message.parts.forEach(({ payload }) => {
-        if (payload.Text) fragments.push(payload.Text.text);
-        else if (payload.Context) fragments.push(payload.Context.chunk.content ?? "");
-        else if (payload.FileRef) fragments.push(payload.FileRef.content ?? `[File: ${payload.FileRef.path}]`);
-        else if (payload.Reasoning || payload.ReasoningSummary) fragments.push((payload.Reasoning ?? payload.ReasoningSummary).text);
-        else if (!isAssistantDisplayRecord(message, payload) && !(payload.Opaque || payload.ToolCall || payload.ToolResult || payload.Image))
-            throw new Error(`Unsupported OpenCode compaction part ${Object.keys(payload).join(",")}`);
-    });
+    message.parts.forEach(({ payload }) => appendTextFragment(message, fragments, payload));
     return fragments.join("\n");
 }
 
+function appendTextFragment(message, fragments, payload) {
+    if (payload.Text) fragments.push(payload.Text.text);
+    else if (payload.Context) fragments.push(payload.Context.chunk.content ?? "");
+    else if (payload.FileRef) fragments.push(payload.FileRef.content ?? `[File: ${payload.FileRef.path}]`);
+    else if (payload.Reasoning || payload.ReasoningSummary) fragments.push((payload.Reasoning ?? payload.ReasoningSummary).text);
+    else if (!isAssistantDisplayRecord(message, payload) && !(payload.Opaque || payload.ToolCall || payload.ToolResult || payload.Image))
+        throw new Error(`Unsupported OpenCode compaction part ${Object.keys(payload).join(",")}`);
+}
+
 const projectionBatch = 1024;
+
+async function visitWide(parts, visit, signal, start = 0, length = parts.length) {
+    for (let i = start; i < length; i++) {
+        if (i !== 0 && i % projectionBatch === 0) {
+            await yieldIO();
+            signal.throwIfAborted();
+        }
+        // Preserve forEach's sparse positions for reverse result lookup.
+        if (i in parts) {
+            const pending = visit(parts[i], i);
+            if (pending) await pending;
+        }
+    }
+}
+
+async function wideTextParts(message, signal) {
+    const fragments = [];
+    await visitWide(message.parts, ({ payload }) => appendTextFragment(message, fragments, payload), signal);
+    return fragments.join("\n");
+}
 
 /** Canonical -> native durable message shapes. No private database or HTTP. */
 export async function nativeContext(input, messages, config = {}, contextRow, signal) {
@@ -40,62 +63,57 @@ export async function nativeContext(input, messages, config = {}, contextRow, si
         cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
         ...((limits.native_compaction ?? ((providerID === "openai" || providerID === "openai-codex") && /^gpt-/.test(modelID))) ? { compaction: { type: "native" } } : {}),
     };
-    const results = new Map();
-    let position = 0;
-    {
-        // Index the last result between a call and the next occurrence of its
-        // id. Consuming the reverse match prevents reuse by an older call.
-        const pending = new Map();
-        for (let row = messages.length - 1; row >= 0; row--) {
-            if (signal && (messages.length - 1 - row) % projectionBatch === 0 && row !== messages.length - 1) {
-                await yieldIO();
-                signal.throwIfAborted();
-            }
-            if (!(row in messages)) continue;
-            const parts = messages[row].parts;
-            for (let part = parts.length - 1; part >= 0; part--, position++) {
-                if (!(part in parts)) continue;
-                const { payload } = parts[part];
-                if (payload.ToolResult) {
-                    const result = payload.ToolResult.result;
-                    if (!pending.has(result.call_id)) pending.set(result.call_id, result);
-                }
-                const call = payload.ToolCall?.call;
-                if (call && pending.has(call.id)) {
-                    results.set(position, pending.get(call.id));
-                    pending.delete(call.id);
-                }
-            }
-        }
-    }
+    let { results, position } = await compactionToolResultIndex(messages, signal);
     const native = [];
     function project(message, offset = 0) {
         const previous = message.metadata?.opencode_compaction;
         if (previous) { native.push({ ...previous, id: message.id, type: "compaction", status: "completed" }); return; }
         const common = { id: message.id, metadata: message.metadata ?? undefined };
+        const parts = message.parts;
+        const wide = signal && Array.isArray(parts) && parts.length > projectionBatch;
         if (message.role === "User") {
-            const parts = message.parts;
             const single = Array.isArray(parts) && parts.length === 1 ? parts[0]?.payload : undefined;
             const files = [];
+            const addFile = payload => {
+                if (!payload.Image) return;
+                const image = payload.Image.image;
+                if (typeof image.data !== "string") throw new Error("OpenCode compaction cannot read a non-inline image through a model callback");
+                files.push({ mime: image.mime_type, data: image.data, source: { type: "inline" } });
+            };
+            const finish = text => native.push({ ...common, type: "user", text, files });
+            if (wide) {
+                const fragments = [];
+                let textFailure;
+                return visitWide(parts, ({ payload }) => {
+                    addFile(payload);
+                    if (textFailure) return;
+                    try { appendTextFragment(message, fragments, payload); }
+                    catch (error) {
+                        // A later attachment error still takes precedence over
+                        // text validation, as in the old two-pass projection.
+                        textFailure = { error };
+                    }
+                }, signal).then(() => {
+                    if (textFailure) throw textFailure.error;
+                    finish(fragments.join("\n"));
+                });
+            }
             let text;
             if (typeof single?.Text?.text === "string" && !single.Image) {
                 // A normal text-only row has no attachments to inspect.
                 text = single.Text.text;
             } else {
-                parts.forEach(({ payload }) => {
-                    if (!payload.Image) return;
-                    const image = payload.Image.image;
-                    if (typeof image.data !== "string") throw new Error("OpenCode compaction cannot read a non-inline image through a model callback");
-                    files.push({ mime: image.mime_type, data: image.data, source: { type: "inline" } });
-                });
+                parts.forEach(({ payload }) => addFile(payload));
                 text = textParts(message);
             }
-            native.push({ ...common, type: "user", text, files });
+            finish(text);
         } else if (message.role === "System" || message.role === "Developer") {
-            native.push({ ...common, type: "system", text: textParts(message) });
+            const finish = text => native.push({ ...common, type: "system", text });
+            if (wide) return wideTextParts(message, signal).then(finish);
+            finish(textParts(message));
         } else if (message.role === "Assistant") {
             const content = [];
-            message.parts.forEach(({ payload }, index) => {
+            const append = ({ payload }, index) => {
                 if (payload.Text) { content.push({ type: "text", text: payload.Text.text }); return; }
                 if (payload.Reasoning || payload.ReasoningSummary) {
                     content.push({ type: "reasoning", text: (payload.Reasoning ?? payload.ReasoningSummary).text });
@@ -104,14 +122,31 @@ export async function nativeContext(input, messages, config = {}, contextRow, si
                 if (payload.Opaque || isAssistantDisplayRecord(message, payload)) return;
                 if (!payload.ToolCall) throw new Error("Unsupported assistant part in OpenCode compaction");
                 const call = payload.ToolCall.call, result = results.get(offset - index - 1);
-                const toolContent = result ? compactionToolContent(result) : [];
-                content.push({ type: "tool", id: call.id, name: call.name,
-                    state: result ? result.ok ? { status: "completed", input: call.args, content: toolContent } :
-                        { status: "error", input: call.args, content: toolContent, error: { message: result.error ?? result.output } } :
-                        { status: "pending", input: call.args } });
-            });
-            native.push({ ...common, type: "assistant", model: message.metadata?.opencode_model ?? ref, content,
+                const projectTool = toolContent => {
+                    content.push({ type: "tool", id: call.id, name: call.name,
+                        state: result ? result.ok ? { status: "completed", input: call.args, content: toolContent } :
+                            { status: "error", input: call.args, content: toolContent, error: { message: result.error ?? result.output } } :
+                            { status: "pending", input: call.args } });
+                };
+                if (signal && Array.isArray(result?.content) && result.content.length > projectionBatch) {
+                    return compactionToolContent(result,
+                        (blocks, visit) => visitWide(blocks, visit, signal)).then(projectTool);
+                }
+                projectTool(result ? compactionToolContent(result) : []);
+            };
+            const finish = () => native.push({ ...common, type: "assistant",
+                model: message.metadata?.opencode_model ?? ref, content,
                 ...(message.metadata?.opencode_tokens ? { tokens: message.metadata.opencode_tokens } : {}) });
+            if (wide) return visitWide(parts, append, signal).then(finish);
+            if (signal && Array.isArray(parts)) {
+                for (let i = 0, length = parts.length; i < length; i++) {
+                    if (!(i in parts)) continue;
+                    const pending = append(parts[i], i);
+                    if (pending) return pending.then(() =>
+                        visitWide(parts, append, signal, i + 1, length)).then(finish);
+                }
+            } else parts.forEach(append);
+            finish();
         } else if (message.role !== "Tool") throw new Error(`Unsupported canonical role ${message.role}`);
     }
     // Insert while projecting: no second history vector or new tool-result pass.
@@ -121,8 +156,12 @@ export async function nativeContext(input, messages, config = {}, contextRow, si
             await yieldIO();
             signal.throwIfAborted();
         }
-        if (contextRow?.anchor === index++) project(contextRow.msg);
-        project(message, position);
+        if (contextRow?.anchor === index++) {
+            const pending = project(contextRow.msg);
+            if (pending) await pending;
+        }
+        const pending = project(message, position);
+        if (pending) await pending;
         position -= message.parts.length;
     }
     const tools = { definitions: (request.tools ?? []).map(tool => nativeToolDefinition(tool, true)) };

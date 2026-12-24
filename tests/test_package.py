@@ -594,6 +594,36 @@ assert expected[0]['description'].encode('utf-8') in atomic.read_bytes()
                 self.assertEqual(zipped.read(entry), target.read_bytes())
                 self.assertEqual(entry.external_attr >> 16, target.stat().st_mode)
 
+    def test_zip_filters_provenance_names_before_building_paths_on_python_311(self):
+        item = self.packages["one"]
+        generated = item.implementation / "generated"
+        generated.mkdir()
+        for i in range(1_024):
+            (generated / f"item-{i}.rs").touch()
+        (generated / "NOTICE").write_bytes(b"generated notice")
+        (item.implementation / "UPSTREAM.md").write_bytes(b"source notice")
+        # Exercise the Python 3.11 capability set with the real public archive
+        # entry and ordinary files, without relying on wall-clock thresholds.
+        legacy_path = lambda value: Path(value)
+        rglob = Path.rglob
+        materialized = 0
+
+        def counting_rglob(root, pattern):
+            nonlocal materialized
+            for path in rglob(root, pattern):
+                materialized += 1
+                yield path
+
+        with patch.object(package, "Path", legacy_path), patch.object(Path, "rglob", counting_rglob):
+            archive = package.archive(item, self.outputs["one"], self.root / "dist", self.root)
+        with zipfile.ZipFile(archive) as zipped:
+            prefix = "share/modules/one/licenses/"
+            self.assertEqual(zipped.read(prefix + "generated/NOTICE"), b"generated notice")
+            self.assertEqual(zipped.read(prefix + "UPSTREAM.md"), b"source notice")
+            self.assertEqual(zipped.read(prefix + "LICENSE"), b"synthetic license")
+            self.assertFalse(any(name.endswith(".rs") for name in zipped.namelist()))
+        self.assertEqual(materialized, 0)
+
     def test_failed_index_or_zip_replace_preserves_previous_files_without_temporary(self):
         output = self.root / "dist"
         self.build(["one"])

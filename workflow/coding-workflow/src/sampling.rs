@@ -2,8 +2,8 @@
 //!
 //! Phase selection and history/tool-result ownership remain with the caller.
 use crate::{
-    host::{RequestStage, complete_model, emit_event},
-    output_text::output_text_from_rendered,
+    host::{RequestStage, complete_model, emit_event, ensure_not_cancelled},
+    output_text::fallback_text_from_reversed_messages,
     scaffold::{PersistentRepair, TurnScaffold},
     token_accounting::LastModelUsage,
     validation::validate_model_response,
@@ -101,6 +101,9 @@ pub(crate) fn sample_prepared(
         },
     )?;
     let response = complete_model(host, request, phase)?;
+    // A non-streaming completion may return after Stop. Its usage is still
+    // accounted for, but the answer must not reach validation or history.
+    ensure_not_cancelled(host)?;
     emit_event(
         host,
         &Event::ModelResponseReceived {
@@ -126,5 +129,7 @@ pub(crate) fn checkpoint_output_text(
         return Ok(text);
     }
     let start = turn.current_turn_messages_start;
-    Ok(turn.with_model(|messages| output_text_from_rendered(None, &messages[start..])))
+    Ok(fallback_text_from_reversed_messages(
+        turn.model_suffix_rev(start),
+    ))
 }

@@ -23,6 +23,8 @@ mod preparation;
 mod projection;
 mod results;
 use preparation::PendingPreparation;
+#[cfg(test)]
+pub(crate) use projection::MODEL_MATERIALIZATIONS;
 use projection::ModelDelta;
 
 use crate::history::current_user_index;

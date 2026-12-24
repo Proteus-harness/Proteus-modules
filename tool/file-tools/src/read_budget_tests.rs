@@ -205,3 +205,151 @@ fn long_skipped_lines_do_not_size_the_selected_line_scratch() {
         "skipped log content required a large allocation"
     );
 }
+
+#[test]
+fn ranged_read_does_not_retain_the_unreturnable_suffix_of_the_last_line() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("build.log");
+    let row = format!("{}\r\n", "x".repeat(4094));
+    let first = row.repeat(511);
+    let last = format!("{}\r\n", "я".repeat(800_000));
+    std::fs::write(&path, format!("{first}{last}")).unwrap();
+    PEAK_SELECTED_LINE.with(|peak| peak.set(0));
+    let (output, metadata) = render_read_output_streaming(
+        &path,
+        ReadOptions {
+            start_line: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected = format!("{first}{}", "я".repeat(2048));
+    assert!(output == expected);
+    assert_eq!(metadata["truncation_reason"], "output_budget");
+    assert_eq!(metadata["scanned_bytes"], first.len() + last.len());
+    assert_eq!(metadata["returned_lines"], 512);
+    let peak = PEAK_SELECTED_LINE.with(Cell::get);
+    println!("largest selected line scratch length = {peak}");
+    assert!(peak <= 4098);
+}
+
+#[test]
+fn deep_ranged_read_skips_short_prefix_rows_in_buffer_batches() {
+    struct BufferProbe<R> {
+        inner: R,
+        fills: usize,
+    }
+    impl<R: BufRead> Read for BufferProbe<R> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(bytes)
+        }
+    }
+    impl<R: BufRead> BufRead for BufferProbe<R> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.fills += 1;
+            self.inner.fill_buf()
+        }
+        fn consume(&mut self, count: usize) {
+            self.inner.consume(count);
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("build.log");
+    let skipped_rows = 65_536;
+    let prefix = "é\r\n".repeat(skipped_rows);
+    std::fs::write(&path, format!("{prefix}первая\r\nsecond\nignored")).unwrap();
+    let mut reader = BufferProbe {
+        inner: BufReader::with_capacity(256, File::open(&path).unwrap()),
+        fills: 0,
+    };
+    let (text, metadata) = render_range(
+        &mut reader,
+        &path,
+        ReadOptions {
+            start_line: Some(skipped_rows + 1),
+            limit: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(text, "первая\r\nsecond");
+    assert_eq!(metadata["returned_lines"], 2);
+    assert_eq!(
+        metadata["scanned_bytes"],
+        prefix.len() + "первая\r\nsecond\n".len()
+    );
+    assert_eq!(metadata["truncation_reason"], "line_limit");
+    println!("buffer requests for deep line range: {}", reader.fills);
+    assert!(reader.fills < 1_100);
+}
+
+#[test]
+fn read_file_stop_interrupts_a_deep_range_without_publishing_partial_text() {
+    use proteus_contracts::{
+        contracts::ExecutionAttribution,
+        domain::new_execution_id,
+        process_module::{ToolModuleHost, ToolModuleInvocationContext},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct Probe(AtomicUsize, usize);
+    impl ToolModuleHost for Probe {
+        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+            Ok(self.0.fetch_add(1, Relaxed) + 1 >= self.1)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("build.log");
+    let lines = 120_000;
+    let prefix = "build component compiling adequate rows for range test\r\n".repeat(lines);
+    std::fs::write(&path, format!("{prefix}last line 🧭")).unwrap();
+    let call = json!({"id":"read", "name":"read_file",
+        "args":{"path":"build.log", "start_line":lines + 1}});
+    let context = ToolModuleInvocationContext {
+        cwd: directory.path().to_path_buf(),
+        attribution: ExecutionAttribution::detached(new_execution_id()),
+        config: json!({}),
+        skills: Default::default(),
+    };
+    let run = |stop_at| {
+        let mut host = Probe(AtomicUsize::new(0), stop_at);
+        let wire = ReadFileTool
+            .invoke_json(
+                call.to_string(),
+                serde_json::to_string(&context).unwrap(),
+                &mut host,
+            )
+            .unwrap();
+        (
+            serde_json::from_str::<serde_json::Value>(&wire).unwrap(),
+            host.0.load(Relaxed),
+        )
+    };
+    RANGE_READ_BYTES.set(0);
+    let (stopped, polls) = run(2);
+    println!(
+        "cancel probes: {polls}; success: {}; range bytes: {}",
+        stopped["ok"],
+        RANGE_READ_BYTES.get()
+    );
+    assert_eq!(RANGE_READ_BYTES.get(), RANGE_CANCEL_INTERVAL);
+    assert_eq!(stopped["ok"], false);
+    assert_eq!(polls, 2);
+    assert!(
+        stopped["error"]
+            .as_str()
+            .unwrap()
+            .contains("read_file canceled")
+    );
+    assert!(!stopped["output"].as_str().unwrap().contains("last line"));
+    let (ordinary, polls) = run(usize::MAX);
+    assert_eq!(ordinary["ok"], true);
+    assert!(polls > 32);
+    assert_eq!(ordinary["output"], "last line 🧭");
+    assert_eq!(
+        ordinary["metadata"]["scanned_bytes"],
+        prefix.len() + "last line 🧭".len()
+    );
+}
