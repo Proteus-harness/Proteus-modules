@@ -88,11 +88,16 @@ impl std::fmt::Debug for Pool {
     }
 }
 
+// Responses caps the lifetime of a connection independently of activity. Leave
+// headroom for the next generation, but never interrupt a running response.
+const MAX_REUSE_AGE: Duration = Duration::from_secs(55 * 60);
+
 pub(super) struct Socket {
     scope: Scope,
     headers: HeaderMap,
     wire: Wire,
     prefix: Option<Prefix>,
+    opened: Instant,
     touched: Instant,
 }
 
@@ -107,7 +112,8 @@ impl Parked {
     fn new(mut socket: Socket) -> Self {
         let (wake, mut request) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let expiry = tokio::time::sleep(Duration::from_secs(300));
+            let remaining = MAX_REUSE_AGE.saturating_sub(socket.opened.elapsed());
+            let expiry = tokio::time::sleep(remaining.min(Duration::from_secs(300)));
             tokio::pin!(expiry);
             loop {
                 tokio::select! {
@@ -198,11 +204,13 @@ impl Pool {
             && let Some(mut socket) = parked.take().await
             && socket.scope == scope
             && socket.headers == headers
+            && socket.opened.elapsed() < MAX_REUSE_AGE
             && socket.ready().await
         {
             return Some(socket);
         }
         // Only the upgrade is replayable over HTTP. Never retry an ambiguous send.
+        let opened = Instant::now();
         let Ok(Ok(wire)) =
             tokio::time::timeout(Duration::from_secs(3), connect(&client.base_url, &headers)).await
         else {
@@ -214,6 +222,7 @@ impl Pool {
             headers,
             wire,
             prefix: None,
+            opened,
             touched: Instant::now(),
         })
     }
@@ -305,6 +314,16 @@ impl Socket {
                         break;
                     }
                 };
+                if connection_limit(&frame) {
+                    // Not an overload. Discard this connection and its prefix; let
+                    // the workflow checkpoint any completed tools before retrying
+                    // with fresh credentials. Don't replay response.create here.
+                    yield Ok(ModelStreamEvent::Error { failure: ModelFailure::new(
+                        ModelFailureKind::StreamDisconnected,
+                        "Responses WebSocket connection lifetime reached".to_owned(),
+                    ) });
+                    break;
+                }
                 if let Some(original) = full.take() && missing_reference(&frame) {
                     let retry = serde_json::to_string(&original).expect("JSON value");
                     drop(original);
@@ -332,6 +351,24 @@ impl Socket {
         Ok(Box::pin(events))
     }
 }
+
+fn connection_limit(frame: &str) -> bool {
+    const CODE: &str = "websocket_connection_limit_reached";
+    const NOTICE: &str = "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.";
+    if !frame.contains(CODE) && !frame.contains(NOTICE) {
+        return false;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(frame) else {
+        return false;
+    };
+    let error = match event["type"].as_str() {
+        Some("error" | "response.error") => event.get("error").unwrap_or(&event),
+        Some("response.failed") => &event["response"]["error"],
+        _ => return false,
+    };
+    error["code"] == CODE || (error["code"].is_null() && error["message"] == NOTICE)
+}
+
 fn missing_reference(frame: &str) -> bool {
     frame.contains("previous_response_not_found")
         && serde_json::from_str::<Value>(frame).is_ok_and(|v| {

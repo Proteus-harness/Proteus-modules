@@ -397,3 +397,95 @@ async fn overloaded_gateway() {
     server.await.unwrap();
     assert_eq!(pool.cooldown.lock().unwrap().overload_delay, Duration::ZERO);
 }
+
+#[tokio::test]
+async fn recent_traffic_does_not_extend_connection_lifetime() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = client(&listener);
+    let server = tokio::spawn(async move {
+        let mut s = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        next(&mut s).await;
+        finish(&mut s, "before").await;
+        // Reusing the old connection must not race the parked socket's timer.
+        assert!(!matches!(s.next().await, Some(Ok(Message::Text(_)))));
+        let mut fresh = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let body = next(&mut fresh).await;
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["input"].as_array().unwrap().len(), 4);
+        finish(&mut fresh, "after").await;
+    });
+    let mut r = request();
+    advance(&c, &mut r).await;
+    let pool = c.websocket.as_ref().unwrap();
+    let parked = pool.idle.lock().unwrap().take().unwrap();
+    let mut socket = parked.take().await.unwrap();
+    socket.opened = Instant::now() - MAX_REUSE_AGE;
+    socket.touched = Instant::now();
+    *pool.idle.lock().unwrap() = Some(Parked::new(socket));
+    advance(&c, &mut r).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn expiry_after_progress_returns_to_checkpoint_owner_without_cooldown_or_wire_replay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = client(&listener);
+    let server = tokio::spawn(async move {
+        let mut s = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        next(&mut s).await;
+        finish(&mut s, "one").await;
+        assert_eq!(next(&mut s).await["previous_response_id"], "one");
+        for frame in [
+            json!({"type":"response.output_text.delta","delta":"websocket_connection_limit_reached"}),
+            json!({"type":"error","error":{"code":"websocket_connection_limit_reached"}}),
+        ] {
+            s.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        assert!(!matches!(s.next().await, Some(Ok(Message::Text(_)))));
+        let mut fresh = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let body = next(&mut fresh).await;
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["input"].as_array().unwrap().len(), 4);
+        finish(&mut fresh, "two").await;
+    });
+    let mut r = request();
+    advance(&c, &mut r).await;
+    let mut stream = c.stream(r.clone()).await.unwrap();
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(ModelStreamEvent::TextDelta { .. }))
+    ));
+    let Some(Ok(ModelStreamEvent::Error { failure })) = stream.next().await else {
+        panic!("expected expiry")
+    };
+    assert_eq!(failure.kind, ModelFailureKind::StreamDisconnected);
+    assert!(stream.next().await.is_none());
+    advance(&c, &mut r).await;
+    server.await.unwrap();
+}
+
+#[test]
+fn expiration_requires_a_matching_error_envelope() {
+    let notice = "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.";
+    assert!(connection_limit(
+        &json!({"type":"error","error":{"message":notice}}).to_string()
+    ));
+    assert!(connection_limit(&json!({"type":"response.failed","response":{"error":{"code":"websocket_connection_limit_reached"}}}).to_string()));
+    assert!(!connection_limit(
+        &json!({"type":"error","error":{"code":"rate_limit_exceeded","message":notice}})
+            .to_string()
+    ));
+    assert!(!connection_limit(
+        &json!({"type":"response.completed","response":{"output":[notice]}}).to_string()
+    ));
+}
