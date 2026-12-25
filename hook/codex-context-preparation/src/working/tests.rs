@@ -256,6 +256,39 @@ fn edited_exclusion_wins_before_safety_compaction_but_manual_compact_archives_th
 }
 
 #[test]
+fn manual_working_context_uses_a_readable_checkpoint_even_with_native_compaction() {
+    use proteus_contracts::model_standard::ModelCapabilities;
+    let s = Session::new();
+    let history = conversation();
+    let input = ContextPreparationInput::from_request(request(&history))
+        .with_reason("manual")
+        .with_window_tokens(Some(64_000));
+    let mut host = Host::default();
+    let result = invoke(
+        &HookEvent::BeforeContext {
+            output: ContextPreparationOutput::unchanged(history),
+            input,
+            model_capabilities: Some(ModelCapabilities::empty().with_compaction(true)),
+            target: None,
+        },
+        s.path(""),
+        "abc",
+        &mut host,
+        DEFAULT_TARGET,
+        &index::Cache::default(),
+    )
+    .unwrap();
+    let HookResponse::ContextPreparation { output } = result else {
+        panic!("expected a replacement");
+    };
+    assert_eq!(host.0.load(Ordering::Relaxed), 1);
+    let summary = output.summary.as_deref().unwrap();
+    assert!(summary.ends_with("checkpoint"));
+    assert_eq!(output.messages.last().unwrap().display_text(), summary);
+    assert_eq!(output.trigger_tokens, Some(57_600));
+}
+
+#[test]
 fn a_full_window_still_compacts_but_auxiliary_generation_bypasses_projection() {
     let s = Session::new();
     let mut host = Host::default();

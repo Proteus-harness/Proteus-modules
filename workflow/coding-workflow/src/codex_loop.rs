@@ -15,9 +15,10 @@ use crate::{
     codex_stream::Sample,
     codex_tools::CodexToolRun,
     config::CodexLoopConfig,
-    host::{PreparedRequest, RequestStage, emit_event, request_from_state},
+    host::{PreparedRequest, RequestStage, emit_event, emit_token_usage, request_from_state},
     metadata::{output_metadata_with_extra, with_workflow_phase},
     model_context::preflight_estimate_hint,
+    sampling::with_sampling_history,
     scaffold::{PersistentRepair, TurnScaffold},
     token_accounting::LastModelUsage,
 };
@@ -109,7 +110,18 @@ fn run_loop(
         if manual {
             // The preparation ACK is the durability boundary. Never include
             // the receipt in the replacement or send another model request.
-            return Ok(compact_receipt(input, module_id, turn, changed, empty));
+            let receipt = compact_receipt(input, module_id, turn, changed, empty);
+            if changed {
+                // No sample follows /compact. Estimate the acknowledged history
+                // plus the receipt, using the same controls and opaque-part
+                // estimates as a normal request. Never charge provider usage.
+                turn.with_model(|messages| {
+                    with_sampling_history(&mut prepared.request, messages, |request| {
+                        emit_token_usage(host, request, None, "manual_compact")
+                    })
+                })?;
+            }
+            return Ok(receipt);
         }
         let context_position = if changed {
             turn.current_turn_messages_start - 1

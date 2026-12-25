@@ -1,6 +1,6 @@
 //! Model-managed, request-only projection. Ordinary pruning must never become
-//! a journal checkpoint. An explicit /compact or a full window still uses the
-//! original provider's compaction implementation.
+//! a journal checkpoint. /compact explicitly asks for a readable handoff;
+//! automatic overflow protection still prefers native provider checkpoints.
 mod advice;
 mod blocks;
 mod excerpts;
@@ -244,13 +244,21 @@ fn invoke(
                 }
             }
             let manual = input.reason.as_deref() == Some("manual");
-            let config = config::CompactorConfig {
-                trigger_tokens: manual.then_some(1),
+            let mut config = config::CompactorConfig {
+                trigger_tokens: None,
                 stream_max_retries: config::DEFAULT_STREAM_MAX_RETRIES,
             };
-            let remote = model_capabilities
-                .as_ref()
-                .is_some_and(|c| c.supports_compaction);
+            // Force preparation, but report the real auto threshold to clients,
+            // not the one-token sentinel. One summary request replaces native
+            // compaction; never follow an opaque checkpoint with a second call.
+            let auto_trigger = crate::budget::resolve_trigger_tokens(&input, &config);
+            if manual {
+                config.trigger_tokens = Some(1);
+            }
+            let remote = !manual
+                && model_capabilities
+                    .as_ref()
+                    .is_some_and(|c| c.supports_compaction);
             // Do not compact a whole conversation just because the raw
             // tool bodies cross the limit. Only lower the estimate when the
             // exact projected bytes have a readable archive. Never pass an
@@ -267,7 +275,7 @@ fn invoke(
                 && !observed
                 && !manual
                 && !output.changed
-                && let Some(trigger) = crate::budget::resolve_trigger_tokens(&input, &config)
+                && let Some(trigger) = auto_trigger
                 && input.token_estimate.is_none_or(|n| n >= trigger)
             {
                 let rows = projection.unwrap_or(&input.messages);
@@ -288,7 +296,7 @@ fn invoke(
                 }
             }
             if indexed
-                && (crate::budget::resolve_trigger_tokens(&input, &config)
+                && (auto_trigger
                     .is_some_and(|limit| input.token_estimate.is_none_or(|n| n >= limit))
                     || (remote
                         && input
@@ -305,7 +313,7 @@ fn invoke(
                     .map_err(error)?;
                 cache.remember(&store, &output.messages, &scan);
             }
-            let prepared = compaction::compact_with_archive(
+            let mut prepared = compaction::compact_with_archive(
                 input,
                 projection,
                 &config,
@@ -318,7 +326,10 @@ fn invoke(
                     Ok(())
                 },
             )?;
-            // Only the provider checkpoint is allowed to rewrite history.
+            if manual {
+                prepared.trigger_tokens = auto_trigger;
+            }
+            // Only a completed checkpoint is allowed to rewrite history.
             if prepared.changed {
                 Ok(HookResponse::ContextPreparation { output: prepared })
             } else if output.changed {

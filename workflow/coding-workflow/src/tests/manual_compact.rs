@@ -39,15 +39,14 @@ fn manual_preparation_commits_even_a_short_history_before_a_local_receipt() {
         revision: 19,
     };
     let summary = summary();
+    let mut prepared = ContextPreparationOutput::changed(vec![summary.clone()], None);
+    prepared.trigger_tokens = Some(14_400);
     let mut host = FakeHost {
         preparation_target: Some(target.clone()),
         checkpoint_prefix: Some(input.history.clone()),
         ..Default::default()
     }
-    .with_compaction_outputs(vec![ContextPreparationOutput::changed(
-        vec![summary.clone()],
-        None,
-    )]);
+    .with_compaction_outputs(vec![prepared]);
     let output = CodingCodexLoopWorkflow.run(input, &mut host).unwrap();
 
     let requests = host.compactions.lock().unwrap();
@@ -61,6 +60,32 @@ fn manual_preparation_commits_even_a_short_history_before_a_local_receipt() {
     assert!(host.executed_calls.lock().unwrap().is_empty());
     assert!(host.context_builds.lock().unwrap().is_empty());
     assert_eq!(*host.checkpoints_at_finish.lock().unwrap(), [1]);
+    let events = host.events.lock().unwrap();
+    let snapshots = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::TokenUsageUpdated { usage } => Some(usage),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(snapshots.len(), 1);
+    let usage = snapshots[0];
+    assert_eq!(usage.phase.as_deref(), Some("manual_compact"));
+    assert_eq!(usage.actual, None);
+    assert_eq!(usage.source, TokenUsageSource::Estimated);
+    assert_eq!(usage.max_input_tokens, Some(16_000));
+    assert_eq!(usage.compaction_trigger_tokens, Some(14_400));
+    assert!(
+        usage
+            .categories
+            .iter()
+            .any(|c| c.name == "context" && c.tokens > 0)
+    );
+    assert_eq!(
+        usage.estimated_input_tokens,
+        usage.categories.iter().map(|c| c.tokens).sum::<u32>()
+    );
+    assert!(matches!(events.last(), Some(Event::TurnFinished { .. })));
     let checkpoints = host.checkpoints.lock().unwrap();
     let saved = &checkpoints[0];
     assert_eq!(saved.preparation_target, Some(target));
@@ -103,6 +128,14 @@ fn empty_or_unchanged_manual_preparation_does_not_claim_a_replacement() {
         assert!(!output.compactions[0].changed);
         assert!(output.history_replacement.is_none());
         assert_eq!(output.new_messages.len(), 1);
+        assert!(
+            !host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, Event::TokenUsageUpdated { .. }))
+        );
         assert_eq!(output.output.metadata["compacted"], false);
         assert_eq!(
             output.output.text,
@@ -132,6 +165,14 @@ fn a_rejected_manual_checkpoint_never_reports_success_or_samples() {
     let failure = CodingCodexLoopWorkflow.run(input, &mut host).unwrap_err();
     assert!(failure.message.contains("stale revision"));
     assert!(failure.history.is_none());
+    assert!(
+        !host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Event::TokenUsageUpdated { .. }))
+    );
     assert_eq!(host.checkpoints.lock().unwrap().len(), 1);
     assert!(host.checkpoints_at_finish.lock().unwrap().is_empty());
     assert!(host.requests.lock().unwrap().is_empty());
