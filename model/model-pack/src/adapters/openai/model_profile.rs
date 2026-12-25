@@ -11,6 +11,7 @@ use super::hosted_tools::{OpenAiHostedToolsProfile, parse_supported_kinds};
 pub(super) struct OpenAiModelProfile {
     pub capabilities: ModelCapabilities,
     pub public_api: bool,
+    pub subscription: bool,
     pub codex_gateway: bool,
     pub verbosity: Option<&'static str>,
     pub service_tier: Option<String>,
@@ -43,7 +44,14 @@ impl OpenAiModelProfile {
         let verbosity = match verbosity.or(default_verbosity) {
             value if support_verbosity => value,
             None => None,
-            Some(_) if config["implementation"] == "openai_compatible" => None,
+            Some(_)
+                if matches!(
+                    config["implementation"].as_str(),
+                    Some("openai_compatible" | "openai" | "openai_codex")
+                ) =>
+            {
+                None
+            }
             Some(_) => {
                 bail!("openai verbosity/default_verbosity requires support_verbosity = true")
             }
@@ -85,6 +93,7 @@ impl OpenAiModelProfile {
         Ok(Self {
             capabilities,
             public_api: super::is_public_api(base_url),
+            subscription: base_url == super::super::codex_auth::CODEX_BASE_URL,
             codex_gateway: config["implementation"] == "openai_compatible"
                 && !super::is_public_api(base_url)
                 && optional_bool(config, "codex_gateway")?.unwrap_or(false),

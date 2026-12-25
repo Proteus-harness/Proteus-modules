@@ -128,6 +128,7 @@ fn has_emittable_text_or_tool_call(items: &[Value]) -> bool {
     };
     items.iter().any(|item| match item["type"].as_str() {
         Some("function_call" | "custom_tool_call") => true,
+        Some("video_read_call" | "video_metadata_call") => item["execution"] == "client",
         Some("message") => item["content"]
             .as_array()
             .is_some_and(|parts| parts.iter().any(visible)),

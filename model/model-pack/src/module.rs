@@ -167,7 +167,10 @@ impl ModelModule for ProviderModule {
             adapter_id: client.id().into_owned(),
             capabilities: client.capabilities(&model).map_err(error)?,
             hosted_tools: client.provider_hosted_tools(&model).map_err(error)?,
-            session_options: vec![],
+            session_options: match &self.provider {
+                Provider::Responses(client) => client.service_options(&model.model),
+                Provider::Messages(_) | Provider::Fake(_) => vec![],
+            },
         })
     }
 

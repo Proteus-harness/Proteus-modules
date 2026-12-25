@@ -94,6 +94,8 @@ impl OpenAiStreamState {
                         "message"
                             | "function_call"
                             | "custom_tool_call"
+                            | "video_read_call"
+                            | "video_metadata_call"
                             | "reasoning"
                             | "web_search_call"
                             | "file_search_call"

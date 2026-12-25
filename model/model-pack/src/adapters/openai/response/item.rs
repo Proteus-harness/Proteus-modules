@@ -40,6 +40,13 @@ pub(crate) fn parse_output_item(
             format: super::super::compaction::FORMAT.to_owned(),
             data: super::super::compaction::canonical_item(item)?,
         },
+        Some("video_read_call" | "video_metadata_call") if item["execution"] == "client" => {
+            let call = super::super::video::client_call(item)?;
+            if let Some(calls) = calls {
+                calls.push(call.clone());
+            }
+            ContentPart::ToolCall { call }
+        }
         Some(kind @ ("function_call" | "custom_tool_call")) => {
             let call_id = required_call_field(item, "call_id", kind)?;
             let name = required_call_field(item, "name", kind)?;

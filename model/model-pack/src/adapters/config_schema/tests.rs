@@ -222,7 +222,7 @@ fn creation_templates_present_only_actions_the_user_can_change() {
         let expected: &[&str] = match implementation {
             "openai_codex" => {
                 assert!(preset.get("auth").is_some());
-                assert_eq!(fields.len(), 7);
+                assert_eq!(fields.len(), 10);
                 for name in [
                     "max_input_tokens",
                     "prompt_cache",
@@ -239,7 +239,20 @@ fn creation_templates_present_only_actions_the_user_can_change() {
                 );
                 &[]
             }
-            "openai" | "anthropic" | "opencode_go" => {
+            "openai" => {
+                for key in [
+                    "support_verbosity",
+                    "verbosity",
+                    "service_tier",
+                    "prompt_cache_retention",
+                    "responses_websocket",
+                    "max_input_tokens",
+                ] {
+                    assert!(field(fields, key).advanced);
+                }
+                &["api_key"]
+            }
+            "anthropic" | "opencode_go" => {
                 assert_eq!(fields.len(), 2);
                 assert!(matches!(
                     field(fields, "api_key").value,
@@ -368,4 +381,29 @@ fn custom_server_keeps_active_key_and_address_sources_and_advanced_options() {
         field(fields, "api_key").value,
         Kind::String { secret: true, .. }
     ));
+}
+
+#[test]
+fn provider_modes_do_not_turn_a_speed_up_on_or_offer_flex_to_subscription() {
+    for (implementation, expected) in [
+        ("openai_codex", &["default", "priority"][..]),
+        (
+            "openai",
+            &["auto", "default", "fast", "ultrafast", "flex"][..],
+        ),
+    ] {
+        let fields = schema_fields(&json!({"implementation":implementation}));
+        let mode = field(&fields, "service_tier");
+        assert!(mode.advanced && !mode.required && mode.default.is_none());
+        let Kind::Enum { options } = &mode.value else {
+            panic!()
+        };
+        assert_eq!(
+            options
+                .iter()
+                .map(|o| o.value.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 }

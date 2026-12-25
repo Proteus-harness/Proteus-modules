@@ -183,7 +183,7 @@ pub(super) fn encode_request(
     body["include"] = Value::Array(include);
 
     apply_openai_prompt_cache(&request.cache, prompt_cache, &mut body);
-    if let Some(service_tier) = profile.service_tier.as_deref() {
+    if let Some(service_tier) = super::service_option::resolve(profile, request)? {
         body["service_tier"] = Value::String(service_tier.to_owned());
     }
     if let Some(client_metadata) =
@@ -202,6 +202,9 @@ pub(super) fn encode_request(
             .push(json!({"type": "compaction_trigger"}));
     }
 
+    if profile.capabilities.supports_image_input && request.operation == ModelOperation::Complete {
+        super::video::attach(&mut body);
+    }
     Ok(body)
 }
 

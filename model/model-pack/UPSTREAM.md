@@ -328,3 +328,24 @@ models_url для каталога ModelsDev обслуживает прежни
 Документация API: https://opencode.ai/docs/console/go/. Для сверки заголовков
 и протоколов использованы исходники oc, ревизия 5f906f289ebe19bbcfff0296228a1d134870dd5c,
 crates/oc-adapters/src/provider/context.rs и provider/protocol.rs.
+
+### Скорость и мультимедиа Responses
+
+Адаптер объявляет `service_tier` через `model.session_options.v1` у известных
+моделей. «Профиль» сохраняет исходное поведение: при отсутствии настройки
+ключ не передаётся. Выбор в чате имеет приоритет над профилем, не меняет
+reasoning effort и не переносится на другие модели. Это **запрошенная**, а не
+гарантированная скорость. Ускорение может стоить дороже. Для подписки ChatGPT
+Fast передаётся как `priority`, стандартный режим опускает поле. У API
+[Fast](https://developers.openai.com/api/docs/guides/fast-mode) передаётся как
+`fast`, [Flex](https://developers.openai.com/api/docs/guides/flex-processing)
+доступен на части старых моделей. Для Astra 6.3 не предлагайте Flex и
+Ultrafast. Не повторяйте неуспешный Flex-запрос по другой цене автоматически.
+
+Для GPT-6.3 Astra с поддержкой изображений MCP-мост `background_gui` из
+Core с `--native-video` включает [чтение видео](https://developers.openai.com/api/docs/guides/tools-video-understanding)
+только после успешного `record`. Модель получает клиентскую ссылку, а не
+файл. Чтения и запросы метаданных идут через зарегистрированный инструмент
+`background_gui__video_read` и обычную политику разрешений. В режиме `--video`
+используются обычные вызовы с временными метками и кадрами; это вариант для
+маршрутов без нативного чтения, в том числе если шлюз подписки его отклоняет.

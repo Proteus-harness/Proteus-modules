@@ -55,6 +55,7 @@ mod request_tests;
 mod response;
 #[cfg(test)]
 mod round_trip_tests;
+mod service_option;
 mod sse_idle;
 mod stream;
 #[cfg(test)]
@@ -63,6 +64,7 @@ mod stream_state;
 #[cfg(test)]
 mod tests;
 mod transport;
+mod video;
 mod websocket;
 use transport::Transport;
 

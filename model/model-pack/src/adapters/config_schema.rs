@@ -56,9 +56,23 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
                 .and_then(Value::as_str)
                 .is_none_or(|url| url == super::codex_auth::CODEX_BASE_URL);
             add_transport_fields(&mut fields, websocket);
+            add_inference_options(&mut fields, true);
             fields
         }
-        Implementation::OpenAi => vec![identity, api_key(OPENAI_HINT)],
+        Implementation::OpenAi => {
+            let mut fields = vec![identity, api_key(OPENAI_HINT)];
+            add_cache_fields(&mut fields);
+            fields.push(cache_section()(Field::new(
+                "prompt_cache_retention",
+                "Хранение кэша",
+                "Только для совместимых моделей. Пустое поле сохраняет выбор провайдера.",
+                Kind::text(),
+            )));
+            fields.push(response_section()(context_budget()));
+            add_transport_fields(&mut fields, true);
+            add_inference_options(&mut fields, false);
+            fields
+        }
         Implementation::Anthropic => vec![identity, api_key(ANTHROPIC_HINT)],
         Implementation::OpenCodeGo => vec![identity, api_key(GO_HINT)],
         Implementation::Fake => vec![
@@ -73,6 +87,41 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
         ],
     };
     ModuleConfigSchema { fields }
+}
+
+/// Chat-specific choices come from the active model descriptor. This is the
+/// connection-wide fallback; omitting it must not change billing.
+fn add_inference_options(fields: &mut Vec<Field>, subscription: bool) {
+    let response = response_section();
+    let tiers = if subscription {
+        Kind::choices(&[("default", "Обычно"), ("priority", "Fast")])
+    } else {
+        Kind::choices(&[
+            ("auto", "Как в проекте"),
+            ("default", "Standard"),
+            ("fast", "Fast"),
+            ("ultrafast", "Ultrafast"),
+            ("flex", "Flex"),
+        ])
+    };
+    fields.push(response(Field::new("service_tier", "Скорость по умолчанию",
+        "Для всех моделей подключения. Быстрые режимы расходуют больше лимита. Доступность зависит от модели и тарифа. Для одного чата используйте селектор модели.", tiers)));
+    fields.push(response(Field::new(
+        "support_verbosity",
+        "Настройка подробности",
+        "Включайте только для моделей, поддерживающих text.verbosity.",
+        Kind::Boolean {},
+    )));
+    fields.push(response(Field::new(
+        "verbosity",
+        "Подробность ответа",
+        "Работает при включённой настройке подробности. Не меняет глубину рассуждения.",
+        Kind::choices(&[
+            ("low", "Кратко"),
+            ("medium", "Обычно"),
+            ("high", "Подробно"),
+        ]),
+    )));
 }
 
 fn api_key(hint: &str) -> Field {
