@@ -94,14 +94,14 @@ pub fn config_schema(config: &Value) -> ModuleConfigSchema {
 fn add_inference_options(fields: &mut Vec<Field>, subscription: bool) {
     let response = response_section();
     let tiers = if subscription {
-        Kind::choices(&[("default", "Обычно"), ("priority", "Fast")])
+        Kind::choices(&[("default", "default"), ("priority", "priority")])
     } else {
         Kind::choices(&[
-            ("auto", "Как в проекте"),
-            ("default", "Standard"),
-            ("fast", "Fast"),
-            ("ultrafast", "Ultrafast"),
-            ("flex", "Flex"),
+            ("auto", "auto"),
+            ("default", "default"),
+            ("fast", "fast"),
+            ("ultrafast", "ultrafast"),
+            ("flex", "flex"),
         ])
     };
     fields.push(response(Field::new("service_tier", "Скорость по умолчанию",
@@ -116,11 +116,7 @@ fn add_inference_options(fields: &mut Vec<Field>, subscription: bool) {
         "verbosity",
         "Подробность ответа",
         "Работает при включённой настройке подробности. Не меняет глубину рассуждения.",
-        Kind::choices(&[
-            ("low", "Кратко"),
-            ("medium", "Обычно"),
-            ("high", "Подробно"),
-        ]),
+        Kind::choices(&[("low", "low"), ("medium", "medium"), ("high", "high")]),
     )));
 }
 

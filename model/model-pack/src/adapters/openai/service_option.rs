@@ -54,6 +54,17 @@ impl OpenAiResponsesClient {
     }
 }
 
+// Preserve the stored session keys; present the service_tier used by this
+// endpoint instead of local control IDs. An omitted Responses API tier means
+// auto, whereas Codex enters its default mode by omitting the field.
+fn wire_tier<'a>(profile: &OpenAiModelProfile, tier: Option<&'a str>) -> Option<&'a str> {
+    match tier {
+        Some("fast") if profile.subscription => Some("priority"),
+        Some("default") if profile.subscription => None,
+        _ => tier,
+    }
+}
+
 fn options(profile: &OpenAiModelProfile, model: &str) -> Vec<ModelSessionOption> {
     let tiers = Tiers::for_model(profile, model);
     if !tiers.fast && !tiers.flex {
@@ -64,30 +75,40 @@ fn options(profile: &OpenAiModelProfile, model: &str) -> Vec<ModelSessionOption>
         name: name.into(),
         description: Some(hint.into()),
     };
+    let inherited =
+        wire_tier(profile, profile.service_tier.as_deref()).unwrap_or(if profile.subscription {
+            "default"
+        } else {
+            "auto"
+        });
     let mut choices = vec![choice(
         PROFILE,
-        "Профиль",
+        inherited,
         "Использовать настройку подключения",
     )];
     if profile.service_tier.is_some() {
         choices.push(choice(
             "default",
-            "Standard",
-            "Стандартная скорость вместо настройки профиля",
+            "default",
+            "Стандартная скорость независимо от настроек подключения",
         ));
     }
     if tiers.fast {
-        choices.push(choice("fast", "Fast", "Быстрее, повышенный расход лимита"));
+        choices.push(choice(
+            "fast",
+            wire_tier(profile, Some("fast")).unwrap(),
+            "Быстрее, повышенный расход лимита",
+        ));
     }
     if tiers.ultra {
         choices.push(choice(
             "ultrafast",
-            "Ultrafast",
+            "ultrafast",
             "Максимальная скорость, повышенная стоимость",
         ));
     }
     if tiers.flex {
-        choices.push(choice("flex", "Flex", "Ниже стоимость, возможны задержки"));
+        choices.push(choice("flex", "flex", "Ниже стоимость, возможны задержки"));
     }
     vec![ModelSessionOption {
         id: KEY.into(),
@@ -121,14 +142,12 @@ pub(super) fn resolve<'a>(
         }
     };
     match tier {
-        Some("fast") if profile.subscription => Ok(Some("priority")),
-        Some("default") if profile.subscription => Ok(None),
         Some("flex" | "ultrafast")
             if model == "gpt-6.3-astra" && (profile.public_api || profile.subscription) =>
         {
             anyhow::bail!("{model} does not support service_tier {}", tier.unwrap())
         }
-        _ => Ok(tier),
+        _ => Ok(wire_tier(profile, tier)),
     }
 }
 
@@ -169,6 +188,15 @@ mod tests {
                     .collect::<Vec<_>>(),
                 modes
             );
+            for option in descriptors.iter().flat_map(|d| &d.choices) {
+                let name = match option.value.as_str() {
+                    PROFILE if profile.subscription => "default",
+                    PROFILE => "auto",
+                    "fast" if profile.subscription => "priority",
+                    value => value,
+                };
+                assert_eq!(option.name, name);
+            }
             let mut req = CanonicalModelRequest::new(ModelRef::new("test", model), vec![]);
             assert_eq!(resolve(&profile, &req).unwrap(), None);
             for mode in modes {
@@ -205,6 +233,8 @@ fn tier_wire_formats_use_the_profile_only_without_a_chat_override() {
         )
         .unwrap();
         let cache = OpenAiPromptCacheConfig::default();
+        let descriptor = options(&profile, "gpt-6.3-astra");
+        assert_eq!(descriptor[0].choices[0].name, wire);
         for mode in [PROFILE, "default", "fast", "flex"] {
             req.metadata = json!({(MODEL_SESSION_OPTIONS_KEY):{(KEY):mode}});
             let body = request::encode_request(&mut req, &cache, &profile, true);
