@@ -183,7 +183,12 @@ impl Previous {
         // the target and the irreducible floor. Never lower the goal below it.
         let due = band.saturating_sub(prev_target) >= stride && selectable_tokens >= batch;
         let notice = if window_band > prev_window {
-            Some("Context at least 80% full. Save progress and pending work; exclude settled blocks in one batch if useful.".to_owned())
+            let threshold = 75 + window_band * 5;
+            let limit = window.expect("a warning band requires a positive window");
+            let remaining = limit.saturating_sub(safety);
+            Some(format!(
+                "Context at least {threshold}% full (~{safety}/{limit}, ~{remaining} left; ~{selectable_tokens} selectable). Cached input still counts. Save progress and pending work; exclude settled blocks in one batch if useful."
+            ))
         } else if due {
             let floor = projected.saturating_sub(selectable_tokens);
             let goal = target.saturating_sub(step).max(floor);

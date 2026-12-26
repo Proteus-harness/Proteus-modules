@@ -67,9 +67,10 @@ impl Reading {
     }
 
     fn marker(self) -> (CanonicalMessage, usize) {
-        let cached = self
-            .cached
-            .map_or_else(String::new, |n| format!(", cached={n}"));
+        let cached = self.cached.map_or_else(String::new, |n| {
+            let hit = f64::from(n) * 100. / f64::from(self.input);
+            format!(", cached={n} ({hit:.1}%)")
+        });
         let text = format!("Previous input={} tokens{cached}.", self.input);
         let len = text.len();
         let marker = CanonicalMessage::new(

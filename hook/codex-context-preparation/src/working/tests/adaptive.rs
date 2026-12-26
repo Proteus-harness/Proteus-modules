@@ -125,7 +125,7 @@ fn cached_input_still_crosses_every_window_warning_with_little_to_remove() {
         assert!(
             serde_json::to_string(messages.last().unwrap())
                 .unwrap()
-                .contains("80% full")
+                .contains(&format!("{}% full", 75 + 5 * level))
         );
         let meter = s.json("meter.json");
         assert_eq!(meter["softBatchTokens"], 40_000);
@@ -187,5 +187,5 @@ fn hot_large_prefix_needs_meaningful_savings_even_on_a_fast_step() {
     assert_eq!(budget(None, false, 20_000).batch, 20_000);
     let hard = budget(Some(300_000), true, 0);
     assert_eq!(hard.window_band, 3);
-    assert!(hard.notice.unwrap().contains("80% full"));
+    assert!(hard.notice.unwrap().contains("90% full"));
 }

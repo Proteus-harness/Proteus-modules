@@ -829,7 +829,7 @@ fn warm_prefix_defers_small_review_on_growth_and_retry_but_not_safety() {
     assert!(
         serde_json::to_string(view.last().unwrap())
             .unwrap()
-            .contains("80% full")
+            .contains("% full (~")
     );
 }
 
@@ -853,6 +853,6 @@ fn no_soft_prune_for_repeated_reads_without_usage_even_at_crossings() {
     assert!(
         serde_json::to_string(measured(&s, &req).last().unwrap())
             .unwrap()
-            .contains("80% full")
+            .contains("% full (~")
     );
 }

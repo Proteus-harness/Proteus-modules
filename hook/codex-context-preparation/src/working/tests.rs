@@ -367,7 +367,7 @@ fn a_large_index_stays_on_disk_and_only_counters_and_notes_reach_the_request() {
     assert!(
         serde_json::to_string(messages.last().unwrap())
             .unwrap()
-            .contains("80% full")
+            .contains("% full (~")
     );
     assert_eq!(meter["previousUsage"]["cachedInputTokens"], 300);
     let index = fs::read_to_string(session.path("index.jsonl")).unwrap();
@@ -887,7 +887,10 @@ fn usage_receipt_is_stable_across_retries_and_leaves_with_its_result() {
     let ContentPart::Context { chunk } = &marker.payload else {
         panic!()
     };
-    assert_eq!(chunk.content, "Previous input=17000 tokens, cached=15123.");
+    assert_eq!(
+        chunk.content,
+        "Previous input=17000 tokens, cached=15123 (89.0%)."
+    );
     let meter = s.json("meter.json");
     assert_eq!(meter["stepMeters"], 1);
     assert!(meter["projectedInputTokens"].as_u64().unwrap() > 17000);
@@ -993,7 +996,11 @@ fn budget_hysteresis_is_independent_from_window_warnings() {
     let a = store
         .last_meter()
         .budget(Some(150000), DEFAULT_TARGET, Cold, 121000, 30000);
-    assert!(a.notice.unwrap().contains("80% full"));
+    assert!(
+        a.notice
+            .unwrap()
+            .contains("80% full (~121000/150000, ~29000 left; ~30000 selectable)")
+    );
 }
 
 #[test]
@@ -1039,7 +1046,7 @@ fn a_large_pinned_prefix_does_not_trigger_small_cache_breaking_edits() {
     assert!(
         serde_json::to_string(warning.last().unwrap())
             .unwrap()
-            .contains("80% full")
+            .contains("% full (~")
     );
     assert_eq!(session.json("meter.json")["excluded"], 1);
 }

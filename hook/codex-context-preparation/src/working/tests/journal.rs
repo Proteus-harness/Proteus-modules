@@ -28,7 +28,10 @@ fn only_the_last_call_of_a_complete_batch_drives_the_marker_and_budget() {
     let rows = measured(&s, &req);
     assert_eq!(&rows[1..6], &req.messages);
     assert_eq!(rows.len(), 7);
-    assert_eq!(text(&rows[6]), "Previous input=17000 tokens, cached=16000.");
+    assert_eq!(
+        text(&rows[6]),
+        "Previous input=17000 tokens, cached=16000 (94.1%)."
+    );
     let meter = s.json("meter.json");
     assert_eq!(meter["stepMeters"], 1);
     assert_eq!(
@@ -95,7 +98,10 @@ fn notes_follow_the_historical_marker_and_restore_with_its_group() {
     let rows = measured(&s, &req);
     assert_eq!(text(&rows[4]), "Previous input=123 tokens.");
     assert!(text(&rows[5]).starts_with("Saved notes"));
-    assert_eq!(text(&rows[8]), "Previous input=456 tokens, cached=0.");
+    assert_eq!(
+        text(&rows[8]),
+        "Previous input=456 tokens, cached=0 (0.0%)."
+    );
     s.edit(|m| m["exclude"] = json!([s.first()["id"]]));
     let hidden = measured(&s, &req);
     assert_eq!(hidden.len(), 6);
