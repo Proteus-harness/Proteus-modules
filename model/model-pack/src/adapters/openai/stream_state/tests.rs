@@ -411,3 +411,72 @@ fn compact_preserves_checkpoint_identity_without_buffering_partial_text() {
         matches!(events.as_slice(), [ModelStreamEvent::Response { response }] if response.messages[0].id == id)
     );
 }
+
+#[test]
+fn identified_summary_keeps_its_item_and_paragraphs_between_tools() {
+    for name in [
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary.delta",
+    ] {
+        let mut state = OpenAiStreamState::default();
+        let mut ids = Vec::new();
+        for id in ["first", "second"] {
+            let mut body = String::new();
+            let mut current = None;
+            for (index, delta) in [(0, "Свер"), (0, "ка"), (1, "Итог")] {
+                let event = state.translate(
+                    &json!({"type": name, "item_id": id,
+                    "summary_index":index, "delta": delta})
+                    .to_string(),
+                );
+                let Some(ModelStreamEvent::ReasoningDelta { message_id, text }) = event else {
+                    panic!("summary must carry an item id into the transcript: {event:?}");
+                };
+                assert_eq!(*current.get_or_insert(message_id), message_id);
+                body.push_str(&text);
+            }
+            assert_eq!(body, "Сверка\n\nИтог");
+            let item = json!({"type":"reasoning", "id":id, "encrypted_content":"opaque", "summary":[
+                {"type":"summary_text","text":"Сверка"},{"type":"summary_text","text":"Итог"}]});
+            let done = state
+                .translate(&json!({"type":"response.output_item.done", "item":item}).to_string());
+            let Some(ModelStreamEvent::MessageCompleted { message }) = done else {
+                panic!("completion missing")
+            };
+            assert_eq!(message.reasoning_text(), body);
+            assert_eq!(Some(message.id), current);
+            ids.push(message.id);
+            let tool = json!({"id":format!("tool-{id}"), "type":"function_call", "name":"read_file", "arguments":"{}", "call_id":id});
+            state.translate(&json!({"type":"response.output_item.done", "item":tool}).to_string());
+        }
+        assert_ne!(ids[0], ids[1]);
+        let terminal = state.translate(r#"{"type":"response.completed","response":{"output":[]}}"#);
+        let Some(ModelStreamEvent::Response { response }) = terminal else {
+            panic!("response missing")
+        };
+        assert_eq!(response.messages.len(), 4);
+        assert_eq!(
+            [response.messages[0].id, response.messages[2].id],
+            ids.as_slice()
+        );
+    }
+}
+
+#[test]
+fn summary_does_not_guess_an_item_or_project_non_summary_fields() {
+    let mut state = OpenAiStreamState::default();
+    let anonymous = state.translate(r#"{"type":"response.reasoning_summary_text.delta","output_index":1,"item_id":"","delta":"progress"}"#);
+    assert!(matches!(
+        anonymous,
+        Some(ModelStreamEvent::ReasoningSummaryDelta { .. })
+    ));
+    assert!(
+        state
+            .translate(
+                r#"{"type":"response.reasoning_summary_text.delta","item_id":"item","delta":""}"#
+            )
+            .is_none()
+    );
+    assert!(state.translate(r#"{"type":"response.reasoning_text.delta","item_id":"item","delta":"not a summary"}"#).is_none());
+    assert!(state.ids.is_empty());
+}

@@ -21,6 +21,7 @@ mod tests;
 struct TextPosition {
     phase: Option<MessagePhase>,
     last_visible_part: Option<u64>,
+    last_summary_part: Option<u64>,
 }
 
 enum Completed {
@@ -186,9 +187,24 @@ impl OpenAiStreamState {
                 })
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_summary.delta" => {
-                Some(ModelStreamEvent::ReasoningSummaryDelta {
-                    text: take_string(&mut parsed, "delta")?,
-                })
+                let text = take_string(&mut parsed, "delta")?;
+                // Only public summary_text belongs to the transcript. Without
+                // an item ID, report progress rather than guessing a row.
+                let Some(key) = parsed["item_id"].as_str().filter(|id| !id.is_empty()) else {
+                    return Some(ModelStreamEvent::ReasoningSummaryDelta { text });
+                };
+                if text.is_empty() {
+                    return None;
+                }
+                let message_id = stream_message_id(&mut self.ids, key);
+                let part = parsed["summary_index"].as_u64().unwrap_or(0);
+                let position = self.text_positions.entry(message_id).or_default();
+                // Match response::item::reasoning_summary on completion.
+                let text = match position.last_summary_part.replace(part) {
+                    Some(previous) if previous != part => format!("\n\n{text}"),
+                    _ => text,
+                };
+                Some(ModelStreamEvent::ReasoningDelta { message_id, text })
             }
             "response.completed" => {
                 let completed = match &mut self.completed {
