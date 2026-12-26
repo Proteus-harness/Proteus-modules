@@ -467,12 +467,16 @@ impl Store {
 
     #[cfg(test)]
     pub fn publish(&self, blocks: &[Block], meter: &serde_json::Value) -> io::Result<()> {
-        self.publish_plan(blocks, meter, &Default::default())
+        self.publish_plan(
+            &super::Selection::new(blocks, &self.memory.exclude),
+            meter,
+            &Default::default(),
+        )
     }
 
     pub fn publish_plan(
         &self,
-        blocks: &[Block],
+        selection: &super::Selection<'_>,
         meter: &serde_json::Value,
         plan: &super::excerpts::Plan,
     ) -> io::Result<()> {
@@ -495,12 +499,11 @@ impl Store {
             review_candidate: bool,
             visible_bytes: usize,
         }
-        let excluded = self.memory.exclude.iter().collect::<HashSet<_>>();
         replace_with(&self.path.join(INDEX), |file| {
             let mut index = BufWriter::new(file);
-            for block in blocks {
+            for block in selection.blocks {
                 let first = block.range.start;
-                let hidden = excluded.contains(&block.id);
+                let hidden = selection.hidden(block);
                 let line = IndexLine {
                     id: &block.id,
                     label: &block.label,
@@ -512,13 +515,7 @@ impl Store {
                     terminal_unavailable: block.unbound,
                     keep_recent: plan.keep.contains(&first),
                     review_candidate: !hidden && plan.review.contains(&first),
-                    visible_bytes: if hidden {
-                        0
-                    } else {
-                        block
-                            .bytes
-                            .saturating_sub(plan.savings.get(&first).copied().unwrap_or(0))
-                    },
+                    visible_bytes: if hidden { 0 } else { plan.visible_bytes(block) },
                 };
                 serde_json::to_writer(&mut index, &line)?;
                 index.write_all(b"\n")?;

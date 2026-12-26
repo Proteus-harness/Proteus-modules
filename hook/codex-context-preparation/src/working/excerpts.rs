@@ -1,6 +1,6 @@
 //! Bound plain-text output without making the call, steering or its status
 //! disappear. The host checks the exact marker and original head and tail.
-use super::{Block, Store, blocks, reread};
+use super::{Block, Selection, Store, blocks, reread};
 use proteus_contracts::domain::ToolResult;
 use proteus_contracts::model_standard::{
     CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
@@ -27,6 +27,15 @@ pub(super) struct Plan {
     pub repeated: bool,
     pub recovered: bool,
     pub short_reads: Option<reread::Receipts>,
+}
+
+impl Plan {
+    /// Text remaining in an included block, after all of its excerpts.
+    pub(super) fn visible_bytes(&self, block: &Block) -> usize {
+        block
+            .bytes
+            .saturating_sub(self.savings.get(&block.range.start).copied().unwrap_or(0))
+    }
 }
 
 fn archive_id(text: &str) -> String {
@@ -110,7 +119,7 @@ fn repetitive(text: &str) -> bool {
 pub(super) fn apply(
     original: &[CanonicalMessage],
     visible: &mut [CanonicalMessage],
-    blocks: &[Block],
+    selection: &Selection<'_>,
     store: &Store,
     target: u32,
 ) -> Plan {
@@ -130,6 +139,7 @@ pub(super) fn apply(
         .filter(|m| m.role == MessageRole::Tool)
         .map(|m| (m.id, m))
         .collect();
+    let blocks = selection.blocks;
     let mut groups = blocks.iter().peekable();
     let mut remaining = MAX_ARCHIVE_BYTES;
     for pair in &pairs {
@@ -223,7 +233,7 @@ pub(super) fn apply(
         row.parts = vec![part].into();
     }
     if !blocks.is_empty() {
-        protect_recent(&mut plan, original, visible, blocks, target);
+        protect_recent(&mut plan, original, visible, selection, target);
     }
     plan.eligible = singles.into_candidates(&plan);
     plan.short_reads = (previous != receipts).then_some(receipts);
@@ -238,7 +248,7 @@ fn protect_recent(
     plan: &mut Plan,
     original: &[CanonicalMessage],
     visible: &[CanonicalMessage],
-    blocks: &[Block],
+    selection: &Selection<'_>,
     target: u32,
 ) {
     let mut remaining = target / 2;
@@ -260,12 +270,8 @@ fn protect_recent(
     let recent = oldest
         .and_then(|id| original.iter().rposition(|m| m.id == id))
         .unwrap_or(0);
-    let visible_ids: HashSet<_> = visible.iter().map(|m| m.id).collect();
     let mut answers = 0;
-    for block in blocks.iter().rev() {
-        if !visible_ids.contains(&original[block.range.start].id) {
-            continue;
-        }
+    for block in selection.included().rev() {
         let keep = if block.label == "assistant" {
             answers += 1;
             answers <= 2

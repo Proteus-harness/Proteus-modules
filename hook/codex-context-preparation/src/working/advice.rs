@@ -39,23 +39,6 @@ pub(super) struct Advice {
     pub target_band: u32,
 }
 
-pub(super) fn removable_bytes(
-    blocks: &[Block],
-    excluded: &[String],
-    plan: &excerpts::Plan,
-) -> usize {
-    let excluded: HashSet<_> = excluded.iter().collect();
-    blocks
-        .iter()
-        .filter(|b| !excluded.contains(&b.id) && !plan.keep.contains(&b.range.start))
-        .fold(0usize, |total, b| {
-            total.saturating_add(
-                b.bytes
-                    .saturating_sub(plan.savings.get(&b.range.start).copied().unwrap_or(0)),
-            )
-        })
-}
-
 impl Previous {
     pub fn defer_review(&self, advice: &mut Advice, window: Option<u32>) {
         advice.notice = None;

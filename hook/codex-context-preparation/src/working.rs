@@ -223,8 +223,8 @@ fn invoke(
                     0
                 } else {
                     projection = None;
-                    let (messages, count, _) =
-                        visible(&output.messages, &scan.blocks, &edit.memory.exclude, 0);
+                    let (messages, count, _) = Selection::new(&scan.blocks, &edit.memory.exclude)
+                        .visible(&output.messages, 0);
                     input.messages = messages;
                     count
                 };
@@ -286,7 +286,13 @@ fn invoke(
                         .any(|p| matches!(p.payload, ContentPart::Opaque { .. }))
                 {
                     let mut preview = rows.to_vec();
-                    let plan = excerpts::apply(&output.messages, &mut preview, &[], &store, target);
+                    let plan = excerpts::apply(
+                        &output.messages,
+                        &mut preview,
+                        &Selection::default(),
+                        &store,
+                        target,
+                    );
                     if plan.count > 0 {
                         let projected = crate::remote_history::estimate_messages(&preview);
                         if projected < trigger {
@@ -344,31 +350,57 @@ fn invoke(
     }
 }
 
-/// The host still owns the original journal. Clone only the gaps between
-/// excluded ranges, not whole command outputs just to drop them again.
-fn visible(
-    messages: &[CanonicalMessage],
-    blocks: &[Block],
-    exclude: &[String],
-    boundary: usize,
-) -> (Vec<CanonicalMessage>, usize, usize) {
-    if exclude.is_empty() {
-        return (messages.to_vec(), 0, boundary);
+/// One view of the accepted block IDs for projection, advice and publication.
+/// Message IDs identify transport rows, not the user's selection.
+#[derive(Default)]
+struct Selection<'a> {
+    blocks: &'a [Block],
+    excluded: HashSet<&'a str>,
+}
+
+impl<'a> Selection<'a> {
+    fn new(blocks: &'a [Block], exclude: &'a [String]) -> Self {
+        Self {
+            blocks,
+            excluded: exclude.iter().map(String::as_str).collect(),
+        }
     }
-    let set = exclude.iter().collect::<HashSet<_>>();
-    let mut hidden = vec![false; messages.len()];
-    let mut count = 0;
-    for block in blocks.iter().filter(|block| set.contains(&block.id)) {
-        hidden[block.range.clone()].fill(true);
-        count += 1;
+
+    fn hidden(&self, block: &Block) -> bool {
+        self.excluded.contains(block.id.as_str())
     }
-    let kept_before = hidden[..boundary].iter().filter(|&&b| !b).count();
-    let kept = messages
-        .iter()
-        .zip(hidden)
-        .filter_map(|(m, hide)| (!hide).then(|| m.clone()))
-        .collect();
-    (kept, count, kept_before)
+
+    fn included(&self) -> impl DoubleEndedIterator<Item = &Block> {
+        self.blocks.iter().filter(|b| !self.hidden(b))
+    }
+
+    /// Scans produce ordered, disjoint ranges. Clone only the gaps between
+    /// excluded blocks and shift the notes by the removed prefix length.
+    fn visible(
+        &self,
+        messages: &[CanonicalMessage],
+        boundary: usize,
+    ) -> (Vec<CanonicalMessage>, usize, usize) {
+        if self.excluded.is_empty() {
+            return (messages.to_vec(), 0, boundary);
+        }
+        let hidden: Vec<_> = self.blocks.iter().filter(|b| self.hidden(b)).collect();
+        let removed: usize = hidden.iter().map(|b| b.range.len()).sum();
+        let mut kept = Vec::with_capacity(messages.len() - removed);
+        let mut kept_before = boundary;
+        let mut start = 0;
+        for block in &hidden {
+            kept.extend_from_slice(&messages[start..block.range.start]);
+            kept_before -= block
+                .range
+                .end
+                .min(boundary)
+                .saturating_sub(block.range.start);
+            start = block.range.end;
+        }
+        kept.extend_from_slice(&messages[start..]);
+        (kept, hidden.len(), kept_before)
+    }
 }
 
 fn project(
@@ -402,11 +434,11 @@ fn project(
     } else {
         store.note_boundary(blocks).map_err(error)?
     };
-    let (mut messages, hidden, note_at) =
-        visible(&request.messages, blocks, &store.memory.exclude, note_at);
+    let selection = Selection::new(blocks, &store.memory.exclude);
+    let (mut messages, hidden, note_at) = selection.visible(&request.messages, note_at);
     let bounded = request.metadata[excerpts::CAPABILITY] == true;
     let mut plan = if bounded {
-        excerpts::apply(&request.messages, &mut messages, blocks, store, target)
+        excerpts::apply(&request.messages, &mut messages, &selection, store, target)
     } else {
         excerpts::Plan {
             short_reads: (!store.short_reads().is_empty()).then(Default::default),
@@ -458,7 +490,12 @@ fn project(
         };
     let extra = extra.saturating_add(step_bytes);
     let approx = kept.saturating_add(u32::try_from(extra.div_ceil(4)).unwrap_or(u32::MAX));
-    let selectable = advice::removable_bytes(blocks, &store.memory.exclude, &plan);
+    let selectable = selection
+        .included()
+        .filter(|b| !plan.keep.contains(&b.range.start))
+        .fold(0usize, |total, b| {
+            total.saturating_add(plan.visible_bytes(b))
+        });
     // Estimate the benefit from the already counted visible block text, not
     // from the size of the whole prompt. Never hydrate an excluded page to
     // decide whether to suggest an edit.
@@ -507,7 +544,9 @@ fn project(
         "notesBytes":store.memory.notes.len(), "blocks":blocks.len(), "excluded":hidden,
         "revision":store.memory.revision, "editRejected":store.rejected
     });
-    store.publish_plan(blocks, &meter, &plan).map_err(error)?;
+    store
+        .publish_plan(&selection, &meter, &plan)
+        .map_err(error)?;
     // This marker remains byte-stable through changes to exclusions, notes
     // and pressure. It never contains the changing size of the working set.
     let end = messages.len();

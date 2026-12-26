@@ -672,8 +672,14 @@ fn an_active_launch_or_unpublished_excerpt_cannot_unlock_a_read() {
             let store = Store::open(s.path(""), "abc").unwrap();
             let mut preview = rows.clone();
             assert_eq!(
-                super::super::excerpts::apply(&rows, &mut preview, &[], &store, DEFAULT_TARGET)
-                    .count,
+                super::super::excerpts::apply(
+                    &rows,
+                    &mut preview,
+                    &Selection::default(),
+                    &store,
+                    DEFAULT_TARGET
+                )
+                .count,
                 1
             );
         }
@@ -945,4 +951,112 @@ fn no_soft_prune_for_repeated_reads_without_usage_even_at_crossings() {
             .unwrap()
             .contains("% full (~")
     );
+}
+
+#[test]
+fn visible_budget_agrees_with_index_after_hiding_a_recent_excerpt_and_answer() {
+    let s = Session::new();
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "start")];
+    for i in 0..40 {
+        let len = if i == 0 || i == 39 { 28_000 } else { 128 };
+        rows.extend(exchange(
+            &i.to_string(),
+            &"x".repeat(len),
+            json!({"exited":true}),
+        ));
+        if i >= 37 {
+            rows.push(CanonicalMessage::text(
+                MessageRole::Assistant,
+                format!("reply {i}"),
+            ));
+            rows.push(CanonicalMessage::text(MessageRole::User, "continue"));
+        }
+    }
+    project_rows(&s, &rows);
+    let blocks = blocks::scan(&rows);
+    let last = blocks.len() - 1;
+    s.edit(|m| m["exclude"] = json!([blocks[last - 1].id, blocks[last].id]));
+    let view = project_rows(&s, &rows);
+    let meter = s.json("meter.json");
+    let mut selectable = 0;
+    for (i, line) in fs::read_to_string(s.path("index.jsonl"))
+        .unwrap()
+        .lines()
+        .enumerate()
+    {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(entry["id"], blocks[i].id);
+        let visible = entry["visibleBytes"].as_u64().unwrap();
+        if i >= last - 1 {
+            assert_eq!(entry["excluded"], true);
+            assert_eq!(visible, 0);
+        } else if i == 0 {
+            let saved = 28_000 - result(&view[3]).output.len();
+            assert!(saved > 0);
+            assert_eq!(visible as usize, blocks[i].bytes - saved);
+        } else {
+            assert_eq!(visible as usize, blocks[i].bytes);
+        }
+        assert_eq!(entry["keepRecent"], (7..last - 1).contains(&i));
+        if i < 7 {
+            selectable += visible;
+        }
+    }
+    assert_eq!(meter["excluded"], 2);
+    assert_eq!(meter["keepRecentBlocks"], 34);
+    assert_eq!(meter["selectableBytes"], selectable);
+}
+
+#[test]
+#[ignore = "local OCM projection measurement; no timing threshold"]
+fn measure_working_projection() {
+    let s = Session::new();
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "start")];
+    for i in 0..1024 {
+        rows.extend(exchange(
+            &i.to_string(),
+            &"x".repeat(256),
+            json!({"exited":true}),
+        ));
+    }
+    rows.push(CanonicalMessage::text(MessageRole::User, "next"));
+    let mut req = request(&rows);
+    req.limits.max_input_tokens = Some(300_000);
+    req.metadata =
+        json!({(super::super::excerpts::CAPABILITY):true,"proteus/per_result_projection_v1":true});
+    let cache = index::Cache::default();
+    for hidden in [0, 512] {
+        if hidden > 0 {
+            let ids: Vec<_> = blocks::scan(&rows)
+                .into_iter()
+                .take(hidden)
+                .map(|b| b.id)
+                .collect();
+            s.edit(|m| m["exclude"] = json!(ids));
+        }
+        let mut store = Store::open(s.path(""), "abc").unwrap();
+        let mut run = || {
+            let HookResponse::ModelContext { messages, .. } =
+                project(&req, &mut store, DEFAULT_TARGET, &cache, || Ok(())).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(messages.len(), rows.len() + 1 - hidden * 2);
+        };
+        run();
+        let mut samples = [0; 21];
+        for sample in &mut samples {
+            let start = std::time::Instant::now();
+            run();
+            *sample = start.elapsed().as_micros();
+        }
+        samples.sort_unstable();
+        let meter = s.json("meter.json");
+        assert_eq!(meter["excluded"], hidden);
+        assert_eq!(meter["keepRecentBlocks"], 32);
+        eprintln!(
+            "OCM: blocks=1024 excluded={hidden} median_us={}",
+            samples[10]
+        );
+    }
 }
