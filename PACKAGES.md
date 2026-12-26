@@ -100,7 +100,8 @@ API, ограничения исполнения и пример — в [CodeMod
 `~/.config/Proteus-harness/secrets/chatgpt.json`; CLI принимает свой путь через
 `--auth-file`.
 
-Native OpenCode model export устанавливается отдельно от Rust-пакетов:
+Для подключения `opencode_go` в штатных профилях `default` и `codex` достаточно
+Rust-пакета `model-pack`. Альтернативный адаптер на SDK OpenCode устанавливается отдельно:
 `python3 workflow/opencode-runtime/install.py --prefix /absolute/ready/Proteus`.
 Он использует pinned SDK OpenCode для каталога и model transport и читает
 существующий API key из OpenCode v2; Pi для этого пути не нужен. Выбор этого

@@ -30,31 +30,44 @@ Model export с конкретным ID (`opencode` или другим) реа�
 его prompt, tools, context и compactor не запускаются. Поэтому этот model slot
 можно подключить к профилю Codex, не меняя его остальные slots. Pi не нужен.
 
-Пример подключения к существующему профилю:
+В штатном профиле `codex` имя `opencode` уже занято Rust-адаптером. Чтобы
+добавить SDK как второе подключение, сохраните рядом с `codex.config.toml`
+файл `codex-sdk.config.toml`. Установите модуль по инструкции выше и добавьте
+каталог `bin` этой установки в `PATH`.
 
 ```toml
-active_provider = "go"
+schema_version = 1
+include = ["codex.config.toml"]
+model = "go_sdk"
 
-[providers.go]
-provider = "opencode"
+[models.go_sdk]
+provider = "opencode_sdk"
 model = "deepseek-v4.1-flash"
 stream = true
-[providers.go.reasoning]
 effort = "high"
 summary = true
 
-[components.opencode-model]
+[components.opencode-sdk]
 command = "proteus-opencode-module"
 env_allowlist = ["HOME", "XDG_DATA_HOME", "PATH"]
-[components.opencode-model.exports.model.opencode]
+[components.opencode-sdk.exports.model.opencode_sdk]
 
-[module_config.model.opencode]
+[module_config.model.opencode_sdk]
 provider = "opencode-go"
 
-# Для Codex patch нужен function binding этого transport.
 [module_config.tool.codex_patch]
 freeform = false
 ```
+
+Проверьте профиль без запроса к модели:
+
+```sh
+proteus --config ./codex-sdk.config.toml inspect plan
+```
+
+В строке `model` должно быть выбрано подключение `opencode_sdk` из процесса
+`opencode-sdk`. Команда проверяет состав профиля, но не авторизацию.
+В примере для `apply_patch` используется вызов функции (`freeform = false`).
 
 Список моделей в конфиге не нужен: `model.catalog.v1` сообщает Core модели
 выбранного provider, display names, hidden status и exact effort variants.

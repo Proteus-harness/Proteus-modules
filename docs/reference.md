@@ -32,12 +32,14 @@ Reference-модуль использует тот же публичный proce
 
 ## Native OpenCode Model
 
-`model/opencode-provider` предоставляет конкретные model exports (`v14`),
-по умолчанию `model/opencode`, через `proteus-opencode-module`.
-Он вызывает pinned `ModelsDev`, `ModelResolver` и
-`LLMClient` OpenCode напрямую. Это отдельный model slot: выбор его в профиле
-Codex сохраняет выбранные workflow, context, tools, policy и compactor Codex;
-native agent prompt и OpenCode session loop не добавляются.
+В штатных профилях `default` и `codex` подключение `opencode` использует
+Rust-адаптер `opencode_go` из `proteus-model-pack-module`. Для него не нужен
+отдельный процесс OpenCode.
+
+Альтернатива — `model/opencode-provider` в составе `proteus-opencode-module`.
+Он реализует тот же контракт `model/v1`, но вызывает `ModelsDev`, `ModelResolver`
+и `LLMClient` из закреплённого SDK OpenCode. Выбор этого подключения не меняет
+инструкции, инструменты, правила доступа или порядок работы агента Codex.
 
 Для native routing адаптер переносит `client_metadata.session_id` в session
 headers OpenCode. Одна canonical session сохраняет affinity между модельными
@@ -818,7 +820,21 @@ Blocking OS I/O не имеет гарантии мгновенной отмен
 readable immutable prefix, не fsync durability или гарантированный capture под
 любой нагрузкой. Количественный throughput/RAM benefit без измерений не заявлен.
 
-## Стоимость Реализаций
+## Стоимость реализаций
+
+Для замера подготовки рабочего контекста запустите из корня Modules:
+
+```sh
+cargo test --locked --release -p codex-context-preparation --lib -- \
+  measure_working_projection --ignored --nocapture --test-threads=1
+```
+
+Стенд создаёт 1024 пары «вызов — результат» с выводом по 256 байт. Сначала
+видны все блоки, затем исключены первые 512. В каждом варианте один запуск
+для прогрева и 21 замер. `median_us` — медиана в микросекундах, включая
+публикацию индекса и счётчиков, без запуска процесса, сети и модели.
+Сравнивайте одинаковые варианты на одной машине и с одним компилятором.
+Время не влияет на результат теста.
 
 Эти правила относятся и к самостоятельному пакету, и к aggregate fixture:
 
