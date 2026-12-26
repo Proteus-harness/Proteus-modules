@@ -403,6 +403,16 @@ impl<'a> Selection<'a> {
     }
 }
 
+// User-shaped request context (usage, budget warnings, notes) is not a
+// user turn. Use the same boundary in the index and the projected request.
+fn user_message(message: &CanonicalMessage) -> bool {
+    use proteus_contracts::model_standard::{PartProvenance, PartScope};
+    message.role == MessageRole::User
+        && message.parts.iter().any(|part| {
+            part.provenance == PartProvenance::User && part.scope == PartScope::Conversation
+        })
+}
+
 fn project(
     request: &CanonicalModelRequest,
     store: &mut Store,
@@ -521,6 +531,23 @@ fn project(
             previous.defer_review(&mut advice, window);
         }
     }
+    // Use original coordinates just like first/end. A hidden range cannot
+    // contain a user message, even when its contents are paged out.
+    let user_rows: Vec<_> = request
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, message)| user_message(message).then_some(i))
+        .collect();
+    let user_turn = user_rows.len();
+    if user_turn > 1
+        && selectable > 0
+        && let Some(notice) = &mut advice.notice
+    {
+        notice.push_str(&format!(
+            " Index previews omit user messages. Review totals of visibleBytes by userTurn (current: {user_turn}), including small blocks. Age alone does not mean settled."
+        ));
+    }
     let usage = if journal.is_some() {
         reading.map(
             |(id, r)| json!({"resultId":id,"inputTokens":r.input,"cachedInputTokens":r.cached}),
@@ -529,7 +556,7 @@ fn project(
         request.metadata.get("previous_model_usage").cloned()
     };
     let meter = json!({
-        "model": request.model, "targetTokens":target, "stepMeters":step_count,
+        "model": request.model, "targetTokens":target, "stepMeters":step_count, "userTurn":user_turn,
         "visibleCount":visible_count,"lastMessageId":last_message_id,
         "cacheReview":review, "projectedInputTokens":advice.projected, "estimatedGrowthTokens":advice.growth,
         "softBatchTokens":advice.batch, "targetBand":advice.target_band,
@@ -545,18 +572,12 @@ fn project(
         "revision":store.memory.revision, "editRejected":store.rejected
     });
     store
-        .publish_plan(&selection, &meter, &plan)
+        .publish_plan(&selection, &meter, &plan, &user_rows)
         .map_err(error)?;
     // This marker remains byte-stable through changes to exclusions, notes
     // and pressure. It never contains the changing size of the working set.
     let end = messages.len();
-    let anchor = messages.iter().position(|message| {
-        message.role == MessageRole::User
-            && message.parts.iter().any(|part| {
-                part.provenance == proteus_contracts::model_standard::PartProvenance::User
-                    && part.scope == proteus_contracts::model_standard::PartScope::Conversation
-            })
-    });
+    let anchor = messages.iter().position(user_message);
     let window_text = window.map_or_else(|| "unknown".into(), |n| n.to_string());
     let marker = |text: String| {
         CanonicalMessage::new(

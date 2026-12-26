@@ -173,6 +173,53 @@ fn projection_restores_whole_blocks_and_never_edits_the_journal() {
 }
 
 #[test]
+fn user_turns_locate_work_without_indexing_prompts_or_request_markers() {
+    let s = Session::new();
+    let mut history = conversation();
+    history.push(CanonicalMessage::new(
+        MessageRole::User,
+        vec![ContentPart::Context {
+            chunk: ContextChunk::new("OCM", "private marker"),
+        }],
+    ));
+    history.extend(indexed::exchange("b", "second result"));
+    history.push(CanonicalMessage::text(
+        MessageRole::User,
+        "new pending task",
+    ));
+    s.send(&history);
+    let id = s.first()["id"].clone();
+    for hidden in [false, true] {
+        if hidden {
+            s.edit(|m| m["exclude"] = json!([id]));
+            s.send(&history);
+        }
+        let index = fs::read_to_string(s.path("index.jsonl")).unwrap();
+        for private in [
+            "preserve me",
+            "latest request",
+            "private marker",
+            "new pending task",
+        ] {
+            assert!(!index.contains(private));
+        }
+        let rows: Vec<Value> = index
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows[0]["excluded"], hidden);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["userTurn"].as_u64())
+                .collect::<Vec<_>>(),
+            [Some(1), Some(1), Some(2)]
+        );
+        // A new user message need not have any eligible blocks yet.
+        assert_eq!(s.json("meter.json")["userTurn"], 3);
+    }
+}
+
+#[test]
 fn malformed_foreign_oversize_and_stale_edits_keep_the_last_good_view() {
     let s = Session::new();
     let history = conversation();

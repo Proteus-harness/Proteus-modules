@@ -2,7 +2,6 @@
 //! wrappers can return substantially the same source. Keep neither commands
 //! nor source text in telemetry or in the persistent selection cache.
 use super::{CanonicalMessage, MessageRole, blocks::Exchange};
-use proteus_contracts::model_standard::{PartProvenance, PartScope};
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -50,12 +49,7 @@ pub(super) fn repeated(messages: &[CanonicalMessage], pairs: &[Exchange<'_>]) ->
         return false;
     }
     let mut start = messages.len().saturating_sub(96);
-    if let Some(index) = messages[start..].iter().rposition(|m| {
-        m.role == MessageRole::User
-            && m.parts
-                .iter()
-                .any(|p| p.scope == PartScope::Conversation && p.provenance == PartProvenance::User)
-    }) {
+    if let Some(index) = messages[start..].iter().rposition(super::user_message) {
         start += index + 1;
     }
     let mut seen = HashSet::new();

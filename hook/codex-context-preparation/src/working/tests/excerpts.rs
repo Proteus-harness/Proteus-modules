@@ -849,6 +849,10 @@ fn compound_shell_steps_get_a_budget_even_without_a_read_plan() {
             "proteus/per_result_projection_v1":true, (steps):{}});
         // ~110k input. None of these completed commands is a plain file read.
         for i in 0..110 {
+            if i == 70 {
+                req.messages
+                    .push(CanonicalMessage::text(MessageRole::User, "next task"));
+            }
             req.messages.extend(reading(
                 &format!("cmd-{i}"),
                 &format!("cd src; rg -n name{i} . | head -60"),
@@ -875,6 +879,7 @@ fn compound_shell_steps_get_a_budget_even_without_a_read_plan() {
                 expected,
                 "{window:?} at {input}"
             );
+            assert_eq!(notice.contains("userTurn (current: 2)"), expected);
             assert!(!notice.contains("reviewCandidate"));
             let retry = measured(&s, &req);
             assert!(

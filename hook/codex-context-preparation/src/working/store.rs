@@ -471,6 +471,7 @@ impl Store {
             &super::Selection::new(blocks, &self.memory.exclude),
             meter,
             &Default::default(),
+            &[],
         )
     }
 
@@ -479,6 +480,7 @@ impl Store {
         selection: &super::Selection<'_>,
         meter: &serde_json::Value,
         plan: &super::excerpts::Plan,
+        user_rows: &[usize],
     ) -> io::Result<()> {
         // Serialize borrowed fields straight to the buffered writer. Building a
         // JSON object per archived group needlessly clones every preview on
@@ -491,6 +493,7 @@ impl Store {
             bytes: usize,
             preview: &'a str,
             excluded: bool,
+            user_turn: usize,
             first: usize,
             end: usize,
             terminal_unavailable: bool,
@@ -501,8 +504,12 @@ impl Store {
         }
         replace_with(&self.path.join(INDEX), |file| {
             let mut index = BufWriter::new(file);
+            let mut user_turn = 0;
             for block in selection.blocks {
                 let first = block.range.start;
+                while user_rows.get(user_turn).is_some_and(|&row| row < first) {
+                    user_turn += 1;
+                }
                 let hidden = selection.hidden(block);
                 let line = IndexLine {
                     id: &block.id,
@@ -510,6 +517,7 @@ impl Store {
                     bytes: block.bytes,
                     preview: &block.preview,
                     excluded: hidden,
+                    user_turn,
                     first,
                     end: block.range.end,
                     terminal_unavailable: block.unbound,

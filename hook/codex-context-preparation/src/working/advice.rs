@@ -277,11 +277,7 @@ pub(super) fn repetition_with(
     let mut seen = 0;
     for (i, pair) in messages.windows(2).enumerate().rev().take(32) {
         let [a, b] = pair else { unreachable!() };
-        if b.role == MessageRole::User
-            && b.parts.iter().any(|part| {
-                part.scope == PartScope::Conversation && part.provenance == PartProvenance::User
-            })
-        {
+        if super::user_message(b) {
             break;
         }
         if b.role != MessageRole::Tool {
