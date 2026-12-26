@@ -220,8 +220,39 @@ fn prior_views_survive_64_and_96_tools_without_rewriting_the_prefix() {
         .collect();
     // Last call has no following model response yet, hence no index row.
     assert_eq!(entries.len(), 96);
-    assert!(entries[..65].iter().all(|x| x["keepRecent"] == false));
-    assert!(entries[65..].iter().all(|x| x["keepRecent"] == true));
+    // The protected tail is bounded by projected text, not the raw 26k reads.
+    let mut tokens = 0;
+    for (i, row) in previous.iter().skip(3).step_by(2).enumerate().rev() {
+        tokens += result(row).output.len().div_ceil(4);
+        if let Some(entry) = entries.get(i) {
+            assert_eq!(entry["keepRecent"], tokens <= 50_000, "row {i}");
+        }
+    }
+}
+
+#[test]
+fn oversized_results_keep_at_least_eight_and_never_split_a_group() {
+    let s = Session::new();
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "go")];
+    let pair = |id: &str| reading(id, "cat log # CCM_FULL", &"z".repeat(32_000));
+    rows.extend(pair("old"));
+    let [a, x] = pair("a");
+    let [b, y] = pair("b");
+    rows.extend([a, b, x, y]);
+    for i in 0..7 {
+        rows.extend(pair(&format!("last-{i}")));
+    }
+    let view = project_rows(&s, &rows);
+    assert_eq!(&view[1..], &rows);
+    let entries: Vec<Value> = fs::read_to_string(s.path("index.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 8);
+    assert_eq!(entries[0]["keepRecent"], false);
+    assert_eq!(entries[1]["label"], "2 tools");
+    assert!(entries[1..].iter().all(|b| b["keepRecent"] == true));
 }
 
 #[test]
@@ -641,7 +672,8 @@ fn an_active_launch_or_unpublished_excerpt_cannot_unlock_a_read() {
             let store = Store::open(s.path(""), "abc").unwrap();
             let mut preview = rows.clone();
             assert_eq!(
-                super::super::excerpts::apply(&rows, &mut preview, &[], &store).count,
+                super::super::excerpts::apply(&rows, &mut preview, &[], &store, DEFAULT_TARGET)
+                    .count,
                 1
             );
         }
@@ -733,6 +765,14 @@ fn review_uses_newest_unique_visible_reads_and_never_edits_the_selection() {
         "u".repeat(240_000),
     )];
     for i in 0..85 {
+        if i == 53 {
+            // This retained 40k user turn and the 24k protected tail both
+            // need replay, even though neither is a candidate.
+            rows.push(CanonicalMessage::text(
+                MessageRole::User,
+                "u".repeat(160_000),
+            ));
+        }
         let cmd = match i {
             48 | 50 => "cat same".to_string(),
             _ => format!("cat f{i}"),
@@ -740,6 +780,7 @@ fn review_uses_newest_unique_visible_reads_and_never_edits_the_selection() {
         let body = match i {
             46 => format!("error: problem\n{}", "e".repeat(8000)),
             47 => "y".repeat(28_000), // already excerpted
+            53.. => "x".repeat(3000), // the recent 32 fit in half the target
             _ => "x".repeat(8000),
         };
         rows.extend(reading(&format!("read{i}"), &cmd, &body));
@@ -792,16 +833,67 @@ fn review_uses_newest_unique_visible_reads_and_never_edits_the_selection() {
 }
 
 #[test]
-fn warm_prefix_defers_small_review_on_growth_and_retry_but_not_safety() {
+fn compound_shell_steps_get_a_budget_even_without_a_read_plan() {
+    for window in [Some(300_000), None] {
+        let s = Session::new();
+        let mut req = request(&[CanonicalMessage::text(MessageRole::User, "inspect")]);
+        req.limits.max_input_tokens = window;
+        let steps = proteus_contracts::contracts::MODEL_STEPS_KEY;
+        req.metadata = json!({(super::super::excerpts::CAPABILITY):true,
+            "proteus/per_result_projection_v1":true, (steps):{}});
+        // ~110k input. None of these completed commands is a plain file read.
+        for i in 0..110 {
+            req.messages.extend(reading(
+                &format!("cmd-{i}"),
+                &format!("cd src; rg -n name{i} . | head -60"),
+                &"x".repeat(4000),
+            ));
+        }
+        let first = measured(&s, &req);
+        let draft = s.json("work/memory.json");
+        for (i, input, expected) in [(0, 120_000, true), (1, 140_000, false), (2, 160_000, true)] {
+            let [a, b] = reading(&format!("tail-{i}"), "git diff --stat | head", "result");
+            req.metadata[steps][a.id.to_string()] = json!({"input":input,"cached":input-500});
+            req.messages.extend([a, b]);
+            let view = measured(&s, &req);
+            let meter = s.json("meter.json");
+            assert_eq!(view[0].parts[0].payload, first[0].parts[0].payload);
+            assert!(meter["cacheReview"].is_null());
+            assert!(meter["estimatedSelectableTokens"].as_u64().unwrap() > 70_000);
+            // The unread last result is not indexed at all.
+            assert_eq!(meter["keepRecentBlocks"], 31);
+            assert_eq!(meter["softBatchTokens"], 40_000);
+            let notice = serde_json::to_string(view.last().unwrap()).unwrap();
+            assert_eq!(
+                notice.contains("Working budget"),
+                expected,
+                "{window:?} at {input}"
+            );
+            assert!(!notice.contains("reviewCandidate"));
+            let retry = measured(&s, &req);
+            assert!(
+                !serde_json::to_string(retry.last().unwrap())
+                    .unwrap()
+                    .contains("Working budget")
+            );
+            assert_eq!(s.json("meter.json"), meter);
+        }
+        assert_eq!(s.json("work/memory.json"), draft);
+        assert_eq!(s.json("meter.json")["excluded"], 0);
+    }
+}
+
+#[test]
+fn a_measured_batch_below_the_read_plan_minimum_still_gets_one_reminder() {
     let s = Session::new();
     let mut rows = vec![CanonicalMessage::text(
         MessageRole::User,
-        "u".repeat(32_000),
+        "u".repeat(208_000),
     )];
     for i in 0..54 {
         rows.extend(exchange(
             &i.to_string(),
-            &"x".repeat(8000),
+            &"x".repeat(if i < 22 { 8000 } else { 4000 }),
             json!({"exited":true}),
         ));
     }
@@ -812,17 +904,15 @@ fn warm_prefix_defers_small_review_on_growth_and_retry_but_not_safety() {
     req.limits.max_input_tokens = None;
     req.metadata = json!({(super::super::excerpts::CAPABILITY):true,"proteus/per_result_projection_v1":true,
         "previous_model_usage":{"resultId":rows.last().unwrap().id,"inputTokens":145000,"cachedInputTokens":144000}});
-    for _ in 0..2 {
+    for first in [true, false] {
         let view = measured(&s, &req);
         let meter = s.json("meter.json");
-        assert!(meter["estimatedSelectableTokens"].as_u64().unwrap() > 40_000);
+        let available = meter["estimatedSelectableTokens"].as_u64().unwrap();
+        assert!((40_000..50_000).contains(&available));
         assert!(meter["cacheReview"].is_null());
-        assert_eq!(meter["targetBand"], 0);
-        assert!(
-            !serde_json::to_string(&view)
-                .unwrap()
-                .contains("Working budget")
-        );
+        assert_eq!(meter["targetBand"], 2);
+        let text = serde_json::to_string(view.last().unwrap()).unwrap();
+        assert_eq!(text.contains("Working budget"), first);
     }
     req.limits.max_input_tokens = Some(140_000);
     let view = measured(&s, &req);

@@ -68,7 +68,7 @@ pub(super) fn select(
 impl Review {
     pub(super) fn reminder(&self) -> String {
         format!(
-            "Working budget: review the {} reviewCandidate reads in index.jsonl only if settled. One batch saves ~{} tokens; at 20:1 input/cache cost it needs ~{} more requests (~{} if cold) to pay back. Skip if finishing sooner. Leave notes unchanged; preserve evidence.",
+            "Working budget: one option is {} reviewCandidate reads in index.jsonl (~{} tokens). At 20:1 input/cache cost these need ~{} more requests (~{} if cold) to pay back. You can choose other settled blocks instead. Preserve evidence; skip if finishing.",
             self.blocks, self.saved_tokens, self.payback_requests_at_20x, self.cold_requests_at_20x
         )
     }

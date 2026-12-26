@@ -179,9 +179,14 @@ impl Previous {
         } else {
             0
         };
-        // Equivalently, the first reminder needs a full batch above both
-        // the target and the irreducible floor. Never lower the goal below it.
-        let due = band.saturating_sub(prev_target) >= stride && selectable_tokens >= batch;
+        // A warm prefix normally buys an extra band. Do not wait for it if
+        // a single edit could already reach the low end of the working range
+        // (60k for a 100k target). Later reminders still need the full stride.
+        let floor = projected.saturating_sub(selectable_tokens);
+        let low = target.saturating_sub(step.saturating_mul(2));
+        let first_with_room = prev_target == 0 && band > 0 && floor <= low;
+        let due = selectable_tokens >= batch
+            && (first_with_room || band.saturating_sub(prev_target) >= stride);
         let notice = if window_band > prev_window {
             let threshold = 75 + window_band * 5;
             let limit = window.expect("a warning band requires a positive window");
@@ -190,10 +195,9 @@ impl Previous {
                 "Context at least {threshold}% full (~{safety}/{limit}, ~{remaining} left; ~{selectable_tokens} selectable). Cached input still counts. Save progress and pending work; exclude settled blocks in one batch if useful."
             ))
         } else if due {
-            let floor = projected.saturating_sub(selectable_tokens);
-            let goal = target.saturating_sub(step).max(floor);
+            let goal = low.max(floor);
             Some(format!(
-                "Working budget: ~{projected} input tokens. If worthwhile, prune settled blocks in one batch toward ~{goal}. Preserve the cached prefix and recent evidence. Leave notes unchanged unless important progress would be lost. Do not edit just to reach a target."
+                "Working budget: ~{projected} input, ~{selectable_tokens} selectable tokens. If work continues, review index.jsonl and prune settled blocks in one batch toward ~{goal}. Keep useful evidence and the stable prefix. Leave notes unchanged unless progress would be lost. Skip if finishing or little is settled."
             ))
         } else {
             None

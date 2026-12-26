@@ -1061,7 +1061,7 @@ fn soft_goal_never_asks_to_remove_more_than_the_estimated_visible_blocks() {
     };
     assert!(warn(19_999).is_none());
     assert!(warn(20_000).unwrap().contains("~130000"));
-    assert!(warn(90_000).unwrap().contains("~80000"));
+    assert!(warn(90_000).unwrap().contains("~60000"));
 }
 
 #[test]

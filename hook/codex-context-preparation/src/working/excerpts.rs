@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) const CAPABILITY: &str = "proteus/result_excerpt_v1";
 const RECENT: usize = 32;
+const MIN_RECENT: usize = 8;
 const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -111,33 +112,9 @@ pub(super) fn apply(
     visible: &mut [CanonicalMessage],
     blocks: &[Block],
     store: &Store,
+    target: u32,
 ) -> Plan {
     let mut plan = Plan::default();
-    // Protect the most recent *visible* evidence, even after exclusions.
-    let visible_ids: HashSet<_> = visible.iter().map(|m| m.id).collect();
-    let recent = original
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, m)| m.role == MessageRole::Tool && visible_ids.contains(&m.id))
-        .nth(RECENT - 1)
-        .map_or(0, |(i, _)| i);
-    let mut answers = 0;
-    for block in blocks.iter().rev() {
-        if !visible_ids.contains(&original[block.range.start].id) {
-            continue;
-        }
-        let keep = if block.label == "assistant" {
-            answers += 1;
-            answers <= 2
-        } else {
-            block.range.end > recent
-        };
-        if keep {
-            plan.keep.insert(block.range.start);
-        }
-    }
-    drop(visible_ids);
     let counts = blocks::counts(original);
     let pairs = blocks::exchanges(original, &counts);
     let previous = store.short_reads();
@@ -245,8 +222,58 @@ pub(super) fn apply(
         plan.count += 1;
         row.parts = vec![part].into();
     }
+    if !blocks.is_empty() {
+        protect_recent(&mut plan, original, visible, blocks, target);
+    }
     plan.eligible = singles.into_candidates(&plan);
     plan.short_reads = (previous != receipts).then_some(receipts);
     plan.repeated = !plan.recovered && super::overlap::repeated(original, &pairs);
     plan
+}
+
+// Bound recommendations, not the model input. Count tool results *after*
+// exclusions and excerpts: 32 large outputs alone can exceed the target.
+// Always keep a short tail and the entire block straddling its boundary.
+fn protect_recent(
+    plan: &mut Plan,
+    original: &[CanonicalMessage],
+    visible: &[CanonicalMessage],
+    blocks: &[Block],
+    target: u32,
+) {
+    let mut remaining = target / 2;
+    let mut oldest = None;
+    for (n, tool) in visible
+        .iter()
+        .rev()
+        .filter(|m| m.role == MessageRole::Tool)
+        .take(RECENT)
+        .enumerate()
+    {
+        let cost = crate::remote_history::estimate_messages(std::slice::from_ref(tool));
+        if n >= MIN_RECENT && cost > remaining {
+            break;
+        }
+        remaining = remaining.saturating_sub(cost);
+        oldest = Some(tool.id);
+    }
+    let recent = oldest
+        .and_then(|id| original.iter().rposition(|m| m.id == id))
+        .unwrap_or(0);
+    let visible_ids: HashSet<_> = visible.iter().map(|m| m.id).collect();
+    let mut answers = 0;
+    for block in blocks.iter().rev() {
+        if !visible_ids.contains(&original[block.range.start].id) {
+            continue;
+        }
+        let keep = if block.label == "assistant" {
+            answers += 1;
+            answers <= 2
+        } else {
+            block.range.end > recent
+        };
+        if keep {
+            plan.keep.insert(block.range.start);
+        }
+    }
 }
