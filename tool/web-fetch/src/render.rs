@@ -100,11 +100,57 @@ impl PlainPage {
             let Some(c) = chars.next() else { return };
             self.accept::<true>(c);
         }
-        // The common long suffix contributes only to validation and pagination,
-        // so it need not test each scalar against the output window again.
-        for c in chars {
-            self.accept::<false>(c);
+        // Outside the window we only need the normalized length. An ASCII
+        // run contributes the same number of bytes and characters; count
+        // visible bytes and transitions out of whitespace without emitting it.
+        let suffix = chars.as_str().as_bytes();
+        if suffix.len() >= 256
+            && self.characters != 0
+            // Reject a trailing Unicode word before probing the whole suffix.
+            && suffix[suffix.len() - 64..].is_ascii()
+            && suffix.is_ascii()
+        {
+            self.count_ascii_suffix(suffix);
+        } else {
+            for c in chars {
+                self.accept::<false>(c);
+            }
         }
+    }
+
+    #[inline(never)]
+    fn count_ascii_suffix(&mut self, suffix: &[u8]) {
+        // Each high bit below marks one byte lane. Align the whitespace
+        // mask with the following bytes so each separator is charged once.
+        let (words, remainder) = suffix.as_chunks::<8>();
+        let mut before = u64::from(self.pending.is_some()) << 7;
+        let mut added = 0;
+        for word in words {
+            let whitespace = ascii_whitespace_lanes(u64::from_le_bytes(*word));
+            let visible = ASCII_LANE_HIGH & !whitespace;
+            let preceded_by_space = (whitespace << 8) | before;
+            added += (visible.count_ones() + (visible & preceded_by_space).count_ones()) as usize;
+            before = whitespace >> 56;
+        }
+        let mut separated = before != 0;
+        for &byte in remainder {
+            // Match char::is_whitespace, including ASCII vertical tab.
+            let visible = !matches!(byte, b' ' | b'\t'..=b'\r');
+            added += usize::from(visible) + usize::from(visible & separated);
+            separated = !visible;
+        }
+        self.characters += added;
+        self.bytes += added;
+        self.pending = if separated {
+            if added == 0 {
+                // Whitespace-only text cannot demote a pending block newline.
+                self.pending.or(Some(' '))
+            } else {
+                Some(' ')
+            }
+        } else {
+            None
+        };
     }
 
     fn accept<const COLLECT: bool>(&mut self, c: char) {
@@ -158,6 +204,17 @@ impl PlainPage {
         let next = (self.characters - self.offset > self.limit).then(|| self.offset + self.limit);
         Ok((self.text, next))
     }
+}
+
+const ASCII_LANE_HIGH: u64 = u64::from_le_bytes([0x80; 8]);
+
+// The caller has proved ASCII, so adding at most 127 cannot carry from
+// one byte into the next. Each sum's high bit gives a lane-wise comparison.
+fn ascii_whitespace_lanes(word: u64) -> u64 {
+    let tab_or_after = word + u64::from_le_bytes([0x80 - b'\t'; 8]);
+    let after_cr = word + u64::from_le_bytes([0x80 - b'\r' - 1; 8]);
+    let not_space = (word ^ u64::from_le_bytes([b' '; 8])) + u64::from_le_bytes([0x7f; 8]);
+    ASCII_LANE_HIGH & ((tab_or_after & !after_cr) | !not_space)
 }
 
 fn html_page(owned: String, request: &Arguments) -> Result<(String, Option<usize>)> {
@@ -321,3 +378,51 @@ mod page_allocations;
 
 #[cfg(test)]
 mod plain_page_tests;
+
+#[test]
+fn ascii_text_after_the_page_matches_scalar_counting_and_pending_separator() {
+    for body in [
+        "word word\r\n".repeat(100),
+        "  \t\x0b\x0c\r\n".repeat(100),
+        "a".repeat(256),
+        " \x0b".repeat(127),
+        format!("{}{} after ", "ascii tail ".repeat(100), "🦀\u{2003}пример"),
+    ] {
+        for pending in [None, Some(' '), Some('\n')] {
+            let new_page = || PlainPage {
+                text: "already returned".into(),
+                offset: 2,
+                limit: 16,
+                characters: 18,
+                bytes: 22,
+                pending,
+            };
+            let mut reference = new_page();
+            for c in body.chars() {
+                reference.accept::<false>(c);
+            }
+            let mut page = new_page();
+            page.write(&body);
+            assert_eq!(page.text, reference.text);
+            assert_eq!(
+                (page.characters, page.bytes, page.pending),
+                (reference.characters, reference.bytes, reference.pending)
+            );
+            assert_eq!(page.finish().unwrap(), reference.finish().unwrap());
+        }
+    }
+}
+
+#[test]
+fn ascii_whitespace_lanes_match_char_whitespace_at_every_position() {
+    for byte in 0..=127 {
+        for lane in 0..8 {
+            let mut word = *b"v v\t\x0bvt\r";
+            word[lane] = byte;
+            let expected = word.iter().enumerate().fold(0, |mask, (index, &byte)| {
+                mask | (u64::from(char::from(byte).is_whitespace()) << (8 * index + 7))
+            });
+            assert_eq!(ascii_whitespace_lanes(u64::from_le_bytes(word)), expected);
+        }
+    }
+}

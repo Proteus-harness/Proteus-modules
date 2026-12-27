@@ -15,6 +15,7 @@ async-trait = "0.1"
 async-stream = "0.3"
 eventsource-stream = "0.2"
 futures-util = "0.3"
+memchr = "2"
 rand = "0.9"
 regex-lite = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

@@ -6,7 +6,7 @@ use proteus_contracts::{
         input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
     },
 };
-use proteus_json_byte_count::{ByteCounter, serialized_json_len};
+use proteus_json_byte_count::{ByteCounter, serialized_json_len, serialized_json_str_len};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -171,7 +171,64 @@ std::thread_local! {
 }
 
 fn json_value_bytes(value: &Value) -> usize {
-    serialized_json_len(value).expect("JSON value is serializable")
+    compact_value_len(value)
+}
+
+// Count known punctuation once per collection rather than visiting a
+// serializer and its writer for every delimiter. Reuse the shared compact
+// string size counter and leave number spelling to serde_json.
+fn compact_value_len(value: &Value) -> usize {
+    fn add(left: usize, right: usize) -> usize {
+        left.checked_add(right)
+            .filter(|length| *length <= isize::MAX as usize)
+            .expect("capacity overflow")
+    }
+
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::String(text) => serialized_json_str_len(text),
+        Value::Array(array) => array
+            .iter()
+            .fold(2 + array.len().saturating_sub(1), |bytes, value| {
+                add(bytes, compact_value_len(value))
+            }),
+        Value::Object(object) => object.iter().fold(
+            2 + object.len() + object.len().saturating_sub(1),
+            |bytes, (key, value)| {
+                let key = serialized_json_str_len(key);
+                add(add(bytes, key), compact_value_len(value))
+            },
+        ),
+        _ => serialized_json_len(value).expect("JSON value is serializable"),
+    }
+}
+
+#[test]
+fn compact_value_measure_keeps_serde_punctuation_and_scalar_spelling() {
+    use serde_json::json;
+    let escaped = "\n\r\t\u{0}\"\\ // 😀Ж";
+    let cases = [
+        Value::Null,
+        json!(true),
+        json!(false),
+        json!(-0.0_f64),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!(1.25e-97_f64),
+        json!(escaped),
+        json!({(escaped.repeat(64)): escaped.repeat(4096)}),
+        json!([]),
+        json!({}),
+        json!({(escaped): [[], {}, [3, null, ""]], "nested": {"a": true, "b": -94}}),
+    ];
+    for value in cases {
+        assert_eq!(
+            compact_value_len(&value),
+            serialized_json_len(&value).unwrap()
+        );
+    }
 }
 
 fn message_metadata_bytes(metadata: &MessageMetadata) -> usize {

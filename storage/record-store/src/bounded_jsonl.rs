@@ -6,6 +6,9 @@ use anyhow::Result;
 
 // This is an allocation retention cap, not a record size limit.
 const MAX_RETAINED_LINE_CAPACITY: usize = 128 * 1024;
+// Older inline records can exceed a MiB. Keep ordinary frames on their
+// existing growth classes; a final partial block is meaningful at this size.
+const WIDE_SPILL: usize = 1024 * 1024;
 
 /// Visit one candidate with its literal LF, if present. The selected codec
 /// must reject a partial or oversized frame. None means no bytes were read.
@@ -33,21 +36,18 @@ pub fn with_bounded_lf_frame<T>(
                 return Ok(None);
             }
             // These bytes contain no usable complete frame. Keep them once,
-            // then resume read_until at the first byte not already inspected.
+            // then continue at the first byte not already inspected.
             let count = inspected.len();
             spill.extend_from_slice(inspected);
             reader.consume(count);
         }
-        // The bounded read_until below retries interrupted reads.
+        // The bounded spill reader below retries interrupted reads.
         Err(error) if error.kind() == io::ErrorKind::Interrupted => spill.clear(),
         Err(error) => return Err(error.into()),
     }
 
     let result = (|| {
-        let remaining = cap - spill.len();
-        if remaining != 0 {
-            io::Read::take(reader, remaining as u64).read_until(b'\n', spill)?;
-        }
+        finish_frame(reader, spill, cap)?;
         if spill.is_empty() {
             return Ok(None);
         }
@@ -58,6 +58,80 @@ pub fn with_bounded_lf_frame<T>(
         *spill = Vec::new();
     }
     result
+}
+
+fn finish_frame(reader: &mut impl BufRead, spill: &mut Vec<u8>, cap: usize) -> io::Result<()> {
+    while spill.len() < cap {
+        let bytes = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        let remaining = cap - spill.len();
+        let bytes = &bytes[..bytes.len().min(remaining)];
+        let lf = memchr::memchr(b'\n', bytes);
+        let count = lf.map_or(bytes.len(), |end| end + 1);
+        let last = lf.is_some() || count == remaining;
+        if last && spill.len() >= WIDE_SPILL {
+            // The final extent is now known. Do not double a wide buffer
+            // just to fit its last partial block before the decoder runs.
+            spill.reserve_exact(count);
+        }
+        spill.extend_from_slice(&bytes[..count]);
+        reader.consume(count);
+        if last {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_candidate_fills_only_its_known_final_block_before_decode() {
+    // A wide legacy row fills whole reader blocks before its short ending.
+    // The following frame is already buffered alongside the end of this one.
+    const BLOCK: usize = 64 * 1024;
+    let mut input = vec![b'x'; WIDE_SPILL];
+    input.extend_from_slice("строка 🦀\nnext\n".as_bytes());
+    let length = input.len() - b"next\n".len();
+
+    let mut terminal_spill = vec![b'x'; WIDE_SPILL];
+    let mut tail = &input[WIDE_SPILL..];
+    finish_frame(&mut tail, &mut terminal_spill, length + 1).unwrap();
+    assert_eq!(terminal_spill, &input[..length]);
+    assert!(terminal_spill.capacity() < WIDE_SPILL + BLOCK);
+    assert_eq!(tail, b"next\n");
+
+    let mut reader = io::BufReader::with_capacity(BLOCK, input.as_slice());
+    let mut spill = Vec::new();
+    let row = with_bounded_lf_frame(&mut reader, &mut spill, length, |row| {
+        // Keep decoder observations and the physical frame contract exact.
+        assert_eq!(row, &input[..length]);
+        Ok(row.len())
+    })
+    .unwrap();
+    assert_eq!(row, Some(length));
+    assert_eq!(spill.capacity(), 0);
+    let next = with_bounded_lf_frame(&mut reader, &mut spill, length, |row| Ok(row.to_vec()));
+    assert_eq!(next.unwrap().as_deref(), Some(b"next\n".as_slice()));
+
+    // An oversized candidate still consumes exactly cap + 1 bytes for
+    // codec rejection, even if the buffer already contains a later LF.
+    let mut reader = io::BufReader::with_capacity(BLOCK, input.as_slice());
+    let mut spill = Vec::new();
+    let too_wide = with_bounded_lf_frame::<()>(&mut reader, &mut spill, WIDE_SPILL, |row| {
+        assert_eq!(row, &input[..WIDE_SPILL + 1]);
+        anyhow::bail!("codec rejected oversized record");
+    });
+    assert_eq!(
+        too_wide.unwrap_err().to_string(),
+        "codec rejected oversized record"
+    );
+    assert_eq!(spill.capacity(), 0);
+    assert_eq!(reader.fill_buf().unwrap(), &input[WIDE_SPILL + 1..]);
 }
 
 #[test]

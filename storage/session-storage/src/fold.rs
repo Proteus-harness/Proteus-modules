@@ -15,7 +15,7 @@ pub(crate) fn remaining_payload_bytes(
     mut remaining: usize,
 ) -> usize {
     for row in messages {
-        remaining = remaining.saturating_sub(residency::payload_bytes(row));
+        remaining -= residency::payload_bytes_up_to(row, remaining);
         if remaining == 0 {
             break;
         }

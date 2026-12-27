@@ -18,7 +18,8 @@ use crate::{
         WebSearchHostedToolConfig,
     },
     model_standard::{
-        CanonicalMessage, CanonicalModelRequest, ContentPart, MessageRole, ModelOperation,
+        CanonicalMessage, CanonicalModelRequest, ContentPart, MessageParts, MessageRole,
+        ModelOperation,
     },
 };
 
@@ -403,7 +404,28 @@ pub(super) fn to_openai_input(
     // retained history. Only preceding freeform calls need an index entry.
     let mut freeform_call_ids = HashSet::new();
     let user_item = |block| message_item("user", vec![block], None, None);
-    for message in messages {
+    let mut retired_parts = None;
+    let mut messages = messages.iter_mut();
+    while let Some(message) = messages.next() {
+        if message.parts.is_empty() {
+            if !keep_history {
+                message.metadata = Default::default();
+            }
+            continue;
+        }
+        // By the time this wide item vector is full, a short tail of
+        // singleton rows can be sized without preallocating against the
+        // canonical history or approaching double the final wire capacity.
+        if input.len() >= 1024
+            && input.len() == input.capacity()
+            && messages.len() < input.len() - input.len() / 4
+            && one_wire_item(message)
+            // A part emits at most one wire item. len() does not load a
+            // paged body, and omissions can only lower the eventual length.
+            && messages.as_slice().iter().all(|row| row.parts.len() <= 1)
+        {
+            input.reserve_exact(messages.len() + 1);
+        }
         let (role, text_type, phase) = match &message.role {
             MessageRole::System => ("system", "input_text", None),
             MessageRole::Developer => ("developer", "input_text", None),
@@ -541,12 +563,127 @@ pub(super) fn to_openai_input(
         }
         input.extend(blocks.map(run_item));
         if !keep_history {
-            // Retire each canonical part buffer as its wire items become authoritative.
-            message.parts = Default::default();
-            message.metadata = Value::Null.into();
+            // Retire the old body as each row is written. All cleared rows
+            // can share the same immutable empty page until the request is
+            // dropped, instead of allocating and freeing one Arc per row.
+            message.parts = retired_parts
+                .get_or_insert_with(MessageParts::default)
+                .clone();
+            message.metadata = Default::default();
         }
     }
     Ok(input)
+}
+
+// A deliberately narrow capacity hint, not another validator or projection.
+// Unfamiliar, omitted or multi-part shapes retain the normal growth path.
+fn one_wire_item(message: &CanonicalMessage) -> bool {
+    !message.parts.is_cold()
+        && matches!(
+            message.parts.as_slice(),
+            [part] if matches!(
+                part.payload,
+                ContentPart::Text { .. }
+                    | ContentPart::Context { .. }
+                    | ContentPart::ToolCall { .. }
+                    | ContentPart::ToolResult { .. }
+                    | ContentPart::FileRef { .. }
+                    | ContentPart::Patch { .. }
+            )
+        )
+}
+
+#[test]
+fn wide_responses_input_sizes_a_short_singleton_tail_without_touching_history() {
+    use crate::model_standard::{CanonicalPart, PartProvenance, PartScope};
+    const COUNT: usize = 1_601;
+    let fixture = |index| {
+        let role = if index % 2 == 0 {
+            MessageRole::User
+        } else {
+            MessageRole::Assistant
+        };
+        CanonicalMessage::text(
+            role,
+            format!(
+                "строка {index} 🦀
+"
+            ),
+        )
+    };
+    let mut history: Vec<_> = (0..COUNT).map(fixture).collect();
+    let expected: Vec<_> = history
+        .chunks_mut(101)
+        .flat_map(|rows| to_openai_input(rows, true, false, false, true).unwrap())
+        .collect();
+    let actual = to_openai_input(&mut history, true, false, false, true).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.capacity(), COUNT);
+    assert!(history.iter().all(|row| row.parts.len() == 1));
+
+    // A later multi-part row may split into several wire items. Do not
+    // assume it is covered by the singleton tail reservation.
+    history.last_mut().unwrap().parts.push(CanonicalPart::new(
+        PartProvenance::Model,
+        PartScope::Conversation,
+        ContentPart::Text {
+            text: "extra".into(),
+        },
+    ));
+    let expected: Vec<_> = history
+        .chunks_mut(101)
+        .flat_map(|rows| to_openai_input(rows, true, false, false, true).unwrap())
+        .collect();
+    let actual = to_openai_input(&mut history, true, false, false, false).unwrap();
+    assert_eq!(actual, expected);
+    assert!(history.iter().all(|row| row.parts.is_empty()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cold_singleton_is_never_loaded_by_the_tail_capacity_hint() {
+    use crate::model_standard::HistoryPages;
+
+    let mut rows = [CanonicalMessage::text(
+        MessageRole::User,
+        "x".repeat(2 * 1024 * 1024 + 1),
+    )];
+    let pages = HistoryPages::default();
+    pages.evict(&mut rows).unwrap();
+    assert!(rows[0].parts.is_cold());
+    assert_eq!(rows[0].parts.len(), 1);
+    assert!(!one_wire_item(&rows[0]));
+    assert!(rows[0].parts.is_cold());
+}
+
+#[test]
+fn retired_request_rows_stay_empty_and_detach_if_reused() {
+    use crate::model_standard::{CanonicalPart, PartProvenance, PartScope};
+
+    let text = || CanonicalMessage::text(MessageRole::User, "текст 🦀");
+    let empty = CanonicalMessage::new(MessageRole::Assistant, Vec::new())
+        .with_metadata(json!({"source":"empty row"}));
+    let mut rows = [text(), empty, text()];
+    let prior = rows.clone();
+    let expected = to_openai_input(&mut rows.clone(), true, false, false, true).unwrap();
+    assert_eq!(
+        to_openai_input(&mut rows, true, false, false, false).unwrap(),
+        expected
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row.parts.is_empty() && row.metadata.is_null())
+    );
+    assert_eq!(prior[0].parts.len(), 1);
+    assert_eq!(prior[1].metadata["source"], "empty row");
+    rows[0].parts.push(CanonicalPart::new(
+        PartProvenance::User,
+        PartScope::Conversation,
+        ContentPart::Text {
+            text: "later edit".into(),
+        },
+    ));
+    assert!(rows[1..].iter().all(|row| row.parts.is_empty()));
 }
 
 // The latest preceding call with this ID sets the result type. Both surfaces

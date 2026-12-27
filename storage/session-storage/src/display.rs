@@ -284,6 +284,15 @@ impl DisplayWriter {
             let staged_bytes = baseline.staged_bytes + record_bytes;
             if staged_bytes <= MAX_CHECKPOINT_BASELINE_BYTES {
                 baseline.messages.truncate(prefix);
+                let capacity = baseline.messages.capacity();
+                if capacity >= 1024 && messages.len() > capacity {
+                    // A long baseline with a small appended suffix does not
+                    // need a second history's worth of empty slots. Leave
+                    // amortized room for more checkpoints in this turn.
+                    let slack = (capacity / 16).clamp(256, 4096);
+                    let target = messages.len().max(capacity + slack);
+                    baseline.messages.reserve_exact(target - prefix);
+                }
                 match messages {
                     std::borrow::Cow::Borrowed(rows) => {
                         baseline.messages.extend_from_slice(&rows[prefix..])
@@ -332,10 +341,11 @@ impl DisplayWriter {
             after: None,
             pending: None,
             seek_points: self.seek_points.into_boxed_slice(),
+            offset: 0,
+            recent_seeks: [(0, 0); 2],
             large_lines: (!self.large_lines.is_empty()).then(|| {
                 Box::new(LargeStageLines {
                     lengths: self.large_lines,
-                    offset: 0,
                     next: 0,
                 })
             }),
@@ -698,13 +708,11 @@ thread_local! {
 
 struct LargeStageLines {
     lengths: Vec<(u64, usize)>,
-    offset: u64,
     next: usize,
 }
 
 impl LargeStageLines {
     fn seek(&mut self, offset: u64) {
-        self.offset = offset;
         self.next = self.lengths.partition_point(|&(start, _)| start < offset);
     }
 
@@ -715,13 +723,9 @@ impl LargeStageLines {
         Some(hint)
     }
 
-    fn advance(&mut self, bytes: usize) {
-        self.offset = self.offset.saturating_add(bytes as u64);
+    fn advance(&mut self, offset: u64) {
         // Normal playback consumes at most one indexed row at a time.
-        while self
-            .next_start()
-            .is_some_and(|(start, _)| start < self.offset)
-        {
+        while self.next_start().is_some_and(|(start, _)| start < offset) {
             self.next += 1;
         }
     }
@@ -763,14 +767,19 @@ pub(crate) struct DisplayRecords {
     after: Option<u64>,
     pending: Option<(JournalRecord, usize)>,
     seek_points: Box<[(u64, u64)]>,
+    offset: u64,
+    // Two recently decoded boundaries suffice when moving back and forth
+    // around a page. They belong only to this immutable display stage.
+    recent_seeks: [(u64, u64); 2],
     last_staged_seq: u64,
     large_lines: Option<Box<LargeStageLines>>,
 }
 
 impl DisplayRecords {
-    fn advance_large_line_offset(&mut self, bytes: usize) {
+    fn advance(&mut self, bytes: usize) {
+        self.offset = self.offset.saturating_add(bytes as u64);
         if let Some(lines) = &mut self.large_lines {
-            lines.advance(bytes);
+            lines.advance(self.offset);
         }
     }
 
@@ -779,7 +788,7 @@ impl DisplayRecords {
         let lines = self.large_lines.as_ref()?;
         lines
             .next_start()
-            .filter(|&(start, _)| start == lines.offset)
+            .filter(|&(start, _)| start == self.offset)
     }
 
     fn next(
@@ -802,7 +811,7 @@ impl DisplayRecords {
                     let count = end + 1;
                     let result = decode(&buffered[..count]);
                     self.reader.consume(count);
-                    self.advance_large_line_offset(count);
+                    self.advance(count);
                     return result.map(Some);
                 }
                 buffered.len()
@@ -837,7 +846,7 @@ impl DisplayRecords {
                 cancelled,
             }
             .read_until(b'\n', line)?;
-        self.advance_large_line_offset(read);
+        self.advance(read);
         if read == 0 {
             return Ok(None);
         }
@@ -871,12 +880,21 @@ impl DisplayRecords {
         // On a jump skip only complete rows from this immutable private stage.
         // Invalidate the cursor before any fallible seek or read.
         let previous = self.after.take();
+        let mut observed = None;
         if previous != Some(after) {
             let end = self.seek_points.partition_point(|&(seq, _)| seq <= after);
-            let (anchor, offset) = self.seek_points[..end].last().copied().unwrap_or_default();
+            let mut candidate = self.seek_points[..end].last().copied().unwrap_or_default();
+            for point in self.recent_seeks {
+                if point.0 > candidate.0 && point.0 <= after {
+                    candidate = point;
+                }
+            }
+            let (anchor, offset) = candidate;
             if previous.is_none_or(|seq| after < seq || anchor > seq) {
                 self.reader.seek(SeekFrom::Start(offset))?;
+                self.offset = offset;
                 self.pending = None;
+                observed = Some(candidate);
                 if let Some(lines) = &mut self.large_lines {
                     lines.seek(offset);
                 }
@@ -906,6 +924,7 @@ impl DisplayRecords {
                 break;
             };
             if record.session_seq <= after {
+                observed = Some((record.session_seq, self.offset));
                 continue;
             }
             if !records.is_empty() && bytes + record_bytes > SESSION_STORAGE_PAGE_BYTE_BUDGET {
@@ -916,6 +935,12 @@ impl DisplayRecords {
             records.push(record);
         }
         ensure!(!cancelled(), "storage read canceled");
+        if let Some(point) = observed
+            && point.0 != 0
+            && point != self.recent_seeks[0]
+        {
+            self.recent_seeks = [point, self.recent_seeks[0]];
+        }
         let last = records.last().map_or(after, |record| record.session_seq);
         self.after = Some(last);
         // Trailing canonical records need not be visible. A full final
@@ -1013,6 +1038,29 @@ fn sparse_display_seeks_respect_hidden_rows_and_page_boundaries() {
 
 #[cfg(test)]
 #[test]
+fn display_revisits_reuse_two_successful_boundaries_and_ignore_cancelled_seeks() {
+    let mut stage = stage_with_hidden_rows(150, 400);
+    let a = 105;
+    let b = 73;
+    for after in [a, b, a, b] {
+        let (page, next) = stage.page(301, after, 3, &|| false).unwrap();
+        let expected = [after + 1, after + 3, after + 5];
+        assert_eq!(
+            page.iter().map(|row| row.session_seq).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(next, expected.last().copied());
+    }
+    let points = stage.recent_seeks;
+    assert_eq!([points[0].0, points[1].0], [b - 1, a - 1]);
+    assert!(stage.page(301, 18, 23, &|| true).is_err());
+    assert_eq!(stage.recent_seeks, points);
+    let (retry, _) = stage.page(301, a, 3, &|| false).unwrap();
+    assert_eq!(retry[0].session_seq, a + 1);
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "manual comparison of deep page seeks on the same 50k-row stage"]
 fn measure_sparse_display_seeks() {
     let mut stage = stage_with_hidden_rows(50_000, 128);
@@ -1096,6 +1144,7 @@ fn display_line_scratch_reuses_small_capacity_but_releases_a_large_row() {
     reader.reader.rewind().unwrap();
     // This test moves the reader manually, outside page()'s seek path. Reset
     // the byte cursor as well so row one cannot inherit row three's capacity.
+    reader.offset = 0;
     if let Some(lines) = &mut reader.large_lines {
         lines.seek(0);
     }
@@ -1164,6 +1213,42 @@ fn short_checkpoint_keeps_the_prefix_without_retaining_obsolete_message_slots() 
 }
 
 #[test]
+fn large_shared_display_checkpoint_does_not_double_for_an_append() {
+    use proteus_contracts::{domain::*, model_standard::MessageRole};
+
+    let owner = (new_turn_id(), new_thread_id());
+    let row = CanonicalMessage::text(MessageRole::User, "baseline");
+    for owned in [false, true] {
+        let mut rows = vec![row.clone(); 32_768];
+        let mut writer = DisplayWriter::new(MAX_STAGING_BYTES, None).unwrap();
+        writer.keep_checkpoint(owner, (&rows[..]).into(), 0, 8 * 1024 * 1024);
+        let mut target = 0;
+        for n in 0..65 {
+            let prefix = rows.len();
+            rows.push(CanonicalMessage::text(
+                MessageRole::Assistant,
+                format!("new row {n} 🦀"),
+            ));
+            let input = if owned {
+                std::borrow::Cow::Owned(rows.clone())
+            } else {
+                std::borrow::Cow::Borrowed(&rows[..])
+            };
+            writer.keep_checkpoint(owner, input, prefix, 512);
+            let baseline = writer.checkpoint.as_ref().unwrap();
+            assert_eq!(baseline.messages, rows);
+            assert_eq!(baseline.staged_bytes, 8 * 1024 * 1024 + (n + 1) * 512);
+            if n == 0 {
+                target = baseline.messages.capacity();
+                assert!((rows.len()..=32_768 + 4096).contains(&target));
+            } else {
+                assert_eq!(baseline.messages.capacity(), target);
+            }
+        }
+    }
+}
+
+#[test]
 fn known_empty_display_tail_does_not_move_an_existing_reader() {
     // The visible stage has rows 2, 4, 6, but its journal ends at 7.
     // These small rows create no sparse seek points.
@@ -1198,24 +1283,22 @@ fn dense_short_rows_do_not_binary_search_sparse_large_display_hints() {
         after: None,
         pending: None,
         seek_points: Box::new([]),
-        large_lines: Some(Box::new(LargeStageLines {
-            lengths,
-            offset: 0,
-            next: 0,
-        })),
+        offset: 0,
+        recent_seeks: [(0, 0); 2],
+        large_lines: Some(Box::new(LargeStageLines { lengths, next: 0 })),
         last_staged_seq: GROUPS * (COUNT + 1),
     };
     LARGE_HINT_PROBES.with(|count| count.set(0));
     for group in 0..GROUPS {
         for _ in 0..COUNT {
             assert_eq!(stage.large_line_at_cursor(), None);
-            stage.advance_large_line_offset(SMALL);
+            stage.advance(SMALL);
         }
         assert_eq!(
             stage.large_line_at_cursor(),
             Some((group * STRIDE + SMALL as u64 * COUNT, LARGE))
         );
-        stage.advance_large_line_offset(LARGE);
+        stage.advance(LARGE);
     }
     let probes = LARGE_HINT_PROBES.with(std::cell::Cell::get);
     eprintln!("hint comparisons for sequential stage rows: {probes}");
@@ -1223,13 +1306,10 @@ fn dense_short_rows_do_not_binary_search_sparse_large_display_hints() {
     assert_eq!(stage.large_line_at_cursor(), None);
     for group in [19, 1, 511, 0] {
         let offset = group * STRIDE + SMALL as u64 * COUNT;
-        stage
-            .large_lines
-            .as_mut()
-            .unwrap()
-            .seek(offset - SMALL as u64);
+        stage.offset = offset - SMALL as u64;
+        stage.large_lines.as_mut().unwrap().seek(stage.offset);
         assert_eq!(stage.large_line_at_cursor(), None);
-        stage.advance_large_line_offset(SMALL);
+        stage.advance(SMALL);
         assert_eq!(stage.large_line_at_cursor(), Some((offset, LARGE)));
     }
 }

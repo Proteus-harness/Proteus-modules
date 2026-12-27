@@ -57,7 +57,6 @@ enum Fields {
     LineText,
     Kind,
     LineNumber,
-    Ignore,
 }
 
 // Non-object projections are equivalent to absent fields. Descend with
@@ -81,11 +80,9 @@ impl<'de> Visitor<'de> for Fields {
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Projection<'de>, M::Error> {
         if matches!(
             self,
-            Self::Ignore | Self::PathText | Self::LineText | Self::Kind | Self::LineNumber
+            Self::PathText | Self::LineText | Self::Kind | Self::LineNumber
         ) {
-            while map.next_key_seed(Self::Ignore)?.is_some() {
-                map.next_value_seed(Self::Ignore)?;
-            }
+            Discard.visit_map(map)?;
             return Ok(Projection::default());
         }
         let mut fields = Projection::default();
@@ -105,7 +102,7 @@ impl<'de> Visitor<'de> for Fields {
                 (Self::Path, Key::Text) => fields.text = map.next_value_seed(Self::PathText)?.text,
                 (Self::Lines, Key::Text) => fields.text = map.next_value_seed(Self::LineText)?.text,
                 _ => {
-                    map.next_value_seed(Self::Ignore)?;
+                    map.next_value_seed(Discard)?;
                 }
             }
         }
@@ -113,8 +110,8 @@ impl<'de> Visitor<'de> for Fields {
         Ok(fields)
     }
 
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Projection<'de>, S::Error> {
-        while seq.next_element_seed(Self::Ignore)?.is_some() {}
+    fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<Projection<'de>, S::Error> {
+        Discard.visit_seq(seq)?;
         Ok(Projection::default())
     }
 
@@ -179,6 +176,107 @@ impl Fields {
         Projection {
             text: Some(text),
             ..Projection::default()
+        }
+    }
+}
+
+// Submatches and other unused values still take the normal Serde validation
+// path (including numbers and nesting). They do not need a Projection result
+// with two optional strings at every scalar and every level of the walk.
+#[derive(Clone, Copy)]
+struct Discard;
+
+impl<'de> DeserializeSeed<'de> for Discard {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+        decoder.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Discard {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        while map.next_entry_seed(self, self)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        while seq.next_element_seed(self)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarded_submatch_values_keep_normal_json_validation_and_projection() {
+        let prefix = r#"{"type":"match","data":{"path":{"text":"src/x.rs"},"lines":{"text":"пример"},"line_number":2,"submatches":"#;
+        let valid_submatches =
+            r#"[{"m\u0061tch":{"text":"при","extra":[null,false,0,-4,0.25]},"start":0,"end":6}]"#;
+        let record = |ignored: &str| format!("{prefix}{ignored}}}}}");
+        let line = record(valid_submatches);
+        let projected = project(&line).unwrap().unwrap();
+        assert_eq!(
+            (&*projected.path, projected.line_number, &*projected.text),
+            ("src/x.rs", 2, "пример")
+        );
+
+        // Match both the success/error boundary and the original decoder's
+        // location for malformed unused fields, not just selected fields.
+        let depth = |levels: usize| format!("{}null{}", "[".repeat(levels), "]".repeat(levels));
+        for ignored in [
+            "1e9999".to_owned(),
+            r#"["\uD800"]"#.to_owned(),
+            r#"{"value":[ ,"y"]}"#.to_owned(),
+            depth(120),
+            depth(140),
+        ] {
+            let line = record(&ignored);
+            let reference = serde_json::from_str::<serde_json::Value>(&line);
+            match (project(&line), reference) {
+                (Ok(Some(_)), Ok(_)) => {}
+                (Err(actual), Err(expected)) => {
+                    assert_eq!(actual.classify(), expected.classify(), "{ignored}");
+                    assert_eq!(
+                        (actual.line(), actual.column()),
+                        (expected.line(), expected.column()),
+                        "{ignored}"
+                    );
+                }
+                _ => panic!("different projection/validation for {ignored}"),
+            }
         }
     }
 }

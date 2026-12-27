@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+itoa = "1"
 memchr = "2"
 rg-capture = { path = "../../context_provider/rg-capture" }
 proteus-contracts = { workspace = true }

@@ -1,10 +1,6 @@
 //! `read_many_files` tool: пакетное чтение нескольких UTF-8 файлов.
 
-use std::{
-    fmt::{self, Write},
-    io::Read,
-    path::Path,
-};
+use std::{io::Read, path::Path};
 
 use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut};
 use serde_json::{Value, json};
@@ -319,37 +315,58 @@ fn reserve_raw_append(
 }
 
 /// Appends at most budget UTF-8 bytes and reports a cut in the numbered output.
-fn append_line_numbers(output: &mut String, text: &str, budget: usize) -> bool {
-    struct Bounded<'a> {
-        output: &'a mut String,
-        remaining: usize,
-    }
-
-    impl Write for Bounded<'_> {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
-            if text.len() <= self.remaining {
-                self.output.push_str(text);
-                self.remaining -= text.len();
-                return Ok(());
-            }
-            let end = text.floor_char_boundary(self.remaining);
-            self.output.push_str(&text[..end]);
-            Err(fmt::Error)
-        }
-    }
-
-    let mut bounded = Bounded {
-        output,
-        remaining: budget,
-    };
+fn append_line_numbers(output: &mut String, text: &str, mut remaining: usize) -> bool {
+    let mut number = itoa::Buffer::new();
     for (index, line) in text.lines().enumerate() {
-        if (index > 0 && bounded.write_char('\n').is_err())
-            || write!(bounded, "{}\t{line}", index + 1).is_err()
-        {
-            return true;
+        let separator = if index == 0 { "" } else { "\n" };
+        let digits = number.format(index + 1);
+        let size = separator.len() + digits.len() + 1 + line.len();
+        if size <= remaining {
+            output.push_str(separator);
+            output.push_str(digits);
+            output.push('\t');
+            output.push_str(line);
+            remaining -= size;
+            continue;
+        }
+
+        // Preserve the old partial append, including a cut in the number,
+        // delimiter or UTF-8 body. Only the final over-budget row needs it.
+        for part in [separator, digits, "\t", line] {
+            if part.len() > remaining {
+                output.push_str(&part[..part.floor_char_boundary(remaining)]);
+                return true;
+            }
+            output.push_str(part);
+            remaining -= part.len();
         }
     }
     false
+}
+
+#[test]
+fn numbered_append_matches_utf8_prefix_at_every_budget_boundary() {
+    let text = "é\r\n\nabc🦀\r\n".repeat(45) + "tail\r";
+    let full = text
+        .lines()
+        .enumerate()
+        .map(|(i, line)| format!("{}\t{line}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for budget in 0..=full.len() + 3 {
+        let mut output = "existing prefix:".to_owned();
+        assert_eq!(
+            append_line_numbers(&mut output, &text, budget),
+            budget < full.len()
+        );
+        assert_eq!(
+            output,
+            format!(
+                "existing prefix:{}",
+                &full[..full.floor_char_boundary(budget.min(full.len()))]
+            ),
+        );
+    }
 }
 
 #[test]

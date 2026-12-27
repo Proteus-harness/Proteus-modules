@@ -53,10 +53,9 @@ fn piece_len(bytes: &[u8]) -> usize {
     if bytes.len() <= TARGET || bytes.len() > MAX_BATCH {
         return bytes.len();
     }
-    bytes[TARGET - 1..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(bytes.len(), |i| TARGET + i)
+    // Provider data lines can fill an entire received chunk. Use the same
+    // byte search as other LF-framed readers rather than a per-byte loop.
+    memchr::memchr(b'\n', &bytes[TARGET - 1..]).map_or(bytes.len(), |i| TARGET + i)
 }
 
 #[cfg(test)]
@@ -64,6 +63,31 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use std::time::Duration;
+
+    #[test]
+    fn piece_end_preserves_lf_target_and_batch_boundaries() {
+        for len in [0, 1, 1023, 1024, 1025, 4096, 524_287, 524_288, 524_289] {
+            let mut bytes = vec![b'x'; len];
+            for first in [0, 1022, 1023, 1024, 16_383, len.saturating_sub(2)] {
+                if first >= len {
+                    continue;
+                }
+                bytes[first] = b'\n';
+                let end = if (1025..=524_288).contains(&len) && first >= 1023 {
+                    first + 1
+                } else {
+                    len
+                };
+                assert_eq!(piece_len(&bytes), end, "len {len} first LF {first}");
+                bytes[first] = b'x';
+            }
+            assert_eq!(piece_len(&bytes), len);
+        }
+        let mut bytes = vec![b'x'; 16_384];
+        bytes[1023..1029].copy_from_slice("🐾\r\n".as_bytes());
+        bytes[8191] = b'\n';
+        assert_eq!(piece_len(&bytes), 1029);
+    }
 
     #[tokio::test]
     async fn batched_events_keep_fields_and_do_not_complete_an_unfinished_tail() {

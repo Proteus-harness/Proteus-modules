@@ -407,7 +407,7 @@ fn render_range(
     let mut returned = 0usize;
     let mut output = Vec::new();
     let mut separator = "";
-    let mut prefix = String::new();
+    let mut number = itoa::Buffer::new();
     let truncation_reason = loop {
         if returned >= limit {
             // Do not read a new buffer merely to discover a total after the
@@ -437,14 +437,16 @@ fn render_range(
             }
             continue;
         }
-        if options.line_numbers {
-            prefix.clear();
-            write!(prefix, "{}\t", scanned_lines + 1).expect("writing to String is infallible");
-        }
+        let digits = if options.line_numbers {
+            number.format(scanned_lines + 1)
+        } else {
+            ""
+        };
+        let prefix_len = digits.len() + usize::from(options.line_numbers);
         let available = (MAX_READ_FILE_BYTES as usize)
-            .saturating_sub(output.len() + prefix.len() + separator.len());
+            .saturating_sub(output.len() + prefix_len + separator.len());
         let start = output.len();
-        let content_start = start + prefix.len() + separator.len();
+        let content_start = start + prefix_len + separator.len();
         // Keep at most the returnable prefix plus both possible delimiter
         // bytes. Read it directly into the response buffer, not a second Vec
         // that could retain 2 MiB alongside the returned text.
@@ -459,9 +461,12 @@ fn render_range(
                 .map_err(read_error)?;
             (bytes, probe.ends_with(b"\n"))
         } else {
-            reserve_range_output(&mut output, separator.len() + prefix.len());
+            reserve_range_output(&mut output, separator.len() + prefix_len);
             output.extend_from_slice(separator.as_bytes());
-            output.extend_from_slice(prefix.as_bytes());
+            if options.line_numbers {
+                output.extend_from_slice(digits.as_bytes());
+                output.push(b'\t');
+            }
             let bytes = append_range_prefix(&mut reader, retained_limit as usize, &mut output)
                 .map_err(read_error)?;
             (bytes, output[content_start..].ends_with(b"\n"))

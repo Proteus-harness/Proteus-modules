@@ -187,55 +187,82 @@ impl Fold {
 // Count only strings guaranteed to occur in the canonical JSON. Escaping,
 // envelopes, metadata and unknown variants can only increase the real size.
 pub(super) fn payload_bytes(row: &CanonicalMessage) -> usize {
+    count_payload_bytes::<false>(row, usize::MAX)
+}
+
+/// Threshold probes need no exact count after reaching the ceiling. This is
+/// only a lower-bound size estimate over typed parts, not journal validation.
+pub(super) fn payload_bytes_up_to(row: &CanonicalMessage, limit: usize) -> usize {
+    count_payload_bytes::<true>(row, limit)
+}
+
+fn count_payload_bytes<const BOUNDED: bool>(row: &CanonicalMessage, limit: usize) -> usize {
     if let Some(bytes) = row.parts.stored_plain_body_bytes() {
-        return bytes;
+        return if BOUNDED { bytes.min(limit) } else { bytes };
     }
     row.parts.with_parts(|parts| {
-        parts
-            .iter()
-            .map(|part| match &part.payload {
-                ContentPart::Text { text } | ContentPart::ReasoningSummary { text } => text.len(),
-                ContentPart::Reasoning { text, signature } => {
-                    text.len() + signature.as_ref().map_or(0, String::len)
-                }
-                ContentPart::Context { chunk } => {
-                    chunk.content.len() + json_strings(&chunk.metadata)
-                }
-                ContentPart::HostedToolActivity {
-                    activity: HostedToolActivity::FileSearch { results, .. },
-                } => results
-                    .iter()
-                    .map(|r| r.text.as_ref().map_or(0, String::len) + json_strings(&r.attributes))
-                    .sum(),
-                ContentPart::FileRef {
-                    content: Some(text),
-                    ..
-                } => text.len(),
-                ContentPart::Patch { patch } => patch.content.len(),
-                ContentPart::Opaque { data, .. } => json_strings(data),
-                ContentPart::ToolCall { call } => {
-                    json_strings(&call.args) + call.raw_arguments.as_ref().map_or(0, String::len)
-                }
-                ContentPart::ToolResult { result } => {
-                    result.output.len()
-                        + result.error.as_ref().map_or(0, String::len)
-                        + json_strings(&result.metadata)
-                        + result
-                            .content
-                            .iter()
-                            .map(|content| match content {
-                                ToolContent::Text { text } => text.len(),
-                                ToolContent::Json { value } => json_strings(value),
-                                ToolContent::Image { data, .. }
-                                | ToolContent::Binary { data, .. } => data.len(),
-                                _ => 0,
-                            })
-                            .sum::<usize>()
-                }
-                _ => 0,
-            })
-            .sum()
+        let mut total = 0;
+        for part in parts {
+            let remaining = if BOUNDED { limit - total } else { usize::MAX };
+            let bytes = part_payload_bytes::<BOUNDED>(&part.payload, remaining);
+            if BOUNDED && bytes >= remaining {
+                return limit;
+            }
+            total += bytes;
+        }
+        total
     })
+}
+
+fn part_payload_bytes<const BOUNDED: bool>(part: &ContentPart, remaining: usize) -> usize {
+    match part {
+        ContentPart::Text { text } | ContentPart::ReasoningSummary { text } => text.len(),
+        ContentPart::Reasoning { text, signature } => {
+            text.len() + signature.as_ref().map_or(0, String::len)
+        }
+        ContentPart::Context { chunk } => {
+            let body = chunk.content.len();
+            if BOUNDED && body >= remaining {
+                return body;
+            }
+            body + json_strings(&chunk.metadata)
+        }
+        ContentPart::HostedToolActivity {
+            activity: HostedToolActivity::FileSearch { results, .. },
+        } => results
+            .iter()
+            .map(|r| r.text.as_ref().map_or(0, String::len) + json_strings(&r.attributes))
+            .sum(),
+        ContentPart::FileRef {
+            content: Some(text),
+            ..
+        } => text.len(),
+        ContentPart::Patch { patch } => patch.content.len(),
+        ContentPart::Opaque { data, .. } => json_strings(data),
+        ContentPart::ToolCall { call } => {
+            json_strings(&call.args) + call.raw_arguments.as_ref().map_or(0, String::len)
+        }
+        ContentPart::ToolResult { result } => {
+            let body = result.output.len() + result.error.as_ref().map_or(0, String::len);
+            if BOUNDED && body >= remaining {
+                return body;
+            }
+            body + json_strings(&result.metadata)
+                + result
+                    .content
+                    .iter()
+                    .map(|content| match content {
+                        ToolContent::Text { text } => text.len(),
+                        ToolContent::Json { value } => json_strings(value),
+                        ToolContent::Image { data, .. } | ToolContent::Binary { data, .. } => {
+                            data.len()
+                        }
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+        }
+        _ => 0,
+    }
 }
 
 fn json_strings(value: &serde_json::Value) -> usize {
@@ -245,6 +272,54 @@ fn json_strings(value: &serde_json::Value) -> usize {
         Value::Array(values) => values.iter().map(json_strings).sum(),
         Value::Object(object) => object.values().map(json_strings).sum(),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+    use proteus_contracts::domain::{ContextChunk, ToolResult};
+    use proteus_contracts::model_standard::MessageRole;
+    use serde_json::json;
+
+    #[test]
+    fn threshold_counts_multibyte_text_and_nested_tool_content_exactly() {
+        let mut result = ToolResult::ok("partial".to_owned(), "é🦀");
+        result.error = Some("error".into());
+        result.metadata = json!({ "not counted": [null, ["Ж", 5], {"nested":"a"}] });
+        result.content.push(ToolContent::Text { text: "xy".into() });
+        result.content.push(ToolContent::Json {
+            value: json!({"key": "🦀"}),
+        });
+        let mut chunk = ContextChunk::new(
+            "file", "文
+",
+        );
+        chunk.metadata = json!([{"source-only key":"ß"}]);
+        let messages = [
+            CanonicalMessage::text(MessageRole::User, "é"),
+            CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![
+                    ContentPart::Context { chunk },
+                    ContentPart::ToolResult { result },
+                    ContentPart::Text { text: "z".into() },
+                ],
+            ),
+        ];
+        let expected = "é".len()
+            + "文
+ß"
+            .len()
+            + "é🦀errorЖaxy🦀".len()
+            + "z".len();
+        assert_eq!(messages.iter().map(payload_bytes).sum::<usize>(), expected);
+        for ceiling in 0..=expected + 2 {
+            assert_eq!(
+                super::super::remaining_payload_bytes(&messages, ceiling),
+                ceiling.saturating_sub(expected),
+            );
+        }
     }
 }
 

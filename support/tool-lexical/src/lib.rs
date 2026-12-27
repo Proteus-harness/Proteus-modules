@@ -19,15 +19,32 @@ fn collect_matches<'q>(value: &str, query: &'q HashSet<String>, matched: &mut Ha
     if matched.len() == query.len() {
         return;
     }
-    let lowercase = if value
+    const ASCII_WINDOW: usize = 16 * 1024;
+    let first_special = value
         .bytes()
-        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
-    {
-        Cow::Borrowed(value)
-    } else {
-        Cow::Owned(value.to_lowercase())
+        .position(|b| !b.is_ascii() || b.is_ascii_uppercase());
+    let lowercase = match first_special {
+        None => Cow::Borrowed(value),
+        Some(first)
+            if value.len() > ASCII_WINDOW
+                && value.as_bytes()[first].is_ascii()
+                && value.as_bytes()[first..].is_ascii() =>
+        {
+            collect_ascii_windows(value, query, matched, ASCII_WINDOW, first);
+            return;
+        }
+        Some(_) => Cow::Owned(value.to_lowercase()),
     };
-    for word in words(&lowercase) {
+    collect_match_words(&lowercase, query, matched);
+}
+
+#[inline]
+fn collect_match_words<'q>(
+    text: &str,
+    query: &'q HashSet<String>,
+    matched: &mut HashSet<&'q str>,
+) -> bool {
+    for word in words(text) {
         if let Some(term) = query.get(word) {
             #[cfg(test)]
             if matched.capacity() == 0 {
@@ -35,9 +52,69 @@ fn collect_matches<'q>(value: &str, query: &'q HashSet<String>, matched: &mut Ha
             }
             matched.insert(term.as_str());
             if matched.len() == query.len() {
-                break;
+                return true;
             }
         }
+    }
+    false
+}
+
+fn collect_ascii_windows<'q>(
+    mut value: &str,
+    query: &'q HashSet<String>,
+    matched: &mut HashSet<&'q str>,
+    window: usize,
+    mut lowercase_prefix: usize,
+) {
+    // The caller checked ASCII before touching any window; Unicode still
+    // lowercases the whole string for contextual mappings.
+    let delimiter = |byte: &u8| !byte.is_ascii_alphanumeric() && *byte != b'_';
+    let mut lowercase = String::new();
+    while !value.is_empty() {
+        let end = if value.len() <= window {
+            value.len()
+        } else if let Some(end) = value.as_bytes()[..window].iter().rposition(delimiter) {
+            end + 1
+        } else {
+            // One word spans the whole window. Compare it directly instead
+            // of allocating a second potentially multi-megabyte string.
+            let end = value.as_bytes()[window..]
+                .iter()
+                .position(delimiter)
+                .map_or(value.len(), |end| window + end);
+            if let Some(term) = query
+                .iter()
+                .find(|term| term.eq_ignore_ascii_case(&value[..end]))
+            {
+                remember_match(term, query, matched);
+                if matched.len() == query.len() {
+                    return;
+                }
+            }
+            value = &value[end..];
+            lowercase_prefix = lowercase_prefix.saturating_sub(end);
+            continue;
+        };
+        let (part, rest) = value.split_at(end);
+        let part = if part.as_bytes()[lowercase_prefix.min(end)..]
+            .iter()
+            .any(u8::is_ascii_uppercase)
+        {
+            if lowercase.capacity() == 0 {
+                lowercase.reserve_exact(window);
+            }
+            lowercase.clear();
+            lowercase.push_str(part);
+            lowercase.make_ascii_lowercase();
+            lowercase.as_str()
+        } else {
+            part
+        };
+        if collect_match_words(part, query, matched) {
+            return;
+        }
+        value = rest;
+        lowercase_prefix = lowercase_prefix.saturating_sub(end);
     }
 }
 
@@ -298,4 +375,45 @@ fn schema_score_keeps_compact_json_words_and_unicode_context() {
         collect_schema_matches(&schema, &query, &mut projected);
         assert_eq!(projected, exact, "schema {schema}");
     }
+}
+
+#[test]
+fn wide_description_and_metadata_match_the_original_unicode_words() {
+    use proteus_contracts::domain::ToolSafety;
+    use serde_json::json;
+
+    let query = tokenize("alpha omega hot_cold term quoted ος hello длинный");
+    let long_word = "X_y".repeat(20_000);
+    let fixtures = [
+        r"alpha OMEGA / HOT_COLD\TERM  quoted HELLO ".repeat(600),
+        "unmatched-0123_nonmatch ".repeat(900),
+        format!("{}OMEGA", "unmatched-0123_nonmatch ".repeat(900)),
+        format!("{}{}\tTERM omega ALPHA", " ".repeat(16_380), &long_word),
+        format!("{}hello ΟΣ ДЛИННЫЙ", "HELLO ".repeat(5000)),
+        format!("{} hot_cold ", long_word),
+    ];
+    for field in fixtures {
+        let tool = ToolSpec::new("tool", field.as_str(), json!({}), ToolSafety::ReadOnly)
+            .with_metadata(json!({"docs": [field.as_str()]}));
+        let lowered = field.to_lowercase();
+        let expected: HashSet<_> = words(&lowered)
+            .filter(|word| query.contains(*word))
+            .collect();
+        let mut actual = HashSet::new();
+        collect_matches(&field, &query, &mut actual);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            score(&tool, &query, [0.0, 2.0, 0.0]),
+            4.0 * expected.len() as f32
+        );
+    }
+
+    // A complete word may itself span several windows. Different case does
+    // not split it, and no ordinary suffix is lost after it.
+    let exact_long = "AbC_".repeat(8_200);
+    let query = tokenize(&format!("{exact_long} AFTER"));
+    let input = format!(" {exact_long} AftEr");
+    let mut matched = HashSet::new();
+    collect_matches(&input, &query, &mut matched);
+    assert_eq!(matched.len(), 2);
 }
