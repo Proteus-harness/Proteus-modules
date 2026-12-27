@@ -26,6 +26,51 @@ pub(crate) fn parse_invocation(
     Ok((call, context))
 }
 
+// Build the SDK's success envelope with an empty output, so callers can
+// size their reply without rendering the body or copying its ownership.
+pub(crate) fn read_reply_shell(
+    id: &str,
+    name: &str,
+    metadata: serde_json::Value,
+) -> ProcessModuleResult<(serde_json::Value, usize)> {
+    use proteus_contracts::domain::ToolResult;
+    use proteus_json_byte_count::serialized_json_len;
+    use serde_json::{Map, Value};
+
+    let mut metadata = match metadata {
+        Value::Object(entries) => entries,
+        _ => Map::new(),
+    };
+    metadata.insert("tool".to_owned(), Value::from(name));
+    let mut envelope = serde_json::to_value(ToolResult::ok(id.into(), ""))
+        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    envelope["metadata"] = Value::Object(metadata);
+    let shell = serialized_json_len(&envelope)
+        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    Ok((envelope, shell))
+}
+
+pub(crate) fn exact_batch_read_result(
+    id: &str,
+    name: &str,
+    output: String,
+    metadata: serde_json::Value,
+) -> ProcessModuleResult<String> {
+    const MIN_BODY_BYTES: usize = 96 * 1024;
+    if output.len() < MIN_BODY_BYTES {
+        return ok_result(id, name, output, metadata);
+    }
+    let (mut envelope, shell) = read_reply_shell(id, name, metadata)?;
+    // Count the escaped string once using the same shared JSON byte rules
+    // used for search result limits. The empty envelope already has quotes.
+    let capacity = shell + proteus_json_byte_count::serialized_json_str_len(&output) - 2;
+    let mut reply = Vec::with_capacity(capacity);
+    envelope["output"] = serde_json::Value::String(output);
+    serde_json::to_writer(&mut reply, &envelope)
+        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    String::from_utf8(reply).map_err(|error| ProcessModuleError::new(error.to_string()))
+}
+
 const MAX_JSON_OUTPUT_BYTES: usize = 1024 * 1024;
 const OUTPUT_TRUNCATED: &str = "[Output truncated at 1 MiB. Narrow the query or search scope.]";
 

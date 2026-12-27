@@ -132,15 +132,64 @@ fn message_item(
     recovered_id: Option<String>,
 ) -> Value {
     let recovered = recovered_id.is_some();
-    let mut item = serde_json::Map::new();
-    item.extend(recovered_id.map(|id| ("id".into(), id.into())));
+    // Every row writes three fields. Reserve the phase and recovered ID
+    // slots up front rather than growing each history item's map.
+    let fields = 3 + usize::from(recovered) + usize::from(recovered || phase.is_some());
+    let mut item = serde_json::Map::with_capacity(fields);
+    if let Some(id) = recovered_id {
+        item.insert("id".into(), id.into());
+    }
     item.insert("type".into(), "message".into());
     item.insert("role".into(), role.into());
-    let phase_field = || ("phase".into(), json!(phase));
-    item.extend(recovered.then(phase_field));
+    if recovered {
+        item.insert("phase".into(), json!(phase));
+    }
     item.insert("content".into(), Value::Array(blocks));
-    item.extend((!recovered && phase.is_some()).then(phase_field));
+    if !recovered && phase.is_some() {
+        item.insert("phase".into(), json!(phase));
+    }
     Value::Object(item)
+}
+
+#[cfg(test)]
+#[test]
+fn responses_message_rows_keep_phase_presence_and_original_wire_order() {
+    use MessagePhase::{Commentary, FinalAnswer};
+
+    let blocks = vec![json!({"type":"output_text","text":"строка 🦀\n"})];
+    for (phase, recovered, expected) in [
+        (
+            None,
+            false,
+            json!({"type":"message","role":"assistant","content":blocks}),
+        ),
+        (
+            Some(Commentary),
+            false,
+            json!({"type":"message","role":"assistant","content":blocks,"phase":"commentary"}),
+        ),
+        (
+            None,
+            true,
+            json!({"id":"msg-old","type":"message","role":"assistant","phase":null,"content":blocks}),
+        ),
+        (
+            Some(FinalAnswer),
+            true,
+            json!({"id":"msg-old","type":"message","role":"assistant","phase":"final_answer","content":blocks}),
+        ),
+    ] {
+        let row = message_item(
+            "assistant",
+            blocks.clone(),
+            phase,
+            recovered.then(|| "msg-old".into()),
+        );
+        assert_eq!(
+            serde_json::to_string(&row).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
+        );
+    }
 }
 
 // A catalog name is presentation only; keep usable provider spelling verbatim.

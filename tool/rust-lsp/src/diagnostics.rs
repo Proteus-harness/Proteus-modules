@@ -317,20 +317,26 @@ fn normalize_owned_message(mut message: String) -> String {
     if message.is_ascii() {
         // Most compiler output needs only a cheap ASCII check.
         let mut after_space = true;
-        let ready = message.bytes().all(|byte| match byte {
-            b' ' if after_space => false,
+        let dirty = message.bytes().position(|byte| match byte {
+            b' ' if after_space => true,
             b' ' => {
                 after_space = true;
-                true
+                false
             }
-            b'\t'..=b'\r' => false,
+            b'\t'..=b'\r' => true,
             _ => {
                 after_space = false;
-                true
+                false
             }
         });
-        if !message.is_empty() && (!ready || after_space) {
-            return normalize_message(&message);
+        if let Some(dirty) = dirty {
+            if message.len() < 96 {
+                return normalize_message(&message);
+            }
+            message = compact_ascii_message(message, dirty);
+        } else if after_space {
+            // The only possible remaining whitespace is one trailing space.
+            message.pop();
         }
     } else {
         // Preserve the exact Unicode word boundaries. After the first
@@ -359,6 +365,33 @@ fn normalize_owned_message(mut message: String) -> String {
         message.truncate(end);
     }
     trim_diagnostic_slack(message)
+}
+
+fn compact_ascii_message(message: String, dirty: usize) -> String {
+    let mut bytes = message.into_bytes();
+    // The prefix is already canonical except for a pending final space.
+    let mut written = dirty - usize::from(dirty > 0 && bytes[dirty - 1] == b' ');
+    let mut pending_space = false;
+    for read in dirty..bytes.len() {
+        let byte = bytes[read];
+        // Match char::is_whitespace on ASCII, including vertical tab.
+        if matches!(byte, b' ' | b'\t'..=b'\r') {
+            pending_space = written != 0;
+            continue;
+        }
+        if pending_space {
+            bytes[written] = b' ';
+            written += 1;
+            pending_space = false;
+        }
+        bytes[written] = byte;
+        written += 1;
+    }
+    if written == 0 {
+        return String::new();
+    }
+    bytes.truncate(written);
+    String::from_utf8(bytes).expect("diagnostic whitespace compaction preserves ASCII")
 }
 
 fn trim_diagnostic_slack(mut message: String) -> String {
@@ -680,5 +713,56 @@ mod tests {
                 .expect("notification")
                 .is_none()
         );
+    }
+    #[test]
+    fn bounded_ascii_messages_normalize_in_the_owned_buffer() {
+        for gap in [
+            " ", "  ", "\t", "\n", "\r\n", "\u{000b}", "\u{000c}", " \n\t ",
+        ] {
+            for prefix in ["", "first", "first ", "a\u{0000}b"] {
+                let text = format!(
+                    "{prefix}{gap}{}continued{gap}",
+                    "ordinary detail ".repeat(72)
+                );
+                let expected = normalize_message(&text);
+                assert_eq!(
+                    normalize_owned_message(text),
+                    expected,
+                    "{gap:?} {prefix:?}"
+                );
+            }
+        }
+        let clean_with_tail = "normal compiler diagnostic ".repeat(25) + " ";
+        let expected = normalize_message(&clean_with_tail);
+        assert_eq!(normalize_owned_message(clean_with_tail), expected);
+        let mut owned = "long".repeat(250);
+        owned.push_str("\n last error");
+        let expected = normalize_message(&owned);
+        let owned = owned.into_boxed_str().into_string();
+        let buffer = owned.as_ptr();
+        assert_eq!(owned.capacity(), owned.len());
+        let actual = normalize_owned_message(owned);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.as_ptr(), buffer);
+    }
+    #[test]
+    fn owned_ascii_normalization_matches_word_join_across_bounded_shapes() {
+        let alphabet = b"012az- \t\n\x0b\x0c\r\0\x7f";
+        let mut seed = 421u32;
+        for len in [0, 8, 95, 96, 97, 255, 512, 2047, 2048, 2049, 2700] {
+            for _ in 0..31 {
+                let text = (0..len)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        alphabet[(seed >> 9) as usize % alphabet.len()] as char
+                    })
+                    .collect::<String>();
+                assert_eq!(
+                    normalize_owned_message(text.clone()),
+                    normalize_message(&text),
+                    "len {len}"
+                );
+            }
+        }
     }
 }

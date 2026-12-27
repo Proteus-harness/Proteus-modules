@@ -53,6 +53,8 @@ pub(super) fn repeated(messages: &[CanonicalMessage], pairs: &[Exchange<'_>]) ->
         start += index + 1;
     }
     let mut seen = HashSet::new();
+    let mut windows = HashSet::new();
+    let mut lines = Vec::new();
     let mut streak = 0;
     let mut previous = None;
     let mut previous_windows = None;
@@ -87,21 +89,36 @@ pub(super) fn repeated(messages: &[CanonicalMessage], pairs: &[Exchange<'_>]) ->
             streak = if count >= 6 { streak + 1 } else { 0 };
             continue;
         }
-        let lines: Vec<_> = body.lines().take(1024).map(str::trim_end).collect();
-        let windows: HashSet<_> = lines
-            .windows(5)
-            .filter(|w| w.iter().map(|s| s.len()).sum::<usize>() >= 48)
-            .map(|window| {
-                let mut hash = DefaultHasher::new();
-                window.hash(&mut hash);
-                hash.finish()
-            })
-            .collect();
-        let repeated =
-            windows.len() >= 6 && windows.intersection(&seen).count() * 2 > windows.len();
-        streak = if repeated { streak + 1 } else { 0 };
-        previous_windows = Some((body, windows.len()));
-        seen.extend(windows);
+        lines.extend(body.lines().take(1024).map(str::trim_end));
+        windows.extend(
+            lines
+                .windows(5)
+                .filter(|w| w.iter().map(|s| s.len()).sum::<usize>() >= 48)
+                .map(|window| {
+                    let mut hash = DefaultHasher::new();
+                    window.hash(&mut hash);
+                    hash.finish()
+                }),
+        );
+        lines.clear();
+        let count = windows.len();
+        // Drain the reusable per-body set. Each unique window needs just
+        // one insertion to both measure the prior overlap and update it.
+        let overlap = if seen.is_empty() {
+            std::mem::swap(&mut seen, &mut windows);
+            0
+        } else {
+            windows
+                .drain()
+                .filter(|window| !seen.insert(*window))
+                .count()
+        };
+        streak = if count >= 6 && overlap * 2 > count {
+            streak + 1
+        } else {
+            0
+        };
+        previous_windows = Some((body, count));
     }
     streak == 2
 }
@@ -158,5 +175,21 @@ mod tests {
         assert!(!check(&[a, a, None, a, a]));
         assert!(check(&[a, a, None, a, a, a]));
         assert!(!check(&[Some("a"), Some("a"), Some("a")]));
+    }
+    #[test]
+    fn overlapping_nonidentical_reads_keep_unique_windows_and_barriers() {
+        let body = |start| {
+            (start..start + 80)
+                .map(|i| format!("fixture line {i:03}: unicode проверка 🦀   \r\n"))
+                .collect::<String>()
+        };
+        let (x, y, z) = (body(0), body(8), body(16));
+        let (a, b, c) = (Some(x.as_str()), Some(y.as_str()), Some(z.as_str()));
+        assert!(!check(&[a, b]));
+        assert!(check(&[a, b, c]));
+        assert!(check(&[a, b, b]));
+        assert!(!check(&[a, b, c, b]));
+        assert!(!check(&[a, b, None, c, b]));
+        assert!(check(&[a, b, None, c, b, a]));
     }
 }

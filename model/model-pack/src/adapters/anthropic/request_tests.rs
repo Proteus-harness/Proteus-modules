@@ -182,3 +182,25 @@ fn request_preserves_instruction_order_and_file_content_without_mutating_source(
             .is_none()
     );
 }
+
+#[test]
+fn anthropic_file_reference_preserves_its_header_and_reuses_owned_body() {
+    let path = std::path::PathBuf::from("src/файл 🦀.rs");
+    let body = "attached line \ntext λ\r\n".repeat(3_600);
+    let mut owned = String::with_capacity(body.len() + 96);
+    owned.push_str(&body);
+    let ptr = owned.as_ptr();
+    let msg = CanonicalMessage::new(
+        MessageRole::User,
+        vec![ContentPart::FileRef {
+            path: path.clone(),
+            content: Some(owned),
+        }],
+    );
+    let request = CanonicalModelRequest::new(ModelRef::new("anthropic", "fixture"), vec![msg]);
+    let out = to_anthropic_request_with_cache(request, &AnthropicPromptCacheConfig::default())
+        .expect("encode native Anthropic request");
+    let text = out["messages"][0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, format!("File reference: {}\n{body}", path.display()));
+    assert_eq!(text.as_ptr(), ptr);
+}

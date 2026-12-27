@@ -18,14 +18,33 @@ pub(super) fn take_tool_result_text(result: &mut ToolResult) -> String {
     text.into_boxed_str().into_string()
 }
 
+const FILE_REF_PREFIX: &str = "File reference: ";
+
 pub(super) fn file_reference_block(kind: &str, path: &Path, content: Option<&str>) -> Value {
-    const PREFIX: &str = "File reference: ";
+    const PREFIX: &str = FILE_REF_PREFIX;
     let content = content.unwrap_or_default();
     let text = match path.to_str() {
         Some(path) => [PREFIX, path, "\n", content].concat(),
         None => format!("{PREFIX}{}\n{content}", path.display()),
     };
     text_block(kind, text)
+}
+
+// The Anthropic encoder consumes the entire native message. Keep the
+// borrowed copy path for OpenAI retries or rows still owned by their caller.
+pub(super) fn into_file_reference_block(kind: &str, path: &Path, content: Option<String>) -> Value {
+    let Some(body) = content else {
+        return file_reference_block(kind, path, None);
+    };
+    let Some(path_text) = path.to_str() else {
+        return file_reference_block(kind, path, Some(&body));
+    };
+    // A resize above 1 MiB can turn the prepend into two large copies.
+    // Large bodies with sufficient existing space can still reuse it.
+    match prepend_owned(body, &[FILE_REF_PREFIX, path_text, "\n"], 1024 * 1024) {
+        Ok(text) => text_block(kind, text),
+        Err(body) => file_reference_block(kind, path, Some(&body)),
+    }
 }
 
 /// Move rendered text into its final block rather than copying it through json!.
@@ -79,29 +98,40 @@ fn annotate_context(source: &str, path: Option<&Path>, text: Cow<'_, str>) -> St
         .as_deref()
         .map_or(("", "", ""), |path| (" (", path, ")"));
     let header = ["Context from ", source, open, path, close, ":\n"];
-    // Moving the body is only useful if it is large enough to justify a
-    // header buffer. Keep borrowed and unusually overallocated data on the
-    // exact-size copy path, as before.
     let text = match text {
-        Cow::Owned(mut body) if body.len() >= 8 * 1024 => {
-            let prefix_bytes: usize = header.iter().map(|piece| piece.len()).sum();
-            let final_len = body.len() + prefix_bytes;
-            let existing = body.capacity();
-            if prefix_bytes <= 512
-                && existing <= final_len + 256
-                && (existing >= final_len || body.len() >= 256 * 1024)
-            {
-                let prefix = header.concat();
-                body.reserve_exact(prefix_bytes);
-                body.insert_str(0, &prefix);
-                return body;
-            }
-            Cow::Owned(body)
-        }
+        Cow::Owned(body) => match prepend_owned(body, &header, usize::MAX) {
+            Ok(text) => return text,
+            Err(text) => Cow::Owned(text),
+        },
         other => other,
     };
     let [lead, source, open, path, close, eol] = header;
     [lead, source, open, path, close, eol, text.as_ref()].concat()
+}
+
+#[inline]
+fn prepend_owned(
+    mut body: String,
+    header: &[&str],
+    grow_limit: usize,
+) -> std::result::Result<String, String> {
+    // Small or unusually overallocated bodies keep the exact-size copy
+    // path. Grow a tight buffer only when its contents are substantial.
+    if body.len() >= 8 * 1024 {
+        let prefix_bytes: usize = header.iter().map(|piece| piece.len()).sum();
+        let final_len = body.len() + prefix_bytes;
+        let existing = body.capacity();
+        if prefix_bytes <= 512
+            && existing <= final_len + 256
+            && (existing >= final_len || (256 * 1024..=grow_limit).contains(&body.len()))
+        {
+            let prefix = header.concat();
+            body.reserve_exact(prefix_bytes);
+            body.insert_str(0, &prefix);
+            return Ok(body);
+        }
+    }
+    Err(body)
 }
 
 /// Canonical instruction prefix only; legacy system messages and wire shaping
@@ -437,4 +467,42 @@ fn source_context_does_not_retain_oversized_body_capacity() {
     };
     assert_eq!(annotated, format!("Context from source:\n{body}"));
     assert_eq!(annotated.len(), annotated.capacity());
+}
+
+#[test]
+fn owned_file_reference_reuses_safe_capacity_and_matches_borrowed_wire() {
+    let path = Path::new("src/Папка 🦀/project.rs");
+    let content = "body line with a quote \" and Unicode λ\r\n".repeat(1600);
+    let mut body = String::with_capacity(content.len() + 72);
+    body.push_str(&content);
+    let body_pointer = body.as_ptr();
+    let expected = file_reference_block("input_text", path, Some(&content));
+    let wire = into_file_reference_block("input_text", path, Some(body));
+    assert_eq!(wire["text"].as_str().unwrap().as_ptr(), body_pointer);
+    assert_eq!(
+        serde_json::to_vec(&wire).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+
+    let mut oversized = String::with_capacity(content.len() + 40 * 1024);
+    oversized.push_str(&content);
+    let Value::Object(wire) = into_file_reference_block("input_text", path, Some(oversized)) else {
+        panic!("expected file-reference JSON");
+    };
+    let Value::String(text) = &wire["text"] else {
+        panic!("expected reference text");
+    };
+    assert_eq!(text.capacity(), text.len());
+    assert_eq!(text, expected["text"].as_str().unwrap());
+}
+
+#[test]
+fn oversized_tight_file_reference_keeps_the_single_copy_path() {
+    let path = Path::new("src/fixture.rs");
+    let body = "x".repeat(1024 * 1024 + 1).into_boxed_str().into_string();
+    let ptr = body.as_ptr();
+    let expected = file_reference_block("text", path, Some(&body));
+    let out = into_file_reference_block("text", path, Some(body));
+    assert_eq!(out, expected);
+    assert_ne!(out["text"].as_str().unwrap().as_ptr(), ptr);
 }

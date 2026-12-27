@@ -215,6 +215,7 @@ fn append_tree_directory(
     let relative_parent = current.strip_prefix(root).unwrap_or(current);
     let mut path = PathBuf::new();
     let check_skips = !skip_entries.is_empty();
+    let check_relative = check_skips && skip_entries.needs_relative_path(relative_parent);
     const CHECK_EVERY: usize = 128;
     for (index, child) in entries.enumerate() {
         // A small output limit still requires scanning all sibling names to
@@ -233,13 +234,13 @@ fn append_tree_directory(
         {
             continue;
         }
-        if check_skips
-            && skip_entries.matches(
-                &name.to_string_lossy(),
-                &tree_display_path(relative_parent, &name, &mut path),
-            )
-        {
-            continue;
+        if check_skips {
+            let display_name = name.to_string_lossy();
+            let relative =
+                check_relative.then(|| tree_display_path(relative_parent, &name, &mut path));
+            if skip_entries.matches(&display_name, relative.as_deref()) {
+                continue;
+            }
         }
         let file_type = child.file_type();
         if file_type
@@ -319,7 +320,10 @@ std::thread_local! {
 }
 
 enum TreeSkipEntries<'a> {
-    Small(&'a [String]),
+    Small {
+        entries: &'a [String],
+        has_relative_paths: bool,
+    },
     Indexed(HashSet<&'a str>),
 }
 
@@ -328,32 +332,68 @@ impl<'a> TreeSkipEntries<'a> {
         // The default profiles only have a handful of skips. Very large
         // lists share one borrowed exact-match index across directories.
         if entries.len() <= 16 {
-            Self::Small(entries)
+            Self::Small {
+                entries,
+                has_relative_paths: entries.iter().any(|entry| entry.contains('/')),
+            }
         } else {
             Self::Indexed(entries.iter().map(String::as_str).collect())
         }
     }
 
     fn is_empty(&self) -> bool {
-        matches!(self, Self::Small(entries) if entries.is_empty())
+        matches!(self, Self::Small { entries, .. } if entries.is_empty())
     }
 
-    fn matches(&self, file_name: &str, relative: &str) -> bool {
+    fn needs_relative_path(&self, parent: &Path) -> bool {
+        let Self::Small {
+            entries,
+            has_relative_paths,
+        } = self
+        else {
+            // Do not scan a large index just to prepare a directory.
+            return true;
+        };
+        if !cfg!(unix) {
+            return true;
+        }
+        if !has_relative_paths {
+            // A nested display path has a slash, and at the root it differs
+            // from the basename only when normalization introduces a slash.
+            return false;
+        }
+        let Some(parent) = parent.to_str().filter(|parent| {
+            !parent.is_empty() && !parent.contains('\\') && !parent.ends_with('/')
+        }) else {
+            return true;
+        };
+        // On Unix a DirEntry basename has no slash. For a valid, already
+        // normalized parent, the displayed child starts with parent + '/'.
+        // If that prefix is impossible, leave path construction to output
+        // rather than doing it for every name considered by the filter.
+        entries.iter().any(|skip| {
+            skip.strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
+    }
+
+    fn matches(&self, file_name: &str, relative: Option<&str>) -> bool {
         let probe = || {
             #[cfg(test)]
             TREE_SKIP_PROBES.with(|count| count.set(count.get() + 1));
         };
         match self {
-            Self::Small(entries) => entries.iter().any(|skip| {
+            Self::Small { entries, .. } => entries.iter().any(|skip| {
                 probe();
-                skip == file_name || skip == relative
+                skip == file_name || relative.is_some_and(|relative| skip == relative)
             }),
             Self::Indexed(entries) => {
                 let contains = |key: &str| {
                     probe();
                     entries.contains(key)
                 };
-                contains(file_name) || (file_name != relative && contains(relative))
+                contains(file_name)
+                    || relative.is_some_and(|relative| file_name != relative && contains(relative))
             }
         }
     }
@@ -430,6 +470,37 @@ mod read_tests {
         assert_eq!(
             render_workspace_tree(&root, 3, 2, &skip, &|| Ok(())).unwrap(),
             "d/\nd/alpha/beta/\nd/alpha/beta/a"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_skips_stay_local_and_basename_skips_stay_global() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let invalid_parent = OsStr::from_bytes(b"lossy_\xff");
+        for path in ["examples", "examples-next", "nested/alpha\\beta"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+            for name in ["source.rs", "secret.rs", "keep.rs", "back\\slash"] {
+                std::fs::write(root.join(path).join(name), "").unwrap();
+            }
+        }
+        std::fs::create_dir(root.join(invalid_parent)).unwrap();
+        std::fs::write(root.join(invalid_parent).join("source.rs"), "").unwrap();
+
+        let skips = [
+            "examples/source.rs".into(),
+            "nested/alpha/beta/source.rs".into(),
+            "lossy_�/source.rs".into(),
+            "secret.rs".into(),
+            "back\\slash".into(),
+        ];
+        let out = render_workspace_tree(root, 64, 4, &skips, &|| Ok(())).unwrap();
+        assert_eq!(
+            out,
+            "examples/\nexamples/keep.rs\nexamples-next/\nexamples-next/keep.rs\nexamples-next/source.rs\nlossy_�/\nnested/\nnested/alpha/beta/\nnested/alpha/beta/keep.rs"
         );
     }
 

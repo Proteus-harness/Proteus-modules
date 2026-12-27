@@ -73,6 +73,7 @@ impl DsmlStreamFilter {
             };
         }
         let mut rest = text.as_str();
+        let mut untouched = self.markup == Markup::Text;
         let mut out = String::new();
         let pending = loop {
             // A delimiter can end in this delta or a later one. Only the
@@ -93,10 +94,16 @@ impl DsmlStreamFilter {
             let Some((start, end_marker)) = next_dsml_tag(rest) else {
                 // Loose tag prefixes are also prefixes of the block markers.
                 let (visible, suffix) = split_marker_suffix(rest, &[OPEN_BLOCK, CLOSE_BLOCK]);
+                // Literal '<' and '｜' sent us through the marker parser.
+                // If it consumed nothing, return the existing tight buffer.
+                if untouched && suffix.is_empty() && text.len() == text.capacity() {
+                    return text;
+                }
                 out.push_str(visible);
                 break suffix;
             };
 
+            untouched = false;
             out.push_str(&rest[..start]);
             let tag = &rest[start..];
             if let Some(tail) = tag.strip_prefix(OPEN_BLOCK) {
@@ -147,13 +154,23 @@ fn split_marker_suffix<'a>(text: &'a str, markers: &[&str]) -> (&'a str, &'a str
 /// separately for each spelling. A block opener is a specialized open tag.
 fn next_dsml_tag(text: &str) -> Option<(usize, usize)> {
     const TAIL: &str = "DSML｜｜";
-    text.match_indices(TAIL).find_map(|(split, _)| {
+    let candidate = |split| {
         let prefix = &text[..split];
         prefix
             .strip_suffix("<｜｜")
             .or_else(|| prefix.strip_suffix("</｜｜"))
             .map(|before| (before.len(), split + TAIL.len()))
-    })
+    };
+    if text.len() >= 1024 {
+        // The needle begins with ASCII, so each byte match starts on a
+        // UTF-8 boundary. Delimiter recognition still checks the same prefix.
+        static SEARCH: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+            std::sync::LazyLock::new(|| memchr::memmem::Finder::new(TAIL.as_bytes()));
+        SEARCH.find_iter(text.as_bytes()).find_map(candidate)
+    } else {
+        text.match_indices(TAIL)
+            .find_map(|(split, _)| candidate(split))
+    }
 }
 
 fn strip_delimited<'a>(
@@ -189,4 +206,54 @@ fn continued_loose_tag_does_not_buffer_its_body() {
     }
     assert_eq!(filter.filter(">after".into()), "after");
     assert!(filter.finish().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn a_tight_literal_delta_survives_marker_screening_without_a_copy() {
+    let input = "display <table>｜колонка｜🧪\n".repeat(16384);
+    assert_eq!(input.len(), input.capacity());
+    let address = input.as_ptr();
+    let expected = input.clone();
+    let mut filter = DsmlStreamFilter::default();
+    let filtered = filter.filter(input);
+    assert_eq!(filtered, expected);
+    assert_eq!(filtered.as_ptr(), address);
+    assert_eq!(filter.finish(), "");
+
+    // Do not retain oversized spare capacity, or lose a possible split tag.
+    let mut loose = String::with_capacity(expected.len() * 5);
+    loose.push_str(&expected);
+    assert_eq!(filter.filter(loose).capacity(), expected.len());
+    assert_eq!(filter.filter(format!("{expected}<｜")), expected);
+    assert_eq!(filter.filter("｜DSML｜｜tool_calls>hidden".into()), "");
+    assert_eq!(filter.filter(format!("{CLOSE_BLOCK}visible")), "visible");
+}
+
+#[cfg(test)]
+#[test]
+fn batch_marker_search_matches_literal_search_and_prefix_checks() {
+    let original = |text: &str| {
+        text.match_indices("DSML｜｜").find_map(|(split, tail)| {
+            let prefix = &text[..split];
+            prefix
+                .strip_suffix("<｜｜")
+                .or_else(|| prefix.strip_suffix("</｜｜"))
+                .map(|head| (head.len(), split + tail.len()))
+        })
+    };
+    for start in ["", "plain text｜", "<｜", "</｜｜", "🦀 D"] {
+        for body in [
+            "",
+            "DSML｜｜",
+            "DSML｜｜ordinary text<｜｜DSML｜｜a>",
+            "<｜｜DSML｜｜one> words </｜｜DSML｜｜two>",
+            "｜｜DSML｜｜ <｜｜DSML｜｜😀",
+        ] {
+            for length in [0, 1019, 1023, 1024, 1025, 8193] {
+                let fixture = format!("{start}{}{body}", "x".repeat(length));
+                assert_eq!(next_dsml_tag(&fixture), original(&fixture));
+            }
+        }
+    }
 }

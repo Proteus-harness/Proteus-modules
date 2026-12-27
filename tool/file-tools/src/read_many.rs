@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::read_text::decode_read_bytes;
 use crate::util::{
-    err_result, ok_result, optional_positive_usize, parse_invocation, workspace_path,
+    err_result, exact_batch_read_result, optional_positive_usize, parse_invocation, workspace_path,
 };
 
 const DEFAULT_MAX_BYTES_TOTAL: usize = 120 * 1024;
@@ -204,7 +204,7 @@ impl ToolModule for ReadManyFilesTool {
             output.shrink_to(max_bytes_total);
         }
         let total_returned_bytes = output.len();
-        ok_result(
+        exact_batch_read_result(
             &call.id,
             &call.name,
             output,
@@ -486,6 +486,49 @@ mod cancellation_tests {
         );
         assert_eq!(result["metadata"]["file_count"], 2);
     }
+    #[test]
+    fn large_batch_wire_matches_sdk_and_keeps_reply_capacity_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "const value = \"запись 🦀\";\n".repeat(1_600);
+        for path in ["first.rs", "second.rs"] {
+            std::fs::write(dir.path().join(path), &source).unwrap();
+        }
+        let context = ToolModuleInvocationContext {
+            cwd: dir.path().to_path_buf(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            config: json!({}),
+            skills: Default::default(),
+        };
+        let mut host = Host {
+            checks: AtomicUsize::new(0),
+            stop_at: usize::MAX,
+        };
+        let wire = ReadManyFilesTool.invoke_json(
+            json!({
+                "id":"batch",
+                "name":"read_many_files",
+                "args":{"paths":["first.rs","second.rs"],"max_bytes_per_file":102400,"max_bytes_total":204800}
+            }).to_string(),
+            serde_json::to_string(&context).unwrap(),
+            &mut host,
+        ).unwrap();
+        let decoded: proteus_contracts::domain::ToolResult = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.output.len() >= 96 * 1024);
+        assert_eq!(
+            decoded.output,
+            format!("== first.rs ==\n{source}\n\n== second.rs ==\n{source}")
+        );
+        let expected = proteus_contracts::tool_support::ok_result(
+            "batch",
+            "read_many_files",
+            decoded.output,
+            decoded.metadata,
+        )
+        .unwrap();
+        assert_eq!(wire, expected);
+        assert_eq!(wire.capacity(), wire.len());
+    }
+
     #[test]
     fn short_append_after_large_raw_file_keeps_output_and_stop_contract() {
         let dir = tempfile::tempdir().unwrap();

@@ -567,3 +567,69 @@ fn git_diff_at_a_multibyte_byte_cut_preserves_text_and_truncation_metadata() {
     assert_eq!(result["metadata"]["stdout_truncated"], true);
     assert_eq!(result["metadata"]["max_bytes"], cut);
 }
+
+#[test]
+#[cfg(unix)]
+fn large_git_reply_keeps_the_exact_compact_tool_result() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let ascii = "+line with \"quote\" and one \\ slash\t\n".repeat(1300);
+    let controls: String = (0..32).map(char::from).cycle().take(34_001).collect();
+    let mixed = format!("{ascii}привет🦀\n");
+    for (text, stderr, timed_out) in [
+        ("x".repeat(48 * 1024 - 1), "", false),
+        ("x".repeat(48 * 1024), "", false),
+        ("x\n".repeat(24 * 1024), "", false),
+        ("x\n".repeat(48 * 1024), "", false),
+        ("x".repeat(96 * 1024 + 1), "", false),
+        (ascii, "some diagnostic\n", true),
+        (controls, "", false),
+        (mixed, "текст\n", false),
+    ] {
+        let stdout_bytes = text.len();
+        let stderr_bytes = stderr.len();
+        let output = GitOutput {
+            status: ExitStatus::from_raw(0),
+            stdout: BoundedBuffer {
+                bytes: text.as_bytes().to_vec(),
+                original_len: stdout_bytes,
+                truncated: false,
+            },
+            stderr: BoundedBuffer {
+                bytes: stderr.as_bytes().to_vec(),
+                original_len: stderr_bytes,
+                truncated: false,
+            },
+        };
+        let call = ToolCallDto {
+            id: "quote-\"-я".into(),
+            name: "git_diff".into(),
+            args: Value::Null,
+        };
+        let wire = finish_git_result(&call, GitCommand::Diff, output, timed_out, MAX_MAX_BYTES);
+        let expected_output = if stderr.is_empty() {
+            text
+        } else {
+            format!("{text}\n{stderr}")
+        };
+        let expected = tool_result(
+            &call.id,
+            &call.name,
+            !timed_out,
+            expected_output,
+            timed_out.then(|| format!("git command timed out after {TIMEOUT_MS}ms")),
+            json!({
+                "status": 0,
+                "stdout_bytes": stdout_bytes,
+                "stderr_bytes": stderr_bytes,
+                "stdout_truncated": false,
+                "stderr_truncated": false,
+                "timed_out": timed_out,
+                "timeout_ms": TIMEOUT_MS,
+                "max_bytes": MAX_MAX_BYTES,
+            }),
+        )
+        .to_string();
+        assert_eq!(wire, expected);
+    }
+}

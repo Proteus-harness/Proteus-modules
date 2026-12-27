@@ -308,7 +308,27 @@ fn finish_git_result(
         "max_bytes": max_bytes,
     });
 
-    tool_result(&call.id, &call.name, ok, rendered, error, metadata).to_string()
+    let width = rendered.len();
+    // Keep the shortcut around the usual 64 KiB line-oriented capture.
+    // The formatter is already efficient for long literal spans, or
+    // when a separate whole-wire UTF-8 check costs more than it saves.
+    // Check the tail first, where a byte cut may have left a replacement.
+    if !(48 * 1024..=96 * 1024).contains(&width)
+        || !rendered.as_bytes()[..512].contains(&b'\n')
+        || !rendered.as_bytes()[width - 64..].is_ascii()
+        || !rendered.is_ascii()
+    {
+        return tool_result(&call.id, &call.name, ok, rendered, error, metadata).to_string();
+    }
+    let reply = tool_result(&call.id, &call.name, ok, rendered, error, metadata);
+    // Most diff lines only add one escaped LF. Avoid the formatter's
+    // growing buffer without a second escape scan; the standard writer
+    // still handles denser escapes and arbitrarily sized metadata.
+    let mut wire = Vec::with_capacity(width + width / 16 + 512);
+    serde_json::to_writer(&mut wire, &reply).expect("writing Git result JSON to a Vec");
+    drop(reply);
+    wire.shrink_to_fit();
+    String::from_utf8(wire).expect("Git result JSON is UTF-8")
 }
 
 fn owned_lossy_output(bytes: Vec<u8>) -> String {

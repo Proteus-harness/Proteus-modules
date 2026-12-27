@@ -287,7 +287,11 @@ fn build_rg_match(
     }
     let prefix = path.len() - normalized.len();
     let trimmed = content.trim_end_matches(['\n', '\r']);
-    let content = if trimmed.chars().nth(MATCH_LINE_MAX_CHARS).is_some() {
+    // A UTF-8 string cannot have more scalars than bytes. Only long byte
+    // strings need the full character-boundary check.
+    let content = if trimmed.len() > MATCH_LINE_MAX_CHARS
+        && trimmed.chars().nth(MATCH_LINE_MAX_CHARS).is_some()
+    {
         drop(content);
         OMITTED_MATCH_LINE.to_owned()
     } else {
@@ -319,6 +323,35 @@ fn build_rg_match(
             .with_path(path.into())
             .with_metadata(json!({ "line": line_number })),
     )
+}
+
+#[test]
+fn rg_match_limit_still_counts_scalars_after_trimming_line_endings() {
+    for unit in ["a", "é", "я", "漢", "🦀"] {
+        for count in [
+            MATCH_LINE_MAX_CHARS - 1,
+            MATCH_LINE_MAX_CHARS,
+            MATCH_LINE_MAX_CHARS + 1,
+        ] {
+            let body = unit.repeat(count);
+            let expected = if count <= MATCH_LINE_MAX_CHARS {
+                body.as_str()
+            } else {
+                OMITTED_MATCH_LINE
+            };
+            let line = json!({
+                "type": "match",
+                "data": {
+                    "path": {"text": "./src/пример.rs"},
+                    "line_number": 11,
+                    "lines": {"text": format!("{body}\r\n")}
+                }
+            })
+            .to_string();
+            let chunk = parse_rg_match(&line, |_| true).unwrap();
+            assert_eq!(chunk.content, expected, "{unit:?} × {count}");
+        }
+    }
 }
 
 fn normalize_rg_path(path: &str) -> &str {

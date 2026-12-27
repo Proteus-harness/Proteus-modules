@@ -214,12 +214,7 @@ fn available_skills_chunk(skills: impl IntoIterator<Item = SkillDocument>) -> Co
         content.push_str("<name>");
         push_xml_escaped(&mut content, &skill.id);
         content.push_str("</name>\n<description>");
-        for (index, word) in skill.description.split_whitespace().enumerate() {
-            if index != 0 {
-                content.push(' ');
-            }
-            push_xml_escaped(&mut content, word);
-        }
+        push_xml_description(&mut content, &skill.description);
         content.push_str("</description>\n<location>");
         if let Some(path) = skill.path.to_str() {
             push_xml_escaped(&mut content, path);
@@ -238,20 +233,65 @@ fn available_skills_chunk(skills: impl IntoIterator<Item = SkillDocument>) -> Co
         }))
 }
 
+fn push_xml_description(output: &mut String, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    let value = value.trim();
+    let mut start = 0;
+    let mut gap = None;
+    for (index, character) in value.char_indices() {
+        if character.is_whitespace() {
+            gap.get_or_insert(index);
+            continue;
+        }
+        // Copy long literal runs at once. Collapse only gaps other than
+        // one ASCII space, and escape the same characters as other fields.
+        if let Some(whitespace) = gap.take()
+            && (index - whitespace != 1 || value.as_bytes()[whitespace] != b' ')
+        {
+            push_description_span(output, &value[start..whitespace]);
+            output.push(' ');
+            start = index;
+        }
+        if let Some(replacement) = xml_entity(character) {
+            push_description_span(output, &value[start..index]);
+            output.push_str(replacement);
+            start = index + character.len_utf8();
+        }
+    }
+    push_description_span(output, &value[start..]);
+}
+
+// When a batched literal needs growth, keep the ordinary geometric
+// size classes instead of pivoting every later doubling to its length.
+fn push_description_span(output: &mut String, span: &str) {
+    if span.len() >= 96 && span.len() > output.capacity() - output.len() {
+        let needed = output.len() + span.len();
+        output.reserve_exact(needed.next_power_of_two() - output.len());
+    }
+    output.push_str(span);
+}
+
+fn xml_entity(character: char) -> Option<&'static str> {
+    Some(match character {
+        '&' => "&amp;",
+        '<' => "&lt;",
+        '>' => "&gt;",
+        '"' => "&quot;",
+        '\'' => "&apos;",
+        _ => return None,
+    })
+}
+
 fn push_xml_escaped(output: &mut String, value: &str) {
     let mut start = 0;
     for (index, character) in value.char_indices() {
-        let replacement = match character {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            '"' => "&quot;",
-            '\'' => "&apos;",
-            _ => continue,
-        };
-        output.push_str(&value[start..index]);
-        output.push_str(replacement);
-        start = index + character.len_utf8();
+        if let Some(replacement) = xml_entity(character) {
+            output.push_str(&value[start..index]);
+            output.push_str(replacement);
+            start = index + character.len_utf8();
+        }
     }
     output.push_str(&value[start..]);
 }
@@ -270,6 +310,56 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn skill_description_matches_whitespace_join_and_xml_escaping() {
+        let text = ["", "a", "&<>\"'", "xx&\u{200d}a", "тест🦀", "&amp; <xml>"];
+        let gaps = [
+            "",
+            " ",
+            "  ",
+            "\t",
+            "\n\r",
+            "\u{000b}\u{000c}",
+            "\u{0085}",
+            "\u{00a0}",
+            "\u{1680}",
+            "\u{2000}\u{200a}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{202f}",
+            "\u{205f}",
+            "\u{3000}",
+            "\0",
+            "\u{200b}",
+        ];
+        for left in text {
+            for right in text {
+                for gap in gaps {
+                    let description = format!("{gap}{left}{gap}{right}{gap}");
+                    let expected = description.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let mut xml = String::from("prefix:");
+                    push_xml_escaped(&mut xml, &expected);
+                    let mut actual = String::from("prefix:");
+                    push_xml_description(&mut actual, &description);
+                    assert_eq!(actual, xml, "{description:?}");
+                }
+            }
+        }
+        for middle in [" ", "  &", "\u{2003}\u{2003}'", "\r\n<Ω>"] {
+            let description = format!(
+                "  {}{middle}{}  ",
+                "leading literal run ".repeat(20),
+                "точка with tail ".repeat(16),
+            );
+            let expected = description.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut xml = String::with_capacity(91);
+            push_xml_escaped(&mut xml, &expected);
+            let mut actual = String::with_capacity(91);
+            push_xml_description(&mut actual, &description);
+            assert_eq!(actual, xml);
+        }
+    }
 
     #[test]
     fn skill_listing_preserves_whitespace_and_all_xml_entities() {

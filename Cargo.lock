@@ -769,6 +769,7 @@ dependencies = [
 name = "direct-patch"
 version = "0.2.0"
 dependencies = [
+ "memchr",
  "proteus-contracts",
  "serde_json",
  "tempfile",

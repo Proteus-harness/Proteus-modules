@@ -264,18 +264,30 @@ fn clean_relative_path(path: &Path) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
-fn apply_hunks(original: &str, hunks: &[Hunk], no_newline_at_eof: bool) -> Result<String, String> {
-    // Use CRLF only when every source newline is CRLF. Mixed files keep the
-    // existing LF representation rather than silently normalizing their bytes.
-    let line_ending = if original.contains("\r\n")
-        && original
+fn source_line_ending(source: &str) -> &'static str {
+    // One bare LF already disproves uniform CRLF. Project files normally
+    // have an early line boundary; don't search their entire body for a CR.
+    // Keep the existing classifier for long first lines and CRLF candidates.
+    let bytes = source.as_bytes();
+    if bytes.len() >= 8 * 1024
+        && let Some(first) = memchr::memchr(b'\n', &bytes[..256])
+        && (first == 0 || bytes[first - 1] != b'\r')
+    {
+        return "\n";
+    }
+    if source.contains("\r\n")
+        && source
             .split_inclusive('\n')
             .all(|line| !line.ends_with('\n') || line.ends_with("\r\n"))
     {
         "\r\n"
     } else {
         "\n"
-    };
+    }
+}
+
+fn apply_hunks(original: &str, hunks: &[Hunk], no_newline_at_eof: bool) -> Result<String, String> {
+    let line_ending = source_line_ending(original);
     let trailing_newline = original.ends_with(line_ending) && !no_newline_at_eof;
     let mut spans = Vec::new();
     let mut source = original;
@@ -307,10 +319,22 @@ fn find_hunk(source: &str, hunk: &Hunk, ending: &str) -> Result<(usize, usize), 
     let Some(first) = old.next() else {
         return Err("update hunk must include at least one context or removed line".to_owned());
     };
+    let missing = || "failed to match update hunk against current file content".to_owned();
     let mut start = 0;
+    if source.len() >= 64 * 1024
+        && (12..=MAX_WIDE_ANCHOR).contains(&first.len())
+        && !source.starts_with(first)
+        && !first.as_bytes().contains(&b'\n')
+    {
+        match probe_wide_hunk(source, first, ending, old.clone()) {
+            AnchorProbe::Matched(range) => return Ok(range),
+            AnchorProbe::Absent => return Err(missing()),
+            AnchorProbe::Resume(offset) => start = offset,
+        }
+    }
     // CRLF is selected only for uniform files. In both modes the LF
     // byte is the line boundary and the chosen delimiter is stripped below.
-    let mut lines = source.split_inclusive('\n');
+    let mut lines = source[start..].split_inclusive('\n');
     while let Some(line) = lines.next() {
         let mut end = start + line.len();
         if line.strip_suffix(ending).unwrap_or(line) == first {
@@ -326,7 +350,57 @@ fn find_hunk(source: &str, hunk: &Hunk, ending: &str) -> Result<(usize, usize), 
         }
         start += line.len();
     }
-    Err("failed to match update hunk against current file content".to_owned())
+    Err(missing())
+}
+
+const MAX_WIDE_ANCHOR: usize = 4096;
+
+enum AnchorProbe {
+    Matched((usize, usize)),
+    Absent,
+    Resume(usize),
+}
+
+/// Jump over a long prefix with no candidate anchor, then verify exactly
+/// the same lines as the ordinary scan. Common anchors fall back quickly.
+#[cold]
+fn probe_wide_hunk<'a>(
+    source: &str,
+    first: &str,
+    ending: &str,
+    old: impl Iterator<Item = &'a str> + Clone,
+) -> AnchorProbe {
+    let Some(at) = memchr::memmem::find(source.as_bytes(), first.as_bytes()) else {
+        return AnchorProbe::Absent;
+    };
+    let after = at + first.len();
+    if (at == 0 || source.as_bytes()[at - 1] == b'\n')
+        && let Some(rest) = if after == source.len() {
+            Some("")
+        } else {
+            source[after..].strip_prefix(ending)
+        }
+    {
+        let mut lines = rest.split_inclusive('\n');
+        let mut end = source.len() - rest.len();
+        if old.clone().all(|row| {
+            lines.next().is_some_and(|line| {
+                end += line.len();
+                line.strip_suffix(ending).unwrap_or(line) == row
+            })
+        }) {
+            return AnchorProbe::Matched((at, end));
+        }
+    }
+
+    // Only use one byte probe: when a substring is not a valid anchor
+    // (including a wrong following line), the regular scan handles the
+    // remainder. No earlier line could begin with this needle, and any
+    // other hits on this line cannot be line starts.
+    let next = source[after..]
+        .find('\n')
+        .map_or(source.len(), |lf| after + lf + 1);
+    AnchorProbe::Resume(next)
 }
 
 fn render_text(

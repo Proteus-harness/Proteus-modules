@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use super::{AnthropicPromptCacheConfig, thinking::RedactedThinking};
 use crate::{
     adapters::context_render::{
-        context_text_block, file_reference_block, into_instruction_text, join_paragraphs,
+        context_text_block, into_file_reference_block, into_instruction_text, join_paragraphs,
         take_tool_result_text, text_block, tool_result_content,
     },
     domain::{ToolCallSurface, ToolChoice, ToolSurface},
@@ -172,9 +172,12 @@ fn to_anthropic_messages(messages: Vec<CanonicalMessage>) -> Result<(Vec<Value>,
         if let Some((role, mut blocks)) = row {
             // Release spare capacity once per completed run, not on each append.
             blocks.shrink_to_fit();
-            let mut message = json!({ "role": role, "content": [] });
-            message["content"] = Value::Array(blocks);
-            out.push(message);
+            // Build the final row directly: assigning through Value indexing
+            // creates another owned "content" key and looks it up again.
+            let mut message = serde_json::Map::with_capacity(2);
+            message.insert("role".into(), Value::String(role.into()));
+            message.insert("content".into(), Value::Array(blocks));
+            out.push(Value::Object(message));
         }
     };
 
@@ -294,7 +297,7 @@ fn append_content_blocks(message: CanonicalMessage, blocks: &mut Vec<Value>) -> 
                 blocks.push(image_block(&image.mime_type, data));
             }
             ContentPart::FileRef { path, content } => {
-                blocks.push(file_reference_block("text", &path, content.as_deref()));
+                blocks.push(into_file_reference_block("text", &path, content));
             }
             ContentPart::Patch { patch } => blocks.push(text_block("text", patch.content)),
             _ => {}

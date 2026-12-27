@@ -129,11 +129,27 @@ fn joined_positions(
     messages: &[CanonicalMessage],
     results: &[ToolResult],
 ) -> Option<Vec<JoinPosition>> {
-    if results.len() < INDEXED_BATCH || messages.len() < INDEXED_JOIN_MIN_MESSAGES {
+    if results.len() < 2 || messages.len() < INDEXED_JOIN_MIN_MESSAGES {
         return None;
     }
-    let mut ids = HashMap::with_capacity(results.len());
     let mut positions = Vec::with_capacity(results.len());
+    if results.len() < INDEXED_BATCH {
+        // Two or three IDs need no hash table, but each would otherwise
+        // traverse the same large history on its own.
+        let first = |id: &str| results.iter().position(|result| result.call_id == id);
+        positions.extend(results.iter().enumerate().map(|(index, result)| {
+            let first = first(&result.call_id).expect("batch contains this result");
+            if first == index {
+                JoinPosition::First(None)
+            } else {
+                JoinPosition::Repeat(first)
+            }
+        }));
+        index_join_positions(messages, &mut positions, first, true);
+        return Some(positions);
+    }
+
+    let mut ids = HashMap::with_capacity(results.len());
     for (index, result) in results.iter().enumerate() {
         use std::collections::hash_map::Entry;
         positions.push(match ids.entry(result.call_id.as_str()) {
@@ -144,18 +160,32 @@ fn joined_positions(
             Entry::Occupied(entry) => JoinPosition::Repeat(*entry.get()),
         });
     }
+    index_join_positions(messages, &mut positions, |id| ids.get(id).copied(), false);
+    Some(positions)
+}
+
+fn index_join_positions(
+    messages: &[CanonicalMessage],
+    positions: &mut [JoinPosition],
+    first: impl Fn(&str) -> Option<usize>,
+    stop_on_first_duplicate: bool,
+) {
     // Each repeated delivery consults the first occurrence in join order,
     // even if it was only appended during this call.
-
     for (location, (_, result)) in tool_result_parts(messages) {
-        if let Some(&index) = ids.get(result.call_id.as_str()) {
+        if let Some(index) = first(&result.call_id) {
             let JoinPosition::First(slot) = &mut positions[index] else {
                 unreachable!("ID index always points to first result");
             };
-            *slot = Some(slot.is_none().then_some(location));
+            let duplicate = slot.is_some();
+            *slot = Some((!duplicate).then_some(location));
+            if stop_on_first_duplicate && index == 0 && duplicate {
+                // The small-batch direct path would already have returned.
+                // Do not touch later rows, which may contain cold pages.
+                break;
+            }
         }
     }
-    Some(positions)
 }
 
 fn tool_result_parts(
@@ -354,6 +384,73 @@ mod tests {
         assert_eq!(turn.result_bindings.len(), 2);
         assert!(turn.result_bindings.contains_key("duplicate"));
         assert!(turn.result_bindings.contains_key("after-error"));
+    }
+
+    #[test]
+    fn small_batch_joins_reserved_and_repeated_results_in_order() {
+        let binding = |id| WorkflowToolResultBinding::new(ToolCall::new(id, "fixture", json!({})));
+        let appended = binding("append");
+        let accepted = binding("accept");
+        let append_id = appended.message_id;
+        let result = |id: &str| ToolResult::ok(id.to_owned(), "committed");
+        let mut turn = make_turn(HashMap::from([
+            ("append".into(), appended),
+            ("accept".into(), accepted.clone()),
+        ]));
+        turn.persistent_messages = (0..INDEXED_JOIN_MIN_MESSAGES)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "history"))
+            .collect();
+        turn.persistent_messages
+            .push(accepted.message(result("accept")));
+
+        DIRECT_JOIN_ROWS.with(|rows| rows.set(0));
+        turn.append_tool_results(vec![result("append"), result("append"), result("accept")])
+            .unwrap();
+        DIRECT_JOIN_ROWS.with(|rows| assert_eq!(rows.get(), 1));
+        assert_eq!(
+            turn.persistent_messages.len(),
+            INDEXED_JOIN_MIN_MESSAGES + 2
+        );
+        assert_eq!(turn.persistent_messages.last().unwrap().id, append_id);
+        assert!(turn.result_bindings.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn small_batch_first_duplicate_does_not_visit_a_later_cold_page() {
+        use proteus_contracts::model_standard::HistoryPages;
+
+        let mut turn = make_turn(HashMap::new());
+        let row = || crate::history::tool_result_message(ToolResult::ok("repeat".into(), "result"));
+        turn.persistent_messages = vec![row(), row()];
+        turn.persistent_messages.extend(
+            (0..INDEXED_JOIN_MIN_MESSAGES)
+                .map(|_| CanonicalMessage::text(MessageRole::User, "history")),
+        );
+        turn.persistent_messages.push(CanonicalMessage::text(
+            MessageRole::User,
+            "cold".repeat(1024 * 1024),
+        ));
+        let pages = HistoryPages::default();
+        pages
+            .evict(std::slice::from_mut(
+                turn.persistent_messages.last_mut().unwrap(),
+            ))
+            .unwrap();
+        assert!(turn.persistent_messages.last().unwrap().parts.is_cold());
+        let before = turn.persistent_messages.len();
+        let error = turn
+            .append_tool_results(vec![
+                ToolResult::ok("repeat".into(), "result"),
+                ToolResult::ok("later".into(), "other"),
+            ])
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "accepted history has duplicate tool result calls"
+        );
+        assert_eq!(turn.persistent_messages.len(), before);
+        assert!(turn.persistent_messages.last().unwrap().parts.is_cold());
     }
 
     #[test]

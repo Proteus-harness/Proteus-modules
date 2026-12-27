@@ -16,7 +16,7 @@ pub(super) fn tool_images(content: &[ToolContent]) -> impl Iterator<Item = (&str
 }
 
 // Only the last block may need padding.
-const ENCODE_BLOCK: usize = 3 * 64 * 1024;
+const ENCODE_BLOCK: usize = 3 * 32 * 1024;
 
 // The inline tool URL adds its retained payload here. A local attachment uses
 // the same prefix and streams the encoded payload into the final buffer.

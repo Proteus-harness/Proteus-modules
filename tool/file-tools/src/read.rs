@@ -12,8 +12,8 @@ use serde_json::json;
 
 use crate::read_text::decode_read_bytes;
 use crate::util::{
-    err_result, ok_result, optional_positive_usize, parse_invocation, required_string,
-    workspace_path,
+    err_result, ok_result, optional_positive_usize, parse_invocation, read_reply_shell,
+    required_string, workspace_path,
 };
 
 pub(crate) const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -169,20 +169,9 @@ fn read_result(
     if output.len() < 128 * 1024 {
         return ok_result(id, name, output, metadata);
     }
-    use proteus_contracts::domain::ToolResult;
-    use proteus_json_byte_count::serialized_json_len;
-    use serde_json::{Map, Value};
+    use serde_json::Value;
 
-    let mut metadata = match metadata {
-        Value::Object(entries) => entries,
-        _ => Map::new(),
-    };
-    metadata.insert("tool".to_owned(), Value::from(name));
-    let mut envelope = serde_json::to_value(ToolResult::ok(id.into(), ""))
-        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-    envelope["metadata"] = Value::Object(metadata);
-    let shell = serialized_json_len(&envelope)
-        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    let (mut envelope, shell) = read_reply_shell(id, name, metadata)?;
     let mut reply = ReadReplyBuffer(String::with_capacity(shell + output.len()));
     envelope["output"] = Value::String(output);
     write!(reply, "{envelope}").expect("writing JSON into a String is infallible");

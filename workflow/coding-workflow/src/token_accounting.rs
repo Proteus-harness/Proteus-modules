@@ -201,7 +201,57 @@ fn compact_value_len(value: &Value) -> usize {
                 add(add(bytes, key), compact_value_len(value))
             },
         ),
-        _ => serialized_json_len(value).expect("JSON value is serializable"),
+        Value::Number(number) => compact_number_len(number),
+    }
+}
+
+fn compact_number_len(number: &serde_json::Number) -> usize {
+    if !number.is_f64()
+        && let Some(n) = number.as_i128()
+        && let Ok(magnitude) = u64::try_from(n.unsigned_abs())
+        && serde_json::Number::from_i128(n).as_ref() == Some(number)
+    {
+        return 1 + magnitude.checked_ilog10().unwrap_or(0) as usize + usize::from(n < 0);
+    }
+    // Keep serde's float spelling and any noncanonical integer
+    // spellings preserved by its arbitrary_precision feature.
+    serialized_json_len(number).expect("JSON number is serializable")
+}
+
+#[test]
+fn compact_number_measure_keeps_decimal_boundaries_and_serde_fallbacks() {
+    use serde_json::Number;
+
+    let exact = |number: Number| {
+        assert_eq!(
+            compact_number_len(&number),
+            serde_json::to_vec(&Value::Number(number)).unwrap().len()
+        );
+    };
+    for exponent in 0..=19 {
+        let center = 10u64.pow(exponent);
+        for n in [center - 1, center, center + 1] {
+            exact(Number::from(n));
+            if let Ok(n) = i64::try_from(n) {
+                exact(Number::from(-n));
+            }
+        }
+    }
+    for integer in [i64::MIN, i64::MAX] {
+        exact(Number::from(integer));
+    }
+    exact(Number::from(u64::MAX));
+    for literal in [
+        "-0",
+        "-0.0",
+        "1.25e-97",
+        "1.00",
+        "1E+200",
+        "-2.2250738585072014e-308",
+        "-9223372036854775809",
+        "18446744073709551616",
+    ] {
+        exact(serde_json::from_str(literal).unwrap());
     }
 }
 

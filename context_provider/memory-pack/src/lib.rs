@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 mod recall_wire;
+use recall_wire::RecallMatcher;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -225,10 +226,12 @@ fn recall_lines(
     path: &Path,
     query: &MemoryQuery,
 ) -> Result<Vec<MemoryItem>> {
+    // The search text is fixed for the entire journal scan.
+    let matcher = RecallMatcher::new(&query.text);
     let mut items = Vec::new();
     let mut line = Vec::new();
     for line_number in 1usize.. {
-        match next_recall_line(&mut reader, &mut line, path, &query.text, line_number)? {
+        match next_recall_line(&mut reader, &mut line, path, &matcher, line_number)? {
             RecallLine::End => break,
             RecallLine::Skipped => {}
             RecallLine::Matched(item) => items.push(item),
@@ -256,7 +259,7 @@ fn next_recall_line(
     reader: &mut impl BufRead,
     scratch: &mut Vec<u8>,
     path: &Path,
-    query: &str,
+    matcher: &RecallMatcher<'_>,
     line_number: usize,
 ) -> Result<RecallLine> {
     let read_context = || format!("failed to read JSONL memory line {line_number}");
@@ -288,7 +291,7 @@ fn next_recall_line(
         let row = parse_recall_row(
             text.strip_suffix('\r').unwrap_or(text),
             path,
-            query,
+            matcher,
             line_number,
         );
         reader.consume(end + 1);
@@ -307,16 +310,16 @@ fn next_recall_line(
         Some(text) => text.strip_suffix('\r').unwrap_or(text),
         None => text,
     };
-    parse_recall_row(text, path, query, line_number)
+    parse_recall_row(text, path, matcher, line_number)
 }
 
 fn parse_recall_row(
     text: &str,
     path: &Path,
-    query: &str,
+    matcher: &RecallMatcher<'_>,
     line_number: usize,
 ) -> Result<RecallLine> {
-    let item = recall_line(text, query).with_context(|| {
+    let item = recall_line(text, matcher).with_context(|| {
         format!(
             "invalid MemoryItem JSON in {} line {line_number}",
             path.display()
@@ -325,11 +328,11 @@ fn parse_recall_row(
     Ok(item.map_or(RecallLine::Skipped, RecallLine::Matched))
 }
 
-fn recall_line(text: &str, query: &str) -> serde_json::Result<Option<MemoryItem>> {
-    recall_wire::project(text, query).or_else(|_| {
+fn recall_line(text: &str, matcher: &RecallMatcher<'_>) -> serde_json::Result<Option<MemoryItem>> {
+    recall_wire::project(text, matcher).or_else(|_| {
         // Preserve the canonical parser's alternate forms and exact errors.
         serde_json::from_str::<MemoryItem>(text)
-            .map(|item| (query.is_empty() || item.content.contains(query)).then_some(item))
+            .map(|item| matcher.matches(&item.content).then_some(item))
     })
 }
 
@@ -470,7 +473,14 @@ mod tests {
             exposed: 0,
         };
         let mut scratch = Vec::new();
-        let found = next_recall_line(&mut reader, &mut scratch, path, "target", 1).unwrap();
+        let found = next_recall_line(
+            &mut reader,
+            &mut scratch,
+            path,
+            &RecallMatcher::new("target"),
+            1,
+        )
+        .unwrap();
         assert!(matches!(found, RecallLine::Matched(found) if found == row));
         eprintln!(
             "bytes offered to the split-line scanners: {} (line {})",
@@ -483,7 +493,13 @@ mod tests {
         invalid[prefix] = 0xff;
         scratch.clear();
         let mut reader = BufReader::with_capacity(prefix, invalid.as_slice());
-        let error = match next_recall_line(&mut reader, &mut scratch, path, "target", 3) {
+        let error = match next_recall_line(
+            &mut reader,
+            &mut scratch,
+            path,
+            &RecallMatcher::new("target"),
+            3,
+        ) {
             Err(error) => error,
             Ok(_) => panic!("invalid UTF-8 was accepted"),
         };
@@ -507,7 +523,7 @@ mod tests {
                 &mut reader,
                 &mut scratch,
                 Path::new("fixture.jsonl"),
-                "fixture",
+                &RecallMatcher::new("fixture"),
                 index,
             )
             .unwrap();
@@ -520,7 +536,7 @@ mod tests {
                 &mut reader,
                 &mut scratch,
                 Path::new("fixture.jsonl"),
-                "",
+                &RecallMatcher::new(""),
                 65
             )
             .unwrap(),

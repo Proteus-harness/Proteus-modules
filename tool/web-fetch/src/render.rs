@@ -88,7 +88,11 @@ struct PlainPage {
 
 impl PlainPage {
     fn write(&mut self, text: &str) {
-        let mut chars = text.chars();
+        let mut chars = if self.offset.saturating_sub(self.characters) >= 512 && text.len() >= 256 {
+            self.skip_hidden_ascii(text).chars()
+        } else {
+            text.chars()
+        };
         // A visible scalar can flush a separator first, so stop skipping
         // one position before the window to keep that boundary exact.
         while self.characters < self.offset.saturating_sub(1) {
@@ -115,6 +119,40 @@ impl PlainPage {
             for c in chars {
                 self.accept::<false>(c);
             }
+        }
+    }
+
+    #[cold]
+    fn skip_hidden_ascii<'a>(&mut self, mut text: &'a str) -> &'a str {
+        if self.characters == 0 {
+            // Until the first visible scalar, whitespace has no output at
+            // all, so do not charge it as a separator in the ASCII counter.
+            text = text.trim_start();
+            let mut chars = text.chars();
+            let Some(first) = chars.next() else {
+                return "";
+            };
+            self.accept::<false>(first);
+            text = chars.as_str();
+        }
+        loop {
+            // A run may also flush one old pending separator. Leave that
+            // slot plus one for the scalar collector at the window boundary.
+            let bytes = text.len().min(
+                self.offset
+                    .saturating_sub(self.characters)
+                    .saturating_sub(2),
+            );
+            if bytes < 256 {
+                return text;
+            }
+            let hidden = &text.as_bytes()[..bytes];
+            if !hidden[bytes - 64..].is_ascii() || !hidden.is_ascii() {
+                return text;
+            }
+            self.count_ascii_suffix(hidden);
+            // An entirely ASCII prefix ends at a UTF-8 boundary.
+            text = &text[bytes..];
         }
     }
 
@@ -370,6 +408,52 @@ impl Page {
             "format":request.format, "offset":request.offset, "next_offset":self.next,
             "truncated":self.next.is_some(),
         }))
+    }
+}
+
+#[test]
+fn pre_window_ascii_skipping_keeps_exact_unicode_positions_and_separators() {
+    let chunks = [
+        " \t\r\n\u{2003}".repeat(750),
+        "word space    next\tword \r\n".repeat(300),
+        " ".repeat(1320),
+        "mixed 🧪 日本語 line \r\n".repeat(120),
+        "plain fallback then newline \n".repeat(77),
+    ];
+    for offset in [0, 1, 255, 511, 512, 513, 795, 1590, 4700, 8191, usize::MAX] {
+        for limit in [1, 2, 19, 256] {
+            let mut exact = PlainPage {
+                offset,
+                limit,
+                ..PlainPage::default()
+            };
+            let mut actual = PlainPage {
+                offset,
+                limit,
+                ..PlainPage::default()
+            };
+            for (i, chunk) in chunks.iter().enumerate() {
+                if i % 2 == 0 {
+                    exact.newline();
+                    actual.newline();
+                }
+                for c in chunk.chars() {
+                    exact.accept::<true>(c);
+                }
+                actual.write(chunk);
+                assert_eq!(
+                    actual.text, exact.text,
+                    "offset {offset}, limit {limit}, chunk {i}"
+                );
+                assert_eq!(actual.characters, exact.characters);
+                assert_eq!(actual.bytes, exact.bytes);
+                assert_eq!(actual.pending, exact.pending);
+            }
+            assert_eq!(
+                actual.finish().map_err(|error| error.to_string()),
+                exact.finish().map_err(|error| error.to_string()),
+            );
+        }
     }
 }
 

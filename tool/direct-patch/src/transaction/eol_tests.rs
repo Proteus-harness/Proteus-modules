@@ -145,3 +145,109 @@ fn borrowed_spans_keep_exact_blank_lines_prefix_suffix_and_output_capacity() {
     );
     assert_eq!(target.capacity(), target.len());
 }
+
+#[test]
+fn wide_anchor_requires_whole_source_lines_and_keeps_first_valid_match() {
+    let anchor = "    let выбранная_настройка = \"исходная 🦀\";";
+    let changed = "    let выбранная_настройка = \"новая 🧪\";";
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: file.txt\n@@\n-{anchor}\n+{changed}\n expected next line\n*** End Patch",
+    );
+    for ending in ["\n", "\r\n"] {
+        let prefix = format!("fn example_line() {{ call_with_argument(\"source\"); }}{ending}")
+            .repeat(2_100);
+        let wrong = format!(
+            "not a line start {anchor}{ending}{anchor} suffix{ending}{anchor}{ending}wrong context{ending}",
+        );
+        let context = "expected next line";
+        let input =
+            format!("{prefix}{wrong}{anchor}{ending}{context}{ending}{anchor}{ending}{context}");
+        assert_eq!(
+            update(&input, &patch).unwrap(),
+            format!("{prefix}{wrong}{changed}{ending}{context}{ending}{anchor}{ending}{context}"),
+        );
+    }
+}
+
+#[test]
+fn dense_wide_anchor_fallback_keeps_the_next_valid_context_at_eof() {
+    let anchor = "the complete anchor for a regular file update";
+    let changed = "the new line is intentionally different";
+    let context = "final context";
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: file.txt\n@@\n-{anchor}\n+{changed}\n {context}\n*** End Patch",
+    );
+    let prefix = "a simple preceding source line without any marker\n".repeat(2_200);
+    let repeated = format!("{anchor}\nthe context does not match\n").repeat(9);
+    let original = format!("{prefix}{repeated}{anchor}\n{context}");
+    assert_eq!(
+        update(&original, &patch).unwrap(),
+        format!("{prefix}{repeated}{changed}\n{context}"),
+    );
+    let nowhere = format!("{prefix}{repeated}{anchor}\nmore unmatched context");
+    assert_eq!(
+        update(&nowhere, &patch).unwrap_err(),
+        "failed to match update hunk against current file content",
+    );
+}
+
+#[test]
+fn adjacent_full_line_anchors_share_their_delimiter() {
+    let anchor = "the repeated unicode anchor 🦀";
+    let changed = "the second anchor was changed";
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: file.txt\n@@\n-{anchor}\n+{changed}\n tail context\n*** End Patch",
+    );
+    for ending in ["\n", "\r\n"] {
+        let prefix =
+            format!("a typical line well before the requested edits{ending}").repeat(1_600);
+        let input = format!("{prefix}{anchor}{ending}{anchor}{ending}tail context");
+        assert_eq!(
+            update(&input, &patch).unwrap(),
+            format!("{prefix}{anchor}{ending}{changed}{ending}tail context"),
+        );
+    }
+}
+
+#[test]
+fn line_ending_probe_matches_original_policy_for_all_short_layouts() {
+    let forms = ["", "a", "茶🧪", "\r", "\n", "\r\n"];
+    let historical = |text: &str| {
+        if text.contains("\r\n")
+            && text
+                .split_inclusive('\n')
+                .all(|line| !line.ends_with('\n') || line.ends_with("\r\n"))
+        {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    };
+    for a in forms {
+        for b in forms {
+            for c in forms {
+                for d in forms {
+                    let text = [a, b, c, d].concat();
+                    assert_eq!(source_line_ending(&text), historical(&text), "{text:?}");
+                }
+            }
+        }
+    }
+    let lf_first = format!("first\n{}last\r\n", "содержимое\n".repeat(32 * 1024));
+    let lf_last = format!("first\r\n{}last\n", "содержимое\r\n".repeat(32 * 1024));
+    assert_eq!(source_line_ending(&lf_first), "\n");
+    assert_eq!(source_line_ending(&lf_last), "\n");
+    assert_eq!(source_line_ending(&lf_last[..lf_last.len() - 1]), "\r\n");
+    for header in [
+        String::new(),
+        "я".repeat(127),
+        "x".repeat(255),
+        "x".repeat(256),
+        "x".repeat(250_000),
+    ] {
+        let mixed = format!("{header}\n{}\r\n", "y".repeat(12_000));
+        let crlf = format!("{header}\r\n{}\r\n", "y".repeat(12_000));
+        assert_eq!(source_line_ending(&mixed), historical(&mixed));
+        assert_eq!(source_line_ending(&crlf), historical(&crlf));
+    }
+}

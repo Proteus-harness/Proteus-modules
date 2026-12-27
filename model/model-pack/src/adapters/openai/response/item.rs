@@ -4,7 +4,10 @@ use crate::{
         Citation, FileSearchResult, HostedToolActivity, HostedToolStatus, ToolCall,
         ToolCallSurface, WebSearchAction, WebSearchSource,
     },
-    model_standard::{CanonicalMessage, ContentPart, MessagePhase, MessageRole},
+    model_standard::{
+        CanonicalMessage, CanonicalPart, ContentPart, MessagePhase, MessageRole, PartProvenance,
+        PartScope,
+    },
 };
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
@@ -81,9 +84,39 @@ fn parse_message(item: &Value, phase: ItemPhase) -> Result<CanonicalMessage> {
     if item.get("role").and_then(Value::as_str) != Some("assistant") {
         return Err(anyhow!("OpenAI output message must use assistant role"));
     }
+    let content = item.get("content").and_then(Value::as_array);
+    if let Some([block]) = content.map(Vec::as_slice)
+        && block["type"] == "output_text"
+        && let Some(text) = block.get("text").and_then(Value::as_str)
+    {
+        let mut citations = Vec::new();
+        parse_annotations(block, |citation| citations.push(citation))?;
+        let mut message = if citations.is_empty() {
+            CanonicalMessage::text(MessageRole::Assistant, text)
+        } else {
+            // Collect the smaller citation payloads, then build canonical
+            // parts once at their exact length, without an enum-sized staging Vec.
+            let parts = std::iter::once(ContentPart::Text {
+                text: text.to_owned(),
+            })
+            .chain(
+                citations
+                    .into_iter()
+                    .map(|citation| ContentPart::Citation { citation }),
+            )
+            .map(|payload| {
+                CanonicalPart::new(PartProvenance::Model, PartScope::Conversation, payload)
+            })
+            .collect();
+            CanonicalMessage::from_parts(MessageRole::Assistant, parts)
+        };
+        message.phase = item_phase(item, phase)?;
+        return Ok(message);
+    }
+
     let mut parts = Vec::new();
     let mut refusal_parts = Vec::new();
-    if let Some(content) = item.get("content").and_then(Value::as_array) {
+    if let Some(content) = content {
         for content_item in content {
             match content_item.get("type").and_then(Value::as_str) {
                 Some("output_text") => {
@@ -91,7 +124,9 @@ fn parse_message(item: &Value, phase: ItemPhase) -> Result<CanonicalMessage> {
                         parts.push(ContentPart::Text {
                             text: text.to_owned(),
                         });
-                        parse_annotations(content_item, &mut parts)?;
+                        parse_annotations(content_item, |citation| {
+                            parts.push(ContentPart::Citation { citation });
+                        })?;
                     }
                 }
                 Some("refusal") => {
@@ -107,11 +142,15 @@ fn parse_message(item: &Value, phase: ItemPhase) -> Result<CanonicalMessage> {
     if !refusal_parts.is_empty() {
         message.metadata = json!({"refusal_part_indices": refusal_parts}).into();
     }
-    message.phase = match phase {
-        ItemPhase::FromMessage => parse_message_phase(item)?,
-        ItemPhase::Parsed(phase) => phase,
-    };
+    message.phase = item_phase(item, phase)?;
     Ok(message)
+}
+
+fn item_phase(item: &Value, phase: ItemPhase) -> Result<Option<MessagePhase>> {
+    match phase {
+        ItemPhase::FromMessage => parse_message_phase(item),
+        ItemPhase::Parsed(phase) => Ok(phase),
+    }
 }
 
 fn reasoning_summary(item: &Value) -> String {
@@ -143,7 +182,7 @@ pub(crate) fn parse_message_phase(item: &Value) -> Result<Option<MessagePhase>> 
     }
 }
 
-fn parse_annotations(content: &Value, parts: &mut Vec<ContentPart>) -> Result<()> {
+fn parse_annotations(content: &Value, mut append: impl FnMut(Citation)) -> Result<()> {
     let Some(annotations) = content.get("annotations") else {
         return Ok(());
     };
@@ -165,7 +204,7 @@ fn parse_annotations(content: &Value, parts: &mut Vec<ContentPart>) -> Result<()
             },
             _ => continue,
         };
-        parts.push(ContentPart::Citation { citation });
+        append(citation);
     }
     Ok(())
 }
@@ -321,4 +360,58 @@ fn required_u32(value: &Value, field: &str, context: &str) -> Result<u32> {
         .and_then(Value::as_u64)
         .ok_or_else(|| anyhow!("{context} missing integer field '{field}'"))?;
     u32::try_from(raw).map_err(|_| anyhow!("{context} field '{field}' exceeds u32"))
+}
+
+#[test]
+fn single_visible_block_keeps_citations_part_semantics_and_phase_error_order() {
+    let mut row = json!({
+        "type": "message", "role": "assistant", "phase": "commentary",
+        "content": [{
+            "type": "output_text", "text": "результат 🦀",
+            "annotations": [
+                {"type":"future_annotation","anything":null},
+                {"type":"file_citation","index":7,"file_id":"fixture","filename":"проект.md"},
+                {"type":"url_citation","start_index":0,"end_index":5,"title":"Справка",
+                 "url":"https://example.invalid/reference"}
+            ]
+        }]
+    });
+    let message = parse_message(&row, ItemPhase::FromMessage).unwrap();
+    assert_eq!(message.phase, Some(MessagePhase::Commentary));
+    assert!(matches!(
+        &message.parts[0].payload, ContentPart::Text { text } if text == "результат 🦀"
+    ));
+    assert!(matches!(
+        &message.parts[1].payload, ContentPart::Citation {
+            citation: Citation::File { index: 7, filename, .. },
+        } if filename == "проект.md"
+    ));
+    assert!(matches!(
+        &message.parts[2].payload,
+        ContentPart::Citation {
+            citation: Citation::Url {
+                start_index: 0,
+                end_index: 5,
+                ..
+            },
+        }
+    ));
+    assert_eq!(message.parts.len(), 3);
+    for part in message.parts.iter() {
+        assert_eq!(part.provenance, PartProvenance::Model);
+        assert_eq!(part.scope, PartScope::Conversation);
+    }
+    assert_eq!(
+        parse_message(&row, ItemPhase::Parsed(None)).unwrap().phase,
+        None
+    );
+
+    row["phase"] = json!("wrong-phase");
+    row["content"][0]["annotations"][2]["title"] = json!(3);
+    assert_eq!(
+        parse_message(&row, ItemPhase::FromMessage)
+            .unwrap_err()
+            .to_string(),
+        "url_citation missing string field 'title'"
+    );
 }
