@@ -104,6 +104,49 @@ async fn sends_only_new_items_and_resets_on_edit_or_lost_reference() {
 }
 
 #[tokio::test]
+async fn excluding_a_late_block_preserves_the_prefix_but_requires_one_full_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = client(&listener);
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let first = next(&mut socket).await;
+        assert_eq!(first["input"].as_array().unwrap().len(), 3);
+        assert_eq!(first["prompt_cache_key"], "stable-session");
+        finish(&mut socket, "initial").await;
+
+        // The last assistant block was removed, not just appended to. Sending
+        // a delta here would reintroduce excluded history through the parent.
+        let edited = next(&mut socket).await;
+        assert!(edited.get("previous_response_id").is_none());
+        assert_eq!(edited["prompt_cache_key"], first["prompt_cache_key"]);
+        assert_eq!(edited["instructions"], first["instructions"]);
+        assert_eq!(edited["tools"], first["tools"]);
+        assert_eq!(edited["input"][0], first["input"][0]);
+        assert_eq!(edited["input"][1], first["input"][2]);
+        assert!(!edited.to_string().contains("settled-block"));
+        finish(&mut socket, "after-edit").await;
+
+        let continued = next(&mut socket).await;
+        assert_eq!(continued["previous_response_id"], "after-edit");
+        assert_eq!(continued["input"].as_array().unwrap().len(), 1);
+        finish(&mut socket, "continued").await;
+    });
+    let mut req = request()
+        .with_cache(crate::domain::CacheHints::new(true, true).with_routing_key("stable-session"));
+    req.messages.extend([
+        CanonicalMessage::text(MessageRole::Assistant, "settled-block"),
+        CanonicalMessage::text(MessageRole::User, "continue"),
+    ]);
+    advance(&c, &mut req).await;
+    req.messages.remove(1);
+    advance(&c, &mut req).await;
+    advance(&c, &mut req).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn never_reuses_a_different_session_or_replays_after_output() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let c = client(&listener);
