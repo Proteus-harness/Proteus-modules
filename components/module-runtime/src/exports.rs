@@ -29,7 +29,7 @@ use proteus_module_sdk::hosts::{
 };
 use serde_json::Value;
 
-use crate::registry::CollectedModules;
+use crate::{registry::CollectedModules, slots};
 
 mod context_chunks_wire;
 mod history_runs;
@@ -83,7 +83,7 @@ struct BoundModule {
 
 /// Only the stock SDK runner owns this adapter and asks for its manifest
 /// once, before serving invocations. The schema is not invocation state.
-pub(super) struct StockExport {
+pub(super) struct StockExport<const SLOTS: u8> {
     module: BoundModule,
     startup_schema: Mutex<Option<ModuleConfigSchema>>,
 }
@@ -117,20 +117,20 @@ impl ModuleExport {
         let config_schema = configure(&mut modules, &binding)?;
 
         let id = &binding.module_id;
-        let selected = match binding.slot.as_str() {
-            "hook" => BoundExport::Hook(modules.hooks.remove(id)),
-            "model" => BoundExport::Model(modules.models.remove(id)),
-            "tool" => {
+        let selected = match slots::bit(binding.slot.as_bytes()) {
+            slots::HOOK => BoundExport::Hook(modules.hooks.remove(id)),
+            slots::MODEL => BoundExport::Model(modules.models.remove(id)),
+            slots::TOOL => {
                 let tools = std::mem::take(&mut modules.tools);
                 let catalog = ToolCatalog::new(&tools);
                 BoundExport::Tool { tools, catalog }
             }
-            "policy" => BoundExport::Policy(modules.policies.remove(id)),
-            "context" => BoundExport::Context(modules.contexts.remove(id)),
-            "context_provider" => {
+            slots::POLICY => BoundExport::Policy(modules.policies.remove(id)),
+            slots::CONTEXT => BoundExport::Context(modules.contexts.remove(id)),
+            slots::CONTEXT_PROVIDER => {
                 BoundExport::ContextProvider(modules.context_providers.remove(id))
             }
-            "workflow" => BoundExport::Workflow(modules.workflows.remove(id)),
+            slots::WORKFLOW => BoundExport::Workflow(modules.workflows.remove(id)),
             _ => BoundExport::Unsupported,
         };
         drop(modules);
@@ -150,7 +150,7 @@ impl ModuleExport {
         })
     }
 
-    pub(super) fn into_stock(self) -> StockExport {
+    pub(super) fn into_stock<const SLOTS: u8>(self) -> StockExport<SLOTS> {
         StockExport {
             module: self.module,
             startup_schema: Mutex::new(self.config_schema),
@@ -218,7 +218,12 @@ impl BoundModule {
         }
     }
 
-    fn dispatch(&self, method: &str, params: Value, bridge: &HostBridge) -> Result<Value> {
+    fn dispatch<const SLOTS: u8>(
+        &self,
+        method: &str,
+        params: Value,
+        bridge: &HostBridge,
+    ) -> Result<Value> {
         let authority =
             process_contract_authority(&self.binding.slot, &self.binding.contract_version)
                 .expect("validated process authority");
@@ -229,18 +234,28 @@ impl BoundModule {
             );
         }
         match &self.selected {
-            BoundExport::Hook(hook) => self.hook(hook.as_deref(), params, bridge),
-            BoundExport::Model(model) => self.model(model.as_deref(), method, params, bridge),
-            BoundExport::Tool { tools, catalog } => {
+            BoundExport::Hook(hook) if SLOTS & slots::HOOK != 0 => {
+                self.hook(hook.as_deref(), params, bridge)
+            }
+            BoundExport::Model(model) if SLOTS & slots::MODEL != 0 => {
+                self.model(model.as_deref(), method, params, bridge)
+            }
+            BoundExport::Tool { tools, catalog } if SLOTS & slots::TOOL != 0 => {
                 self.tool(tools, catalog, method, params, bridge)
             }
-            BoundExport::Policy(policy) => self.policy(policy.as_deref(), method, params, bridge),
-            BoundExport::Context(builder) => self.context(builder.as_deref(), params, bridge),
-            BoundExport::ContextProvider(provider) => {
+            BoundExport::Policy(policy) if SLOTS & slots::POLICY != 0 => {
+                self.policy(policy.as_deref(), method, params, bridge)
+            }
+            BoundExport::Context(builder) if SLOTS & slots::CONTEXT != 0 => {
+                self.context(builder.as_deref(), params, bridge)
+            }
+            BoundExport::ContextProvider(provider) if SLOTS & slots::CONTEXT_PROVIDER != 0 => {
                 self.context_provider(provider.as_deref(), method, params, bridge)
             }
-            BoundExport::Workflow(workflow) => self.workflow(workflow.as_deref(), params, bridge),
-            BoundExport::Unsupported => bail!(
+            BoundExport::Workflow(workflow) if SLOTS & slots::WORKFLOW != 0 => {
+                self.workflow(workflow.as_deref(), params, bridge)
+            }
+            _ => bail!(
                 "reference-module does not dispatch slot {:?}",
                 self.binding.slot
             ),
@@ -777,18 +792,18 @@ impl proteus_module_sdk::Export for ModuleExport {
     }
 
     fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
-        self.module.dispatch(method, params, host)
+        self.module.dispatch::<{ slots::ALL }>(method, params, host)
     }
 }
 
-impl proteus_module_sdk::Export for StockExport {
+impl<const SLOTS: u8> proteus_module_sdk::Export for StockExport<SLOTS> {
     fn manifest(&self) -> ProcessComponentExportManifest {
         self.module
             .manifest(|| self.startup_schema.lock().unwrap().take())
     }
 
     fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
-        self.module.dispatch(method, params, host)
+        self.module.dispatch::<SLOTS>(method, params, host)
     }
 }
 
@@ -930,7 +945,7 @@ mod bound_tests {
         let fields = export.config_schema.as_ref().unwrap().fields.as_ptr();
         let reusable = export.manifest();
         assert_eq!(export.manifest(), reusable);
-        let stock = export.into_stock();
+        let stock = export.into_stock::<{ slots::CONTEXT }>();
         let manifest = stock.manifest();
         assert_eq!(manifest, reusable);
         assert_eq!(

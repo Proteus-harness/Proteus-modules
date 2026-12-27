@@ -12,10 +12,7 @@ fn main() {
         }
         return;
     }
-    proteus_module_runtime::main(
-        env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_VERSION"),
-        include_str!("../exports.json"),
+    proteus_module_runtime::registry_main!(
         |registry, binding| Ok(model_pack::register_model(registry, &binding.module_id)?),
         |binding| {
             Some(model_pack::adapters::config_schema::config_schema(

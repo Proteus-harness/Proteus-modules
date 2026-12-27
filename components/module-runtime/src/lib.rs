@@ -20,6 +20,10 @@ mod allocator {
 
 mod exports;
 mod registry;
+mod slots;
+
+#[doc(hidden)]
+pub use slots::package_slots;
 
 pub use exports::ModuleExport;
 pub use proteus_contracts as contracts;
@@ -46,23 +50,46 @@ pub fn main(
     register: impl Fn(&mut dyn ModuleRegistry, &ProcessComponentExportInitialize) -> Result<()>,
     schema: impl Fn(&ProcessComponentExportInitialize) -> Option<ModuleConfigSchema>,
 ) {
+    run_registry::<{ slots::ALL }>(name, version, exports, register, schema);
+}
+
+#[doc(hidden)]
+pub fn run_registry<const SLOTS: u8>(
+    name: &str,
+    version: &str,
+    exports: &str,
+    register: impl Fn(&mut dyn ModuleRegistry, &ProcessComponentExportInitialize) -> Result<()>,
+    schema: impl Fn(&ProcessComponentExportInitialize) -> Option<ModuleConfigSchema>,
+) {
     main_with_export(name, version, exports, |binding| {
         Ok(Box::new(
-            ModuleExport::register(binding, &register, &schema)?.into_stock(),
+            ModuleExport::register(binding, &register, &schema)?.into_stock::<SLOTS>(),
         ))
     });
 }
 
+/// Run a registry package. The same embedded manifest specializes the invoke
+/// adapter at compile time and supplies the exact allowlist at startup.
+#[macro_export]
+macro_rules! registry_main {
+    ($register:expr, $schema:expr $(,)?) => {{
+        const EXPORTS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/exports.json"));
+        $crate::run_registry::<{ $crate::package_slots(EXPORTS) }>(
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION"),
+            EXPORTS,
+            $register,
+            $schema,
+        );
+    }};
+}
+
 /// Declare a package whose registration and schema do not depend on its binding.
-/// Custom or binding-dependent packages keep using `main` or `main_with_export`.
 #[macro_export]
 macro_rules! static_registry_main {
     ($register:path $(, $schema:path)? $(,)?) => {
         fn main() {
-            $crate::main(
-                env!("CARGO_PKG_NAME"),
-                env!("CARGO_PKG_VERSION"),
-                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/exports.json")),
+            $crate::registry_main!(
                 |registry, _| Ok($register(registry)?),
                 |_| Some($crate::static_registry_main!(@schema $($schema)?)),
             );
