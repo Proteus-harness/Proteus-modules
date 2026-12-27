@@ -254,8 +254,8 @@ fn verify_legacy_source(
     );
     let mut fold = Fold::default();
     let mut scratch = Vec::new();
-    while let Some(mut record) = snapshot.next_with_scratch(&mut scratch)? {
-        check_images(&manifest.images, &mut record.entry)?;
+    while let Some(record) = snapshot.next_with_scratch(&mut scratch)? {
+        check_images(&manifest.images, &record.entry)?;
         fold.apply_validated_owned(manifest.session_id, record)?;
     }
     ensure!(
@@ -319,14 +319,14 @@ mod tests {
         };
         let message =
             CanonicalMessage::new(MessageRole::Assistant, vec![ContentPart::Image { image }]);
-        let mut entry = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+        let entry = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
             exchange_id: new_exchange_id(),
             outcome: ModelResponseOutcome::Error {
                 failure: ModelFailure::other("interrupted").with_completed_messages(vec![message]),
             },
         });
-        assert!(check_images(&[], &mut entry).is_err());
-        check_images(&[blob], &mut entry).unwrap();
+        assert!(check_images(&[], &entry).is_err());
+        check_images(&[blob], &entry).unwrap();
     }
 
     #[test]

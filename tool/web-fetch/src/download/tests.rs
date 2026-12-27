@@ -187,12 +187,49 @@ async fn pages_use_unicode_offsets_in_the_converted_text() {
     );
 }
 
+#[tokio::test]
+async fn long_http_body_keeps_the_default_page_and_last_scalar() {
+    let document = "строка e\u{301} — 🧭, 終わり\r\n".repeat(1_800);
+    let count = document.chars().count();
+    let initial = args();
+    assert!(count > initial.limit * 2);
+    for (offset, limit) in [
+        (0, initial.limit),
+        (initial.limit, 65),
+        (count - initial.limit, initial.limit),
+        (count - 1, initial.limit),
+    ] {
+        let request = Arguments {
+            offset,
+            limit,
+            ..initial.clone()
+        };
+        let read_page = read(request.clone(), |_| {
+            ready(Ok(response("text/plain", format!("\u{feff}{document}"))))
+        })
+        .await
+        .unwrap();
+        let expected = document
+            .chars()
+            .skip(offset)
+            .take(limit)
+            .collect::<String>();
+        assert_eq!(read_page.text, expected);
+        let next = (offset + limit < count).then_some(offset + limit);
+        assert_eq!(read_page.next, next);
+        let wire = read_page.into_result(new_call_id(), &request);
+        assert!(wire.output.ends_with(&expected));
+        assert_eq!(wire.metadata["next_offset"], json!(next));
+        assert_eq!(wire.metadata["truncated"], next.is_some());
+    }
+}
+
 #[test]
 fn download_buffers_do_not_reserve_past_the_document_limit() {
     let mut data = Vec::new();
     let chunk = vec![b'x'; 12 * 1024];
     for _ in 0..160 {
-        append_chunk(&mut data, &chunk).unwrap();
+        append_chunk(&mut data, &chunk, MAX_BYTES).unwrap();
     }
     assert_eq!(data.len(), 160 * chunk.len());
     assert!(data.iter().all(|&byte| byte == b'x'));
@@ -201,18 +238,54 @@ fn download_buffers_do_not_reserve_past_the_document_limit() {
     assert!(capacity <= MAX_BYTES);
 
     let tail = vec![b'y'; MAX_BYTES - data.len()];
-    append_chunk(&mut data, &tail).unwrap();
+    append_chunk(&mut data, &tail, MAX_BYTES).unwrap();
     assert_eq!(data.len(), MAX_BYTES);
     assert_eq!(&data[MAX_BYTES - tail.len()..], tail);
-    assert!(append_chunk(&mut data, b"too long").is_err());
+    assert!(append_chunk(&mut data, b"too long", MAX_BYTES).is_err());
     assert_eq!(data.len(), MAX_BYTES);
+}
+
+#[test]
+fn exact_download_hint_bounds_growth_without_reserving_unobserved_bytes() {
+    let size = 1_194_777;
+    let piece = vec![b'x'; 12 * 1024];
+    let mut data = Vec::new();
+    append_chunk(&mut data, &piece, size).unwrap();
+    assert_eq!(data.capacity(), piece.len());
+    while data.len() < size {
+        let limit = piece.len().min(size - data.len());
+        append_chunk(&mut data, &piece[..limit], size).unwrap();
+        assert!(data.capacity() <= size);
+    }
+    assert_eq!(data.len(), size);
+    assert_eq!(data.capacity(), size);
+    assert!(data.iter().all(|&byte| byte == b'x'));
+}
+
+#[test]
+fn a_passed_length_hint_does_not_trigger_linear_growth_or_bypass_the_limit() {
+    let mut data = Vec::new();
+    let piece = [b'x'; 8192];
+    let size = piece.len() + 1;
+    append_chunk(&mut data, &piece, size).unwrap();
+    append_chunk(&mut data, &piece[..1], size).unwrap();
+    assert_eq!(data.capacity(), size);
+
+    append_chunk(&mut data, &piece[..1], size).unwrap();
+    assert_eq!(data.capacity(), size * 2);
+
+    let rest = vec![b'z'; MAX_BYTES - data.len()];
+    append_chunk(&mut data, &rest, size).unwrap();
+    assert!(append_chunk(&mut data, b"x", size).is_err());
+    assert_eq!(data.len(), MAX_BYTES);
+    assert_eq!(data.capacity(), MAX_BYTES);
 }
 
 #[test]
 fn unknown_length_body_stops_before_the_overflowing_chunk() {
     let mut data = vec![b'x'; MAX_BYTES - 2];
-    append_chunk(&mut data, b"ok").unwrap();
-    assert!(append_chunk(&mut data, b"!").is_err());
+    append_chunk(&mut data, b"ok", MAX_BYTES).unwrap();
+    assert!(append_chunk(&mut data, b"!", MAX_BYTES).is_err());
     assert_eq!(data.len(), MAX_BYTES);
 }
 

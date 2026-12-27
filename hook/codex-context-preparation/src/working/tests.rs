@@ -920,6 +920,52 @@ fn measured(s: &Session, req: &CanonicalModelRequest) -> Vec<CanonicalMessage> {
 }
 
 #[test]
+fn meter_counts_exact_tool_wire_bytes_including_wrappers_and_escapes() {
+    use proteus_contracts::{
+        domain::{ToolSafety, ToolSpec},
+        model_standard::{InstructionBlock, InstructionKind},
+    };
+    let history = conversation();
+    for count in [0, 1, 48] {
+        let session = Session::new();
+        let mut req = request(&history).with_instructions(vec![InstructionBlock::new(
+            InstructionKind::Developer,
+            "пример: \"quotes\"\n\t",
+            3,
+        )]);
+        req.tools = (0..count)
+            .map(|i| {
+                ToolSpec::new(
+                    format!("read_{i}"),
+                    "Read \"пример\" \\ a path",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "message": {
+                                "description": "строка: \"\t\u{0000}🦀".repeat(180),
+                                "type": ["string", "null"]
+                            },
+                            "ratio": {"type": "number", "default": -4.31e-7}
+                        },
+                        "additionalProperties": false
+                    }),
+                    ToolSafety::ReadOnly,
+                )
+                .with_metadata(json!({"group": "fixtures","data":[null,true,7]}))
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&req.tools).unwrap().len() + req.instructions[0].text.len();
+        let expected =
+            crate::remote_history::estimate_messages(&history) as usize + bytes.div_ceil(4);
+        let view = measured(&session, &req);
+        assert_eq!(&view[1..=history.len()], &history);
+        let meter = session.json("meter.json");
+        assert_eq!(meter["estimatedInputTokens"], expected);
+        assert_eq!(meter["projectedInputTokens"], expected);
+    }
+}
+
+#[test]
 fn usage_receipt_is_stable_across_retries_and_leaves_with_its_result() {
     let s = Session::new();
     let rows = conversation();
@@ -1213,4 +1259,60 @@ fn canceled_projection_stops_at_the_working_store_lock_without_consuming_the_dra
             .count(),
         1
     );
+}
+
+#[test]
+fn working_project_keeps_long_reply_capacity_close_to_live_rows() {
+    let s = Session::new();
+    let mut rows: Vec<_> = (0..4_096)
+        .map(|i| CanonicalMessage::text(MessageRole::User, format!("Saved request {i}")))
+        .collect();
+    rows.extend(indexed::exchange("fixture", "normal file content"));
+    rows.push(CanonicalMessage::text(MessageRole::User, "Keep going"));
+    let mut request = request(&rows);
+    request.metadata[super::excerpts::CAPABILITY] = json!(true);
+    request.metadata["proteus/per_result_projection_v1"] = json!(true);
+    let cache = index::Cache::default();
+    let run = || {
+        let HookResponse::ModelContext {
+            messages,
+            instructions,
+        } = project(
+            &request,
+            &mut Store::open(s.path(""), "abc").unwrap(),
+            DEFAULT_TARGET,
+            &cache,
+            || Ok(()),
+        )
+        .unwrap()
+        else {
+            panic!("expected projection");
+        };
+        assert!(instructions.is_empty());
+        assert!(
+            messages.capacity() <= messages.len() + 3,
+            "reply held {} slots for {} live rows",
+            messages.capacity(),
+            messages.len()
+        );
+        assert!(
+            messages
+                .iter()
+                .filter(|message| message
+                    .parts
+                    .iter()
+                    .all(|part| part.scope == PartScope::Conversation))
+                .eq(rows.iter())
+        );
+        messages
+    };
+    assert_eq!(run().len(), rows.len() + 1);
+    s.edit(|memory| memory["notes"] = json!("Keep the verified workspace facts."));
+    let reply = run();
+    assert_eq!(reply.len(), rows.len() + 2);
+    assert!(reply.iter().any(|message| {
+        serde_json::to_string(message)
+            .unwrap()
+            .contains("Keep the verified workspace facts.")
+    }));
 }

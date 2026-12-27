@@ -81,8 +81,82 @@ fn remote_keeps_request_controls_and_tools_without_the_local_summary_prompt() {
     validate_context_preparation_output(&original, &output).unwrap();
 }
 
+#[test]
+fn remote_counts_large_edit_and_hosted_search_without_rendering_them() {
+    let args = json!({"patch": "α\t\n\"edit\" 🦀".repeat(80_000), "lines": [1,2]});
+    let activity: proteus_contracts::domain::HostedToolActivity = serde_json::from_value(json!({
+        "kind": "file_search",
+        "id": "search",
+        "status": {"state": "completed"},
+        "queries": ["α"],
+        "results": [{
+            "file_id": "file", "filename": "src.rs", "score": 0.5,
+            "text": "привет\n\"fn\" 🦀".repeat(60_000),
+            "attributes": {"generated": true}
+        }]
+    }))
+    .unwrap();
+    // Independent byte counts from the actual text renderer, including
+    // escapes and per-part rounding rather than joined-message rounding.
+    let edit_tokens = format!("tool call apply_patch {args}").len().div_ceil(4);
+    let activity_tokens = format!(
+        "provider-hosted tool file_search: {}",
+        serde_json::to_string(&activity).unwrap()
+    )
+    .len()
+    .div_ceil(4);
+    let opaque = json!({"checkpoint": "saved"});
+    let opaque_tokens = opaque.to_string().len().div_ceil(4);
+    let messages = [
+        CanonicalMessage::text(MessageRole::User, "fit"),
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![
+                ContentPart::ToolCall {
+                    call: ToolCall::new("edit", "apply_patch", args),
+                },
+                ContentPart::HostedToolActivity { activity },
+            ],
+        ),
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::Opaque {
+                format: "fixture.compaction".to_owned(),
+                data: opaque,
+            }],
+        ),
+    ];
+    let expected = (1 + edit_tokens + activity_tokens + opaque_tokens) as u32;
+    let (measured, render_allocations) =
+        template_row_copies::measure_large(|| crate::remote_history::estimate_messages(&messages));
+    assert_eq!(measured, expected);
+    assert_eq!(render_allocations, 0);
+
+    let build = |trigger| {
+        TestInput::new(request(messages.to_vec()))
+            .with_token_estimate(None)
+            .with_config(json!({"trigger_tokens": trigger}))
+            .with_reason("test")
+    };
+    let mut host = TestHost::unavailable();
+    let skipped = remote(build(expected + 1), &mut host).unwrap();
+    assert_eq!(skipped.original_token_estimate, Some(expected));
+    assert_eq!(
+        skipped.skipped_reason.as_deref(),
+        Some("below_trigger_threshold")
+    );
+    assert_eq!(skipped.messages, messages);
+    assert!(host.requests.lock().unwrap().is_empty());
+
+    let mut host = TestHost::with_model_response(checkpoint("new"));
+    let output = remote(build(expected), &mut host).unwrap();
+    assert_eq!(output.original_token_estimate, Some(expected));
+    assert!(output.changed);
+    assert_eq!(host.requests.lock().unwrap()[0].messages, messages);
+}
+
 // The counter is confined to the invoking test thread. Parts share their
-// payloads; count allocations for the redundant array of owned row records.
+// payloads; count redundant row arrays and large transient renders.
 mod template_row_copies {
     use std::{
         alloc::{GlobalAlloc, Layout, System},
@@ -91,7 +165,11 @@ mod template_row_copies {
 
     pub(super) const ROWS: usize = 8192;
     pub(super) const ROW_ARRAY_BYTES: usize = ROWS * std::mem::size_of::<super::CanonicalMessage>();
-    thread_local! { static COPIES: Cell<Option<usize>> = const { Cell::new(None) }; }
+    const LARGE_BYTES: usize = 512 * 1024;
+    // Inclusive size bounds and observed allocation count.
+    thread_local! {
+        static ALLOCATIONS: Cell<Option<(usize, usize, usize)>> = const { Cell::new(None) };
+    }
 
     struct TestAllocator;
     #[global_allocator]
@@ -99,10 +177,13 @@ mod template_row_copies {
 
     unsafe impl GlobalAlloc for TestAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if layout.size() == ROW_ARRAY_BYTES {
-                let _ = COPIES.try_with(|copies| {
-                    if let Some(n) = copies.get() {
-                        copies.set(Some(n + 1));
+            let bytes = layout.size();
+            if bytes >= LARGE_BYTES || bytes == ROW_ARRAY_BYTES {
+                let _ = ALLOCATIONS.try_with(|active| {
+                    if let Some((min, max, n)) = active.get()
+                        && (min..=max).contains(&bytes)
+                    {
+                        active.set(Some((min, max, n + 1)));
                     }
                 });
             }
@@ -114,11 +195,19 @@ mod template_row_copies {
         }
     }
 
-    pub(super) fn measure<T>(operation: impl FnOnce() -> T) -> (T, usize) {
-        COPIES.with(|copies| copies.set(Some(0)));
+    fn count_large<T>(min: usize, max: usize, operation: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATIONS.with(|active| active.set(Some((min, max, 0))));
         let value = operation();
-        let count = COPIES.with(|copies| copies.replace(None).unwrap());
+        let (_, _, count) = ALLOCATIONS.with(|active| active.replace(None).unwrap());
         (value, count)
+    }
+
+    pub(super) fn measure_large<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+        count_large(LARGE_BYTES, usize::MAX, operation)
+    }
+
+    pub(super) fn measure<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+        count_large(ROW_ARRAY_BYTES, ROW_ARRAY_BYTES, operation)
     }
 }
 

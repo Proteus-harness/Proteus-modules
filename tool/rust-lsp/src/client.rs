@@ -12,10 +12,7 @@ use proteus_process_host::{
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::{
-    diagnostics::{DiagnosticReport, parse_publish_diagnostics},
-    path::RustDocument,
-};
+use crate::diagnostics::{DiagnosticReport, parse_publish_diagnostics};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 // These are short-lived reads of on-disk files, not unsaved editor overlays.
@@ -111,7 +108,8 @@ impl RustAnalyzerWorkspace {
 
     pub(crate) fn diagnostics(
         &mut self,
-        document: &RustDocument,
+        uri: &str,
+        text: String,
         mut is_cancelled: impl FnMut() -> Result<bool>,
     ) -> Result<DiagnosticReport> {
         if is_cancelled()? {
@@ -134,7 +132,7 @@ impl RustAnalyzerWorkspace {
                 self.document_version = 0;
                 self.documents_generation = Some(generation);
             }
-            let already_open = self.documents.contains_key(&document.uri);
+            let already_open = self.documents.contains_key(uri);
             // Do not reuse a previous version when a URI is closed and reopened:
             // an asynchronous report from the earlier open can still be in flight.
             self.document_version += 1;
@@ -154,34 +152,12 @@ impl RustAnalyzerWorkspace {
                 )?;
                 self.documents.remove(&oldest);
             }
-            if already_open {
-                session.notify(
-                    "textDocument/didChange",
-                    json!({
-                        "textDocument": {
-                            "uri": document.uri,
-                            "version": document_version
-                        },
-                        "contentChanges": [{ "text": document.text }]
-                    }),
-                )?;
-            } else {
-                session.notify(
-                    "textDocument/didOpen",
-                    json!({
-                        "textDocument": {
-                            "uri": document.uri,
-                            "languageId": "rust",
-                            "version": document_version,
-                            "text": document.text
-                        }
-                    }),
-                )?;
-            }
+            let (method, params) = document_notification(uri, document_version, text, already_open);
+            session.notify(method, params)?;
             wait_for_diagnostics(
                 &mut session,
                 &self.root_uri,
-                &document.uri,
+                uri,
                 document_version,
                 self.diagnostics_timeout,
                 &mut is_cancelled,
@@ -191,7 +167,7 @@ impl RustAnalyzerWorkspace {
         match result {
             Ok(report) => {
                 self.documents
-                    .insert(document.uri.clone(), report.document_version);
+                    .insert(uri.to_owned(), report.document_version);
                 Ok(report)
             }
             Err(error) => {
@@ -202,6 +178,65 @@ impl RustAnalyzerWorkspace {
                 Err(error)
             }
         }
+    }
+}
+
+// Build the same notification while moving the owned file contents into it.
+// The original source must not stay allocated while the analyzer runs.
+fn document_notification(
+    uri: &str,
+    version: i64,
+    text: String,
+    already_open: bool,
+) -> (&'static str, Value) {
+    if already_open {
+        let mut params = json!({
+            "textDocument": {"uri": uri, "version": version},
+            "contentChanges": [{"text": null}],
+        });
+        params["contentChanges"][0]["text"] = Value::String(text);
+        ("textDocument/didChange", params)
+    } else {
+        let mut params = json!({
+            "textDocument": {"uri": uri, "languageId": "rust", "version": version, "text": null},
+        });
+        params["textDocument"]["text"] = Value::String(text);
+        ("textDocument/didOpen", params)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn document_notification_moves_the_source_and_keeps_its_wire_bytes() {
+    for (already_open, field) in [
+        (true, "/contentChanges/0/text"),
+        (false, "/textDocument/text"),
+    ] {
+        let uri = "file:///tmp/crab%20%F0%9F%A6%80/lib.rs";
+        let text = "// UTF-8 🦀, quote \" and backslash \\\r\n".repeat(4096);
+        let original = text.as_ptr();
+        let expected = if already_open {
+            json!({"textDocument":{"uri":uri,"version":7},"contentChanges":[{"text":text}]})
+        } else {
+            json!({"textDocument":{"uri":uri,"languageId":"rust","version":7,"text":text}})
+        };
+        let (method, actual) = document_notification(uri, 7, text, already_open);
+        assert_eq!(
+            method,
+            if already_open {
+                "textDocument/didChange"
+            } else {
+                "textDocument/didOpen"
+            }
+        );
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(
+            actual.pointer(field).unwrap().as_str().unwrap().as_ptr(),
+            original
+        );
     }
 }
 
@@ -243,8 +278,12 @@ fn wait_for_diagnostics(
         if handle_server_request(session, &message, root_uri)? {
             continue;
         }
-        if let Some(report) = parse_publish_diagnostics(&message, document_uri, document_version)? {
-            latest = Some((report, Instant::now()));
+        if let Some(published) = parse_publish_diagnostics(message, document_uri, document_version)?
+        {
+            // Only the matching notification replaces a report. A malformed
+            // accepted batch still returns an error as before, never stale text.
+            drop(latest.take());
+            latest = Some((published.into_report()?, Instant::now()));
         }
     }
 }

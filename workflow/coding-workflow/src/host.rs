@@ -1,11 +1,11 @@
-use std::borrow::Cow;
-
 use proteus_contracts::{
     contracts::{
         ContextPreparationInput, ContextPreparationOutput, ContextPreparationResult,
         ContextPreparationTarget, ToolSelectionOutput, ToolSelectionRequest,
     },
-    domain::{CacheHints, ContextBundle, Event, HistoryCompactionReport, ToolCall, ToolResult},
+    domain::{
+        AgentTask, CacheHints, ContextBundle, Event, HistoryCompactionReport, ToolCall, ToolResult,
+    },
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, InstructionBlock,
         InstructionKind, TokenUsage, input_estimates::ModelInputEstimate,
@@ -273,7 +273,7 @@ fn compact_messages(
         input: compaction_input,
         messages,
     };
-    let (result, report) = prepare_and_validate(host, &loan.input)?;
+    let (result, report) = prepare_and_validate(host, &mut loan.input)?;
     let mut request = loan
         .input
         .request
@@ -305,7 +305,7 @@ impl Drop for PreparationLoan<'_> {
 
 fn prepare_and_validate(
     host: &WorkflowModuleHostMut<'_>,
-    compaction_input: &ContextPreparationInput,
+    compaction_input: &mut ContextPreparationInput,
 ) -> Result<(ContextPreparationResult, HistoryCompactionReport), ProcessModuleError> {
     let mut result = host.prepare_context(compaction_input)?;
     // Stop can arrive while the host is preparing a replacement. Discard
@@ -313,8 +313,8 @@ fn prepare_and_validate(
     ensure_not_cancelled(host)?;
     let output = &mut result.output;
     {
-        let source = archived_validation_input(compaction_input, output)?;
-        proteus_contracts::contracts::validate_context_preparation_output(&source, output)
+        let source = ArchivedValidation::begin(compaction_input, output)?;
+        proteus_contracts::contracts::validate_context_preparation_output(source.input, output)
             .map_err(|error| ProcessModuleError::new(error.to_string()))?;
     }
     if output.messages.is_empty() && !compaction_input.messages.is_empty() {
@@ -338,39 +338,88 @@ fn prepare_and_validate(
     Ok((result, report))
 }
 
-fn archived_validation_input<'a>(
-    input: &'a ContextPreparationInput,
-    output: &ContextPreparationOutput,
-) -> Result<Cow<'a, ContextPreparationInput>, ProcessModuleError> {
-    if !output.changed || !input.messages.iter().any(is_history_ref) {
-        return Ok(Cow::Borrowed(input));
-    }
-    // Core has already validated the result against the complete history.
-    // A real compaction may retain a formerly hidden row. Verify its digest
-    // before comparing the candidate with the invocation's private input.
-    let returned: std::collections::HashMap<_, _> =
-        output.messages.iter().map(|m| (m.id, m)).collect();
-    // Most compactions discard the archived rows. Keep the original source
-    // borrowed unless a retained reference actually needs replacing.
-    let mut source = Cow::Borrowed(input);
-    for (index, row) in input
-        .messages
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| is_history_ref(row))
-    {
-        if let Some(&original) = returned.get(&row.id) {
-            let digest = proteus_contracts::contracts::HistoryRowIdentity::from_message(original)
-                .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-            if row.metadata[proteus_contracts::contracts::HISTORY_REF_KEY] != digest.sha256 {
-                return Err(ProcessModuleError::new(
-                    "compaction changed an archived message",
-                ));
+// Only the validator may see restored archived rows. The original private
+// input, including its reference placeholders, stays authoritative for the
+// report, cancellation/rollback and the rest of the workflow.
+struct ArchivedValidation<'a> {
+    input: &'a mut ContextPreparationInput,
+    // Consecutive positions share one range; a dense retained section need
+    // not store an extra index alongside every original row.
+    ranges: Vec<std::ops::Range<usize>>,
+    replaced: Vec<CanonicalMessage>,
+}
+
+impl<'a> ArchivedValidation<'a> {
+    fn begin(
+        input: &'a mut ContextPreparationInput,
+        output: &ContextPreparationOutput,
+    ) -> Result<Self, ProcessModuleError> {
+        let mut validation = Self {
+            input,
+            ranges: Vec::new(),
+            replaced: Vec::new(),
+        };
+        if !output.changed || !validation.input.messages.iter().any(is_history_ref) {
+            return Ok(validation);
+        }
+        let returned: std::collections::HashMap<_, _> =
+            output.messages.iter().map(|m| (m.id, m)).collect();
+        let total = validation.input.messages.len();
+        for (index, row) in validation
+            .input
+            .messages
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, row)| is_history_ref(row))
+        {
+            if let Some(&original) = returned.get(&row.id) {
+                let digest =
+                    proteus_contracts::contracts::HistoryRowIdentity::from_message(original)
+                        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+                if row.metadata[proteus_contracts::contracts::HISTORY_REF_KEY] != digest.sha256 {
+                    return Err(ProcessModuleError::new(
+                        "compaction changed an archived message",
+                    ));
+                }
+                // Borrow unchanged material and model controls. The rollback
+                // list only holds authenticated placeholders interposed here.
+                let saved = &mut validation.replaced;
+                if saved.len() == saved.capacity() {
+                    // Establish the rollback capacity only after finding one
+                    // retained reference. Distinct returned IDs bound it for
+                    // valid history; even duplicate source IDs stay bounded.
+                    let limit = saved
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(returned.len())
+                        .max(4)
+                        .min(total);
+                    saved.reserve_exact(limit - saved.len());
+                }
+                let replacement = original.clone();
+                if let Some(range) = validation.ranges.last_mut()
+                    && range.end == index
+                {
+                    range.end += 1;
+                } else {
+                    validation.ranges.push(index..index + 1);
+                }
+                // Potential allocations are done before temporarily replacing
+                // a row, so rollback always knows where it belongs.
+                saved.push(std::mem::replace(row, replacement));
             }
-            source.to_mut().messages[index] = original.clone();
+        }
+        Ok(validation)
+    }
+}
+
+impl Drop for ArchivedValidation<'_> {
+    fn drop(&mut self) {
+        let positions = self.ranges.drain(..).flatten();
+        for (index, reference) in positions.zip(self.replaced.drain(..)) {
+            self.input.messages[index] = reference;
         }
     }
-    Ok(source)
 }
 
 #[test]
@@ -393,7 +442,7 @@ fn compaction_dropping_archived_rows_borrows_original_history_and_model_controls
             serde_json::json!({"type":"object", "description": "x".repeat(4 * 1024 * 1024)}),
             ToolSafety::ReadOnly,
         )]);
-    let input = ContextPreparationInput::new(history, Some(request));
+    let mut input = ContextPreparationInput::new(history, Some(request));
     let output = ContextPreparationOutput::changed(
         vec![CanonicalMessage::text(
             MessageRole::Assistant,
@@ -401,9 +450,76 @@ fn compaction_dropping_archived_rows_borrows_original_history_and_model_controls
         )],
         None,
     );
-    let source = archived_validation_input(&input, &output).unwrap();
-    assert!(matches!(source, Cow::Borrowed(original) if std::ptr::eq(original, &input)));
-    proteus_contracts::contracts::validate_context_preparation_output(&source, &output).unwrap();
+    let original = input.messages.as_ptr();
+    let source = ArchivedValidation::begin(&mut input, &output).unwrap();
+    assert!(source.replaced.is_empty());
+    assert_eq!(source.input.messages.as_ptr(), original);
+    proteus_contracts::contracts::validate_context_preparation_output(source.input, &output)
+        .unwrap();
+}
+
+#[test]
+fn archived_validation_restores_the_same_rows_and_model_controls() {
+    use proteus_contracts::{
+        contracts::{HISTORY_REF_KEY, HistoryRowIdentity},
+        domain::{ModelRef, ToolSafety, ToolSpec},
+        model_standard::MessageRole,
+    };
+    let original = CanonicalMessage::text(MessageRole::Assistant, "verified archived body");
+    let hash = HistoryRowIdentity::from_message(&original).unwrap().sha256;
+    let placeholder = CanonicalMessage::new(MessageRole::Assistant, vec![])
+        .with_id(original.id)
+        .with_metadata(serde_json::json!({(HISTORY_REF_KEY):hash}));
+    let request = CanonicalModelRequest::new(ModelRef::new("fixture", "model"), Vec::new())
+        .with_tools(vec![ToolSpec::new(
+            "example",
+            "fixture tool",
+            serde_json::json!({"type":"object", "description": "x".repeat(512 * 1024)}),
+            ToolSafety::ReadOnly,
+        )]);
+    let mut input = ContextPreparationInput::new(vec![placeholder.clone()], Some(request));
+    let messages = input.messages.as_ptr();
+    let tools = input.request.as_ref().unwrap().tools.as_ptr();
+
+    for duplicate_row in [false, true] {
+        let output = ContextPreparationOutput::changed(
+            if duplicate_row {
+                vec![original.clone(), original.clone()]
+            } else {
+                vec![original.clone()]
+            },
+            None,
+        );
+        {
+            let validation = ArchivedValidation::begin(&mut input, &output).unwrap();
+            assert_eq!(validation.replaced, [placeholder.clone()]);
+            assert_eq!(validation.ranges, [0..1]);
+            assert_eq!(validation.input.messages.as_ptr(), messages);
+            assert_eq!(
+                validation.input.request.as_ref().unwrap().tools.as_ptr(),
+                tools
+            );
+            assert_eq!(
+                validation.input.messages[0].parts.as_ptr(),
+                original.parts.as_ptr()
+            );
+            let checked = proteus_contracts::contracts::validate_context_preparation_output(
+                validation.input,
+                &output,
+            );
+            if duplicate_row {
+                assert_eq!(
+                    checked.unwrap_err().to_string(),
+                    "compaction duplicated a message identity"
+                );
+            } else {
+                checked.unwrap();
+            }
+        }
+        assert_eq!(input.messages, [placeholder.clone()]);
+        assert_eq!(input.messages.as_ptr(), messages);
+        assert_eq!(input.request.as_ref().unwrap().tools.as_ptr(), tools);
+    }
 }
 
 pub(super) fn build_context(
@@ -508,6 +624,33 @@ pub(super) fn emit_event(
 ) -> Result<(), ProcessModuleError> {
     host.emit_event(event)
         .map_err(|error| ProcessModuleError::new(error.message))
+}
+
+pub(super) fn emit_task_received(
+    host: &WorkflowModuleHostMut<'_>,
+    task: &mut AgentTask,
+) -> Result<(), ProcessModuleError> {
+    // The host only borrows the event. Lend it the existing prompt and path
+    // instead of cloning them for an event that cannot take ownership.
+    let event = Event::TaskReceived {
+        task: std::mem::replace(task, AgentTask::new(String::new(), Default::default())),
+    };
+    let loan = TaskEventLoan { task, event };
+    emit_event(host, &loan.event)
+}
+
+struct TaskEventLoan<'a> {
+    task: &'a mut AgentTask,
+    event: Event,
+}
+
+impl Drop for TaskEventLoan<'_> {
+    fn drop(&mut self) {
+        let Event::TaskReceived { task } = &mut self.event else {
+            unreachable!("the task loan owns only its receipt event");
+        };
+        std::mem::swap(self.task, task);
+    }
 }
 
 pub(super) fn emit_token_usage(

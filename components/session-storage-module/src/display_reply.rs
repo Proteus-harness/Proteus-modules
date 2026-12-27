@@ -180,6 +180,7 @@ fn rows_into_value<T>(
 // Only the caller needs to know which envelope contains it.
 enum RecordPayload {
     Messages(MessageSlot),
+    ModelResponse(MessageSlot, ProviderText),
     Parts(Vec<CanonicalPart>),
     Call(ToolCallPayload),
     Result(ToolResultPayload),
@@ -198,25 +199,29 @@ impl RecordPayload {
                 &["request", "messages"],
                 "serialized recorded model request omitted its messages array",
             )),
-            JournalEntry::ModelResponseRecorded(recorded) => {
-                Self::Messages(match &mut recorded.outcome {
-                    ModelResponseOutcome::Response { response } => (
+            JournalEntry::ModelResponseRecorded(recorded) => match &mut recorded.outcome {
+                ModelResponseOutcome::Response { response } => {
+                    let slot: MessageSlot = (
                         mem::take(&mut response.messages),
                         &["outcome", "response", "messages"],
                         "serialized recorded model response omitted its messages array",
-                    ),
-                    ModelResponseOutcome::Error { failure } => {
-                        if failure.completed_messages.is_empty() {
-                            return None;
-                        }
-                        (
-                            mem::take(&mut failure.completed_messages),
-                            &["outcome", "failure", "completed_messages"],
-                            "serialized model failure omitted its completed messages array",
-                        )
+                    );
+                    match ProviderText::take(&mut response.provider_metadata) {
+                        Some(text) => Self::ModelResponse(slot, text),
+                        None => Self::Messages(slot),
                     }
-                })
-            }
+                }
+                ModelResponseOutcome::Error { failure } => {
+                    if failure.completed_messages.is_empty() {
+                        return None;
+                    }
+                    Self::Messages((
+                        mem::take(&mut failure.completed_messages),
+                        &["outcome", "failure", "completed_messages"],
+                        "serialized model failure omitted its completed messages array",
+                    ))
+                }
+            },
             JournalEntry::ModelMessageRecorded(recorded) => {
                 Self::Parts(mem::take(&mut recorded.message.parts).into())
             }
@@ -240,6 +245,13 @@ impl RecordPayload {
             .context("serialized journal record omitted its payload")?;
         match moved {
             Self::Messages(slot) => restore_messages(payload, slot),
+            Self::ModelResponse(slot, text) => {
+                text.restore(slot_at(
+                    payload,
+                    &["outcome", "response", "provider_metadata"],
+                ))?;
+                restore_messages(payload, slot)
+            }
             Self::Parts(parts) => {
                 let message = payload
                     .get_mut("message")
@@ -250,6 +262,91 @@ impl RecordPayload {
             Self::Result(result) => result.restore(payload, &["result"]),
         }?;
         Ok(value)
+    }
+}
+
+// The journal keeps the canonical message and the original provider metadata.
+// Only borrow ownership of compact visible text from its common envelopes;
+// Serde still rebuilds both, including every unrecognized or opaque field.
+struct ProviderText(Vec<(ProviderTextSlot, String)>);
+
+enum ProviderTextSlot {
+    Anthropic(usize),
+    Responses(usize, usize),
+}
+
+impl ProviderTextSlot {
+    fn find(self, metadata: &mut Value) -> Option<&mut Value> {
+        let part = match self {
+            Self::Anthropic(part) => metadata.get_mut("content")?.get_mut(part)?,
+            Self::Responses(row, part) => metadata
+                .get_mut("output")?
+                .get_mut(row)?
+                .get_mut("content")?
+                .get_mut(part)?,
+        };
+        part.get_mut("text")
+    }
+}
+
+impl ProviderText {
+    fn take(metadata: &mut Value) -> Option<Self> {
+        let mut moved = Vec::new();
+        // Bound extra work on very wide replies, including arrays without text.
+        let mut left = 256;
+        if let Some(items) = metadata.get_mut("output").and_then(Value::as_array_mut) {
+            for (row, item) in items.iter_mut().enumerate() {
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
+                if item.get("type").and_then(Value::as_str) != Some("message")
+                    || item.get("role").and_then(Value::as_str) != Some("assistant")
+                {
+                    continue;
+                }
+                if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+                    let n = left.min(parts.len());
+                    left -= n;
+                    for (part, value) in parts[..n].iter_mut().enumerate() {
+                        if let Some(text) = Self::take_part(value, "output_text") {
+                            moved.push((ProviderTextSlot::Responses(row, part), text));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(parts) = metadata.get_mut("content").and_then(Value::as_array_mut) {
+            for (part, value) in parts.iter_mut().take(left).enumerate() {
+                if let Some(text) = Self::take_part(value, "text") {
+                    moved.push((ProviderTextSlot::Anthropic(part), text));
+                }
+            }
+        }
+        (!moved.is_empty()).then_some(Self(moved))
+    }
+
+    fn take_part(value: &mut Value, kind: &str) -> Option<String> {
+        if value.get("type").and_then(Value::as_str) == Some(kind)
+            && let Some(Value::String(text)) = value.get_mut("text")
+        {
+            take_compact_string(text)
+        } else {
+            None
+        }
+    }
+
+    fn restore(self, value: Option<&mut Value>) -> Result<()> {
+        let metadata = value.context("serialized model response omitted provider metadata")?;
+        for (slot, text) in self.0 {
+            restore_string(
+                slot.find(metadata),
+                text,
+                "serialized provider metadata omitted its visible text",
+                "serialized provider metadata visible text slot changed",
+            )?;
+        }
+        Ok(())
     }
 }
 

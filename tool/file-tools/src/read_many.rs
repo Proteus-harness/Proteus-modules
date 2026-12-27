@@ -19,6 +19,8 @@ const MAX_MAX_BYTES_TOTAL: usize = 200 * 1024;
 const DEFAULT_MAX_BYTES_PER_FILE: usize = 40 * 1024;
 const MAX_MAX_BYTES_PER_FILE: usize = 100 * 1024;
 const MAX_FILES: usize = 20;
+const MIN_RAW_PREFIX_FOR_EXACT_APPEND: usize = 8 * 1024;
+const RAW_APPEND_HEADROOM: usize = 4 * 1024;
 
 pub struct ReadManyFilesTool;
 
@@ -112,7 +114,8 @@ impl ToolModule for ReadManyFilesTool {
         // The SDK cancellation probe is local. Stop between files, before
         // resolving or opening the next path, and never publish partial text.
         let canceled = || err_result(&call.id, &call.name, "read_many_files canceled".into());
-        for requested_path in paths {
+        let path_count = paths.len();
+        for (index, requested_path) in paths.into_iter().enumerate() {
             if remaining == 0 {
                 stopped_by_budget = true;
                 break;
@@ -156,7 +159,17 @@ impl ToolModule for ReadManyFilesTool {
                 Ok(read) => read,
                 Err(e) => return err_result(&call.id, &call.name, e),
             };
-            output.reserve(header_len);
+            if line_numbers {
+                output.reserve(header_len);
+            } else {
+                reserve_raw_append(
+                    &mut output,
+                    header_len,
+                    file_read.text.len(),
+                    remaining,
+                    index + 1 < path_count,
+                );
+            }
             output.push_str(header_prefix);
             output.push_str(requested_path);
             output.push_str(header_suffix);
@@ -281,6 +294,30 @@ fn read_text_prefix<'a>(
     })
 }
 
+/// A short raw suffix needs only the header and known body length, not
+/// another full output's worth of capacity. Runs of medium-sized files and
+/// small or balanced batches keep geometric growth.
+fn reserve_raw_append(
+    output: &mut String,
+    header: usize,
+    body: usize,
+    remaining: usize,
+    more_paths: bool,
+) {
+    let append = header + body;
+    if output.len() >= MIN_RAW_PREFIX_FOR_EXACT_APPEND
+        && append <= output.len() / 4
+        && (!more_paths || append <= RAW_APPEND_HEADROOM)
+    {
+        if append > output.capacity() - output.len() {
+            let headroom = RAW_APPEND_HEADROOM * usize::from(more_paths);
+            output.reserve_exact((append + headroom).min(remaining));
+        }
+    } else {
+        output.reserve(header);
+    }
+}
+
 /// Appends at most budget UTF-8 bytes and reports a cut in the numbered output.
 fn append_line_numbers(output: &mut String, text: &str, budget: usize) -> bool {
     struct Bounded<'a> {
@@ -313,6 +350,32 @@ fn append_line_numbers(output: &mut String, text: &str, budget: usize) -> bool {
         }
     }
     false
+}
+
+#[test]
+fn short_raw_append_does_not_double_an_existing_large_output() {
+    for (remaining, more_paths, expected_slack) in [
+        (102400, false, 0),
+        (102400, true, RAW_APPEND_HEADROOM),
+        (128, true, 96),
+    ] {
+        let rendered = "я".repeat(50_000);
+        let mut output = rendered.into_boxed_str().into_string();
+        reserve_raw_append(&mut output, 24, 8, remaining, more_paths);
+        let expected = output.len() + 32 + expected_slack;
+        assert_eq!(output.capacity(), expected);
+        assert!(output.capacity() <= output.len() + remaining);
+        assert_eq!(output, "я".repeat(50_000));
+    }
+}
+
+#[test]
+fn raw_runs_with_medium_followups_keep_geometric_growth() {
+    let mut control = "я".repeat(50_000).into_boxed_str().into_string();
+    let mut actual = control.clone();
+    control.reserve(24);
+    reserve_raw_append(&mut actual, 24, RAW_APPEND_HEADROOM, 102400, true);
+    assert_eq!(actual.capacity(), control.capacity());
 }
 
 #[cfg(test)]
@@ -405,6 +468,60 @@ mod cancellation_tests {
             "== notes.txt ==\n1\tfirst\n\n== summary.txt ==\n1\tsecond"
         );
         assert_eq!(result["metadata"]["file_count"], 2);
+    }
+    #[test]
+    fn short_append_after_large_raw_file_keeps_output_and_stop_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "быстрый UTF-8 🙂\r\n".repeat(2500);
+        std::fs::write(dir.path().join("история.rs"), &source).unwrap();
+        std::fs::write(dir.path().join("notes"), "tail").unwrap();
+        let context = ToolModuleInvocationContext {
+            cwd: dir.path().to_path_buf(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            config: json!({}),
+            skills: Default::default(),
+        };
+        let call = json!({
+            "id": "read-pair",
+            "name": "read_many_files",
+            "args": {
+                "paths": ["история.rs", "notes"],
+                "max_bytes_per_file": 102400,
+                "max_bytes_total": 102400,
+            }
+        });
+        let invoke = |stop_at| {
+            let mut host = Host {
+                checks: AtomicUsize::new(0),
+                stop_at,
+            };
+            let result = ReadManyFilesTool
+                .invoke_json(
+                    call.to_string(),
+                    serde_json::to_string(&context).unwrap(),
+                    &mut host,
+                )
+                .unwrap();
+            assert_eq!(host.checks.load(Relaxed), stop_at.min(3));
+            serde_json::from_str::<Value>(&result).unwrap()
+        };
+        let result = invoke(usize::MAX);
+        assert_eq!(
+            result["output"],
+            format!("== история.rs ==\n{source}\n\n== notes ==\ntail")
+        );
+        assert_eq!(
+            result["metadata"]["files"][0]["returned_bytes"],
+            source.len()
+        );
+        assert_eq!(result["metadata"]["total_original_bytes"], source.len() + 4);
+        assert_eq!(result["metadata"]["truncated"], false);
+        for point in 1..=3 {
+            let result = invoke(point);
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["output"], "");
+            assert_eq!(result["error"], "read_many_files canceled");
+        }
     }
 }
 

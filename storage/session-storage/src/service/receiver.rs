@@ -63,8 +63,8 @@ pub(super) fn write_receiver(
             let mut scratch = Vec::new();
             let mut encoded = Vec::new();
             let mut key_buffer = Uuid::encode_buffer();
-            while let Some(mut record) = snapshot.next_with_scratch(&mut scratch)? {
-                check_images(&manifest.images, &mut record.entry)?;
+            while let Some(record) = snapshot.next_with_scratch(&mut scratch)? {
+                check_images(&manifest.images, &record.entry)?;
                 encoded.clear();
                 serde_json::to_writer(&mut encoded, &record)?;
                 let key = record.record_id.hyphenated().encode_lower(&mut key_buffer);
@@ -238,12 +238,12 @@ pub(super) fn verify_contents(artifact: &PreparedArtifact) -> Result<()> {
     let mut fold = Fold::default();
     let rows = artifact
         .open_stage(|sequence, key, bytes| {
-            let mut record: JournalRecord = serde_json::from_slice(bytes)?;
+            let record: JournalRecord = serde_json::from_slice(bytes)?;
             ensure!(
                 sequence == record.session_seq && Uuid::parse_str(key)? == record.record_id,
                 "prepared record identity differs"
             );
-            check_images(&manifest.images, &mut record.entry)?;
+            check_images(&manifest.images, &record.entry)?;
             fold.apply_validated_owned(manifest.session_id, record)
         })?
         .rows();

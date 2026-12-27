@@ -43,7 +43,7 @@ pub(crate) fn message_text_len(message: &CanonicalMessage) -> Option<usize> {
     )
 }
 
-fn part_text_len(part: &ContentPart) -> Option<usize> {
+pub(crate) fn part_text_len(part: &ContentPart) -> Option<usize> {
     let mut count = TextByteCount(0);
     match part {
         ContentPart::FileRef { path, content } => {

@@ -55,6 +55,7 @@ pub(super) fn repeated(messages: &[CanonicalMessage], pairs: &[Exchange<'_>]) ->
     let mut seen = HashSet::new();
     let mut streak = 0;
     let mut previous = None;
+    let mut previous_windows = None;
     for pair in &pairs[pairs.len().saturating_sub(24)..] {
         if pair.start < start {
             continue;
@@ -68,14 +69,24 @@ pub(super) fn repeated(messages: &[CanonicalMessage], pairs: &[Exchange<'_>]) ->
         {
             seen.clear();
             streak = 0;
+            previous_windows = None;
         }
         previous = Some(pair.end + 1);
         let Some(body) = read_output(pair) else {
             seen.clear();
             streak = 0;
+            previous_windows = None;
             continue;
         };
         let body = &body[..body.floor_char_boundary(body.len().min(64 * 1024))];
+        if let Some((prior, count)) = previous_windows
+            && body == prior
+        {
+            // All of this exact body's windows are already in seen. Keep
+            // only the borrowed body and count, never another window set.
+            streak = if count >= 6 { streak + 1 } else { 0 };
+            continue;
+        }
         let lines: Vec<_> = body.lines().take(1024).map(str::trim_end).collect();
         let windows: HashSet<_> = lines
             .windows(5)
@@ -89,7 +100,63 @@ pub(super) fn repeated(messages: &[CanonicalMessage], pairs: &[Exchange<'_>]) ->
         let repeated =
             windows.len() >= 6 && windows.intersection(&seen).count() * 2 > windows.len();
         streak = if repeated { streak + 1 } else { 0 };
+        previous_windows = Some((body, windows.len()));
         seen.extend(windows);
     }
     streak == 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::working::blocks;
+    use proteus_contracts::{
+        domain::{ToolCall, ToolResult},
+        model_standard::ContentPart,
+    };
+    use serde_json::Value;
+
+    fn check(outputs: &[Option<&str>]) -> bool {
+        let mut rows = vec![CanonicalMessage::text(
+            MessageRole::User,
+            "read the project",
+        )];
+        for (index, body) in outputs.iter().enumerate() {
+            let Some(body) = body else {
+                // An intervening tool result not represented by any exchange
+                // must invalidate both the seen windows and a remembered body.
+                rows.push(CanonicalMessage::text(MessageRole::Tool, "unpaired result"));
+                continue;
+            };
+            let id = index.to_string();
+            rows.push(CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::ToolCall {
+                    call: ToolCall::new(id.clone(), "read_file", Value::Null),
+                }],
+            ));
+            rows.push(CanonicalMessage::new(
+                MessageRole::Tool,
+                vec![ContentPart::ToolResult {
+                    result: ToolResult::ok(id, *body),
+                }],
+            ));
+        }
+        let counts = blocks::counts(&rows);
+        repeated(&rows, &blocks::exchanges(&rows, &counts))
+    }
+
+    #[test]
+    fn identical_reads_still_need_the_same_streak_and_uninterrupted_evidence() {
+        let body = (0..40)
+            .map(|i| format!("visible source line {i:03}: проверка\r\n"))
+            .collect::<String>();
+        let a = Some(body.as_str());
+        assert!(check(&[a, a, a]));
+        assert!(!check(&[a, a]));
+        assert!(!check(&[a, a, a, a]));
+        assert!(!check(&[a, a, None, a, a]));
+        assert!(check(&[a, a, None, a, a, a]));
+        assert!(!check(&[Some("a"), Some("a"), Some("a")]));
+    }
 }

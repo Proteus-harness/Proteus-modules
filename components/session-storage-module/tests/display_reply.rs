@@ -1180,3 +1180,89 @@ fn attachment_reply_moves_tight_base64_without_retaining_slack() {
         assert_eq!(text.as_ptr() == original, extra_capacity == 0);
     }
 }
+
+#[test]
+fn recorded_provider_text_moves_only_compact_visible_leaves_on_pages_and_acknowledgements() {
+    use proteus_contracts::{
+        domain::new_exchange_id,
+        model_standard::{CanonicalModelResponse, FinishReason},
+        storage::journal::{ModelResponseOutcome, ModelResponseRecorded},
+    };
+    use serde_json::json;
+    for route in [
+        Reply::Records,
+        Reply::Tail(false),
+        Reply::Ack,
+        Reply::Status,
+    ] {
+        for responses in [false, true] {
+            let visible = compact(128 * 1024);
+            let visible_ptr = visible.as_ptr();
+            let mut spare = compact(32 * 1024);
+            spare.reserve_exact(16_384);
+            let spare_ptr = spare.as_ptr();
+            let unrecognized = compact(8 * 1024);
+            let other_ptr = unrecognized.as_ptr();
+            let mut parts = vec![Value::Null; 260];
+            let kind = if responses { "output_text" } else { "text" };
+            for (i, part_kind, text) in [
+                (0, kind, visible),
+                (1, kind, spare),
+                (2, "future-kind", unrecognized),
+                (258, kind, compact(8 * 1024)),
+            ] {
+                parts[i] = json!({"type":part_kind,"text":null,"unknown":{"a":[null, 42]}});
+                parts[i]["text"] = Value::String(text);
+            }
+            let beyond_ptr = parts[258]["text"].as_str().unwrap().as_ptr();
+            let metadata = if responses {
+                let mut metadata = json!({"output":[{"type":"message","role":"assistant","content":null}],"future":null});
+                metadata["output"][0]["content"] = Value::Array(parts);
+                metadata
+            } else {
+                let mut metadata = json!({"type":"message","content":null,"future":null});
+                metadata["content"] = Value::Array(parts);
+                metadata
+            };
+            let mut envelope = route.wrap(vec![]);
+            let record = match &mut envelope {
+                SessionStorageResponse::Records { page } => &mut page.records[0],
+                SessionStorageResponse::DisplayTail { records, .. } => &mut records[0],
+                SessionStorageResponse::Committed { ack }
+                | SessionStorageResponse::CommitStatus { ack: Some(ack) } => &mut ack.record,
+                _ => unreachable!(),
+            };
+            record.entry = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                exchange_id: new_exchange_id(),
+                outcome: ModelResponseOutcome::Response {
+                    response: CanonicalModelResponse::new(
+                        CanonicalMessage::text(MessageRole::Assistant, "visible answer"),
+                        vec![],
+                        FinishReason::Stop,
+                    )
+                    .with_provider_metadata(metadata),
+                },
+            });
+            let actual = check_wire(envelope);
+            let row = match route {
+                Reply::Records => &actual["page"]["records"][0],
+                Reply::Tail(_) => &actual["records"][0],
+                _ => &actual["ack"]["record"],
+            };
+            let metadata = &row["entry"]["payload"]["outcome"]["response"]["provider_metadata"];
+            let parts = if responses {
+                &metadata["output"][0]["content"]
+            } else {
+                &metadata["content"]
+            };
+            assert_eq!(parts[0]["text"].as_str().unwrap().as_ptr(), visible_ptr);
+            for (i, before) in [(1, spare_ptr), (2, other_ptr), (258, beyond_ptr)] {
+                let Value::String(text) = &parts[i]["text"] else {
+                    panic!("expected text")
+                };
+                assert_ne!(text.as_ptr(), before);
+                assert_eq!(text.capacity(), text.len());
+            }
+        }
+    }
+}

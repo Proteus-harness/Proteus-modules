@@ -117,6 +117,7 @@ fn client_metadata_keeps_sorted_keys_and_request_overrides_profile() {
 #[test]
 fn request_preserves_instruction_order_and_file_content_without_mutating_source() {
     use crate::domain::{ContextChunk, ContextRenderMode};
+    let search_context = "hit é🦀\n\"quoted\"\r\n".repeat(16_384);
     let request = CanonicalModelRequest::new(
         ModelRef::new("openai", "fixture"),
         vec![CanonicalMessage::new(
@@ -135,7 +136,8 @@ fn request_preserves_instruction_order_and_file_content_without_mutating_source(
                         .with_render_mode(ContextRenderMode::Verbatim),
                 },
                 ContentPart::Context {
-                    chunk: ContextChunk::new("search", "hit").with_path("src/lib.rs".into()),
+                    chunk: ContextChunk::new("search", &search_context)
+                        .with_path("src/lib.rs".into()),
                 },
             ],
         )],
@@ -152,7 +154,7 @@ fn request_preserves_instruction_order_and_file_content_without_mutating_source(
     assert_eq!(body["input"][2]["content"][0]["text"], "  exact\n");
     assert_eq!(
         body["input"][3]["content"][0]["text"],
-        "Context from search (src/lib.rs):\nhit"
+        format!("Context from search (src/lib.rs):\n{search_context}")
     );
     assert_eq!(
         body["input"][0]["content"][0]["text"],
@@ -352,4 +354,49 @@ fn tool_result_type_uses_the_latest_preceding_call_or_function_default() {
             .to_string()
         );
     }
+}
+
+#[test]
+fn owned_file_and_patch_items_match_retry_wire_and_move_patch_bytes() {
+    use super::request::to_openai_input;
+    use crate::domain::Patch;
+
+    let content = "++ let αξία = \"проверка\"; 🌲\r\n"
+        .repeat(32_768)
+        .into_boxed_str()
+        .into_string();
+    let pointer = content.as_ptr();
+    let mut messages = vec![CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![
+            ContentPart::FileRef {
+                path: "src/файл.rs".into(),
+                content: Some("abc\r\nλ".repeat(130_000)),
+            },
+            ContentPart::Patch {
+                patch: Patch::new(content),
+            },
+            ContentPart::FileRef {
+                path: "absent.txt".into(),
+                content: None,
+            },
+        ],
+    )];
+    let mut replay = messages.clone();
+    let backup = serde_json::to_vec(&replay).unwrap();
+    let retry_body = to_openai_input(&mut replay, true, true, true, true).unwrap();
+    assert_eq!(serde_json::to_vec(&replay).unwrap(), backup);
+
+    let body = to_openai_input(&mut messages, true, true, true, false).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&body).unwrap(),
+        serde_json::to_vec(&retry_body).unwrap()
+    );
+    assert!(messages[0].parts.is_empty());
+    let patch = body[1]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(patch.as_ptr(), pointer);
+    assert_eq!(
+        body[2]["content"][0]["text"].as_str(),
+        Some("File reference: absent.txt\n")
+    );
 }

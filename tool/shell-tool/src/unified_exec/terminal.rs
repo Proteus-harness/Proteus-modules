@@ -108,14 +108,20 @@ impl TerminalRecord {
         let Tail::Ring(bytes) = &mut state.bytes else {
             unreachable!("terminal output can only be sealed after all readers have closed");
         };
-        if chunk.len() >= BYTE_LIMIT {
+        let chunk = if chunk.len() >= BYTE_LIMIT {
             bytes.clear();
-            bytes.extend(&chunk[chunk.len() - BYTE_LIMIT..]);
+            &chunk[chunk.len() - BYTE_LIMIT..]
         } else {
             let excess = (bytes.len() + chunk.len()).saturating_sub(BYTE_LIMIT);
             bytes.drain(..excess);
-            bytes.extend(chunk);
+            chunk
+        };
+        // The retained tail cannot use space beyond its byte limit. Only
+        // override geometric growth when another doubling would exceed it.
+        if bytes.capacity() > BYTE_LIMIT / 2 && bytes.len() + chunk.len() > bytes.capacity() {
+            bytes.reserve_exact(BYTE_LIMIT - bytes.len());
         }
+        bytes.extend(chunk);
         drop(state);
         self.changed.notify_all();
     }

@@ -480,3 +480,153 @@ fn summary_does_not_guess_an_item_or_project_non_summary_fields() {
     assert!(state.translate(r#"{"type":"response.reasoning_text.delta","item_id":"item","delta":"not a summary"}"#).is_none());
     assert!(state.ids.is_empty());
 }
+
+#[test]
+fn long_text_closure_removes_slack_without_changing_terminal_repair() {
+    let original = "текст 🧪 и конец\r\n".repeat(12_000);
+    let mut roomy = String::with_capacity(original.len() * 2);
+    roomy.push_str(&original);
+    for use_text_done in [true, false] {
+        let mut state = OpenAiStreamState::for_http_stream(false);
+        let mut other = String::with_capacity(original.len() * 2);
+        other.push_str(&original);
+        state.streamed_items.insert(
+            3,
+            (
+                "answer".into(),
+                BTreeMap::from([(0, (roomy.clone(), false)), (1, (other, false))]),
+            ),
+        );
+        // String::clone is tight; deliberately restore the realistic growth slack.
+        state
+            .streamed_items
+            .get_mut(&3)
+            .unwrap()
+            .1
+            .get_mut(&0)
+            .unwrap()
+            .0
+            .reserve_exact(original.len());
+        let before = state.streamed_items[&3].1[&0].0.capacity();
+        assert!(before >= original.len() * 2);
+        let mismatched = json!({"type":"response.output_text.done","output_index":3,"item_id":"other","content_index":0});
+        assert!(state.translate(&mismatched.to_string()).is_none());
+        assert_eq!(state.streamed_items[&3].1[&0].0.capacity(), before);
+        if use_text_done {
+            let done = json!({"type":"response.output_text.done","output_index":3,"item_id":"answer",
+                "content_index":0,"text":"irrelevant; terminal repair uses the received deltas"});
+            assert!(state.translate(&done.to_string()).is_none());
+            assert!(state.streamed_items[&3].1[&1].0.capacity() > original.len());
+        } else {
+            let done = json!({"type":"response.output_item.done","output_index":3,
+                "item":{"type":"message","role":"assistant","id":"answer","phase":"final_answer","content":[]}});
+            let done = state.translate(&done.to_string());
+            assert!(matches!(
+                done,
+                Some(ModelStreamEvent::MessageCompleted { .. })
+            ));
+            assert_eq!(state.streamed_items[&3].1[&1].0.capacity(), original.len());
+        }
+        assert_eq!(state.streamed_items[&3].1[&0].0.capacity(), original.len());
+        let late = json!({"type":"response.output_text.delta","output_index":3,"item_id":"answer","content_index":0,"delta":"поздний текст"});
+        let chunk = state.translate(&late.to_string());
+        assert!(
+            matches!(chunk,Some(ModelStreamEvent::TextDelta{text,..}) if text=="поздний текст")
+        );
+        let terminal = state.translate(r#"{"type":"response.completed","response":{"output":[]}}"#);
+        let Some(ModelStreamEvent::Response { response }) = terminal else {
+            panic!("terminal repair failed")
+        };
+        assert_eq!(
+            response.messages[0].display_text(),
+            format!("{original}поздний текст\n{original}")
+        );
+    }
+}
+
+#[test]
+fn identical_closed_text_has_one_owner_and_repairs_only_when_needed() {
+    let text = "ответ: параметры, 🧭\n".repeat(4_000);
+    let item = json!({
+        "id":"answer","type":"message","role":"assistant","phase":"final_answer",
+        "content":[{"type":"output_text","text":text,"annotations":[]}]
+    });
+    let delta = json!({"type":"response.output_text.delta","item_id":"answer",
+        "output_index":1,"content_index":0,"delta":text})
+    .to_string();
+    let done = json!({"type":"response.output_item.done","output_index":1,"item":item}).to_string();
+    for mode in ["complete", "missing", "repaired", "late", "refusal_done"] {
+        let mut state = OpenAiStreamState::default();
+        let Some(ModelStreamEvent::TextDelta { message_id, .. }) = state.translate(&delta) else {
+            panic!("missing visible delta");
+        };
+        assert!(matches!(state.translate(&done),
+            Some(ModelStreamEvent::MessageCompleted { message }) if message.id == message_id
+                && message.display_text() == text
+        ));
+        assert_eq!(state.closed_text.get(&(1, 0)), Some(&0));
+        assert_eq!(state.streamed_items[&1].1[&0].0.capacity(), 0);
+        let output = match mode {
+            "complete" => json!([item]),
+            "missing" => json!([]),
+            _ => json!([{"id":"answer","type":"message","role":"assistant","content":[]}]),
+        };
+        let mut expected = text.clone();
+        if matches!(mode, "late" | "refusal_done") {
+            let suffix = "late 🧭";
+            expected.push_str(suffix);
+            let event = if mode == "late" {
+                json!({"type":"response.output_text.delta","item_id":"answer",
+                    "output_index":1,"content_index":0,"delta":suffix})
+            } else {
+                json!({"type":"response.refusal.done","item_id":"answer",
+                    "output_index":1,"content_index":0,"refusal":expected})
+            };
+            assert!(matches!(state.translate(&event.to_string()),
+                Some(ModelStreamEvent::TextDelta { text, .. }) if text == suffix));
+            assert!(state.closed_text.is_empty());
+        }
+        let terminal = json!({"type":"response.completed","response":{"output":output}});
+        let Some(ModelStreamEvent::Response { response }) = state.translate(&terminal.to_string())
+        else {
+            panic!("missing terminal response in {mode}");
+        };
+        assert_eq!(response.messages[0].id, message_id);
+        assert!(response.messages[0].display_text() == expected, "{mode}");
+        if matches!(mode, "complete" | "missing") {
+            assert_eq!(
+                &response.provider_metadata["output"][0]["content"][0]["annotations"],
+                &json!([])
+            );
+        } else if mode == "refusal_done" {
+            assert_eq!(
+                response.messages[0].metadata["refusal_part_indices"],
+                json!([0])
+            );
+        } else {
+            assert!(response.provider_metadata["output"][0]["content"][0]["annotations"].is_null());
+        }
+        assert!(state.closed_text.is_empty());
+    }
+}
+
+#[test]
+fn closed_text_sharing_rejects_mismatches_sparse_parts_and_blank_text() {
+    let text = "内容 🍃".repeat(9_000);
+    let blank = " ".repeat(text.len());
+    let mut state = OpenAiStreamState::default();
+    for (part, delta) in [(0, &text), (1, &blank), (8, &text)] {
+        let frame = json!({"type":"response.output_text.delta","item_id":"answer",
+            "content_index":part,"delta":delta});
+        assert!(state.translate(&frame.to_string()).is_some());
+    }
+    let done = json!({"type":"response.output_item.done","item":{
+        "id":"answer", "type":"message", "role":"assistant",
+        "content":[{"type":"output_text","text":"different"},{"type":"output_text","text":blank}]
+    }});
+    assert!(state.translate(&done.to_string()).is_some());
+    assert!(state.closed_text.is_empty());
+    assert_eq!(state.streamed_items[&0].1[&0].0, text);
+    assert_eq!(state.streamed_items[&0].1[&1].0, blank);
+    assert_eq!(state.streamed_items[&0].1[&8].0, text);
+}

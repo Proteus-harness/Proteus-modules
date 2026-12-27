@@ -42,7 +42,7 @@ struct PatchPlan {
 }
 
 pub(super) fn apply_operations(
-    operations: Vec<PatchOperation>,
+    operations: Vec<PatchOperation<'_>>,
     workspace_root: &Path,
 ) -> Result<Vec<String>, String> {
     let workspace = fs::canonicalize(workspace_root).map_err(|error| {
@@ -64,9 +64,9 @@ pub(super) fn apply_operations(
 }
 
 impl PatchPlan {
-    fn apply(&mut self, operation: PatchOperation) -> Result<(), String> {
+    fn apply(&mut self, operation: PatchOperation<'_>) -> Result<(), String> {
         let summary = match operation {
-            PatchOperation::Add { path, lines } => {
+            PatchOperation::Add { path, content } => {
                 let target = self.resolve(&path)?;
                 if self.current(&target)?.is_some() {
                     return Err(format!(
@@ -77,7 +77,7 @@ impl PatchPlan {
                 self.set_current(
                     target,
                     Some(FileVersion {
-                        content: render_text(&lines, true, "\n"),
+                        content: content.render(),
                         permissions: None,
                     }),
                 );
@@ -276,57 +276,57 @@ fn apply_hunks(original: &str, hunks: &[Hunk], no_newline_at_eof: bool) -> Resul
     } else {
         "\n"
     };
-    // Keep views of the original and hunk lines until rendering the final text.
-    let (mut lines, mut trailing_newline) = split_lines(original, line_ending);
-    let mut cursor = 0;
+    let trailing_newline = original.ends_with(line_ending) && !no_newline_at_eof;
+    let mut spans = Vec::new();
+    let mut source = original;
     for hunk in hunks {
-        let mut old_lines = Vec::new();
-        let mut new_lines = Vec::new();
-        for line in &hunk.lines {
-            match line {
-                HunkLine::Context(text) => {
-                    old_lines.push(text.as_str());
-                    new_lines.push(text.as_str());
-                }
-                HunkLine::Remove(text) => old_lines.push(text.as_str()),
-                HunkLine::Add(text) => new_lines.push(text.as_str()),
+        // The previous cursor was after the inserted lines, so the only
+        // eligible matches are in the as-yet untouched source suffix. Keep
+        // one borrowed span for each untouched region, not every source line.
+        let (start, end) = find_hunk(source, hunk, line_ending)?;
+        if start != 0 {
+            spans.push(&source[..start - line_ending.len()]);
+        }
+        spans.extend(hunk.lines.iter().filter_map(|line| match line {
+            HunkLine::Context(text) | HunkLine::Add(text) => Some(text.as_str()),
+            HunkLine::Remove(_) => None,
+        }));
+        source = &source[end..];
+    }
+    if !source.is_empty() {
+        spans.push(source.strip_suffix(line_ending).unwrap_or(source));
+    }
+    Ok(render_text(&spans, trailing_newline, line_ending))
+}
+
+fn find_hunk(source: &str, hunk: &Hunk, ending: &str) -> Result<(usize, usize), String> {
+    let mut old = hunk.lines.iter().filter_map(|line| match line {
+        HunkLine::Context(text) | HunkLine::Remove(text) => Some(text.as_str()),
+        HunkLine::Add(_) => None,
+    });
+    let Some(first) = old.next() else {
+        return Err("update hunk must include at least one context or removed line".to_owned());
+    };
+    let mut start = 0;
+    // CRLF is selected only for uniform files. In both modes the LF
+    // byte is the line boundary and the chosen delimiter is stripped below.
+    let mut lines = source.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let mut end = start + line.len();
+        if line.strip_suffix(ending).unwrap_or(line) == first {
+            let mut rest = lines.clone();
+            if old.clone().all(|old| {
+                rest.next().is_some_and(|line| {
+                    end += line.len();
+                    line.strip_suffix(ending).unwrap_or(line) == old
+                })
+            }) {
+                return Ok((start, end));
             }
         }
-        if old_lines.is_empty() {
-            return Err("update hunk must include at least one context or removed line".to_owned());
-        }
-        let Some(position) = find_subsequence(&lines, &old_lines, cursor) else {
-            return Err("failed to match update hunk against current file content".to_owned());
-        };
-        let new_len = new_lines.len();
-        lines.splice(position..position + old_lines.len(), new_lines);
-        cursor = position + new_len;
+        start += line.len();
     }
-    if no_newline_at_eof {
-        trailing_newline = false;
-    }
-    Ok(render_text(&lines, trailing_newline, line_ending))
-}
-
-fn split_lines<'a>(text: &'a str, line_ending: &str) -> (Vec<&'a str>, bool) {
-    let trailing_newline = text.ends_with(line_ending);
-    let lines = if text.is_empty() {
-        Vec::new()
-    } else {
-        text.split_terminator(line_ending).collect()
-    };
-    (lines, trailing_newline)
-}
-
-fn find_subsequence(lines: &[&str], needle: &[&str], start: usize) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(start.min(lines.len()));
-    }
-    if needle.len() > lines.len() {
-        return None;
-    }
-    let last_start = lines.len() - needle.len();
-    (start..=last_start).find(|&index| lines[index..index + needle.len()] == needle[..])
+    Err("failed to match update hunk against current file content".to_owned())
 }
 
 fn render_text(
@@ -334,10 +334,24 @@ fn render_text(
     trailing_newline: bool,
     line_ending: &str,
 ) -> String {
-    if lines.is_empty() {
+    let Some((first, rest)) = lines.split_first() else {
         return String::new();
+    };
+    let separators = rest.len() + usize::from(trailing_newline);
+    let separator_bytes = separators.checked_mul(line_ending.len());
+    let capacity = separator_bytes
+        .and_then(|bytes| {
+            lines
+                .iter()
+                .try_fold(bytes, |bytes, line| bytes.checked_add(line.borrow().len()))
+        })
+        .expect("patched text capacity overflow");
+    let mut text = String::with_capacity(capacity);
+    text.push_str(first.borrow());
+    for line in rest {
+        text.push_str(line_ending);
+        text.push_str(line.borrow());
     }
-    let mut text = lines.join(line_ending);
     if trailing_newline {
         text.push_str(line_ending);
     }

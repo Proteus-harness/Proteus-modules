@@ -517,17 +517,5 @@ fn age_cleanup_selects_only_idle_sessions() {
     assert_eq!(expired, vec![1, 4]);
 }
 
-#[test]
-fn truncate_head_tail_respects_char_boundaries() {
-    let text = "ёжик".repeat(100);
-    let (truncated, was_truncated) = truncate_head_tail(&text, 101);
-    assert!(was_truncated);
-    assert!(truncated.contains("omitted"));
-
-    let (untouched, was_truncated) = truncate_head_tail("short", 100);
-    assert!(!was_truncated);
-    assert_eq!(untouched, "short");
-}
-
 mod pipe_exec;
 mod quiet_poll;

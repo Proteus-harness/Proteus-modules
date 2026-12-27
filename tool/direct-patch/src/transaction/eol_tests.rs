@@ -108,10 +108,10 @@ fn add_file_content_still_uses_lf_even_when_patch_text_is_crlf() {
         "*** Begin Patch\r\n*** Add File: new.txt\r\n+one\r\n+two\r\n*** End Patch",
     )
     .unwrap();
-    let [PatchOperation::Add { lines, .. }] = operations.as_slice() else {
+    let [PatchOperation::Add { content, .. }] = operations.as_slice() else {
         panic!("fixture must contain one add");
     };
-    assert_eq!(render_text(lines, true, "\n"), "one\ntwo\n");
+    assert_eq!(content.render(), "one\ntwo\n");
 }
 
 #[test]
@@ -125,4 +125,23 @@ fn multiple_hunks_do_not_rematch_identical_lines_before_the_cursor() {
         update("header\nrepeat\nmiddle\nrepeat\ntail", patch).unwrap(),
         "header\nrepeat\nновая строка 🦀\nmiddle\nlast\ntail"
     );
+}
+
+#[test]
+fn borrowed_spans_keep_exact_blank_lines_prefix_suffix_and_output_capacity() {
+    let source_head = "\r\n".repeat(16_384);
+    let source_tail = "код: русский текст 🦀\r\n".repeat(16_384);
+    let source = format!("{source_head}remove\r\n\r\nold\r\n{source_tail}\r\n");
+    let patch = concat!(
+        "*** Begin Patch\n*** Update File: file.txt\n",
+        "@@\n-remove\n",
+        "@@\n-old\n+new 🦀\n+\n",
+        "*** End Patch",
+    );
+    let target = update(&source, patch).unwrap();
+    assert_eq!(
+        target,
+        format!("{source_head}\r\nnew 🦀\r\n\r\n{source_tail}\r\n")
+    );
+    assert_eq!(target.capacity(), target.len());
 }

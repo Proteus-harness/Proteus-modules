@@ -21,7 +21,7 @@ use proteus_contracts::{
         HistoryIndexPage, HistorySelection, HistorySelectionQuery, HookEvent, HookInput,
         HookResponse, ModelCallOrigin,
     },
-    domain::ContextChunk,
+    domain::{ContextChunk, ToolSpec},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, MessageRole, ModelOperation,
         input_estimates::{ContextTokenEstimateSource, ModelInputEstimate},
@@ -285,19 +285,11 @@ fn invoke(
                         .flat_map(|m| &m.parts)
                         .any(|p| matches!(p.payload, ContentPart::Opaque { .. }))
                 {
-                    let mut preview = rows.to_vec();
-                    let plan = excerpts::apply(
-                        &output.messages,
-                        &mut preview,
-                        &Selection::default(),
-                        &store,
-                        target,
-                    );
-                    if plan.count > 0 {
-                        let projected = crate::remote_history::estimate_messages(&preview);
-                        if projected < trigger {
-                            input.token_estimate = Some(projected);
-                        }
+                    if let Some(projected) =
+                        excerpts::preview_tokens(&output.messages, rows, &store)
+                        && projected < trigger
+                    {
+                        input.token_estimate = Some(projected);
                     }
                 }
             }
@@ -413,6 +405,25 @@ fn user_message(message: &CanonicalMessage) -> bool {
         })
 }
 
+fn serialized_tool_bytes(tools: &[ToolSpec]) -> serde_json::Result<usize> {
+    if tools.is_empty() {
+        return Ok(2); // []
+    }
+    // The meter needs the compact array's exact byte count, not the
+    // encoded array. Reuse the fast Vec writer for one tool at a time.
+    let mut scratch = Vec::with_capacity(128);
+    let mut bytes = 2usize;
+    for (index, tool) in tools.iter().enumerate() {
+        scratch.clear();
+        serde_json::to_writer(&mut scratch, tool)?;
+        bytes = bytes
+            .checked_add(scratch.len() + usize::from(index != 0))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .expect("capacity overflow");
+    }
+    Ok(bytes)
+}
+
 fn project(
     request: &CanonicalModelRequest,
     store: &mut Store,
@@ -474,7 +485,7 @@ fn project(
         .iter()
         .map(|i| i.text.len())
         .sum::<usize>()
-        .saturating_add(serde_json::to_vec(&request.tools).map_err(error)?.len())
+        .saturating_add(serialized_tool_bytes(&request.tools).map_err(error)?)
         .saturating_add(store.memory.notes.len());
     let previous = store.last_meter();
     let journal = request
@@ -594,14 +605,19 @@ fn project(
         .rejected
         .then_some("Invalid or stale memory.json edit rejected. Re-read the current file.");
     let warning = advice.notice.as_deref();
-    if warning.is_some() || repeat.is_some() || rejection.is_some() {
+    let has_alert = warning.is_some() || repeat.is_some() || rejection.is_some();
+    let has_notes = !store.memory.notes.is_empty();
+    // Only these three request-only rows remain. Do not double a large
+    // history vector just to insert the header, notes or the final warning.
+    messages.reserve_exact(1 + usize::from(has_notes) + usize::from(has_alert));
+    if has_alert {
         let alerts = [warning, repeat, rejection]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
         messages.push(marker(alerts.join(" ")));
     }
-    if !store.memory.notes.is_empty() {
+    if has_notes {
         let notes = serde_json::to_string(&store.memory.notes).map_err(error)?;
         messages.insert(
             note_at.max(header),

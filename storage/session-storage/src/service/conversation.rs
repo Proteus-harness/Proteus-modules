@@ -8,7 +8,8 @@ use proteus_session_semantics::UsageProjection;
 use record_store::object_io::lower_hex;
 use record_store::{
     sqlite_conversation::{
-        CanonicalAppend, CanonicalRecord, CanonicalRevision, CanonicalSnapshot, CanonicalWriter,
+        CanonicalAppend, CanonicalReceipt, CanonicalRecord, CanonicalRevision, CanonicalSnapshot,
+        CanonicalWriter,
     },
     sqlite_stage::PinnedStage,
 };
@@ -294,20 +295,19 @@ fn replay_rows(
         stage.rows() == base.session_seq && current == base,
         "Conversation base revision differs from the sealed history"
     );
-    let mut consume =
-        |receipt: record_store::sqlite_conversation::CanonicalReceipt, record| -> Result<()> {
-            ensure!(!cancelled(), "Conversation read canceled");
-            ensure!(
-                revision(receipt.previous) == current,
-                "Conversation row preceding revision differs from the journal"
-            );
-            current = apply(record, head)?;
-            ensure!(
-                revision(receipt.current) == current,
-                "Conversation row resulting revision differs from the journal"
-            );
-            Ok(())
-        };
+    let mut consume = |receipt: CanonicalReceipt, record| -> Result<()> {
+        ensure!(!cancelled(), "Conversation read canceled");
+        ensure!(
+            revision(receipt.previous) == current,
+            "Conversation row preceding revision differs from the journal"
+        );
+        current = apply(record, head)?;
+        ensure!(
+            revision(receipt.current) == current,
+            "Conversation row resulting revision differs from the journal"
+        );
+        Ok(())
+    };
     // Keep short scans inline, including empty writer admission.
     let tail = if head.session_seq - base.session_seq < 128 {
         tail.visit_after(base.session_seq, |row| {
@@ -326,56 +326,131 @@ fn replay_rows(
         })?;
         tail
     } else {
-        // Keep the pinned reader authenticating the next checkpoint while this
-        // thread decodes and applies the previous one. Let short lifecycle rows
-        // pass through between them, but allow only one large body in flight.
-        use std::sync::mpsc::sync_channel;
-        const SMALL: usize = 64 * 1024;
-        std::thread::scope(|scope| -> Result<_> {
-            let (tx, rx) = sync_channel(16);
-            let (recycle, pool) = sync_channel(1);
-            recycle.send(Vec::new()).expect("local replay buffer");
-            let reader =
-                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                    visit_tail(&tail, base.session_seq, fingerprint, |row| {
-                        let body = if row.body.len() <= SMALL {
-                            row.body.to_vec()
-                        } else {
-                            let mut buf = pool.recv().context("Conversation read canceled")?;
-                            buf.clear();
-                            buf.try_reserve_exact(row.body.len())?;
-                            buf.extend_from_slice(row.body);
-                            buf
-                        };
-                        tx.send((row.receipt, body))
-                            .map_err(|_| anyhow::anyhow!("Conversation read canceled"))
-                    })?;
-                    Ok(tail)
-                })?;
-            for (receipt, body) in rx {
-                let record = decode(
+        replay_parallel(
+            tail,
+            base.session_seq,
+            fingerprint,
+            |receipt, body| {
+                decode(
                     &owner.root,
                     id,
                     receipt.current.session_seq,
                     receipt.record_id,
-                    &body,
-                )?;
-                if body.len() > SMALL {
-                    // The reader may already have finished the pinned suffix.
-                    let _ = recycle.send(body);
-                }
-                consume(receipt, record)?;
-            }
-            reader
-                .join()
-                .map_err(|_| anyhow::anyhow!("Conversation reader panicked"))?
-        })?
+                    body,
+                )
+            },
+            consume,
+        )?
     };
     ensure!(
         head == current && !cancelled(),
         "Conversation head changed or read was canceled"
     );
     Ok((stage, tail))
+}
+
+#[derive(Default)]
+struct ReplayBatch {
+    // One buffer per group of tiny rows, with the authenticated receipts in
+    // the same order and the end offset of each record.
+    bytes: Vec<u8>,
+    rows: Vec<(CanonicalReceipt, usize)>,
+}
+
+enum ReplayBlock {
+    Batch(ReplayBatch),
+    Single(CanonicalReceipt, Vec<u8>),
+}
+
+fn replay_parallel(
+    tail: CanonicalSnapshot,
+    after: u64,
+    fingerprint: Option<&mut HashContext>,
+    mut decode: impl FnMut(&CanonicalReceipt, &[u8]) -> Result<JournalRecord>,
+    mut consume: impl FnMut(CanonicalReceipt, JournalRecord) -> Result<()>,
+) -> Result<CanonicalSnapshot> {
+    use std::sync::mpsc::sync_channel;
+    const BATCH_BYTES: usize = 16 * 1024;
+    const BATCH_ROWS: usize = 32;
+    const SMALL: usize = 64 * 1024;
+    std::thread::scope(|scope| {
+        let (tx, rx) = sync_channel(8);
+        let (recycle_batch, spare_batch) = sync_channel(2);
+        let (recycle_large, spare_large) = sync_channel(1);
+        recycle_large.send(Vec::new()).expect("local replay buffer");
+        let reader = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+            let mut batch = ReplayBatch::default();
+            let send = |block| {
+                tx.send(block)
+                    .map_err(|_| anyhow::anyhow!("Conversation read canceled"))
+            };
+            let flush = |batch: &mut ReplayBatch| {
+                if !batch.rows.is_empty() {
+                    let block =
+                        std::mem::replace(batch, spare_batch.try_recv().unwrap_or_default());
+                    send(ReplayBlock::Batch(block))?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let result = visit_tail(&tail, after, fingerprint, |row| {
+                let len = row.body.len();
+                if batch.rows.len() == BATCH_ROWS || batch.bytes.len() + len > BATCH_BYTES {
+                    flush(&mut batch)?;
+                }
+                if len <= BATCH_BYTES {
+                    // Bound queue bytes and metadata independently of row sizes.
+                    if batch.rows.is_empty() {
+                        batch.bytes.reserve_exact(BATCH_BYTES);
+                        batch.rows.reserve_exact(BATCH_ROWS);
+                    }
+                    batch.bytes.extend_from_slice(row.body);
+                    batch.rows.push((row.receipt, batch.bytes.len()));
+                    return Ok(());
+                }
+                let body = if len > SMALL {
+                    // A large body still travels alone, with only one in flight.
+                    let mut bytes = spare_large.recv().context("Conversation read canceled")?;
+                    bytes.clear();
+                    bytes.try_reserve_exact(len)?;
+                    bytes.extend_from_slice(row.body);
+                    bytes
+                } else {
+                    row.body.to_vec()
+                };
+                send(ReplayBlock::Single(row.receipt, body))
+            });
+            // Forward already authenticated rows before reporting a later
+            // reader error, as with one send per row. No unverified row is sent.
+            let pending = flush(&mut batch);
+            result.and(pending)?;
+            Ok(tail)
+        })?;
+        for block in rx {
+            match block {
+                ReplayBlock::Batch(mut batch) => {
+                    let mut start = 0;
+                    for (receipt, end) in batch.rows.drain(..) {
+                        let record = decode(&receipt, &batch.bytes[start..end])?;
+                        consume(receipt, record)?;
+                        start = end;
+                    }
+                    batch.bytes.clear();
+                    let _ = recycle_batch.try_send(batch);
+                }
+                ReplayBlock::Single(receipt, body) => {
+                    let record = decode(&receipt, &body)?;
+                    if body.len() > SMALL {
+                        // The pinned reader may already have reached the end.
+                        let _ = recycle_large.send(body);
+                    }
+                    consume(receipt, record)?;
+                }
+            }
+        }
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("Conversation reader panicked"))?
+    })
 }
 
 // The digest covers the exact logical byte stream, including repeated data in

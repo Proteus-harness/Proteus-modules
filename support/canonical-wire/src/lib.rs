@@ -12,6 +12,8 @@ use std::mem;
 pub type MessageSlot = (Vec<CanonicalMessage>, &'static [&'static str], &'static str);
 
 const MIN_COMPACT_LEAF_BYTES: usize = 4 * 1024;
+const MAX_TOOL_JSON_NESTING: u8 = 4;
+const MAX_TOOL_JSON_WALK: usize = 512;
 
 pub fn take_compact_string(text: &mut String) -> Option<String> {
     (text.len() >= MIN_COMPACT_LEAF_BYTES && text.capacity() == text.len()).then(|| mem::take(text))
@@ -73,6 +75,8 @@ impl ToolCallPayload {
 enum CompactJsonText {
     String(String),
     Fields(CompactMetadataStrings),
+    Object(Vec<(String, Self)>),
+    Array(Vec<(usize, Self)>),
 }
 
 impl CompactJsonText {
@@ -84,6 +88,54 @@ impl CompactJsonText {
         (!fields.0.is_empty()).then_some(Self::Fields(fields))
     }
 
+    // Structured tool results can contain arrays of large text records.
+    // Rebuild the container with Serde but lift compact leaves before it
+    // can copy them. Bound the extra walk; direct root strings keep their
+    // original eligibility even if a sibling tree uses the walk budget.
+    fn take_tool_content(value: &mut Value) -> Option<Self> {
+        let mut left = MAX_TOOL_JSON_WALK;
+        Self::take_tool_tree(value, 0, &mut left)
+    }
+
+    fn take_tool_tree(value: &mut Value, depth: u8, left: &mut usize) -> Option<Self> {
+        if depth != 0 {
+            *left = left.checked_sub(1)?;
+        }
+        match value {
+            Value::String(text) => take_compact_string(text).map(Self::String),
+            Value::Object(fields) if depth < MAX_TOOL_JSON_NESTING => {
+                let mut leaves = Vec::new();
+                for (key, child) in fields {
+                    if depth != 0 && *left == 0 {
+                        break;
+                    }
+                    let moved = if depth == 0 && child.is_string() {
+                        Self::take(child)
+                    } else {
+                        Self::take_tool_tree(child, depth + 1, left)
+                    };
+                    if let Some(moved) = moved {
+                        leaves.push((key.clone(), moved));
+                    }
+                }
+                (!leaves.is_empty()).then_some(Self::Object(leaves))
+            }
+            Value::Array(items) if depth < MAX_TOOL_JSON_NESTING => {
+                let mut leaves = Vec::new();
+                for (index, child) in items.iter_mut().enumerate() {
+                    if *left == 0 {
+                        break;
+                    }
+                    if let Some(moved) = Self::take_tool_tree(child, depth + 1, left) {
+                        leaves.push((index, moved));
+                    }
+                }
+                (!leaves.is_empty()).then_some(Self::Array(leaves))
+            }
+            _ => None,
+        }
+    }
+
     fn restore(
         self,
         value: Option<&mut Value>,
@@ -93,6 +145,20 @@ impl CompactJsonText {
         match self {
             Self::String(text) => restore_string(value, text, missing, changed),
             Self::Fields(fields) => fields.restore_fields(value, missing, changed),
+            Self::Object(fields) => {
+                let object = value.and_then(Value::as_object_mut).context(missing)?;
+                for (key, moved) in fields {
+                    moved.restore(object.get_mut(&key), missing, changed)?;
+                }
+                Ok(())
+            }
+            Self::Array(items) => {
+                let array = value.and_then(Value::as_array_mut).context(missing)?;
+                for (index, moved) in items {
+                    moved.restore(array.get_mut(index), missing, changed)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -193,7 +259,7 @@ impl ToolResultPayload {
                             .map(|data| ("data", CompactJsonText::String(data)))
                     }
                     ToolContent::Json { value } => {
-                        CompactJsonText::take(value).map(|text| ("value", text))
+                        CompactJsonText::take_tool_content(value).map(|text| ("value", text))
                     }
                     _ => None,
                 };
@@ -480,4 +546,54 @@ fn native_tool_result_moves_compact_structured_text_without_changing_sibling_jso
         std::ptr::eq(text.as_ptr(), ptr)
     );
     assert!(std::ptr::eq(text.as_ptr(), ptr));
+}
+
+#[test]
+fn structured_tool_history_keeps_nested_compact_leaves_only() {
+    use proteus_contracts::model_standard::MessageRole;
+
+    let text = "extract 🧪\n".repeat(65_536).into_boxed_str().into_string();
+    let ptr = text.as_ptr();
+    let mut spare = "another page".repeat(10_000);
+    spare.reserve_exact(90_000);
+    let spare_ptr = spare.as_ptr();
+    let mut value = serde_json::json!({"rows":[{"z":0,"a":""},{"page":""}],"extra":null});
+    value["rows"][0]["a"] = Value::String(text);
+    value["rows"][1]["page"] = Value::String(spare);
+    let result =
+        ToolResult::ok("fixture".into(), "ready").with_content(vec![ToolContent::Json { value }]);
+    let row = CanonicalMessage::new(MessageRole::Tool, vec![ContentPart::ToolResult { result }]);
+    let expected = serde_json::to_vec(&serde_json::to_value(&row).unwrap()).unwrap();
+    let mut reply = serde_json::json!({"messages":[]});
+    restore_messages(&mut reply, (vec![row], &["messages"], "missing")).unwrap();
+    assert!(serde_json::to_vec(&reply["messages"][0]).unwrap() == expected);
+    let value =
+        &reply["messages"][0]["parts"][0]["payload"]["ToolResult"]["result"]["content"][0]["value"];
+    assert_eq!(value["rows"][0]["a"].as_str().unwrap().as_ptr(), ptr);
+    let Value::String(rebuilt) = &value["rows"][1]["page"] else {
+        panic!("missing string")
+    };
+    assert_ne!(rebuilt.as_ptr(), spare_ptr);
+    assert_eq!(rebuilt.len(), rebuilt.capacity());
+}
+
+#[test]
+fn structured_tool_walk_does_not_scan_past_the_bound_or_skip_direct_leaves() {
+    let mut value = serde_json::json!({"array": vec![0; 768], "direct":null});
+    value["array"][767] = Value::String("later".repeat(2048));
+    value["direct"] = Value::String("root".repeat(2048));
+    // A separate nested array proves the limit stops the deep traversal.
+    let mut array = serde_json::json!(vec![0; 768]);
+    array[767] = Value::String("later".repeat(2048));
+    assert!(CompactJsonText::take_tool_content(&mut array).is_none());
+    let moved = CompactJsonText::take_tool_content(&mut value);
+    assert!(moved.is_some());
+    assert_eq!(value["direct"], "");
+    assert_eq!(value["array"][767].as_str().unwrap().len(), 5 * 2048);
+
+    let mut deep = Value::String("depth-limited".repeat(1024));
+    for _ in 0..=MAX_TOOL_JSON_NESTING {
+        deep = Value::Array(vec![deep]);
+    }
+    assert!(CompactJsonText::take_tool_content(&mut deep).is_none());
 }

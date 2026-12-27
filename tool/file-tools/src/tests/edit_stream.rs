@@ -27,6 +27,34 @@ fn edit_file_counts_original_nonoverlapping_matches_and_utf8_bytes() {
 }
 
 #[test]
+fn edit_file_preserves_output_across_the_saved_match_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide.txt");
+    let gap = "α🦀 block\r\n".repeat(460);
+    for count in [1, 2, 31, 32, 33, 64] {
+        let input = (gap.clone() + "旧旧\r\n").repeat(count) + "tail\r";
+        for replacement in ["", "replacement-旧旧🧪"] {
+            let expected = input.replace("旧旧", replacement);
+            std::fs::write(&path, &input).unwrap();
+            let result = invoke(
+                &EditFileTool,
+                dir.path(),
+                json!({
+                    "path": "wide.txt",
+                    "old_string": "旧旧",
+                    "new_string": replacement,
+                    "replace_all": true
+                }),
+            );
+            assert_eq!(result["ok"], true, "count {count}: {result}");
+            assert_eq!(result["metadata"]["replacements"], count);
+            assert_eq!(result["metadata"]["bytes_written"], expected.len());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn edit_file_rejects_ambiguous_edits_without_replacing_the_target() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("edit.txt");
@@ -91,4 +119,42 @@ fn sparse_shrinking_edit_does_not_build_another_full_file() {
     assert_eq!(dense["ok"], true, "{dense}");
     assert!(std::fs::read_to_string(&path).unwrap() == dense_expected);
     assert_eq!(MATERIALIZED_EDIT_BYTES.get(), dense_expected.len());
+}
+
+#[test]
+fn large_dense_edits_reuse_the_input_allocation() {
+    use crate::edit::MATERIALIZED_EDIT_BYTES;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dense.txt");
+    for (part, needle, replacement) in [
+        ("α₀\r\nx\0xxyx\n", "x", ""),
+        (
+            "/// λ🌲 original identifier = α; keep this\r\n",
+            "identifier",
+            "field",
+        ),
+        (
+            "/// λ🌲 оригинал = α; everything else stays\r\n",
+            "оригинал",
+            "пример α",
+        ),
+        ("/// λ🌲 aaaa = α; unchanged data remains\r\n", "aaaa", "aa"),
+    ] {
+        let input = part.repeat(36_000);
+        let expected = input.replace(needle, replacement);
+        let count = input.matches(needle).count();
+        std::fs::write(&path, &input).unwrap();
+        MATERIALIZED_EDIT_BYTES.set(0);
+        let result = invoke(
+            &EditFileTool,
+            dir.path(),
+            json!({"path":"dense.txt","old_string":needle,"new_string":replacement,"replace_all":true}),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["metadata"]["replacements"], count);
+        assert_eq!(result["metadata"]["bytes_written"], expected.len());
+        assert!(std::fs::read_to_string(&path).unwrap() == expected);
+        assert_eq!(MATERIALIZED_EDIT_BYTES.get(), 0, "needle {needle:?}");
+    }
 }

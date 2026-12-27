@@ -1,6 +1,6 @@
 //! `list_dir` tool: показывает содержимое директории внутри workspace.
 
-use std::{collections::BinaryHeap, io, path::Path};
+use std::{collections::BinaryHeap, fmt::Write as _, io, path::Path};
 
 use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut};
 use serde_json::{Value, json};
@@ -153,7 +153,9 @@ impl ToolModule for ListDirTool {
                 rows
             }
         };
-        let Some((output, returned)) = render_listing(rows, count, || host.is_cancelled())? else {
+        let Some((output, returned, encoded_bytes)) =
+            render_listing(rows, count, || host.is_cancelled())?
+        else {
             return canceled();
         };
         if host.is_cancelled()? {
@@ -167,7 +169,7 @@ impl ToolModule for ListDirTool {
             result_metadata["returned_entries"] = json!(returned);
             result_metadata["truncated"] = json!(true);
         }
-        ok_result(&call.id, &call.name, output, result_metadata)
+        encode_listing(&call.id, &call.name, output, encoded_bytes, result_metadata)
     }
 }
 
@@ -251,15 +253,15 @@ fn json_body_bytes(text: &str) -> usize {
 }
 
 fn render_listing(
-    rows: Vec<Row>,
+    mut rows: Vec<Row>,
     entry_count: usize,
     mut is_cancelled: impl FnMut() -> Result<bool, ProcessModuleError>,
-) -> Result<Option<(String, usize)>, ProcessModuleError> {
+) -> Result<Option<(String, usize, usize)>, ProcessModuleError> {
     let note = json_body_bytes(TRUNCATION);
     let mut encoded = 2; // JSON string quotes
     let mut raw = 0;
-    let mut prefix = (0, 0);
-    let mut with_note = (0, 0);
+    let mut prefix = (0, 0, 2);
+    let mut with_note = (0, 0, 2 + note);
     for (index, (kind, name)) in rows.iter().enumerate() {
         // Escape-heavy names can require scanning nearly the whole output
         // budget. Do not wait for render completion to observe Stop.
@@ -275,13 +277,16 @@ fn render_listing(
             break;
         }
         raw += kind.len() + 1 + name.len() + new_line;
-        prefix = (index + 1, raw);
-        if encoded + 2 + note <= MAX_JSON_OUTPUT_BYTES {
-            with_note = prefix;
+        prefix = (index + 1, raw, encoded);
+        let annotated = encoded + 2 + note;
+        if annotated <= MAX_JSON_OUTPUT_BYTES {
+            with_note = (index + 1, raw, annotated);
         }
     }
     let truncated = prefix.0 < entry_count;
-    let (returned, bytes) = if truncated { with_note } else { prefix };
+    let (returned, bytes, encoded_bytes) = if truncated { with_note } else { prefix };
+    // Do not retain the omitted filenames alongside the rendered prefix.
+    rows.truncate(returned);
     let mut output = String::with_capacity(
         bytes
             + if truncated {
@@ -290,7 +295,7 @@ fn render_listing(
                 0
             },
     );
-    for (index, (kind, name)) in rows.into_iter().take(returned).enumerate() {
+    for (index, (kind, name)) in rows.into_iter().enumerate() {
         if index != 0 {
             output.push('\n');
         }
@@ -304,7 +309,37 @@ fn render_listing(
         }
         output.push_str(TRUNCATION);
     }
-    Ok(Some((output, returned)))
+    Ok(Some((output, returned, encoded_bytes)))
+}
+
+fn encode_listing(
+    call_id: &str,
+    tool: &str,
+    output: String,
+    encoded_bytes: usize,
+    metadata: Value,
+) -> Result<String, ProcessModuleError> {
+    if encoded_bytes < 64 * 1024 {
+        return ok_result(call_id, tool, output, metadata);
+    }
+    // Keep the SDK's exact field order and metadata. The escaped output size
+    // above already includes its quotes; charge that instead of repeatedly
+    // growing a complete reply while the large listing is still live.
+    const SLOT: &str = "\"output\":\"\"";
+    let shell = ok_result(call_id, tool, String::new(), metadata.clone())?;
+    let mut slots = shell.match_indices(SLOT);
+    let (Some((key, _)), None) = (slots.next(), slots.next()) else {
+        return ok_result(call_id, tool, output, metadata);
+    };
+    // Listing metadata is flat, so the literal is the outer field. Quotes
+    // inside the call ID, tool name and path are escaped by the SDK.
+    let quote = key + SLOT.len() - 2;
+    let mut reply = String::with_capacity(shell.len() - 2 + encoded_bytes);
+    reply.push_str(&shell[..quote]);
+    write!(&mut reply, "{}", Value::String(output)).expect("JSON output to a String");
+    reply.push_str(&shell[quote + 2..]);
+    debug_assert_eq!(reply.len(), shell.len() - 2 + encoded_bytes);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -405,11 +440,12 @@ mod tests {
             .map(|n| ("file", format!("{n:04}: {}", "\"🦀".repeat(44))))
             .collect();
         let expected = rows.clone();
-        let (output, returned) = render_listing(rows, MAX_ENTRIES, || Ok(false))
+        let (output, returned, encoded_bytes) = render_listing(rows, MAX_ENTRIES, || Ok(false))
             .unwrap()
             .unwrap();
         assert!(returned > 0 && returned < MAX_ENTRIES);
         let encoded = serde_json::to_string(&output).unwrap();
+        assert_eq!(encoded.len(), encoded_bytes);
         assert!(encoded.len() <= MAX_JSON_OUTPUT_BYTES);
         assert!(MAX_JSON_OUTPUT_BYTES - encoded.len() < 400);
         let mut output_lines = output.lines();
@@ -418,5 +454,33 @@ mod tests {
         }
         assert_eq!(output_lines.next(), Some(TRUNCATION));
         assert_eq!(output_lines.next(), None);
+    }
+
+    #[test]
+    fn encoded_listing_matches_sdk_for_escaped_and_empty_names() {
+        for (rows, count) in [
+            (vec![], 0),
+            (vec![], 1),
+            (vec![("file", "\"\\\t\r\né蟹".repeat(64))], 1),
+            (
+                (0..MAX_ENTRIES)
+                    .map(|n| ("file", format!("{n:04} {}", "\"\\\t\ré蟹".repeat(20))))
+                    .collect(),
+                MAX_ENTRIES + 1,
+            ),
+        ] {
+            let (output, returned, encoded_bytes) =
+                render_listing(rows, count, || Ok(false)).unwrap().unwrap();
+            assert_eq!(serde_json::to_vec(&output).unwrap().len(), encoded_bytes);
+            let id = "\\\"output\\\":\\\"\\\"";
+            let tool = "list_dir";
+            let metadata = json!({"entry_count": count, "returned_entries": returned, "path": "é蟹\"output\":\"\""});
+            let expected = ok_result(id, tool, output.clone(), metadata.clone()).unwrap();
+            let actual = encode_listing(id, tool, output, encoded_bytes, metadata).unwrap();
+            assert!(actual == expected);
+            if encoded_bytes >= 64 * 1024 {
+                assert_eq!(actual.capacity(), actual.len());
+            }
+        }
     }
 }

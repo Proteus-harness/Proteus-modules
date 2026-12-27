@@ -258,3 +258,60 @@ fn display_budget_counts_lossy_utf8_bytes_not_raw_process_bytes() {
     assert_eq!(result["metadata"]["truncated"], true);
     assert_eq!(result["metadata"]["nested"], json!(["unchanged"]));
 }
+
+fn reference_preview(bytes: &[u8], dropped: usize, budget: usize) -> (String, bool) {
+    let text = if dropped == 0 {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        let (head, tail) = bytes.split_at(SESSION_BUFFER_LIMIT / 2);
+        format!(
+            "{}\n{}\n{}",
+            String::from_utf8_lossy(head),
+            omitted_marker(dropped, bytes.len().saturating_add(dropped)),
+            String::from_utf8_lossy(tail)
+        )
+    };
+    if text.len() <= budget {
+        return (text, false);
+    }
+    let head = text.floor_char_boundary(budget / 2);
+    let tail = text.ceil_char_boundary(text.len() - (budget - budget / 2));
+    (
+        format!(
+            "{}\n{}\n{}",
+            &text[..head],
+            omitted_marker(tail - head, text.len()),
+            &text[tail..]
+        ),
+        true,
+    )
+}
+
+#[test]
+fn preview_matches_flattened_utf8_across_both_omission_marks() {
+    let data = b"a\xc3\xa9\xff\xf0\x9f\x98\x80\xe2\x82z";
+    let mut dropped = vec![b' '; SESSION_BUFFER_LIMIT / 2 - 2];
+    dropped.extend_from_slice(b"\xf0\x9f"); // incomplete before the discarded middle
+    dropped.extend_from_slice(b"\x98\x80"); // leading continuation bytes cannot join the head
+    dropped.extend_from_slice(data);
+    let split = SESSION_BUFFER_LIMIT / 2;
+    for (bytes, dropped) in [(b"".as_slice(), 0), (data.as_slice(), 0), (&dropped, 19)] {
+        for budget in (0..=19).chain([
+            40_000,
+            (split - 1) * 2,
+            split * 2,
+            split * 2 + 3,
+            split * 2 + 80,
+            usize::MAX,
+        ]) {
+            let mut actual = "existing\n".to_owned();
+            let cut = append_preview(&mut actual, bytes, dropped, budget);
+            let (expected, was_cut) = reference_preview(bytes, dropped, budget);
+            assert!(
+                actual.as_bytes() == format!("existing\n{expected}").as_bytes(),
+                "budget {budget}, omitted {dropped}"
+            );
+            assert_eq!(cut, was_cut);
+        }
+    }
+}

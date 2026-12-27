@@ -449,6 +449,59 @@ fn checkpoint_restores_a_full_replacement_before_retry_and_append() {
 }
 
 #[test]
+fn task_receipt_borrows_the_original_prompt_and_restores_it_on_every_exit() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for exit in 0..3 {
+        let mut input = workflow_input(&"Проверь этот текст\n".repeat(8_000));
+        let original = input.task.clone();
+        let prompt = input.task.text.as_ptr() as usize;
+        let history = input.history.as_ptr();
+        let mut host = FakeHost {
+            observe_event: Some(Box::new(move |event| {
+                let Event::TaskReceived { task } = event else {
+                    panic!("unexpected event at the opening boundary");
+                };
+                assert_eq!(task.text.as_ptr() as usize, prompt, "must not copy prompt");
+                assert_eq!(task, &original);
+                match exit {
+                    0 => Ok(()),
+                    1 => Err(ProcessModuleError::new("fixture emit failed")),
+                    _ => panic!("fixture host panicked"),
+                }
+            })),
+            ..Default::default()
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            TurnScaffold::begin_persistent(&mut host, &mut input)
+        }));
+        assert_eq!(input.task.text.as_ptr() as usize, prompt);
+        match exit {
+            0 => {
+                assert!(outcome.unwrap().is_ok());
+                assert!(matches!(
+                    host.events.lock().unwrap().as_slice(),
+                    [Event::TaskReceived { task }] if task == &input.task
+                ));
+            }
+            1 => {
+                let error = outcome.unwrap().err().expect("callback failure preserved");
+                assert_eq!(error.message, "fixture emit failed");
+                assert_eq!(input.history.as_ptr(), history);
+            }
+            _ => {
+                let payload = outcome.err().expect("fixture host unwind");
+                assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"fixture host panicked")
+                );
+                assert_eq!(input.history.as_ptr(), history);
+            }
+        }
+    }
+}
+
+#[test]
 fn rejected_user_anchor_leaves_owned_input_history_untouched() {
     let role = CanonicalMessage::text(MessageRole::Assistant, "continue");
     let text = CanonicalMessage::text(MessageRole::User, "different text");

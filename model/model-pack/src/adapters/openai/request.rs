@@ -517,10 +517,22 @@ pub(super) fn to_openai_input(
                     }
                 }
                 ContentPart::FileRef { path, content } => {
-                    user_item(file_reference_block("input_text", path, content.as_deref()))
+                    // Release each consumed source immediately after adding
+                    // its header; do not pin a second copy for the whole row.
+                    let owned;
+                    let text = if keep_history {
+                        content.as_deref()
+                    } else {
+                        owned = content.take();
+                        owned.as_deref()
+                    };
+                    user_item(file_reference_block("input_text", path, text))
                 }
                 ContentPart::Patch { patch } => {
-                    let block = text_block("output_text", patch.content.clone());
+                    let block = text_block(
+                        "output_text",
+                        history_string(&mut patch.content, keep_history),
+                    );
                     message_item("assistant", vec![block], None, None)
                 }
                 _ => continue,
@@ -594,17 +606,75 @@ fn openai_tool_output(
             result.call_id
         ));
     }
-    let text = if keep_history {
-        result.text_or_status()
-    } else {
-        take_tool_result_text(result)
-    };
+    if keep_history {
+        let text = result.text_or_status();
+        if !supports_image_input {
+            return Ok(Value::String(text));
+        }
+        let images = tool_images(&result.content)
+            .map(|(mime_type, data)| openai_image_block(data_url_parts(mime_type, data).concat()));
+        return Ok(tool_result_content("input_text", text, images));
+    }
+
+    let text = take_tool_result_text(result);
     if !supports_image_input {
         return Ok(Value::String(text));
     }
-    let images = tool_images(&result.content)
-        .map(|(mime_type, data)| openai_image_block(data_url_parts(mime_type, data).concat()));
+    // The status above may describe media and other content. Once rendered,
+    // those sources are no longer needed. Drop each encoded image as soon as
+    // its new data URL exists, rather than retaining every overlapping pair.
+    let images = std::mem::take(&mut result.content)
+        .into_iter()
+        .filter_map(|part| match part {
+            crate::domain::ToolContent::Image { mime_type, data } => Some(openai_image_block(
+                data_url_parts(&mime_type, &data).concat(),
+            )),
+            _ => None,
+        });
     Ok(tool_result_content("input_text", text, images))
+}
+
+#[cfg(test)]
+#[test]
+fn owned_inline_media_retires_sources_after_rendering_the_original_caption() {
+    use crate::domain::{ToolContent, ToolResult};
+
+    let mut result = ToolResult::ok("fixture".into(), "").with_content(vec![
+        ToolContent::Text {
+            text: "шаг 1".into(),
+        },
+        ToolContent::Image {
+            mime_type: "image/png".into(),
+            data: "a".repeat(96 * 1024),
+        },
+        ToolContent::Binary {
+            mime_type: "application/zip".into(),
+            data: "never sent".into(),
+        },
+        ToolContent::Image {
+            mime_type: "image/gif".into(),
+            data: "b".repeat(64 * 1024),
+        },
+    ]);
+    let original = result.clone();
+    let borrowed = openai_tool_output(&mut result, true, true).unwrap();
+    assert_eq!(result, original);
+    assert_eq!(borrowed[0]["text"], original.text_or_status());
+    assert_eq!(borrowed.as_array().unwrap().len(), 3);
+    assert_eq!(
+        borrowed[1]["image_url"],
+        format!("data:image/png;base64,{}", "a".repeat(96 * 1024))
+    );
+    assert_eq!(
+        borrowed[2]["image_url"],
+        format!("data:image/gif;base64,{}", "b".repeat(64 * 1024))
+    );
+    let error = openai_tool_output(&mut result, false, false).unwrap_err();
+    assert!(error.to_string().contains("image input is disabled"));
+    assert_eq!(result, original);
+    let owned = openai_tool_output(&mut result, true, false).unwrap();
+    assert_eq!(owned.to_string(), borrowed.to_string());
+    assert_eq!(result.content.capacity(), 0);
 }
 
 fn openai_image_block(url: String) -> Value {

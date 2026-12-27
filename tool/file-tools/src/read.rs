@@ -133,7 +133,7 @@ impl ToolModule for ReadFileTool {
                         );
                     }
                 };
-            let total_lines = content.lines().count();
+            let total_lines = complete_file_line_count(&content);
             (
                 content,
                 json!({
@@ -152,8 +152,86 @@ impl ToolModule for ReadFileTool {
         if host.is_cancelled()? {
             return canceled();
         }
-        ok_result(&call.id, &call.name, output, metadata)
+        read_result(&call.id, &call.name, output, metadata)
     }
+}
+
+// The SDK's ordinary String formatter grows geometrically. Large file
+// content can fill that allocation exactly, then double it for a final
+// quote. Reserve the unescaped length plus the actual small envelope.
+// Grow escaped replies in smaller steps during the same formatter pass.
+fn read_result(
+    id: &str,
+    name: &str,
+    output: String,
+    metadata: serde_json::Value,
+) -> Result<String, ProcessModuleError> {
+    if output.len() < 128 * 1024 {
+        return ok_result(id, name, output, metadata);
+    }
+    use proteus_contracts::domain::ToolResult;
+    use proteus_json_byte_count::serialized_json_len;
+    use serde_json::{Map, Value};
+
+    let mut metadata = match metadata {
+        Value::Object(entries) => entries,
+        _ => Map::new(),
+    };
+    metadata.insert("tool".to_owned(), Value::from(name));
+    let mut envelope = serde_json::to_value(ToolResult::ok(id.into(), ""))
+        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    envelope["metadata"] = Value::Object(metadata);
+    let shell = serialized_json_len(&envelope)
+        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    let mut reply = ReadReplyBuffer(String::with_capacity(shell + output.len()));
+    envelope["output"] = Value::String(output);
+    write!(reply, "{envelope}").expect("writing JSON into a String is infallible");
+    Ok(reply.0)
+}
+
+struct ReadReplyBuffer(String);
+
+impl std::fmt::Write for ReadReplyBuffer {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let required = self.0.len() + text.len();
+        let capacity = self.0.capacity();
+        if required > capacity {
+            let target = required.max(capacity + capacity / 8);
+            self.0.reserve_exact(target - self.0.len());
+        }
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
+#[test]
+fn large_read_reply_is_exactly_the_sdk_result_with_bounded_growth() {
+    for unit in [
+        "long continuous ascii bytes ",
+        " имя с пробелами 🙂\r\n",
+        "docs \\\"quote\" \t\u{0000}\u{001f}\u{2028}\u{2029}\n",
+    ] {
+        let output = unit.repeat(10_000);
+        let metadata = json!({
+            "path": "code/файл \".txt",
+            "truncated": false,
+            "total_lines": output.lines().count(),
+            "nullable": null,
+        });
+        let id = "call \t🦀";
+        let expected = ok_result(id, "read_file", output.clone(), metadata.clone()).unwrap();
+        let actual = read_result(id, "read_file", output, metadata).unwrap();
+        assert!(actual == expected);
+        assert!(actual.capacity() <= actual.len() + actual.len() / 8);
+    }
+}
+
+fn complete_file_line_count(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    // CRLF is one line ending; a nonempty tail without LF is one more line.
+    // Count all delimiters in bulk without finding and stripping each line.
+    memchr::memchr_iter(b'\n', bytes).count()
+        + usize::from(bytes.last().is_some_and(|&last| last != b'\n'))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -312,7 +390,7 @@ fn render_read_output_streaming_cancellable(
 
 #[cfg(test)]
 thread_local! {
-    static PEAK_SELECTED_LINE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PEAK_SELECTED_PREFIX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RANGE_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FULL_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -327,10 +405,9 @@ fn render_range(
     let mut scanned_lines = 0usize;
     let mut scanned_bytes = 0u64;
     let mut returned = 0usize;
-    let mut output = String::new();
+    let mut output = Vec::new();
     let mut separator = "";
     let mut prefix = String::new();
-    let mut line = Vec::new();
     let truncation_reason = loop {
         if returned >= limit {
             // Do not read a new buffer merely to discover a total after the
@@ -366,55 +443,66 @@ fn render_range(
         }
         let available = (MAX_READ_FILE_BYTES as usize)
             .saturating_sub(output.len() + prefix.len() + separator.len());
-        line.clear();
+        let start = output.len();
+        let content_start = start + prefix.len() + separator.len();
         // Keep at most the returnable prefix plus both possible delimiter
-        // bytes. The rest of this line still counts toward the same scan cap.
+        // bytes. Read it directly into the response buffer, not a second Vec
+        // that could retain 2 MiB alongside the returned text.
         let retained_limit = allowance.min(available as u64 + 2);
-        let prefix_read = reader
-            .by_ref()
-            .take(retained_limit)
-            .read_until(b'\n', &mut line)
-            .map_err(read_error)?;
+        let (prefix_read, ends_with_lf) = if available == 0 {
+            // None of this row fits, but preserve EOF, scan errors and Stop.
+            let mut probe = Vec::with_capacity(2);
+            let bytes = reader
+                .by_ref()
+                .take(retained_limit)
+                .read_until(b'\n', &mut probe)
+                .map_err(read_error)?;
+            (bytes, probe.ends_with(b"\n"))
+        } else {
+            reserve_range_output(&mut output, separator.len() + prefix.len());
+            output.extend_from_slice(separator.as_bytes());
+            output.extend_from_slice(prefix.as_bytes());
+            let bytes = append_range_prefix(&mut reader, retained_limit as usize, &mut output)
+                .map_err(read_error)?;
+            (bytes, output[content_start..].ends_with(b"\n"))
+        };
         let (skipped, complete) = if prefix_read as u64 == retained_limit
             && retained_limit < allowance
-            && !line.ends_with(b"\n")
+            && !ends_with_lf
         {
             let (bytes, _, complete) =
                 skip_range_lines(&mut reader, (allowance - retained_limit) as usize, 1)
                     .map_err(read_error)?;
             (bytes, complete)
         } else {
-            (0, line.ends_with(b"\n") || (prefix_read as u64) < allowance)
+            (0, ends_with_lf || (prefix_read as u64) < allowance)
         };
         #[cfg(test)]
-        PEAK_SELECTED_LINE.with(|peak| peak.set(peak.get().max(line.len())));
+        PEAK_SELECTED_PREFIX.with(|peak| peak.set(peak.get().max(prefix_read)));
         let read = prefix_read + skipped;
         scanned_bytes += read as u64;
         if read == 0 {
+            // Delimiters between selected lines must not be kept on EOF.
+            output.truncate(start);
             break None;
         }
         scanned_lines += 1;
-        let line_ending = if line.ends_with(b"\n") {
-            line.pop();
-            if line.ends_with(b"\r") {
-                line.pop();
-                "\r\n"
-            } else {
-                "\n"
-            }
-        } else {
-            ""
-        };
         if available == 0 {
             break Some("output_budget");
         }
+        let line = &output[content_start..];
+        let (line, line_ending) = match line.strip_suffix(b"\r\n") {
+            Some(line) => (line, "\r\n"),
+            None => match line.strip_suffix(b"\n") {
+                Some(line) => (line, "\n"),
+                None => (line, ""),
+            },
+        };
         let end = line.len().min(available);
         let text = decode_read_bytes(&line[..end], end < line.len() || skipped != 0 || !complete)
             .map_err(|error| format!("invalid UTF-8 in {}: {error}", path.display()))?;
-        let end = text.len();
-        output.push_str(separator);
-        output.push_str(&prefix);
-        output.push_str(text);
+        let truncated = text.len() < line.len() || skipped != 0 || !complete;
+        output.truncate(content_start + text.len());
         returned += 1;
         // Keep the previous selected line's delimiter, not the current one's.
         // Delaying it preserves the existing omission of the final delimiter.
@@ -423,7 +511,7 @@ fn render_range(
         } else {
             line_ending
         };
-        if end < line.len() || skipped != 0 || !complete {
+        if truncated {
             break Some("output_budget");
         }
         // A complete row without LF means read_until already observed EOF.
@@ -441,6 +529,13 @@ fn render_range(
     } else {
         Some(start_line + returned - 1)
     };
+    let output = String::from_utf8(output).map_err(|error| {
+        format!(
+            "invalid UTF-8 in {}: {}",
+            path.display(),
+            error.utf8_error()
+        )
+    })?;
     Ok((
         output,
         json!({
@@ -456,6 +551,46 @@ fn render_range(
             "scanned_bytes": scanned_bytes,
         }),
     ))
+}
+
+// Like read_until, but cap geometric buffer growth near the output budget.
+fn append_range_prefix(
+    reader: &mut impl BufRead,
+    allowance: usize,
+    output: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    let start = output.len();
+    while output.len() - start < allowance {
+        let bytes = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        let bytes = &bytes[..bytes.len().min(allowance - (output.len() - start))];
+        let newline = memchr::memchr(b'\n', bytes);
+        let take = newline.map_or(bytes.len(), |index| index + 1);
+        reserve_range_output(output, take);
+        output.extend_from_slice(&bytes[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok(output.len() - start)
+}
+
+fn reserve_range_output(output: &mut Vec<u8>, additional: usize) {
+    let needed = output.len() + additional;
+    if needed > output.capacity() {
+        let capacity = (output.capacity() * 2)
+            .max(64)
+            .max(needed)
+            .min(MAX_READ_FILE_BYTES as usize + 2);
+        output.reserve_exact(capacity - output.len());
+    }
 }
 
 /// Skip complete prefix lines without retaining them. If the first line
@@ -479,9 +614,22 @@ fn skip_range_lines(
         // the scan budget and the per-line maximum for each completed row.
         let bytes = &available[..available.len().min(allowance - read)];
         let (rows, delimiter) = if read == 0 && row_limit > 1 {
-            memchr::memchr_iter(b'\n', bytes)
-                .take(row_limit)
-                .fold((0, None), |(rows, _), end| (rows + 1, Some(end)))
+            if row_limit >= bytes.len() {
+                // A far-away range cannot start inside this buffer. Only
+                // the count and the final delimiter are needed; leave any
+                // unfinished row for the same per-line budget next time.
+                match memchr::memrchr(b'\n', bytes) {
+                    Some(end) => (
+                        1 + memchr::memchr_iter(b'\n', &bytes[..end]).count(),
+                        Some(end),
+                    ),
+                    None => (0, None),
+                }
+            } else {
+                memchr::memchr_iter(b'\n', bytes)
+                    .take(row_limit)
+                    .fold((0, None), |(rows, _), end| (rows + 1, Some(end)))
+            }
         } else {
             let end = memchr::memchr(b'\n', bytes);
             (usize::from(end.is_some()), end)

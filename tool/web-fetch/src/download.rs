@@ -65,19 +65,19 @@ async fn read<F: Future<Output = Result<Response>>>(
             response.status().as_u16()
         );
         let mime = media_type(&response)?;
+        let length = response.content_length();
         ensure!(
-            response
-                .content_length()
-                .is_none_or(|size| size <= MAX_BYTES as u64),
+            length.is_none_or(|size| size <= MAX_BYTES as u64),
             "document exceeds 2 MiB"
         );
+        let length_hint = length.unwrap_or(MAX_BYTES as u64) as usize;
         let mut data = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| anyhow!("incomplete response body"))?
         {
-            append_chunk(&mut data, &chunk)?;
+            append_chunk(&mut data, &chunk, length_hint)?;
         }
         // Conversion is CPU work. Keep the deadline and cancellation future
         // pollable while parsing a bounded, untrusted document.
@@ -115,21 +115,27 @@ async fn blocking_render(render: impl FnOnce() -> Result<Page> + Send + 'static)
     .map_err(|_| anyhow!("document conversion failed"))?
 }
 
-fn append_chunk(data: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+fn append_chunk(data: &mut Vec<u8>, chunk: &[u8], length_hint: usize) -> Result<()> {
     ensure!(
         chunk.len() <= MAX_BYTES - data.len(),
         "document exceeds 2 MiB"
     );
     let needed = data.len() + chunk.len();
     if needed > data.capacity() {
-        // Keep amortized growth without reserving beyond the accepted
-        // document size when a late chunk crosses the final growth step.
+        // Keep geometric growth, but do not double past a known final
+        // size. Never reserve solely because a response advertised a length.
+        // A contradicted hint cannot turn reads into per-chunk reallocations.
+        let ceiling = if needed <= length_hint {
+            length_hint
+        } else {
+            MAX_BYTES
+        };
         let capacity = data
             .capacity()
             .saturating_mul(2)
             .max(8)
-            .max(needed)
-            .min(MAX_BYTES);
+            .min(ceiling)
+            .max(needed);
         data.reserve_exact(capacity - data.len());
     }
     data.extend_from_slice(chunk);

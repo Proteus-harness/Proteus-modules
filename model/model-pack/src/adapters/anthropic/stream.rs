@@ -1,3 +1,6 @@
+mod delta_frame;
+
+use delta_frame::{BlockDelta, DeltaFrame};
 use serde_json::Value;
 
 use super::sanitize::DsmlStreamFilter;
@@ -79,10 +82,16 @@ impl AnthropicStreamState {
         event_type: &str,
         data: String,
     ) -> Option<ModelStreamEvent> {
+        if event_type == "content_block_delta" {
+            let frame = DeltaFrame::parse(&data);
+            drop(data);
+            return match frame {
+                Ok(frame) => self.delta(frame.index, frame.delta?),
+                Err(_) => Some(malformed_frame()),
+            };
+        }
         let Ok(mut parsed) = serde_json::from_str::<Value>(&data) else {
-            return Some(ModelStreamEvent::Error {
-                failure: ModelFailure::other("malformed Anthropic SSE JSON"),
-            });
+            return Some(malformed_frame());
         };
         // Parsed strings are owned. Release the frame before growing text,
         // thinking or tool buffers; routing still uses the SSE event name.
@@ -95,7 +104,6 @@ impl AnthropicStreamState {
             "content_block_start" => {
                 self.start_block(block_index(&parsed), parsed.get_mut("content_block")?)
             }
-            "content_block_delta" => self.delta(block_index(&parsed), parsed.get_mut("delta")?),
             "content_block_stop" => {
                 self.update_text(block_index(&parsed), DsmlStreamFilter::finish)
             }
@@ -159,28 +167,29 @@ impl AnthropicStreamState {
         self.update_text(index, |filter| filter.filter(text))
     }
 
-    fn delta(&mut self, index: usize, delta: &mut Value) -> Option<ModelStreamEvent> {
-        let kind = delta.get("type")?.as_str()?;
-        if kind == "text_delta" {
-            let text = take_string(delta, "text").unwrap_or_default();
+    fn delta(&mut self, index: usize, delta: BlockDelta) -> Option<ModelStreamEvent> {
+        if let BlockDelta::Text(text) = delta {
             return self.update_text(index, |filter| filter.filter(text));
         }
-        match (kind, self.blocks.get_mut(index)?) {
-            ("thinking_delta", AnthropicBlock::Thinking { text: buf, .. }) => {
-                let text = take_string(delta, "thinking").filter(|text| !text.is_empty())?;
+        match (delta, self.blocks.get_mut(index)?) {
+            (BlockDelta::Thinking(text), AnthropicBlock::Thinking { text: buf, .. })
+                if !text.is_empty() =>
+            {
                 buf.push_str(&text);
                 Some(ModelStreamEvent::ReasoningSummaryDelta { text })
             }
-            ("signature_delta", AnthropicBlock::Thinking { signature, .. }) => {
-                let part = take_string(delta, "signature").filter(|part| !part.is_empty())?;
+            (BlockDelta::Signature(part), AnthropicBlock::Thinking { signature, .. })
+                if !part.is_empty() =>
+            {
                 match signature {
                     Some(sig) => sig.push_str(&part),
                     None => *signature = Some(part),
                 }
                 None
             }
-            ("input_json_delta", AnthropicBlock::ToolUse { id, input, .. }) => {
-                let partial = take_string(delta, "partial_json").filter(|part| !part.is_empty())?;
+            (BlockDelta::ToolInput(partial), AnthropicBlock::ToolUse { id, input, .. })
+                if !partial.is_empty() =>
+            {
                 match input {
                     ToolInput::Initial(initial) => {
                         // Release the start input before copying the first nonempty fragment.
@@ -279,6 +288,12 @@ impl AnthropicStreamState {
         let mut resp = CanonicalModelResponse::new(message, tool_calls, finish_reason);
         resp.usage = std::mem::take(&mut self.usage).into_token_usage();
         ModelStreamEvent::Response { response: resp }
+    }
+}
+
+fn malformed_frame() -> ModelStreamEvent {
+    ModelStreamEvent::Error {
+        failure: ModelFailure::other("malformed Anthropic SSE JSON"),
     }
 }
 

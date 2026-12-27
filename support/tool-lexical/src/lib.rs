@@ -1,6 +1,6 @@
 //! Pure lexical ranking for tool metadata. Callers own eligibility and priority.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, cell::Cell, collections::HashSet};
 
 use proteus_contracts::domain::ToolSpec;
 use serde_json::Value;
@@ -39,6 +39,149 @@ fn collect_matches<'q>(value: &str, query: &'q HashSet<String>, matched: &mut Ha
             }
         }
     }
+}
+
+fn remember_match<'q>(word: &str, query: &'q HashSet<String>, matched: &mut HashSet<&'q str>) {
+    if let Some(term) = query.get(word) {
+        #[cfg(test)]
+        if matched.capacity() == 0 {
+            FRESH_MATCH_TABLES.update(|n| n + 1);
+        }
+        matched.insert(term.as_str());
+    }
+}
+
+struct SchemaWords<'a, 'q> {
+    query: &'q HashSet<String>,
+    matched: &'a mut HashSet<&'q str>,
+    // A compact hint only; long query terms still have the normal path.
+    lengths: u64,
+    max_len: usize,
+    lowercase: String,
+}
+
+fn schema_is_ascii(schema: &Value) -> bool {
+    match schema {
+        Value::String(text) => text.is_ascii(),
+        Value::Array(values) => values.iter().all(schema_is_ascii),
+        Value::Object(fields) => fields
+            .iter()
+            .all(|(key, value)| key.is_ascii() && schema_is_ascii(value)),
+        _ => true,
+    }
+}
+
+impl SchemaWords<'_, '_> {
+    fn visit(&mut self, value: &Value) {
+        match value {
+            Value::String(value) => self.string(value),
+            Value::Number(value) => self.ascii(&value.to_string()),
+            Value::Bool(value) => remember_match(
+                if *value { "true" } else { "false" },
+                self.query,
+                self.matched,
+            ),
+            Value::Null => remember_match("null", self.query, self.matched),
+            Value::Array(values) => {
+                for value in values {
+                    self.visit(value);
+                    if self.complete() {
+                        break;
+                    }
+                }
+            }
+            Value::Object(values) => {
+                for (key, value) in values {
+                    self.string(key);
+                    if self.complete() {
+                        break;
+                    }
+                    self.visit(value);
+                    if self.complete() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.matched.len() == self.query.len()
+    }
+
+    fn string(&mut self, value: &str) {
+        // JSON quotes and structural punctuation separate adjacent words,
+        // so ordinary ASCII fields can be searched without serialization.
+        let escape = Cell::new(false);
+        for word in value.split(|ch: char| {
+            if ch < ' ' || matches!(ch, '"' | '\\') {
+                escape.set(true);
+            }
+            !ch.is_ascii_alphanumeric() && ch != '_'
+        }) {
+            if escape.get() {
+                // Escape letters participate in the compact JSON vocabulary.
+                // Render only this field, not the whole schema. Completed
+                // words before its first escape are still valid.
+                self.ascii(&serde_json::to_string(value).expect("JSON string serialization"));
+                break;
+            }
+            self.word(word);
+            if self.complete() {
+                break;
+            }
+        }
+    }
+
+    fn ascii(&mut self, value: &str) {
+        for word in words(value) {
+            self.word(word);
+            if self.complete() {
+                break;
+            }
+        }
+    }
+
+    fn word(&mut self, word: &str) {
+        if word.len() <= 2
+            || word.len() > self.max_len
+            || self.lengths & (1 << word.len().min(63)) == 0
+        {
+            return;
+        }
+        let word = if word.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            self.lowercase.clear();
+            self.lowercase
+                .extend(word.bytes().map(|byte| byte.to_ascii_lowercase() as char));
+            self.lowercase.as_str()
+        } else {
+            word
+        };
+        remember_match(word, self.query, self.matched);
+    }
+}
+
+fn collect_schema_matches<'q>(
+    schema: &Value,
+    query: &'q HashSet<String>,
+    matched: &mut HashSet<&'q str>,
+) {
+    // A non-ASCII field can require contextual Unicode lowercasing. Detect
+    // it without tokenizing preceding fields, then use the stock renderer.
+    if !schema_is_ascii(schema) {
+        collect_matches(&schema.to_string(), query, matched);
+        return;
+    }
+    SchemaWords {
+        query,
+        matched,
+        lengths: query
+            .iter()
+            .fold(0, |lengths, word| lengths | (1 << word.len().min(63))),
+        max_len: query.iter().map(String::len).max().unwrap_or_default(),
+        lowercase: String::new(),
+    }
+    .visit(schema);
 }
 
 fn collect_metadata_matches<'q>(
@@ -88,7 +231,9 @@ pub fn score(tool: &ToolSpec, query_terms: &HashSet<String>, weights: [f32; 3]) 
     };
     let mut score = overlap(&tool.name) * weights[0];
     score += overlap(&tool.description) * weights[1];
-    score += overlap(&tool.input_schema.to_string()) * weights[2];
+    matched.clear();
+    collect_schema_matches(&tool.input_schema, query_terms, &mut matched);
+    score += matched.len() as f32 * weights[2];
 
     matched.clear();
     collect_metadata_matches(&tool.metadata, query_terms, &mut matched);
@@ -135,4 +280,22 @@ fn ranking_reuses_match_table_without_sharing_hits_across_fields() {
     // 1 name match, 2 distinct description, 2 schema and 2 metadata.
     assert_eq!(score(&tool, &terms, [6.0, 2.0, 1.0]), 16.0);
     assert_eq!(FRESH_MATCH_TABLES.get(), 1);
+}
+
+#[test]
+fn schema_score_keeps_compact_json_words_and_unicode_context() {
+    use serde_json::json;
+
+    let query = tokenize("alpha nquoted u0000code null false true 12345 a_b zeta ος field");
+    for schema in [
+        json!({"field":["A_B Alpha\nQUOTED", "x\0Code", false, true, null, 12345, "zeta"]}),
+        json!({"A_B α":["Alpha\nQUOTED", "ΟΣ", "ZETA", "x\0Code", null, 12345]}),
+        json!({"one": {"ALPHA":"quoted", "zeta\"field":"a_b"}, "empty":[]}),
+    ] {
+        let mut exact = HashSet::new();
+        collect_matches(&schema.to_string(), &query, &mut exact);
+        let mut projected = HashSet::new();
+        collect_schema_matches(&schema, &query, &mut projected);
+        assert_eq!(projected, exact, "schema {schema}");
+    }
 }

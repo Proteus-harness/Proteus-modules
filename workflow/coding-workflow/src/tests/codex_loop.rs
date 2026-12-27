@@ -8,12 +8,15 @@ fn compaction_can_retain_only_the_exact_body_of_an_opening_reference() {
     };
     for tamper in [false, true] {
         let mut input = workflow_input("continue");
-        let mut original = CanonicalMessage::text(MessageRole::Assistant, "restored");
-        let hash = HistoryRowIdentity::from_message(&original).unwrap().sha256;
-        let stub = CanonicalMessage::new(MessageRole::Assistant, vec![])
-            .with_id(original.id)
-            .with_metadata(json!({(HISTORY_REF_KEY): hash}));
-        input.history.insert(0, stub);
+        let first = CanonicalMessage::text(MessageRole::Assistant, "restored first");
+        let mut original = CanonicalMessage::text(MessageRole::Assistant, "restored second");
+        for (index, row) in [&first, &original].into_iter().enumerate() {
+            let hash = HistoryRowIdentity::from_message(row).unwrap().sha256;
+            let stub = CanonicalMessage::new(MessageRole::Assistant, vec![])
+                .with_id(row.id)
+                .with_metadata(json!({(HISTORY_REF_KEY): hash}));
+            input.history.insert(index, stub);
+        }
         if tamper {
             original.parts[0].payload = ContentPart::Text {
                 text: "changed".into(),
@@ -21,16 +24,19 @@ fn compaction_can_retain_only_the_exact_body_of_an_opening_reference() {
         }
         let mut host =
             FakeHost::default().with_compaction_outputs(vec![ContextPreparationOutput::changed(
-                vec![original.clone()],
+                vec![first.clone(), original.clone()],
                 Some("compacted".into()),
             )]);
         let result = CodingCodexLoopWorkflow.run(input, &mut host);
         if tamper {
-            assert!(result.is_err());
+            let failure = result.unwrap_err();
+            assert_eq!(failure.message, "compaction changed an archived message");
+            assert!(failure.history.is_none());
             assert!(host.checkpoints.lock().unwrap().is_empty());
             assert!(host.requests.lock().unwrap().is_empty());
         } else {
-            assert_eq!(result.unwrap().history_replacement.unwrap()[0], original);
+            let replacement = result.unwrap().history_replacement.unwrap();
+            assert_eq!(replacement[..2], [first, original]);
         }
     }
 }
@@ -614,6 +620,45 @@ fn codex_loop_checkpoints_terminal_history_once_after_the_response() {
         assert_eq!(final_history.new_messages, output.new_messages);
         assert_eq!(final_history.compactions, output.compactions);
     }
+}
+
+#[test]
+fn streamed_terminal_duplicate_reuses_only_the_final_text_allocation() {
+    use proteus_contracts::contracts::WorkflowModelStreamItem;
+
+    let terminal_content = "final λ 🌲\r\n"
+        .repeat(100_000)
+        .into_boxed_str()
+        .into_string();
+    let pointer = terminal_content.as_ptr();
+    let terminal = CanonicalMessage::text(MessageRole::Assistant, terminal_content);
+    let streamed = CanonicalMessage::text(MessageRole::Assistant, "earlier immutable result")
+        .with_id(terminal.id);
+    let reasoning_tail = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![ContentPart::ReasoningSummary {
+            text: "not the final text".to_owned(),
+        }],
+    );
+    let input = workflow_input("finish");
+    let mut host = FakeHost::with_responses(vec![CanonicalModelResponse::from_messages(
+        vec![terminal, reasoning_tail.clone()],
+        Vec::new(),
+        FinishReason::Stop,
+    )]);
+    host.checkpoint_prefix = Some(input.history.clone());
+    host.stream_items
+        .lock()
+        .unwrap()
+        .push_back(WorkflowModelStreamItem::MessageCompleted {
+            message: streamed.clone(),
+        });
+
+    let output = CodingCodexLoopWorkflow.run(input, &mut host).unwrap();
+    assert_eq!(output.output.text, "final λ 🌲\r\n".repeat(100_000));
+    assert_eq!(output.output.text.as_ptr(), pointer);
+    assert_eq!(output.new_messages, [streamed, reasoning_tail]);
+    assert_eq!(host.checkpoints.lock().unwrap().len(), 2);
 }
 
 #[test]

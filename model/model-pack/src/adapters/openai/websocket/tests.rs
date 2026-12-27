@@ -477,15 +477,63 @@ async fn expiry_after_progress_returns_to_checkpoint_owner_without_cooldown_or_w
 #[test]
 fn expiration_requires_a_matching_error_envelope() {
     let notice = "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.";
-    assert!(connection_limit(
-        &json!({"type":"error","error":{"message":notice}}).to_string()
+    let is_expiry = |event: Value| connection_limit(&event.to_string(), &event);
+    assert!(is_expiry(
+        json!({"type":"error","error":{"message":notice}})
     ));
-    assert!(connection_limit(&json!({"type":"response.failed","response":{"error":{"code":"websocket_connection_limit_reached"}}}).to_string()));
+    assert!(is_expiry(
+        json!({"type":"response.failed","response":{"error":{"code":"websocket_connection_limit_reached"}}})
+    ));
+    assert!(!is_expiry(
+        json!({"type":"error","error":{"code":"rate_limit_exceeded","message":notice}})
+    ));
+    assert!(!is_expiry(
+        json!({"type":"response.completed","response":{"output":[notice]}})
+    ));
+    let escaped = r#"{"type":"error","error":{"code":"websocket_connection_limit_\u0072eached"}}"#;
     assert!(!connection_limit(
-        &json!({"type":"error","error":{"code":"rate_limit_exceeded","message":notice}})
-            .to_string()
+        escaped,
+        &serde_json::from_str(escaped).unwrap()
     ));
-    assert!(!connection_limit(
-        &json!({"type":"response.completed","response":{"output":[notice]}}).to_string()
+}
+
+#[tokio::test]
+async fn receives_large_unicode_frames_without_reinterpreting_error_words() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = client(&listener);
+    let text = "проверка 🦀 websocket_connection_limit_reached previous_response_not_found "
+        .repeat(16 * 1024);
+    let expected = text.clone();
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        next(&mut socket).await;
+        // Keep the prior tolerant handling of malformed provider events.
+        socket.send(Message::Text("{".into())).await.unwrap();
+        let delta = json!({"type":"response.output_text.delta", "delta":text, "output_index":0});
+        socket
+            .send(Message::Text(delta.to_string().into()))
+            .await
+            .unwrap();
+        let final_event = json!({"type":"response.completed","response":{"id":"wide","output":[]}});
+        socket
+            .send(Message::Text(final_event.to_string().into()))
+            .await
+            .unwrap();
+    });
+    let mut response = client.stream(request()).await.unwrap();
+    let Some(Ok(ModelStreamEvent::TextDelta { text, .. })) = response.next().await else {
+        panic!("expected a text delta");
+    };
+    assert!(text == expected);
+    let Some(Ok(ModelStreamEvent::Response { response: done })) = response.next().await else {
+        panic!("expected the repaired terminal response");
+    };
+    assert_eq!(done.messages.len(), 1);
+    assert!(matches!(&done.messages[0].parts[0].payload,
+        crate::model_standard::ContentPart::Text { text } if text == &expected
     ));
+    assert!(response.next().await.is_none());
+    server.await.unwrap();
 }

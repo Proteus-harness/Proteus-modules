@@ -1,4 +1,17 @@
 use super::*;
+
+#[test]
+fn complete_file_count_matches_lines_for_mixed_boundaries() {
+    let segments = ["", "a", "\n", "\r", "\r\n", "🦀\u{2028}"];
+    for mut pattern in 0..segments.len().pow(5) {
+        let mut text = String::new();
+        for _ in 0..5 {
+            text.push_str(segments[pattern % segments.len()]);
+            pattern /= segments.len();
+        }
+        assert_eq!(complete_file_line_count(&text), text.lines().count());
+    }
+}
 use std::io::Cursor;
 
 #[test]

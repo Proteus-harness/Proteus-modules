@@ -22,10 +22,10 @@ fn apply_patch(input: &str, workspace_root: &Path) -> Result<String, String> {
 }
 
 #[derive(Debug)]
-enum PatchOperation {
+enum PatchOperation<'a> {
     Add {
         path: PathBuf,
-        lines: Vec<String>,
+        content: AddedText<'a>,
     },
     Update {
         path: PathBuf,
@@ -50,36 +50,63 @@ enum HunkLine {
     Add(String),
 }
 
+/// A fully validated run of '+' lines. Borrow the original patch bytes
+/// through planning; materialize the LF file body only once when applying.
+#[derive(Debug)]
+struct AddedText<'a> {
+    raw: &'a str,
+    bytes: usize,
+}
+
+impl AddedText<'_> {
+    fn render(&self) -> String {
+        let mut text = String::with_capacity(self.bytes);
+        for raw in self.raw.split_inclusive('\n') {
+            let line = patch_line(raw);
+            text.push_str(line.strip_prefix('+').expect("add line was validated"));
+            text.push('\n');
+        }
+        text
+    }
+}
+
 struct PatchParser<'a> {
-    lines: Vec<&'a str>,
-    index: usize,
+    input: &'a str,
+    lines: std::iter::Peekable<std::str::SplitInclusive<'a, char>>,
+    offset: usize,
 }
 
 impl<'a> PatchParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
-            lines: input
-                .lines()
-                .map(|line| line.strip_suffix('\r').unwrap_or(line))
-                .collect(),
-            index: 0,
+            input,
+            lines: input.split_inclusive('\n').peekable(),
+            offset: 0,
         }
     }
 
     fn next(&mut self) -> Option<&'a str> {
-        let line = self.lines.get(self.index).copied();
-        if line.is_some() {
-            self.index += 1;
-        }
-        line
+        let raw = self.lines.next()?;
+        self.offset += raw.len();
+        Some(patch_line(raw))
     }
 
-    fn peek(&self) -> Option<&'a str> {
-        self.lines.get(self.index).copied()
+    fn peek(&mut self) -> Option<&'a str> {
+        self.lines.peek().copied().map(patch_line)
     }
 }
 
-fn parse_patch(input: &str) -> Result<Vec<PatchOperation>, String> {
+fn patch_line(raw: &str) -> &str {
+    // str::lines strips a CRLF delimiter (not a lone CR) and the legacy
+    // direct parser then strips one further trailing CR.
+    let line = match raw.strip_suffix('\n') {
+        Some(line) => line.strip_suffix('\r').unwrap_or(line),
+        None => raw,
+    };
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn parse_patch(input: &str) -> Result<Vec<PatchOperation<'_>>, String> {
     let mut parser = PatchParser::new(input);
     match parser.next() {
         Some("*** Begin Patch") => {}
@@ -136,30 +163,42 @@ fn parse_patch(input: &str) -> Result<Vec<PatchOperation>, String> {
     Ok(operations)
 }
 
-fn parse_add_file(parser: &mut PatchParser<'_>, path: &str) -> Result<PatchOperation, String> {
-    let mut lines = Vec::new();
+fn parse_add_file<'a>(
+    parser: &mut PatchParser<'a>,
+    path: &str,
+) -> Result<PatchOperation<'a>, String> {
+    let start = parser.offset;
+    let mut bytes = 0;
     while let Some(line) = parser.peek() {
         if line == "*** End Patch" || is_file_header(line) {
             break;
         }
-        let line = parser.next().expect("peeked line exists");
         let Some(content) = line.strip_prefix('+') else {
             return Err("add file lines must start with '+'".to_owned());
         };
-        lines.push(content.to_owned());
+        // Each output LF replaces the '+' byte or a delimiter in the
+        // validated span, so this can never exceed the input byte length.
+        bytes += content.len() + 1;
+        parser.next();
     }
 
-    if lines.is_empty() {
+    if bytes == 0 {
         return Err("add file requires at least one '+' line".to_owned());
     }
 
     Ok(PatchOperation::Add {
         path: parse_patch_path(path)?,
-        lines,
+        content: AddedText {
+            raw: &parser.input[start..parser.offset],
+            bytes,
+        },
     })
 }
 
-fn parse_update_file(parser: &mut PatchParser<'_>, path: &str) -> Result<PatchOperation, String> {
+fn parse_update_file<'a>(
+    parser: &mut PatchParser<'a>,
+    path: &str,
+) -> Result<PatchOperation<'a>, String> {
     let mut move_to = None;
     if let Some(line) = parser.peek()
         && let Some(target) = line.strip_prefix("*** Move to: ")
@@ -215,7 +254,7 @@ fn parse_hunk(parser: &mut PatchParser<'_>) -> Result<Hunk, String> {
             break;
         }
 
-        let line = parser.next().expect("peeked line exists");
+        parser.next();
         let mut chars = line.chars();
         let prefix = chars
             .next()

@@ -125,6 +125,33 @@ fn read_file_rejects_full_read_above_size_limit_but_allows_ranges() {
 }
 
 #[test]
+fn read_file_preserves_counts_and_endings_when_reading_past_many_short_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = "\r\nя\n".repeat(20_000);
+    let tail = "€\r\nконец\r";
+    let content = prefix + tail;
+    std::fs::write(dir.path().join("mixed.txt"), &content).unwrap();
+    let full = invoke(&ReadFileTool, dir.path(), json!({"path": "mixed.txt"}));
+    assert_eq!(full["ok"], true);
+    assert_eq!(full["output"], content);
+    assert_eq!(full["metadata"]["total_lines"], 40_002);
+    assert_eq!(full["metadata"]["returned_lines"], 40_002);
+    assert_eq!(full["metadata"]["truncated"], false);
+
+    let ranged = invoke(
+        &ReadFileTool,
+        dir.path(),
+        json!({"path": "mixed.txt", "start_line": 40_001, "limit": 2}),
+    );
+    assert_eq!(ranged["ok"], true);
+    assert_eq!(ranged["output"], tail);
+    assert_eq!(ranged["metadata"]["scanned_bytes"], content.len());
+    assert_eq!(ranged["metadata"]["total_lines"], 40_002);
+    assert_eq!(ranged["metadata"]["end_line"], 40_002);
+    assert_eq!(ranged["metadata"]["truncated"], false);
+}
+
+#[test]
 fn write_file_creates_file_inside_workspace() {
     let dir = tempfile::tempdir().expect("workspace");
 

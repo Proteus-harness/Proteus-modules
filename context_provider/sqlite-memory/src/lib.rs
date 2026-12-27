@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip};
+use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip, remember_item_view};
 use proteus_contracts::{
     domain::{MemoryItem, MemoryQuery},
     process_module::{ModuleRegistry, ProcessModuleError},
@@ -93,8 +93,8 @@ const DIRECT_METADATA: DirectMetadata = DirectMetadata::SqliteNested(4);
 
 impl memory_adapter::MemoryStore for SqliteMemoryStore {
     fn remember(&self, item: &MemoryItem) -> Result<(), ProcessModuleError> {
-        let saved = if can_skip_metadata_roundtrip(&item.metadata, DIRECT_METADATA) {
-            remember_item(&self.conn, item)
+        let saved = if let Some(view) = remember_item_view(item, DIRECT_METADATA) {
+            remember_fields(&self.conn, view.kind, view.content, &view.metadata)
         } else {
             let payload = serde_json::to_string(item)
                 .map_err(|error| ProcessModuleError::new(error.to_string()))?;
@@ -153,26 +153,45 @@ fn normalize_recall(
         // The DB cursor is already closed. Stop before serializing more long
         // rows, and never return a partially normalized result.
         check_recall(cancelled).map_err(recall_error)?;
-        // Keep the array wrapper: decoding a bare row would alter the legacy
-        // JSON depth boundary for nested metadata.
-        let body = serde_json::to_string(std::slice::from_ref(&*item))
-            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-        let [normalized]: [MemoryItem; 1] = serde_json::from_str(&body).map_err(|error| {
-            ProcessModuleError::new(format!(
-                "failed to decode assembled SQLite memory recall result: {error}"
-            ))
-        })?;
-        *item = normalized;
+        normalize_recalled_item(item)?;
         #[cfg(test)]
         NORMALIZED_RECALL_ROWS.with(|count| count.set(count.get() + 1));
     }
     Ok(items)
 }
 
+fn normalize_recalled_item(item: &mut MemoryItem) -> Result<(), ProcessModuleError> {
+    // The owned UTF-8 fields are unchanged by normalization. Keep them out
+    // of the transient JSON while preserving the metadata's array/row depth.
+    let compact = MemoryItem::new("", "", item.metadata.take());
+    match normalize_recall_wire(&compact) {
+        Ok(normalized) => item.metadata = normalized.metadata,
+        Err(_) => {
+            // For invalid metadata, retry the original envelope so the
+            // exact serde diagnostic still points into the original text.
+            item.metadata = compact.metadata;
+            *item = normalize_recall_wire(item)?;
+        }
+    }
+    Ok(())
+}
+
+fn normalize_recall_wire(item: &MemoryItem) -> Result<MemoryItem, ProcessModuleError> {
+    // A bare row would alter the legacy recursion boundary.
+    let body = serde_json::to_string(std::slice::from_ref(item))
+        .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+    let [normalized]: [MemoryItem; 1] = serde_json::from_str(&body).map_err(|error| {
+        ProcessModuleError::new(format!(
+            "failed to decode assembled SQLite memory recall result: {error}"
+        ))
+    })?;
+    Ok(normalized)
+}
+
 fn remember_impl(conn: &Mutex<Connection>, payload: &str) -> Result<()> {
     let item: MemoryItem =
         serde_json::from_str(payload).with_context(|| "failed to deserialize MemoryItem JSON")?;
-    remember_item(conn, &item)
+    remember_fields(conn, &item.kind, &item.content, &item.metadata)
 }
 
 #[cfg(test)]
@@ -187,18 +206,23 @@ fn observe_local_preparation(conn: &Mutex<Connection>) {
     });
 }
 
-fn remember_item(conn: &Mutex<Connection>, item: &MemoryItem) -> Result<()> {
+fn remember_fields(
+    conn: &Mutex<Connection>,
+    kind: &str,
+    content: &str,
+    metadata: &Value,
+) -> Result<()> {
     let created_at = chrono::Utc::now().timestamp_millis();
     // Only SQLite operations need the shared connection. Serialize the
     // caller-owned note before taking it, even when metadata is large.
     #[cfg(test)]
     observe_local_preparation(conn);
-    let metadata = item.metadata.to_string();
+    let metadata = metadata.to_string();
     let c = conn.lock().map_err(|_| anyhow!("sqlite mutex poisoned"))?;
     c.prepare_cached(
         "INSERT INTO memory_items (kind, content, metadata, created_at) VALUES (?1, ?2, ?3, ?4)",
     )
-    .and_then(|mut stmt| stmt.execute(params![item.kind, item.content, metadata, created_at]))
+    .and_then(|mut stmt| stmt.execute(params![kind, content, metadata, created_at]))
     .with_context(|| "failed to insert memory item")?;
     Ok(())
 }
@@ -434,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn one_numeric_row_does_not_roundtrip_unrelated_text_allocations() {
+    fn numeric_recall_normalizes_metadata_without_replacing_text_allocations() {
         let mut items = Vec::with_capacity(97);
         for i in 0..8 {
             items.push(MemoryItem::new(
@@ -447,7 +471,7 @@ mod tests {
             3,
             MemoryItem::new(
                 "number",
-                "numeric metadata",
+                format!("numeric metadata: {}", "α\n\"note\" 🦀".repeat(80_000)),
                 serde_json::json!({"count": 2}),
             ),
         );
@@ -465,10 +489,34 @@ mod tests {
         );
         assert_eq!(actual.as_ptr(), before);
         for (index, item) in actual.iter().enumerate() {
-            if index != 3 {
-                assert_eq!(item.content.as_ptr(), addresses[index], "row {index}");
+            assert_eq!(item.content.as_ptr(), addresses[index], "row {index}");
+        }
+    }
+
+    #[test]
+    fn invalid_deep_metadata_keeps_the_original_envelope_diagnostic() {
+        let mut rejected = 0;
+        for depth in [1, 100, 124, 125, 126, 127, 128, 130] {
+            let metadata =
+                (0..depth).fold(serde_json::json!(42), |value, _| Value::Array(vec![value]));
+            let mut item = MemoryItem::new("α\n", "a\t\"record\" 🌲".repeat(64), metadata);
+            let expected = normalize_recall_wire(&item);
+            match expected {
+                Ok(normalized) => {
+                    normalize_recalled_item(&mut item).unwrap();
+                    assert_eq!(item, normalized);
+                }
+                Err(error) => {
+                    rejected += 1;
+                    assert_eq!(
+                        normalize_recalled_item(&mut item).unwrap_err().message,
+                        error.message,
+                        "depth {depth}"
+                    );
+                }
             }
         }
+        assert!(rejected > 0);
     }
 
     #[test]
@@ -627,10 +675,34 @@ mod tests {
                 )
             );
         }
+        let long = MemoryItem::new(
+            "fact",
+            format!("needle match {}", "строка\n🦀\"".repeat(16_384)),
+            json!({"score": -0.0, "details": [{"count": 1, "value": 1.2345678901234567}]}),
+        );
+        store.remember(&long).unwrap();
+        remember_impl(&reference, &serde_json::to_string(&long).unwrap()).unwrap();
+        let text_columns = |conn: &Mutex<Connection>| {
+            conn.lock()
+                .unwrap()
+                .query_row(
+                    "SELECT kind, content, metadata FROM memory_items ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(text_columns(&store.conn), text_columns(&reference));
         let last = MemoryItem::new("fact", "lookup fixture phrase", Value::Null);
         store.remember(&last).unwrap();
         remember_impl(&reference, &serde_json::to_string(&last).unwrap()).unwrap();
-        for term in ["", "lookup fixture"] {
+        for term in ["", "lookup fixture", "needle match"] {
             let q = MemoryQuery::new(term, 20);
             assert_eq!(
                 store.recall(&q).unwrap(),

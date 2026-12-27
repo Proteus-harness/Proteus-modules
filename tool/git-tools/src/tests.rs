@@ -122,6 +122,86 @@ fn git_diff_supports_path_filter() {
 }
 
 #[test]
+fn pipe_capture_allocates_at_most_the_limit_but_counts_all_bytes() {
+    let input: Vec<_> = (0..400_000).map(|i| (i % 251) as u8).collect();
+    struct Fragmented<'a> {
+        bytes: &'a [u8],
+        first: bool,
+    }
+    impl Read for Fragmented<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let requested = if std::mem::take(&mut self.first) {
+                4_097
+            } else {
+                buffer.len()
+            };
+            let size = requested.min(buffer.len());
+            self.bytes.read(&mut buffer[..size])
+        }
+    }
+    for limit in [MAX_MAX_BYTES, DEFAULT_MAX_BYTES, 9_990, 30, 7, 1, 0] {
+        for len in [0, 5, limit, limit.saturating_add(1), input.len()] {
+            let mut reader = Fragmented {
+                bytes: &input[..len],
+                first: true,
+            };
+            let captured = read_limited(&mut reader, limit).unwrap();
+            assert_eq!(captured.original_len, len);
+            assert_eq!(captured.truncated, len > limit);
+            assert_eq!(captured.bytes, input[..limit.min(len)]);
+            assert!(
+                captured.bytes.capacity() <= limit,
+                "limit={limit} len={len} capacity={}",
+                captured.bytes.capacity()
+            );
+            assert!(reader.bytes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn large_git_diff_preserves_lossy_prefix_and_full_byte_count() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init"]);
+    let file = dir.path().join("sample.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    git(dir.path(), &["add", "sample.txt"]);
+    std::fs::write(&file, "строка\t🙂\n".repeat(20_000)).unwrap();
+    let raw = Command::new("git")
+        .current_dir(dir.path())
+        .args(["diff", "--no-ext-diff", "--no-textconv", "--", "sample.txt"])
+        .output()
+        .unwrap();
+    assert!(raw.status.success() && raw.stderr.is_empty() && raw.stdout.len() > MAX_MAX_BYTES);
+    let text = std::str::from_utf8(&raw.stdout).unwrap();
+    let split = (MAX_MAX_BYTES - 32..MAX_MAX_BYTES)
+        .find(|&offset| !text.is_char_boundary(offset))
+        .unwrap();
+    for (requested, limit) in [
+        (DEFAULT_MAX_BYTES, DEFAULT_MAX_BYTES),
+        (split, split),
+        (MAX_MAX_BYTES + 8192, MAX_MAX_BYTES),
+    ] {
+        let result = invoke(
+            "git_diff",
+            dir.path(),
+            json!({ "path": "sample.txt", "max_bytes": requested }),
+        );
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["metadata"]["max_bytes"], limit);
+        assert_eq!(result["metadata"]["stdout_bytes"], raw.stdout.len());
+        assert_eq!(result["metadata"]["stdout_truncated"], true);
+        assert_eq!(result["metadata"]["stderr_truncated"], false);
+        assert!(
+            result["output"].as_str().unwrap() == String::from_utf8_lossy(&raw.stdout[..limit])
+        );
+    }
+}
+
+#[test]
 fn captured_git_output_keeps_lossy_decoding_and_channel_separator() {
     for (stdout, stderr, expected) in [
         (&b""[..], &b""[..], ""),
@@ -413,4 +493,77 @@ fn stop_after_git_exit_discards_captured_status_without_leaving_stale_output() {
             .unwrap()
             .contains("?? visible.txt")
     );
+}
+
+#[test]
+fn large_incomplete_utf8_suffix_reuses_owned_capture_and_keeps_lossy_results() {
+    let prefix = "абвг🧩 ".repeat(9_000).into_bytes();
+    for unit in ["я", "€", "🙂"] {
+        for len in 1..unit.len() {
+            let mut bytes = Vec::with_capacity(prefix.len() + 3);
+            bytes.extend_from_slice(&prefix);
+            bytes.extend_from_slice(&unit.as_bytes()[..len]);
+            let expected = String::from_utf8_lossy(&bytes).into_owned();
+            let allocation = bytes.as_ptr();
+            let result = owned_lossy_output(bytes);
+            assert_eq!(result, expected);
+            // There is no shrink for an exact fit, so the three-byte
+            // unfinished scalar also proves the output retains its owner.
+            if len == 3 {
+                assert_eq!(result.as_ptr(), allocation);
+            }
+            assert_eq!(result.capacity(), result.len());
+        }
+    }
+    let mut padded = Vec::with_capacity(prefix.len() * 2);
+    padded.extend_from_slice(&prefix);
+    padded.extend_from_slice(&"🫐".as_bytes()[..3]);
+    let expected = String::from_utf8_lossy(&padded).into_owned();
+    let result = owned_lossy_output(padded);
+    assert_eq!(result, expected);
+    assert_eq!(result.capacity(), result.len());
+    for malformed in [
+        &b"\xf0\xe2\x82"[..],
+        &b"\xff\xf0\x9f"[..],
+        &b"\x80\x80\xc3"[..],
+        &b"\x80\x80\xc0"[..],
+        &b"\xed\xa0\x80"[..],
+        &b"\xf0\x9f\x92"[..],
+        &b"\x80z\xf0"[..],
+    ] {
+        let mut bytes = prefix.clone();
+        bytes.extend_from_slice(malformed);
+        let reference = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(owned_lossy_output(bytes), reference);
+    }
+}
+
+#[test]
+fn git_diff_at_a_multibyte_byte_cut_preserves_text_and_truncation_metadata() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let name = "artifact.txt";
+    std::fs::write(dir.path().join(name), "baseline\n").unwrap();
+    git(dir.path(), &["add", name]);
+    std::fs::write(dir.path().join(name), "ёж и 🧩\n".repeat(8000)).unwrap();
+    let whole = Command::new("git")
+        .current_dir(dir.path())
+        .args(["diff", "--no-ext-diff", "--no-textconv", "--", name])
+        .output()
+        .unwrap();
+    assert!(whole.status.success() && whole.stderr.is_empty());
+    let text = std::str::from_utf8(&whole.stdout).unwrap();
+    let cut = (64 * 1024..64 * 1024 + 4)
+        .find(|&index| !text.is_char_boundary(index))
+        .unwrap();
+    let expected = String::from_utf8_lossy(&whole.stdout[..cut]);
+    let result = invoke("git_diff", dir.path(), json!({"path":name,"max_bytes":cut}));
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["output"].as_str().unwrap(), expected);
+    assert_eq!(result["metadata"]["stdout_bytes"], whole.stdout.len());
+    assert_eq!(result["metadata"]["stdout_truncated"], true);
+    assert_eq!(result["metadata"]["max_bytes"], cut);
 }

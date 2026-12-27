@@ -1,12 +1,13 @@
-use std::fmt::Write as _;
+use std::fmt;
 
 use proteus_contracts::{
-    domain::{ContextChunk, SearchQuery, ToolCall, ToolResult, ToolSafety, ToolSpec},
+    domain::{ContextChunk, SearchQuery, ToolCall, ToolSafety, ToolSpec},
     process_module::{
         ProcessModuleError, ProcessModuleResult, ToolModule, ToolModuleHost,
         ToolModuleInvocationContext,
     },
 };
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
 pub(crate) struct SearchTool {
@@ -89,22 +90,62 @@ impl ToolModule for SearchTool {
             }
             (call.id, search_query(call.args, context.cwd)?)
         };
-        // The metadata owns a JSON copy; release typed rows before encoding it.
-        let result = {
-            let chunks = super::run_rg_cancellable(query, || {
-                host.is_cancelled().map_err(std::io::Error::other)
-            })
-            .map_err(ProcessModuleError::new)?;
-            ToolResult::new(
-                call_id,
-                true,
-                format_search_output(&chunks),
-                Vec::new(),
-                None,
-                workspace_metadata(chunks)?,
-            )
-        };
-        serde_json::to_string(&result).map_err(error)
+        let chunks =
+            super::run_rg_cancellable(query, || host.is_cancelled().map_err(std::io::Error::other))
+                .map_err(ProcessModuleError::new)?;
+        encode_workspace_reply(&call_id, chunks)
+    }
+}
+
+// The wire shape of ToolResult for a successful, text-only search. Its
+// output is streamed into the JSON string rather than retained beside the
+// same snippets in structured metadata.
+#[derive(Serialize)]
+struct WorkspaceReply<'a> {
+    call_id: &'a str,
+    ok: bool,
+    output: WorkspaceOutput<'a>,
+    content: [(); 0],
+    error: Option<()>,
+    metadata: &'a Value,
+}
+
+fn encode_workspace_reply(call_id: &str, chunks: Vec<ContextChunk>) -> ProcessModuleResult<String> {
+    let metadata = workspace_metadata(chunks)?;
+    let output = WorkspaceOutput(metadata["chunks"].as_array().expect("search chunks array"));
+    let reply = WorkspaceReply {
+        call_id,
+        ok: true,
+        output,
+        content: [],
+        error: None,
+        metadata: &metadata,
+    };
+    serde_json::to_string(&reply).map_err(error)
+}
+
+struct WorkspaceOutput<'a>(&'a [Value]);
+
+impl Serialize for WorkspaceOutput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl fmt::Display for WorkspaceOutput<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_search_output(
+            formatter,
+            self.0.iter().map(|chunk| {
+                (
+                    chunk["path"]
+                        .as_str()
+                        .unwrap_or_else(|| chunk["source"].as_str().expect("search chunk source")),
+                    chunk["metadata"]["line"].as_u64(),
+                    chunk["content"].as_str().expect("search chunk content"),
+                )
+            }),
+        )
     }
 }
 
@@ -152,22 +193,44 @@ pub(super) fn format_search_output(chunks: &[ContextChunk]) -> String {
         bytes + path + line + 2 + chunk.content.trim().len()
     });
     let mut output = String::with_capacity(bytes);
-    for (index, chunk) in chunks.iter().enumerate() {
-        if index != 0 {
-            output.push('\n');
-        }
-        if let Some(path) = &chunk.path {
-            write!(output, "{}", path.display()).expect("writing to a String cannot fail");
-        } else {
-            output.push_str(&chunk.source);
-        }
-        if let Some(line) = chunk.metadata.get("line").and_then(Value::as_u64) {
-            write!(output, ":{line}").expect("writing to a String cannot fail");
-        }
-        output.push_str(": ");
-        output.push_str(chunk.content.trim());
-    }
+    write_search_output(
+        &mut output,
+        chunks.iter().map(|chunk| {
+            (
+                chunk
+                    .path
+                    .as_deref()
+                    .unwrap_or_else(|| std::path::Path::new(&chunk.source))
+                    .display(),
+                chunk.metadata["line"].as_u64(),
+                chunk.content.as_str(),
+            )
+        }),
+    )
+    .expect("writing to a String cannot fail");
     output
+}
+
+fn write_search_output<'a>(
+    output: &mut impl fmt::Write,
+    chunks: impl IntoIterator<Item = (impl fmt::Display, Option<u64>, &'a str)>,
+) -> fmt::Result {
+    let mut chunks = chunks.into_iter().peekable();
+    if chunks.peek().is_none() {
+        return output.write_str("(no search results returned)");
+    }
+    for (index, (path, line, text)) in chunks.enumerate() {
+        if index != 0 {
+            output.write_char('\n')?;
+        }
+        write!(output, "{path}")?;
+        if let Some(line) = line {
+            write!(output, ":{line}")?;
+        }
+        output.write_str(": ")?;
+        output.write_str(text.trim())?;
+    }
+    Ok(())
 }
 
 // The search runner owns the decoded strings, not the entire call and host context.
@@ -265,4 +328,96 @@ fn workspace_tool_reply_moves_search_chunks_into_metadata() {
         actual["chunks"][30]["content"].as_str().unwrap().as_ptr(),
         ptr
     );
+}
+
+#[test]
+fn workspace_search_streams_the_exact_canonical_tool_reply() {
+    use proteus_contracts::domain::ToolResult;
+    for chunks in [
+        vec![],
+        vec![
+            ContextChunk::new("fallback / \"ж", "\0\\\n я\\🦀\t ")
+                .with_metadata(json!({"line": 2, "nested": {"quote": "\"tag\""}})),
+            ContextChunk::new("empty", "\t")
+                .with_path("sub/\"é🦀.rs".into())
+                .with_metadata(json!({"line": "invalid"})),
+            ContextChunk::new("control", "unicode\u{2003}text")
+                .with_path("dir:line\nnext.rs".into())
+                .with_metadata(json!({"line": u64::MAX})),
+        ],
+    ] {
+        let call = "slash\\quote\"ю";
+        let expected = ToolResult::new(
+            call.into(),
+            true,
+            format_search_output(&chunks),
+            Vec::new(),
+            None,
+            workspace_metadata(chunks.clone()).unwrap(),
+        );
+        let reply = encode_workspace_reply(call, chunks).unwrap();
+        assert_eq!(reply, serde_json::to_string(&expected).unwrap());
+        assert_eq!(
+            serde_json::from_str::<ToolResult>(&reply).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn workspace_search_preserves_the_reply_from_real_ripgrep() {
+    use proteus_contracts::{
+        contracts::ExecutionAttribution,
+        domain::{ToolResult, new_execution_id},
+    };
+
+    struct Host(bool);
+    impl ToolModuleHost for Host {
+        fn is_cancelled(&self) -> ProcessModuleResult<bool> {
+            Ok(self.0)
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("é-search.rs"),
+        "prefix\n  needle «данные» \t quotation \" and slash \\\r\nneedle конец\n",
+    )
+    .unwrap();
+    let context = ToolModuleInvocationContext {
+        cwd: workspace.path().to_owned(),
+        attribution: ExecutionAttribution::detached(new_execution_id()),
+        skills: Default::default(),
+        config: Value::Null,
+    };
+    let tool = SearchTool::configured(&json!({})).unwrap();
+    for query in ["needle", "not-here"] {
+        let call = ToolCall::new("call-search", "search", json!({"query": query}));
+        let invoke = |stop: bool| {
+            tool.invoke_json(
+                serde_json::to_string(&call).unwrap(),
+                serde_json::to_string(&context).unwrap(),
+                &mut Host(stop),
+            )
+        };
+        let chunks = super::run_rg_cancellable(
+            SearchQuery::new(query, workspace.path().to_owned(), 20),
+            || Ok(false),
+        )
+        .unwrap();
+        assert_eq!(chunks.len(), if query == "needle" { 2 } else { 0 });
+        let expected = ToolResult::new(
+            call.id.clone(),
+            true,
+            format_search_output(&chunks),
+            Vec::new(),
+            None,
+            workspace_metadata(chunks).unwrap(),
+        );
+        assert_eq!(
+            invoke(false).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+        assert_eq!(invoke(true).unwrap_err().message, "search was canceled");
+    }
 }

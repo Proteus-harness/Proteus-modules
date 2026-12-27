@@ -135,21 +135,43 @@ impl StreamingPatchParser {
         Ok(false)
     }
 
+    /// The complete parser already validated the boundaries and used `str::lines`.
+    pub(super) fn parse_complete_lines(
+        mut lines: std::str::Lines<'_>,
+    ) -> Result<ApplyPatchArgs, ParseError> {
+        let last = lines.next_back();
+        debug_assert!(last.is_some_and(|line| line.trim() == END_PATCH_MARKER));
+        let mut parser = Self::default();
+        for line in lines {
+            // Preserve the old lines().join("\n").push_delta() normalization,
+            // including a second CR at the end of an otherwise complete line.
+            parser.process_terminated_line(line)?;
+        }
+        // Preserve finish()'s handling of the final (unterminated) marker.
+        // The validated last line may have arbitrarily much wrapper whitespace.
+        parser.push_delta(END_PATCH_MARKER)?;
+        parser.finish()
+    }
+
+    fn process_terminated_line(&mut self, line: &str) -> Result<(), ParseError> {
+        self.line_number += 1;
+        self.process_line(line.strip_suffix('\r').unwrap_or(line))
+    }
+
     pub fn push_delta(&mut self, delta: &str) -> Result<&[Hunk], ParseError> {
         for piece in delta.split_inclusive('\n') {
             let Some(line) = piece.strip_suffix('\n') else {
                 self.line_buffer.push_str(piece);
                 break;
             };
-            self.line_number += 1;
             if self.line_buffer.is_empty() {
                 // Most lines arrive complete. Borrow the delta directly
                 // and allocate scratch only for fragments spanning deltas.
-                self.process_line(line.strip_suffix('\r').unwrap_or(line))?;
+                self.process_terminated_line(line)?;
             } else {
                 let mut buffered = std::mem::take(&mut self.line_buffer);
                 buffered.push_str(line);
-                self.process_line(buffered.strip_suffix('\r').unwrap_or(&buffered))?;
+                self.process_terminated_line(&buffered)?;
             }
         }
 

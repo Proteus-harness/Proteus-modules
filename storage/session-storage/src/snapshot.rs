@@ -8,6 +8,7 @@ use proteus_contracts::domain::SessionId;
 use proteus_contracts::model_standard::CanonicalMessage;
 use proteus_contracts::storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord};
 use proteus_session_semantics::{JournalValidationState, ModelContextProjection, UsageProjection};
+use std::sync::Arc;
 
 struct Terminal {
     record: JournalRecord,
@@ -508,6 +509,11 @@ impl SnapshotState {
         // but cannot return to it; validated revisions never decrease.
         let mut context_finalized = selected.is_some();
         let state = self.fold_rows(false, cancelled, |state, id, record, _| {
+            let mut retiring = None;
+            let replaces_history = matches!(
+                &record.entry,
+                JournalEntry::HistoryMutated(m) if m.mutation.is_full_history()
+            );
             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
                 let compacted = mutation
                     .compaction
@@ -531,7 +537,16 @@ impl SnapshotState {
                         && contains(&mutation.messages)
                         && !contains(state.validation.history())
                     {
-                        selected = Some((state.conversation(), None));
+                        let before = if replaces_history {
+                            retiring = Some((
+                                state.validation.history_snapshot(),
+                                state.validation.history().len(),
+                            ));
+                            state.conversation_with_messages(Vec::new())
+                        } else {
+                            state.conversation()
+                        };
+                        selected = Some((before, None));
                     }
                 }
             }
@@ -539,7 +554,7 @@ impl SnapshotState {
                 && let Some(prefix) = pending
                 && !prefix.take_final_history
                 && match &record.entry {
-                    JournalEntry::HistoryMutated(m) => m.mutation.is_full_history(),
+                    JournalEntry::HistoryMutated(_) => replaces_history,
                     JournalEntry::TurnOpened(_) => {
                         prefix.opened_after_cut = true;
                         false
@@ -560,14 +575,32 @@ impl SnapshotState {
                     | JournalEntry::SubagentSessionBoundRecorded(_) => false,
                 }
             {
-                answer.messages = state.validation.history()[..prefix.len].to_vec();
+                if replaces_history {
+                    retiring = Some((state.validation.history_snapshot(), prefix.len));
+                } else {
+                    answer.messages = state.validation.history()[..prefix.len].to_vec();
+                }
                 *pending = None;
             }
             if context_finalized {
                 // Still validate every row and apply the prefix/reset rules above.
-                return state.apply_validated_owned(id, record);
+                state.apply_validated_owned(id, record)?;
+            } else {
+                state.apply_context(id, record)?;
             }
-            state.apply_context(id, record)?;
+            if let Some((rows, len)) = retiring {
+                // A successful full replacement installs a different vector.
+                // Take the retired allocation now, before another journal row
+                // arrives. A historical prefix must not pin its later suffix.
+                selected
+                    .as_mut()
+                    .expect("retired history was selected")
+                    .0
+                    .messages = take_retired_history(rows, len);
+            }
+            if context_finalized {
+                return Ok(());
+            }
             if let StorageHistoryPoint::Revision { history_revision } = point
                 && selected.is_none()
                 && state.validation.history_revision() == history_revision
@@ -610,5 +643,20 @@ impl SnapshotState {
             answer.messages = messages;
         }
         Ok(answer)
+    }
+}
+
+fn take_retired_history(rows: Arc<Vec<CanonicalMessage>>, len: usize) -> Vec<CanonicalMessage> {
+    match Arc::try_unwrap(rows) {
+        Ok(mut owned) => {
+            assert!(
+                len <= owned.len(),
+                "selected revision exceeds retired history"
+            );
+            owned.truncate(len);
+            owned.shrink_to_fit();
+            owned
+        }
+        Err(shared) => shared[..len].to_vec(),
     }
 }

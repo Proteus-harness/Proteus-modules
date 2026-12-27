@@ -48,6 +48,7 @@ pub(super) struct FakeHost {
     requests: Mutex<Vec<CanonicalModelRequest>>,
     // Observe the actual host borrow, before the test recorder clones DTOs.
     observe_rows: Option<Box<dyn Fn(&str, &[CanonicalMessage]) + Send + Sync>>,
+    observe_event: Option<Box<dyn Fn(&Event) -> Result<(), ProcessModuleError> + Send + Sync>>,
     responses: Mutex<VecDeque<CanonicalModelResponse>>,
     model_failures: Mutex<VecDeque<(usize, ProcessModuleError)>>,
     cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -348,6 +349,9 @@ impl WorkflowModuleHost for FakeHost {
     }
 
     fn emit_event(&self, event: &Event) -> Result<(), ProcessModuleError> {
+        if let Some(observe) = &self.observe_event {
+            observe(event)?;
+        }
         if matches!(event, Event::TurnFinished { .. }) {
             let count = self.checkpoints.lock().unwrap().len();
             self.checkpoints_at_finish.lock().unwrap().push(count);

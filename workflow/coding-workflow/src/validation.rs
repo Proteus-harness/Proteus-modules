@@ -32,7 +32,7 @@ pub(crate) fn into_response_output_message(
     Ok(response.messages.swap_remove(index))
 }
 
-fn response_output_index(
+pub(crate) fn response_output_index(
     workflow: &str,
     response: &CanonicalModelResponse,
 ) -> Result<usize, ProcessModuleError> {

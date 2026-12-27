@@ -190,6 +190,15 @@ async fn sse_error_and_clean_eof_never_complete_a_partial_response() {
             "event: message_delta\ndata: {\n\n".into(),
             ModelFailureKind::Other,
         ),
+        (
+            concat!(
+                "event: content_block_delta\n",
+                r#"data: {"delta":{"type":"text_delta","text":"late"},"ignored":1e999}"#,
+                "\n\nevent: message_stop\ndata: {}\n\n",
+            )
+            .into(),
+            ModelFailureKind::Other,
+        ),
     ] {
         let (url, server) =
             test_http::server(vec![(200, "text/event-stream", format!("{prefix}{tail}"))]).await;

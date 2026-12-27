@@ -153,17 +153,40 @@ impl DiagnosticReport {
     }
 }
 
+pub(crate) struct PublishedDiagnostics {
+    document_version: i64,
+    published_version: Option<i64>,
+    diagnostic_count: usize,
+    values: Vec<Value>,
+}
+
+impl PublishedDiagnostics {
+    pub(crate) fn into_report(self) -> Result<DiagnosticReport> {
+        let diagnostics = self
+            .values
+            .into_iter()
+            .map(parse_diagnostic)
+            .collect::<Result<_>>()?;
+        Ok(DiagnosticReport {
+            document_version: self.document_version,
+            published_version: self.published_version,
+            diagnostic_count: self.diagnostic_count,
+            diagnostics,
+        })
+    }
+}
+
 pub(crate) fn parse_publish_diagnostics(
-    message: &Value,
+    mut message: Value,
     expected_uri: &str,
     document_version: i64,
-) -> Result<Option<DiagnosticReport>> {
+) -> Result<Option<PublishedDiagnostics>> {
     if message.get("method").and_then(Value::as_str) != Some("textDocument/publishDiagnostics") {
         return Ok(None);
     }
     let params = message
-        .get("params")
-        .and_then(Value::as_object)
+        .get_mut("params")
+        .and_then(Value::as_object_mut)
         .ok_or_else(|| anyhow!("publishDiagnostics notification is missing object params"))?;
     let uri = params
         .get("uri")
@@ -183,48 +206,49 @@ pub(crate) fn parse_publish_diagnostics(
     if published_version.is_some_and(|version| version < document_version) {
         return Ok(None);
     }
-    let values = params
-        .get("diagnostics")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("publishDiagnostics notification is missing diagnostics"))?;
+    let Some(Value::Array(mut values)) = params.remove("diagnostics") else {
+        bail!("publishDiagnostics notification is missing diagnostics");
+    };
     let diagnostic_count = values.len();
-    let diagnostics = values
-        .iter()
-        .take(MAX_DIAGNOSTICS)
-        .map(parse_diagnostic)
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(Some(DiagnosticReport {
+    // The skipped rows and the rest of this notification are disposable.
+    // Release them before creating another display/metadata report.
+    values.truncate(MAX_DIAGNOSTICS);
+    Ok(Some(PublishedDiagnostics {
         document_version,
         published_version,
         diagnostic_count,
-        diagnostics,
+        values,
     }))
 }
 
-fn parse_diagnostic(value: &Value) -> Result<RustDiagnostic> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| anyhow!("diagnostic is not an object"))?;
-    let message = object
-        .get("message")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("diagnostic is missing message"))?;
+fn parse_diagnostic(value: Value) -> Result<RustDiagnostic> {
+    let Value::Object(mut object) = value else {
+        bail!("diagnostic is not an object");
+    };
+    let Some(Value::String(message)) = object.get_mut("message").map(Value::take) else {
+        bail!("diagnostic is missing message");
+    };
     let range = object
         .get("range")
         .ok_or_else(|| anyhow!("diagnostic is missing range"))?;
-    let code = object.get("code").and_then(render_code);
-    let source = object
-        .get("source")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let range = parse_range(range)?;
+    let severity = severity_name(object.get("severity"));
+    let code = object
+        .get_mut("code")
+        .map(Value::take)
+        .and_then(render_code);
+    let source = match object.get_mut("source").map(Value::take) {
+        Some(Value::String(source)) => Some(source),
+        _ => None,
+    };
+    drop(object);
 
     Ok(RustDiagnostic {
-        severity: severity_name(object.get("severity")),
+        severity,
         code,
         source,
-        message: normalize_message(message),
-        range: parse_range(range)?,
+        message: normalize_owned_message(message),
+        range,
     })
 }
 
@@ -278,12 +302,70 @@ fn display_label(label: Option<&str>) -> Option<&str> {
     label.filter(|label| !label.trim().is_empty())
 }
 
-fn render_code(value: &Value) -> Option<String> {
+fn render_code(value: Value) -> Option<String> {
     match value {
-        Value::String(code) => Some(code.clone()),
+        Value::String(code) => Some(code),
         Value::Number(code) => Some(code.to_string()),
         _ => None,
     }
+}
+
+fn normalize_owned_message(mut message: String) -> String {
+    if message.len() > MAX_MESSAGE_BYTES {
+        return normalize_message(&message);
+    }
+    if message.is_ascii() {
+        // Most compiler output needs only a cheap ASCII check.
+        let mut after_space = true;
+        let ready = message.bytes().all(|byte| match byte {
+            b' ' if after_space => false,
+            b' ' => {
+                after_space = true;
+                true
+            }
+            b'\t'..=b'\r' => false,
+            _ => {
+                after_space = false;
+                true
+            }
+        });
+        if !message.is_empty() && (!ready || after_space) {
+            return normalize_message(&message);
+        }
+    } else {
+        // Preserve the exact Unicode word boundaries. After the first
+        // dirty gap, keep the clean prefix and normalize the remaining
+        // words without rescanning it or growing the output geometrically.
+        let start = message.as_ptr() as usize;
+        let mut end = 0;
+        let mut words = message.split_whitespace();
+        while let Some(word) = words.next() {
+            let offset = word.as_ptr() as usize - start;
+            if offset != end + usize::from(end != 0)
+                || (end != 0 && message.as_bytes()[end] != b' ')
+            {
+                let mut output = String::with_capacity(message.len());
+                output.push_str(&message[..end]);
+                for word in std::iter::once(word).chain(words) {
+                    if !output.is_empty() {
+                        output.push(' ');
+                    }
+                    output.push_str(word);
+                }
+                return trim_diagnostic_slack(output);
+            }
+            end = offset + word.len();
+        }
+        message.truncate(end);
+    }
+    trim_diagnostic_slack(message)
+}
+
+fn trim_diagnostic_slack(mut message: String) -> String {
+    if message.capacity() - message.len() > 64 {
+        message.shrink_to_fit();
+    }
+    message
 }
 
 #[cfg(test)]
@@ -337,6 +419,12 @@ fn normalize_message(message: &str) -> String {
 mod tests {
     use super::*;
 
+    fn parse_report(message: Value, uri: &str, version: i64) -> Result<Option<DiagnosticReport>> {
+        super::parse_publish_diagnostics(message, uri, version)?
+            .map(PublishedDiagnostics::into_report)
+            .transpose()
+    }
+
     #[test]
     fn parses_and_renders_matching_diagnostics() {
         let notification = json!({
@@ -358,7 +446,7 @@ mod tests {
             }
         });
 
-        let report = parse_publish_diagnostics(&notification, "file:///workspace/src/lib.rs", 2)
+        let report = parse_report(notification, "file:///workspace/src/lib.rs", 2)
             .expect("valid notification")
             .expect("matching uri");
 
@@ -391,9 +479,7 @@ mod tests {
             });
             let uri = "file:///fixture/core.rs";
             let path = Path::new("core.rs");
-            let report = parse_publish_diagnostics(&notification, uri, 1)
-                .unwrap()
-                .unwrap();
+            let report = parse_report(notification, uri, 1).unwrap().unwrap();
             assert_eq!(
                 report.render(path),
                 "Rust diagnostics for core.rs (1):\nerror core.rs:1:1-1:2: detail"
@@ -419,8 +505,8 @@ mod tests {
             "message": "detail",
         });
         let parsed = |diagnostic: &Value| {
-            parse_publish_diagnostics(
-                &json!({
+            parse_report(
+                json!({
                     "method": "textDocument/publishDiagnostics",
                     "params": { "uri": "doc", "diagnostics": [diagnostic] },
                 }),
@@ -459,9 +545,7 @@ mod tests {
             "method": "textDocument/publishDiagnostics",
             "params": {"uri": "doc", "diagnostics": [ordinary, huge, ordinary]},
         });
-        let report = parse_publish_diagnostics(&notification, "doc", 1)
-            .unwrap()
-            .unwrap();
+        let report = parse_report(notification, "doc", 1).unwrap().unwrap();
         let path = Path::new("lib.rs");
         assert_eq!(
             report.render(path),
@@ -499,7 +583,55 @@ mod tests {
                 "range": { "start": position, "end": position },
                 "message": input,
             });
-            assert_eq!(parse_diagnostic(&diagnostic).unwrap().message, expected);
+            assert_eq!(parse_diagnostic(diagnostic).unwrap().message, expected);
+        }
+    }
+
+    #[test]
+    fn normalized_strings_move_from_the_lsp_frame() {
+        let message = "Expected a mutable reference".to_owned();
+        let code = "E0308".to_owned();
+        let source = "rustc".to_owned();
+        let pointers = [message.as_ptr(), code.as_ptr(), source.as_ptr()];
+        let position = json!({ "line": 0, "character": 0 });
+        let mut value = json!({
+            "range": { "start": position, "end": position },
+        });
+        value["message"] = Value::String(message);
+        value["code"] = Value::String(code);
+        value["source"] = Value::String(source);
+        let parsed = parse_diagnostic(value).unwrap();
+        assert_eq!(
+            [
+                parsed.message.as_ptr(),
+                parsed.code.as_ref().unwrap().as_ptr(),
+                parsed.source.as_ref().unwrap().as_ptr(),
+            ],
+            pointers,
+        );
+    }
+
+    #[test]
+    fn owned_message_normalization_matches_the_borrowed_path() {
+        let bits = [
+            "",
+            "abc def",
+            "ёж",
+            "a\0b",
+            "é",
+            "x\u{000b}y",
+            "\t ",
+            "\r\n",
+            "\u{2003}",
+        ];
+        for a in bits {
+            for b in bits {
+                for c in bits {
+                    let text = format!("{a}{b}{c}");
+                    let expected = normalize_message(&text);
+                    assert_eq!(normalize_owned_message(text), expected);
+                }
+            }
         }
     }
 
@@ -516,9 +648,7 @@ mod tests {
             }]},
         });
         LARGEST_NORMALIZATION_SCAN.with(|largest| largest.set(0));
-        let report = parse_publish_diagnostics(&notification, id, 1)
-            .unwrap()
-            .unwrap();
+        let report = parse_report(notification, id, 1).unwrap().unwrap();
         let expected = format!(
             "note {}...",
             "ж".repeat((MAX_MESSAGE_BYTES - "note ".len()) / 2)
@@ -536,7 +666,7 @@ mod tests {
             "params": { "uri": "file:///other.rs", "diagnostics": [] }
         });
         assert!(
-            parse_publish_diagnostics(&other, "file:///wanted.rs", 1)
+            parse_report(other, "file:///wanted.rs", 1)
                 .expect("notification")
                 .is_none()
         );
@@ -546,7 +676,7 @@ mod tests {
             "params": { "uri": "file:///wanted.rs", "version": 1, "diagnostics": [] }
         });
         assert!(
-            parse_publish_diagnostics(&stale, "file:///wanted.rs", 2)
+            parse_report(stale, "file:///wanted.rs", 2)
                 .expect("notification")
                 .is_none()
         );

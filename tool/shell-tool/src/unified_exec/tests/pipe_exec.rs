@@ -291,6 +291,39 @@ fn bounded_buffer_keeps_the_original_head_and_latest_tail() {
 }
 
 #[test]
+fn busy_pipe_previews_only_the_default_utf8_window() {
+    use crate::omitted_marker;
+
+    let root = tempfile::tempdir().unwrap();
+    const EMITTED: usize = 1_200_000;
+    let result = exec_command(
+        root.path(),
+        json!({
+            "cmd": r"printf before; head -c 1199989 /dev/zero | tr '\000' x; printf after"
+        }),
+    );
+    let budget = resolve_max_output_bytes(None);
+    let prefix = "before";
+    let suffix = "after";
+    let inner_marker = omitted_marker(EMITTED - SESSION_BUFFER_LIMIT, EMITTED);
+    let len = SESSION_BUFFER_LIMIT + 2 + inner_marker.len();
+    let expected = format!(
+        "{prefix}{}\n{}\n{}{suffix}",
+        "x".repeat(budget / 2 - prefix.len()),
+        omitted_marker(len - budget, len),
+        "x".repeat(budget - budget / 2 - suffix.len())
+    );
+    assert_eq!(result["metadata"]["exit_code"], 0);
+    assert_eq!(result["metadata"]["output_bytes"], SESSION_BUFFER_LIMIT);
+    assert_eq!(
+        result["metadata"]["dropped_bytes"],
+        EMITTED - SESSION_BUFFER_LIMIT
+    );
+    assert_eq!(result["metadata"]["truncated"], true);
+    assert!(result["output"].as_str().unwrap().ends_with(&expected));
+}
+
+#[test]
 fn poll_and_input_have_different_timeout_bounds() {
     let fresh = PollState::Fresh;
     assert_eq!(resolve_write_wait(None, "").yield_time_ms(fresh), 5000);

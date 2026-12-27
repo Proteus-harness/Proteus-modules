@@ -43,8 +43,10 @@ impl ToolModule for ApplyPatchTool {
     ) -> Result<String, ProcessModuleError> {
         let call: ToolCall = serde_json::from_str(&call_json)
             .map_err(|error| ProcessModuleError::new(format!("invalid ToolCall JSON: {error}")))?;
+        drop(call_json);
         let context: ToolModuleInvocationContext = serde_json::from_str(&context_json)
             .map_err(|error| ProcessModuleError::new(format!("invalid tool context: {error}")))?;
+        drop(context_json);
         let key = if matches!(call.surface, ToolCallSurface::Freeform) {
             "input"
         } else {

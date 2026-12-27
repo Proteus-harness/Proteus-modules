@@ -6,12 +6,11 @@ use proteus_contracts::{
         HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE, HookEvent, HookInput,
         PROCESS_POLICY_EVALUATE_METHOD, PROCESS_POLICY_VISIBILITY_METHOD,
         PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD, PROCESS_TOOL_TERMINAL_METHOD,
-        ProcessComponentExportInitialize, ProcessComponentExportManifest,
-        ProcessContextChunksResponse, ProcessContextInput, ProcessModelOutput,
-        ProcessModelTerminal, ProcessModuleResponse, ProcessPolicyEvaluateInput,
-        ProcessPolicyResponse, ProcessPolicyVisibilityInput, ProcessToolInvokeInput,
-        ProcessToolTerminalInput, ProcessWorkflowInput, ProcessWorkflowResponse,
-        TOOL_TERMINAL_FEATURE, WorkflowOutput,
+        ProcessComponentExportInitialize, ProcessComponentExportManifest, ProcessContextInput,
+        ProcessModelOutput, ProcessModelTerminal, ProcessModuleResponse,
+        ProcessPolicyEvaluateInput, ProcessPolicyResponse, ProcessPolicyVisibilityInput,
+        ProcessToolInvokeInput, ProcessToolTerminalInput, ProcessWorkflowInput,
+        ProcessWorkflowResponse, TOOL_TERMINAL_FEATURE, WorkflowOutput,
     },
     domain::{ContextBundle, ModuleConfigSchema, ToolResult},
     process_module::{
@@ -32,6 +31,7 @@ use serde_json::Value;
 
 use crate::registry::CollectedModules;
 
+mod context_chunks_wire;
 mod history_runs;
 mod tools;
 mod workflow_tail;
@@ -43,6 +43,9 @@ mod input_estimate_tests;
 
 #[cfg(all(test, unix))]
 mod hook_diagnostics_tests;
+
+#[cfg(all(test, unix))]
+mod tool_input_tests;
 
 // The optional wire feature also works with the existing hook SDK pin.
 use proteus_contracts::contracts::{
@@ -295,46 +298,11 @@ impl BoundModule {
             );
             return encode(proteus_contracts::contracts::ProcessHookResponse { result: response });
         }
-        if let HookResponse::ModelInstructions { instructions } = response {
-            let proteus_contracts::contracts::HookEvent::BeforeModel { request, .. } = input.event
-            else {
-                bail!("model instructions are only allowed before a model call");
-            };
-            let result = if self
-                .binding
-                .host_features
-                .iter()
-                .any(|feature| feature == HOOK_MODEL_INSTRUCTIONS_FEATURE)
-            {
-                HookResponse::ModelInstructions { instructions }
-            } else {
-                HookResponse::ModelContext {
-                    instructions,
-                    messages: request.messages,
-                }
-            };
-            return encode(proteus_contracts::contracts::ProcessHookResponse { result });
-        }
-        // Legacy diagnostic expansion already applies and validates the response.
-        // All other responses keep their existing variant after one validation.
-        let response = if matches!(
+        encode(finish_hook_response(
+            input,
             response,
-            proteus_contracts::contracts::HookResponse::ContextPreparationDiagnostics { .. }
-        ) && !self
-            .binding
-            .host_features
-            .iter()
-            .any(|feature| feature == HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE)
-        {
-            proteus_contracts::contracts::expand_context_preparation_response(
-                &input.event,
-                &response,
-            )?
-        } else {
-            proteus_contracts::contracts::validate_hook_response_owned(input.event, &response)?;
-            response
-        };
-        encode(proteus_contracts::contracts::ProcessHookResponse { result: response })
+            &self.binding.host_features,
+        )?)
     }
 
     fn tool(
@@ -372,6 +340,10 @@ impl BoundModule {
                     .ok_or_else(|| anyhow!("tool module does not provide {}", input.call.name))?;
                 let tool = &tools[index];
                 let call_json = serde_json::to_string(&input.call)?;
+                // Legacy tools own their JSON arguments and may decode them
+                // into a large write/edit payload. Do not keep our typed
+                // copy (including provider arguments) through that work.
+                drop(input.call);
                 let context_json = serde_json::to_string(&ToolModuleInvocationContext {
                     cwd: input.cwd,
                     attribution: input.attribution,
@@ -555,9 +527,7 @@ impl BoundModule {
             );
         }
         let input: proteus_contracts::contracts::ProcessContextProviderRequest = decode(params)?;
-        encode(ProcessContextChunksResponse::new(
-            provider.provide_for_invocation(input, bridge)?,
-        ))
+        context_chunks_wire::finish(provider.provide_for_invocation(input, bridge)?)
     }
 
     fn workflow(
@@ -613,6 +583,62 @@ impl BoundModule {
     }
 }
 
+// The hook has finished reading its snapshot. Consume the validated event
+// before encoding the reply so the outgoing body need not overlap that input.
+fn finish_hook_response(
+    input: HookInput,
+    response: HookResponse,
+    features: &[String],
+) -> Result<proteus_contracts::contracts::ProcessHookResponse> {
+    use proteus_contracts::contracts::{
+        ProcessHookResponse, apply_hook_response_owned, validate_hook_response_owned,
+    };
+
+    let HookInput {
+        event,
+        conversation,
+        ..
+    } = input;
+    drop(conversation);
+    let result = match response {
+        HookResponse::ModelInstructions { instructions } => {
+            let HookEvent::BeforeModel { request, .. } = event else {
+                bail!("model instructions are only allowed before a model call");
+            };
+            if features
+                .iter()
+                .any(|feature| feature == HOOK_MODEL_INSTRUCTIONS_FEATURE)
+            {
+                HookResponse::ModelInstructions { instructions }
+            } else {
+                HookResponse::ModelContext {
+                    instructions,
+                    messages: request.messages,
+                }
+            }
+        }
+        response @ HookResponse::ContextPreparationDiagnostics { .. }
+            if !features
+                .iter()
+                .any(|feature| feature == HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE) =>
+        {
+            // Legacy expansion still applies the same validated change. The
+            // disposable event already owns the expansion's message rows.
+            let HookEvent::BeforeContext { output, .. } =
+                apply_hook_response_owned(event, &response)?
+            else {
+                unreachable!("validated diagnostic response belongs to context preparation")
+            };
+            HookResponse::ContextPreparation { output }
+        }
+        response => {
+            validate_hook_response_owned(event, &response)?;
+            response
+        }
+    };
+    Ok(ProcessHookResponse { result })
+}
+
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(Into::into)
 }
@@ -648,7 +674,38 @@ fn encode<T: serde::Serialize>(value: T) -> Result<Value> {
     serde_json::to_value(value).map_err(Into::into)
 }
 
-fn encode_model_output(mut output: ProcessModelOutput) -> anyhow::Result<Value> {
+fn encode_model_output(mut output: ProcessModelOutput) -> Result<Value> {
+    use proteus_canonical_wire::{restore_parts, slot_at};
+    use proteus_contracts::model_standard::{ContentPart, MessageRole};
+
+    // OpenAI-compatible providers commonly return one compact final text
+    // part, even when earlier messages include reasoning or tool calls.
+    // Use the existing owned wire path only for that final plain leaf, not
+    // for cold pages, opaque parts or text with growth slack.
+    let mut parts = None;
+    if let ProcessModelTerminal::Response { response } = &mut output.terminal
+        && let Some(message) = response.messages.last_mut()
+        && message.role == MessageRole::Assistant
+        && message.parts.len() == 1
+        && !message.parts.is_cold()
+        && let ContentPart::Text { text } = &message.parts[0].payload
+        && text.len() >= 32 * 1024
+        && text.capacity() == text.len()
+    {
+        parts = Some(std::mem::take(&mut message.parts));
+    }
+    let mut encoded = encode_model_metadata(output)?;
+    if let Some(parts) = parts {
+        let last = slot_at(&mut encoded, &["terminal", "response", "messages"])
+            .and_then(Value::as_array_mut)
+            .and_then(|messages| messages.last_mut())
+            .ok_or_else(|| anyhow!("serialized model terminal omitted its final message"))?;
+        restore_parts(last, parts.into())?;
+    }
+    Ok(encoded)
+}
+
+fn encode_model_metadata(mut output: ProcessModelOutput) -> anyhow::Result<Value> {
     let ProcessModelTerminal::Response { response } = &mut output.terminal else {
         return encode(output);
     };
@@ -707,6 +764,9 @@ impl proteus_module_sdk::Export for StockExport {
         self.module.dispatch(method, params, host)
     }
 }
+
+#[cfg(test)]
+mod model_output_tests;
 
 #[cfg(test)]
 mod bound_tests {

@@ -175,26 +175,6 @@ pub(super) fn render_result(
     max_output_bytes: usize,
     mut metadata: Value,
 ) -> String {
-    let raw_text = if collected.dropped_bytes == 0 {
-        String::from_utf8_lossy(&collected.bytes)
-    } else {
-        let (head, tail) = collected.bytes.split_at(SESSION_BUFFER_LIMIT / 2);
-        format!(
-            "{}\n{}\n{}",
-            String::from_utf8_lossy(head),
-            omitted_marker(
-                collected.dropped_bytes,
-                collected
-                    .bytes
-                    .len()
-                    .saturating_add(collected.dropped_bytes)
-            ),
-            String::from_utf8_lossy(tail)
-        )
-        .into()
-    };
-    let (text, truncated) = truncate_head_tail(&raw_text, max_output_bytes);
-
     let mut sections = vec![format!("Wall time: {:.4} seconds", wall_time.as_secs_f64())];
     if collected.exited {
         match collected.exit_code {
@@ -220,10 +200,16 @@ pub(super) fn render_result(
             capture["complete_stream"].as_bool().unwrap_or(false)));
     }
     let mut output = sections.join("\n");
-    const OUTPUT_LABEL: &str = "\nOutput:\n";
-    output.reserve(OUTPUT_LABEL.len() + text.len());
-    output.push_str(OUTPUT_LABEL);
-    output.push_str(&text);
+    output.push_str("\nOutput:\n");
+    let output_bytes = collected.bytes.len();
+    let truncated = append_preview(
+        &mut output,
+        &collected.bytes,
+        collected.dropped_bytes,
+        max_output_bytes,
+    );
+    // Only the clipped preview needs to coexist with the serialized reply.
+    drop(collected.bytes);
 
     if let Some(map) = metadata.as_object_mut() {
         map.insert(
@@ -241,7 +227,7 @@ pub(super) fn render_result(
             "wall_time_seconds".to_owned(),
             json!(wall_time.as_secs_f64()),
         );
-        map.insert("output_bytes".to_owned(), json!(collected.bytes.len()));
+        map.insert("output_bytes".to_owned(), json!(output_bytes));
         map.insert("dropped_bytes".to_owned(), json!(collected.dropped_bytes));
         map.insert(
             "truncated".to_owned(),
@@ -268,41 +254,73 @@ pub(super) fn render_result(
     .to_string()
 }
 
-/// Head+tail усечение: начало и конец видны, середина вырезается — как в
-/// Codex, чтобы модель видела и старт команды, и актуальный хвост.
-pub(super) fn truncate_head_tail(text: &str, max_bytes: usize) -> (Cow<'_, str>, bool) {
-    if text.len() <= max_bytes {
-        return (Cow::Borrowed(text), false);
+/// Render only the visible head and tail of the logical lossy UTF-8 stream.
+fn append_preview(out: &mut String, bytes: &[u8], dropped_bytes: usize, max_bytes: usize) -> bool {
+    let gap;
+    let pieces = if dropped_bytes == 0 {
+        [
+            String::from_utf8_lossy(bytes),
+            Cow::Borrowed(""),
+            Cow::Borrowed(""),
+        ]
+    } else {
+        let (head, tail) = bytes.split_at(SESSION_BUFFER_LIMIT / 2);
+        gap = format!(
+            "\n{}\n",
+            omitted_marker(dropped_bytes, bytes.len().saturating_add(dropped_bytes))
+        );
+        // Decode each retained edge independently, as they were separated by
+        // raw dropped bytes. One incomplete scalar cannot consume another edge.
+        [
+            String::from_utf8_lossy(head),
+            Cow::Borrowed(&gap),
+            String::from_utf8_lossy(tail),
+        ]
+    };
+
+    let len: usize = pieces.iter().map(|text| text.len()).sum();
+    if len <= max_bytes {
+        out.reserve(len);
+        for part in pieces {
+            out.push_str(&part);
+        }
+        return false;
     }
-    let head_target = max_bytes / 2;
-    let tail_target = max_bytes - head_target;
-    let head_end = floor_char_boundary(text, head_target);
-    let tail_start = ceil_char_boundary(text, text.len() - tail_target);
-    let omitted = tail_start - head_end;
-    (
-        format!(
-            "{}\n{}\n{}",
-            &text[..head_end],
-            omitted_marker(omitted, text.len()),
-            &text[tail_start..]
-        )
-        .into(),
-        true,
-    )
+
+    let head = max_bytes / 2;
+    let tail = len - (max_bytes - head);
+    // Reserve for the ASCII omission line up front so the last push cannot
+    // double the allocation for an almost full preview.
+    out.reserve(max_bytes + 64);
+    let start = out.len();
+    let mut position = 0;
+    let mut needs_marker = true;
+    for part in pieces {
+        let end = position + part.len();
+        if position < head {
+            let boundary = part.floor_char_boundary((head - position).min(part.len()));
+            out.push_str(&part[..boundary]);
+        }
+        if end > tail {
+            let boundary = part.ceil_char_boundary(tail.saturating_sub(position));
+            if needs_marker {
+                append_omission(out, position + boundary - (out.len() - start), len);
+                needs_marker = false;
+            }
+            out.push_str(&part[boundary..]);
+        }
+        position = end;
+    }
+    if needs_marker {
+        append_omission(out, len - (out.len() - start), len);
+    }
+    true
 }
 
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
-    }
-    index
+fn append_omission(out: &mut String, omitted: usize, len: usize) {
+    out.push('\n');
+    out.push_str(&omitted_marker(omitted, len));
+    out.push('\n');
 }
 
 #[cfg(test)]

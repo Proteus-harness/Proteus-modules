@@ -109,6 +109,78 @@ fn cursor_ring_preserves_binary_bytes_and_reports_dropped_prefix() {
 }
 
 #[test]
+fn reader_sized_appends_bound_the_live_ring_without_changing_output() {
+    use super::super::reader::{ReaderEnd, drain_output};
+    use std::io::{self, Read};
+
+    struct ShortReads<'a> {
+        remaining: &'a [u8],
+        read_size: usize,
+    }
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.len().min(buf.len()).min(self.read_size);
+            let (read, rest) = self.remaining.split_at(count);
+            buf[..count].copy_from_slice(read);
+            self.remaining = rest;
+            Ok(count)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let context = invocation_context(dir.path());
+    let source: Vec<_> = (0..BYTE_LIMIT + 94_987)
+        .map(|n| ((n ^ (n >> 11) ^ (n >> 17)) & 255) as u8)
+        .collect();
+    for read_size in [4095, 6144, 8192] {
+        let record = record(&context, true);
+        let mut input = ShortReads {
+            remaining: &source,
+            read_size,
+        };
+        assert_eq!(
+            drain_output(
+                &mut input,
+                || false,
+                |chunk| {
+                    record.append(chunk);
+                    let state = lock(&record.state);
+                    let Tail::Ring(bytes) = &state.bytes else {
+                        panic!("live ring")
+                    };
+                    assert!(bytes.capacity() <= BYTE_LIMIT);
+                },
+                || unreachable!()
+            ),
+            ReaderEnd::Eof
+        );
+        let first = record.read(Some(0), u32::MAX, 0).unwrap();
+        let expected_start = source.len() - BYTE_LIMIT;
+        assert!(first.gap);
+        assert_eq!(first.start_cursor, expected_start as u64);
+        assert_eq!(first.end_cursor, source.len() as u64);
+        assert_eq!(
+            STANDARD.decode(&first.data_base64).unwrap(),
+            source[expected_start..expected_start + READ_LIMIT]
+        );
+        let mut cursor = first.next_cursor;
+        while cursor < first.end_cursor {
+            let current = record.read(Some(cursor), u32::MAX, 0).unwrap();
+            assert!(!current.gap);
+            assert_eq!(
+                STANDARD.decode(current.data_base64).unwrap(),
+                source[cursor as usize..current.next_cursor as usize]
+            );
+            cursor = current.next_cursor;
+        }
+        record.lifecycle(true, Some(7));
+        let before = record.read(Some(0), u32::MAX, 0).unwrap();
+        record.compact();
+        assert_eq!(record.read(Some(0), u32::MAX, 0).unwrap(), before);
+    }
+}
+
+#[test]
 fn closing_a_wrapped_terminal_preserves_cursors_and_bytes_across_archive_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let context = invocation_context(dir.path());

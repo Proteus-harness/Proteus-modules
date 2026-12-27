@@ -109,11 +109,11 @@ impl ModelDelta {
             if next <= entry.before {
                 next = entry.before;
                 position = loop {
-                    let Some(row) = previous.get(next) else {
+                    let Some(suffix) = previous.get(next..).filter(|rows| !rows.is_empty()) else {
                         break accepted.len();
                     };
                     next += 1;
-                    if let Some(position) = positions.find(row.id) {
+                    if let Some(position) = positions.find(suffix) {
                         break position;
                     }
                 };
@@ -173,7 +173,8 @@ impl<'a> AckPositions<'a> {
         }
     }
 
-    fn find(&mut self, id: MessageId) -> Option<usize> {
+    fn find(&mut self, old_suffix: &[CanonicalMessage]) -> Option<usize> {
+        let id = old_suffix.first()?.id;
         if self.index.is_none() {
             let scan = self.scan_budget.min(self.accepted.len());
             if let Some(position) = current_user_index(&self.accepted[..scan], id) {
@@ -186,13 +187,38 @@ impl<'a> AckPositions<'a> {
             }
         }
         let positions = self.index.get_or_insert_with(|| {
-            let mut positions = std::collections::HashMap::with_capacity(self.accepted.len());
-            for (i, row) in self.accepted.iter().enumerate() {
-                positions.entry(row.id).or_insert(i);
+            // Rebase only moves forward through the old rows. When only a
+            // short suffix can be queried now, index those IDs instead of
+            // allocating a full ACK-sized table for a handful of late gaps.
+            if old_suffix.len() <= self.accepted.len() / 8 {
+                let mut positions = std::collections::HashMap::with_capacity(old_suffix.len());
+                for row in old_suffix {
+                    positions.insert(row.id, usize::MAX);
+                }
+                let mut unmatched = positions.len();
+                // Scan from the front: repeated ACK IDs still use their
+                // first occurrence even if the old gap was near the end.
+                for (i, row) in self.accepted.iter().enumerate() {
+                    if let Some(slot) = positions.get_mut(&row.id)
+                        && *slot == usize::MAX
+                    {
+                        *slot = i;
+                        unmatched -= 1;
+                        if unmatched == 0 {
+                            break;
+                        }
+                    }
+                }
+                positions
+            } else {
+                let mut positions = std::collections::HashMap::with_capacity(self.accepted.len());
+                for (i, row) in self.accepted.iter().enumerate() {
+                    positions.entry(row.id).or_insert(i);
+                }
+                positions
             }
-            positions
         });
-        positions.get(&id).copied()
+        positions.get(&id).copied().filter(|&i| i != usize::MAX)
     }
 }
 
@@ -205,7 +231,8 @@ fn rebasing_prefix_groups_does_not_index_a_large_unchanged_ack() {
     let anchors: Vec<_> = (0..32).map(|i| accepted[i * 2].id).collect();
     let mut positions = AckPositions::new(&accepted);
     for (i, &id) in anchors.iter().enumerate() {
-        assert_eq!(positions.find(id), Some(i * 2));
+        assert_eq!(positions.find(&accepted[i * 2..]), Some(i * 2));
+        assert_eq!(id, accepted[i * 2].id);
     }
     assert!(
         positions.index.is_none(),
@@ -214,9 +241,9 @@ fn rebasing_prefix_groups_does_not_index_a_large_unchanged_ack() {
     );
     // The same lookup must still fall back after exhausting its scan budget.
     positions.scan_budget = 1;
-    assert_eq!(positions.find(anchors[31]), Some(62));
+    assert_eq!(positions.find(&accepted[62..]), Some(62));
     assert!(positions.index.is_some());
-    assert_eq!(positions.find(anchors[0]), Some(0));
+    assert_eq!(positions.find(&accepted), Some(0));
 
     let mut previous = accepted.clone();
     for (i, _) in anchors.iter().enumerate().rev() {
@@ -232,6 +259,63 @@ fn rebasing_prefix_groups_does_not_index_a_large_unchanged_ack() {
             assert_eq!(rows[3 * i + 1].id, id);
         }
     });
+}
+
+#[test]
+fn late_rebase_indexes_only_possible_anchors_and_keeps_first_ack_occurrences() {
+    use proteus_contracts::model_standard::PartScope;
+    let mut accepted: Vec<_> = (0..12_000)
+        .map(|i| CanonicalMessage::text(MessageRole::User, format!("accepted {i}")))
+        .collect();
+    let mut previous = accepted.clone();
+    let start = previous.len() - 24;
+    // A removed row falls through, a moved row follows its ID, and a
+    // duplicate in the ACK uses its first location rather than the tail.
+    accepted[start + 14].id = accepted[10].id;
+    accepted[8].id = previous[start + 15].id;
+    accepted.swap(start + 16, start + 21);
+
+    let mut positions = AckPositions::new(&accepted);
+    positions.scan_budget = 1;
+    assert_eq!(positions.find(&previous[start + 14..]), None);
+    assert_eq!(positions.find(&previous[start + 15..]), Some(8));
+    assert_eq!(positions.find(&previous[start + 16..]), Some(start + 21));
+    assert_eq!(positions.index.as_ref().unwrap().len(), 10);
+
+    let mut delta = ModelDelta::default();
+    let gaps = [
+        start,
+        start + 2,
+        start + 4,
+        start + 6,
+        start + 8,
+        start + 14,
+        start + 15,
+        start + 16,
+        start + 23,
+        previous.len(),
+    ];
+    let mut expected = Vec::new();
+    for (ordinal, gap) in gaps.into_iter().enumerate() {
+        let mut item = CanonicalMessage::text(MessageRole::User, format!("private {ordinal}"));
+        item.parts[0].scope = PartScope::Request;
+        expected.push((
+            previous[gap..]
+                .iter()
+                .find_map(|row| current_user_index(&accepted, row.id))
+                .unwrap_or(accepted.len()),
+            item.id,
+        ));
+        delta.insert(gap + ordinal, [item]);
+    }
+    expected.sort_by_key(|&(gap, _)| gap);
+    delta.rebase(&mut previous, &accepted);
+    let actual: Vec<_> = delta
+        .inserts
+        .iter()
+        .map(|entry| (entry.before, entry.row.as_ref().unwrap().id))
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 // The last `inserts.len()` rows are the additions, already in order. A

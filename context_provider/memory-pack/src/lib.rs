@@ -3,7 +3,6 @@
 //! Provides `jsonl_memory` tools and an automatic recall context provider.
 
 use std::{
-    borrow::Cow,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -11,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use memory_adapter::{DirectMetadata, can_skip_metadata_roundtrip};
+use memory_adapter::{DirectMetadata, remember_item_view};
 use proteus_contracts::{
     domain::{MemoryItem, MemoryQuery},
     process_module::{ModuleRegistry, ProcessModuleError, ProcessModuleResult},
@@ -19,6 +18,8 @@ use proteus_contracts::{
 use serde::Deserialize;
 #[cfg(test)]
 use serde_json::Value;
+
+mod recall_wire;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,11 +105,11 @@ impl memory_adapter::MemoryStore for JsonlMemoryStoreModule {
 }
 
 fn encode_memory_line(item: &MemoryItem) -> Result<Vec<u8>> {
-    let item_json = serde_json::to_string(item)?;
-    // Preserve legacy numeric/depth normalization for nontrivial metadata.
-    let mut line = if can_skip_metadata_roundtrip(&item.metadata, DirectMetadata::JsonlFlat) {
-        item_json.into_bytes()
+    let mut line = if let Some(view) = remember_item_view(item, DirectMetadata::JsonlFlat) {
+        serde_json::to_vec(&view)?
     } else {
+        // If probing failed, retain the legacy diagnostic and byte column.
+        let item_json = serde_json::to_string(item)?;
         let normalized: MemoryItem =
             serde_json::from_str(&item_json).context("invalid MemoryItem JSON")?;
         let mut bytes = item_json.into_bytes();
@@ -324,27 +325,12 @@ fn parse_recall_row(
     Ok(item.map_or(RecallLine::Skipped, RecallLine::Matched))
 }
 
-#[derive(Deserialize)]
-#[serde(rename = "MemoryItem")]
-struct BorrowedMemoryItem<'a> {
-    #[serde(borrow)]
-    kind: Cow<'a, str>,
-    #[serde(borrow)]
-    content: Cow<'a, str>,
-    metadata: serde_json::Value,
-}
-
 fn recall_line(text: &str, query: &str) -> serde_json::Result<Option<MemoryItem>> {
-    let matches = |content: &str| query.is_empty() || content.contains(query);
-    match serde_json::from_str::<BorrowedMemoryItem<'_>>(text) {
-        Ok(item) => {
-            Ok(matches(&item.content)
-                .then(|| MemoryItem::new(item.kind, item.content, item.metadata)))
-        }
-        // Preserve the canonical parser's errors and accepted alternate forms.
-        Err(_) => serde_json::from_str::<MemoryItem>(text)
-            .map(|item| matches(&item.content).then_some(item)),
-    }
+    recall_wire::project(text, query).or_else(|_| {
+        // Preserve the canonical parser's alternate forms and exact errors.
+        serde_json::from_str::<MemoryItem>(text)
+            .map(|item| (query.is_empty() || item.content.contains(query)).then_some(item))
+    })
 }
 
 pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
@@ -438,7 +424,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), expected);
 
         let deep = (0..140).fold(Value::Null, |value, _| Value::Array(vec![value]));
-        let deep = MemoryItem::new("deep", "depth fixture", deep);
+        let deep = MemoryItem::new("deep", "строка\n🦀\"".repeat(32768), deep);
         let payload = serde_json::to_string(&deep).unwrap();
         let legacy_error = serde_json::from_str::<MemoryItem>(&payload).unwrap_err();
         let actual = store.remember(&deep).unwrap_err();

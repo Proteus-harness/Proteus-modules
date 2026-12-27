@@ -214,7 +214,7 @@ fn ranged_read_does_not_retain_the_unreturnable_suffix_of_the_last_line() {
     let first = row.repeat(511);
     let last = format!("{}\r\n", "я".repeat(800_000));
     std::fs::write(&path, format!("{first}{last}")).unwrap();
-    PEAK_SELECTED_LINE.with(|peak| peak.set(0));
+    PEAK_SELECTED_PREFIX.with(|peak| peak.set(0));
     let (output, metadata) = render_read_output_streaming(
         &path,
         ReadOptions {
@@ -228,8 +228,8 @@ fn ranged_read_does_not_retain_the_unreturnable_suffix_of_the_last_line() {
     assert_eq!(metadata["truncation_reason"], "output_budget");
     assert_eq!(metadata["scanned_bytes"], first.len() + last.len());
     assert_eq!(metadata["returned_lines"], 512);
-    let peak = PEAK_SELECTED_LINE.with(Cell::get);
-    println!("largest selected line scratch length = {peak}");
+    let peak = PEAK_SELECTED_PREFIX.with(Cell::get);
+    println!("largest selected prefix length = {peak}");
     assert!(peak <= 4098);
 }
 
@@ -313,7 +313,7 @@ fn read_file_stop_interrupts_a_deep_range_without_publishing_partial_text() {
         config: json!({}),
         skills: Default::default(),
     };
-    let run = |stop_at| {
+    let run = |call: &serde_json::Value, stop_at| {
         let mut host = Probe(AtomicUsize::new(0), stop_at);
         let wire = ReadFileTool
             .invoke_json(
@@ -328,7 +328,7 @@ fn read_file_stop_interrupts_a_deep_range_without_publishing_partial_text() {
         )
     };
     RANGE_READ_BYTES.set(0);
-    let (stopped, polls) = run(2);
+    let (stopped, polls) = run(&call, 2);
     println!(
         "cancel probes: {polls}; success: {}; range bytes: {}",
         stopped["ok"],
@@ -344,7 +344,7 @@ fn read_file_stop_interrupts_a_deep_range_without_publishing_partial_text() {
             .contains("read_file canceled")
     );
     assert!(!stopped["output"].as_str().unwrap().contains("last line"));
-    let (ordinary, polls) = run(usize::MAX);
+    let (ordinary, polls) = run(&call, usize::MAX);
     assert_eq!(ordinary["ok"], true);
     assert!(polls > 32);
     assert_eq!(ordinary["output"], "last line 🧭");
@@ -352,4 +352,53 @@ fn read_file_stop_interrupts_a_deep_range_without_publishing_partial_text() {
         ordinary["metadata"]["scanned_bytes"],
         prefix.len() + "last line 🧭".len()
     );
+
+    // Stop in the very first selected row, after the partially assembled
+    // output has already grown, rather than in a skipped prefix.
+    std::fs::write(&path, format!("selected{}\r\n", "🦀".repeat(65_536))).unwrap();
+    let mut call = call;
+    call["args"]["start_line"] = json!(1);
+    call["args"]["line_numbers"] = json!(true);
+    RANGE_READ_BYTES.set(0);
+    let (stopped, polls) = run(&call, 2);
+    assert_eq!(RANGE_READ_BYTES.get(), RANGE_CANCEL_INTERVAL);
+    assert_eq!(polls, 2);
+    assert_eq!(stopped["ok"], false);
+    assert!(
+        stopped["error"]
+            .as_str()
+            .unwrap()
+            .contains("read_file canceled")
+    );
+    assert!(!stopped["output"].as_str().unwrap().contains("selected"));
+}
+
+#[test]
+fn almost_full_ranged_result_does_not_double_the_output_buffer_for_another_line() {
+    let budget = MAX_READ_FILE_BYTES as usize;
+    let first = "x".repeat(1_800_000);
+    let remaining = budget - first.len() - 2; // first row's CRLF
+    let second = "y".repeat(remaining - 1);
+    let source = format!("{first}\r\n{second}🦀\n");
+    for reader_capacity in [8192, source.len()] {
+        let (output, metadata) = render_range(
+            BufReader::with_capacity(reader_capacity, Cursor::new(&source)),
+            Path::new("almost-full"),
+            ReadOptions {
+                start_line: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(output.len(), budget - 1); // a cut UTF-8 scalar is omitted
+        assert!(source.starts_with(output.as_str()));
+        assert_eq!(metadata["scanned_bytes"], source.len());
+        assert_eq!(metadata["returned_lines"], 2);
+        assert_eq!(metadata["truncation_reason"], "output_budget");
+        assert!(
+            output.capacity() <= budget + 2,
+            "capacity = {}",
+            output.capacity()
+        );
+    }
 }

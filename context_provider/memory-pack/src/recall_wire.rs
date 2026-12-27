@@ -1,0 +1,179 @@
+//! Borrow note text and avoid building metadata for notes that cannot match.
+use proteus_contracts::domain::MemoryItem;
+use serde::{
+    Deserialize,
+    de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::Value;
+use std::{borrow::Cow, fmt};
+
+pub(super) fn project(text: &str, query: &str) -> serde_json::Result<Option<MemoryItem>> {
+    let mut decoder = serde_json::Deserializer::from_str(text);
+    let row = decoder.deserialize_map(Row(query))?;
+    decoder.end()?;
+    Ok(row)
+}
+
+struct Row<'a>(&'a str);
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum Key {
+    Kind,
+    Content,
+    Metadata,
+    #[serde(other)]
+    Other,
+}
+
+impl<'de> Visitor<'de> for Row<'_> {
+    type Value = Option<MemoryItem>;
+
+    fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str("a memory row")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut kind = None;
+        let mut content = None;
+        let mut matched = None;
+        let mut metadata = None;
+        while let Some(field) = map.next_key()? {
+            match field {
+                Key::Kind if kind.is_none() => kind = Some(map.next_value::<Text>()?.0),
+                Key::Content if content.is_none() => {
+                    let text = map.next_value::<Text>()?.0;
+                    matched = Some(self.0.is_empty() || text.contains(self.0));
+                    content = Some(text);
+                }
+                // Our writer puts content before metadata. Imported rows may
+                // put metadata first; decode normally until the match is known.
+                Key::Metadata if metadata.is_none() => {
+                    metadata = Some(if matched == Some(false) {
+                        map.next_value_seed(Validate)?;
+                        None
+                    } else {
+                        Some(map.next_value::<Value>()?)
+                    });
+                }
+                Key::Kind => return Err(M::Error::duplicate_field("kind")),
+                Key::Content => return Err(M::Error::duplicate_field("content")),
+                Key::Metadata => return Err(M::Error::duplicate_field("metadata")),
+                Key::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        let kind = kind.ok_or_else(|| M::Error::missing_field("kind"))?;
+        let content = content.ok_or_else(|| M::Error::missing_field("content"))?;
+        let metadata = metadata.ok_or_else(|| M::Error::missing_field("metadata"))?;
+        Ok(metadata.and_then(|meta| {
+            matched
+                .is_some_and(|m| m)
+                .then(|| MemoryItem::new(kind, content, meta))
+        }))
+    }
+}
+
+/// Use the same recursive JSON decoder as Value, not IgnoredAny's more
+/// permissive skip parser for numbers, escaped text and excessive depth.
+#[derive(Clone, Copy)]
+struct Validate;
+
+impl<'de> DeserializeSeed<'de> for Validate {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+        decoder.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Validate {
+    type Value = ();
+
+    fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str("a JSON value")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        if let Some(Text(first)) = map.next_key()? {
+            // serde_json has feature-dependent private representations. Let
+            // the canonical parser handle them rather than interpreting them.
+            if first.starts_with("$serde_json::private::") {
+                return Err(M::Error::custom(
+                    "metadata needs the canonical JSON decoder",
+                ));
+            }
+            map.next_value_seed(self)?;
+            while map.next_key_seed(self)?.is_some() {
+                map.next_value_seed(self)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        while seq.next_element_seed(self)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recall_line;
+
+    #[test]
+    fn recall_preserves_canonical_values_for_matches_and_errors_for_misses() {
+        let nested = format!("{}null{}", "[".repeat(132), "]".repeat(132));
+        let deep = format!(r#"{{"kind":"fact","content":"other","metadata":{nested}}}"#);
+        for row in [
+            r#"{"kind":"fact","content":"other","metadata":{"normal":[true,null,3,-42,1.5,"🦀"]}}"#,
+            r#"{"kind":"fact","content":"needle","metadata":{"normal":[true,null,3],"nested":{"z":4}}}"#,
+            r#"{"metadata":{"nested":"text"},"content":"needle","kind":"fact"}"#,
+            r#"{"kind":"fact","content":"other","metadata":true,"metadata":{}}"#,
+            r#"{"kind":"fact","content":"other","metadata":{"a":{"b":[{"$serde_json::private::RawValue":8}]}}}"#,
+            r#"{"kind":"fact","content":"other","metadata":[1e999]}"#,
+            r#"{"kind":"fact","content":"other","metadata":"\ud800"}"#,
+            r#"{"kind":"fact","content":"other","metadata":123} trailing"#,
+            r#"{"kind":"fact","content":"other"}"#,
+            r#"["fact","needle",{"form":"positional"}]"#,
+            &deep,
+        ] {
+            for query in ["needle", ""] {
+                let expected = serde_json::from_str::<MemoryItem>(row)
+                    .map(|note| (query.is_empty() || note.content.contains(query)).then_some(note))
+                    .map_err(|error| error.to_string());
+                let actual = recall_line(row, query).map_err(|error| error.to_string());
+                assert_eq!(actual, expected, "{row}, query={query:?}");
+            }
+        }
+    }
+}

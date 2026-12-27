@@ -42,6 +42,9 @@ pub(super) struct OpenAiStreamState {
     text_positions: HashMap<MessageId, TextPosition>,
     completed: Completed,
     streamed_items: BTreeMap<usize, (Box<str>, BTreeMap<u64, (String, bool)>)>,
+    // Only closed, exactly matching plain-text parts use a completed-item
+    // ordinal. This keeps one buffer until a late delta forks the values.
+    closed_text: BTreeMap<(usize, u64), usize>,
 }
 
 impl OpenAiStreamState {
@@ -62,10 +65,14 @@ impl OpenAiStreamState {
     }
 
     pub(super) fn translate_frame(&mut self, data: String) -> Option<ModelStreamEvent> {
-        let mut parsed = serde_json::from_str::<Value>(&data).ok()?;
+        let parsed = serde_json::from_str::<Value>(&data).ok()?;
         // The JSON tree owns its strings. Don't keep the wire copy while
         // building canonical messages or repairing the terminal response.
         drop(data);
+        self.translate_parsed(parsed)
+    }
+
+    pub(super) fn translate_parsed(&mut self, mut parsed: Value) -> Option<ModelStreamEvent> {
         // Responses dispatches on the JSON envelope. The SSE event-name field
         // may be absent or unrelated; it is never a second protocol reader.
         let event_type = parsed.get("type")?.as_str()?;
@@ -79,8 +86,12 @@ impl OpenAiStreamState {
             "response.output_item.added" | "response.output_item.done" => {
                 let done = event_type == "response.output_item.done";
                 let item = parsed.get_mut("item")?;
+                let mut ordinal = None;
                 let item: &Value = match &mut self.completed {
-                    Completed::Response(items) if done => items.push_mut(item.take()),
+                    Completed::Response(items) if done => {
+                        ordinal = Some(items.len());
+                        items.push_mut(item.take())
+                    }
                     Completed::Compact(checkpoint)
                         if done && super::compaction::is_checkpoint(item) =>
                     {
@@ -125,12 +136,54 @@ impl OpenAiStreamState {
                 if !done {
                     return None;
                 }
+                // Some gateways finish the item without a separate text.done.
+                // The streamed text is still needed if the terminal omits it,
+                // but its append headroom need not overlap the completed item.
+                if item["type"] == "message"
+                    && let Some((streamed_key, parts)) = self.streamed_items.get_mut(&index)
+                    && streamed_key.as_ref() == key.as_ref()
+                {
+                    for (&part, (text, refusal)) in parts.iter_mut() {
+                        if *refusal {
+                            continue;
+                        }
+                        if let Some(ordinal) = ordinal
+                            && text.len() >= 64 * 1024
+                            && item["role"] == "assistant"
+                            && completed_text(item, part).is_some_and(|saved| saved == text.as_str())
+                            // A shared part would make completed fallback
+                            // output emittable, so terminal repair will need
+                            // the saved body only when it still owns this item.
+                            && !text.trim().is_empty()
+                        {
+                            *text = String::new();
+                            self.closed_text.insert((index, part), ordinal);
+                        } else {
+                            compact_closed_text(text);
+                        }
+                    }
+                }
                 let mut message = match parse_output_item(item, None, ItemPhase::Parsed(phase)) {
                     Ok(message) => message?,
                     Err(error) => return invalid(error),
                 };
                 message.id = message_id;
                 Some(ModelStreamEvent::MessageCompleted { message })
+            }
+            "response.output_text.done" => {
+                let part = parsed
+                    .get("content_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if let Some((key, parts)) = self.streamed_items.get_mut(&index)
+                    && parsed.get("item_id").and_then(Value::as_str) == Some(key.as_ref())
+                    && let Some((text, refusal)) = parts.get_mut(&part)
+                    && !*refusal
+                {
+                    compact_closed_text(text);
+                }
+                // This event was never authoritative for output or deltas.
+                None
             }
             "response.output_text.delta" | "response.refusal.delta" | "response.refusal.done" => {
                 let refusal = event_type.starts_with("response.refusal.");
@@ -156,15 +209,25 @@ impl OpenAiStreamState {
                     .entry(index)
                     .or_insert_with(|| (key.into_boxed_str(), BTreeMap::new()));
                 let (buffer, is_refusal) = parts.entry(part).or_default();
+                let closed = self.closed_text.remove(&(index, part)).map(|ordinal| {
+                    let Completed::Response(items) = &self.completed else {
+                        unreachable!("only ordinary response items own closed text")
+                    };
+                    completed_text(&items[ordinal], part).expect("completed text is immutable")
+                });
                 *is_refusal = refusal;
                 let emitted = if done {
                     let suffix = text
-                        .strip_prefix(buffer.as_str())
+                        .strip_prefix(closed.unwrap_or(buffer.as_str()))
                         .unwrap_or(text.as_str())
                         .to_owned();
                     *buffer = text;
                     suffix
                 } else {
+                    if let Some(prior) = closed {
+                        buffer.reserve_exact(prior.len().saturating_add(text.len()));
+                        buffer.push_str(prior);
+                    }
                     buffer.push_str(&text);
                     text
                 };
@@ -222,14 +285,29 @@ impl OpenAiStreamState {
                 // the lazy map rebuilds rows only when the terminal needs repair.
                 self.call_ids = HashMap::new();
                 let positions = std::mem::take(&mut self.text_positions);
-                let rows = std::mem::take(&mut self.streamed_items);
+                let mut rows = std::mem::take(&mut self.streamed_items);
+                let closed = std::mem::take(&mut self.closed_text);
                 let ids = &self.ids;
-                let repairs = rows.into_values().map(move |(key, parts)| {
-                    let phase = ids
-                        .get(key.as_ref())
-                        .and_then(|id| positions.get(id)?.phase);
-                    reconstruct_item(key.into_string(), phase, parts.into_values())
-                });
+                let repairs = move |mut fallback: Vec<Value>| {
+                    for ((index, part), ordinal) in closed {
+                        // A nonemittable terminal displaced the fallback.
+                        // Move text out of those now-disposable items.
+                        let Value::String(text) = completed_text_mut(&mut fallback[ordinal], part)
+                            .expect("completed text is immutable")
+                            .take()
+                        else {
+                            unreachable!("only string bodies are shared");
+                        };
+                        rows.get_mut(&index).unwrap().1.get_mut(&part).unwrap().0 = text;
+                    }
+                    drop(fallback);
+                    rows.into_values().map(move |(key, parts)| {
+                        let phase = ids
+                            .get(key.as_ref())
+                            .and_then(|id| positions.get(id)?.phase);
+                        reconstruct_item(key.into_string(), phase, parts.into_values())
+                    })
+                };
                 Some(finalize_completed_event(parsed, completed, repairs, ids))
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
@@ -248,6 +326,31 @@ impl OpenAiStreamState {
             )),
             _ => None,
         }
+    }
+}
+
+fn completed_text(item: &Value, part: u64) -> Option<&str> {
+    let part = item
+        .get("content")?
+        .as_array()?
+        .get(usize::try_from(part).ok()?)?;
+    (part["type"] == "output_text")
+        .then(|| part.get("text")?.as_str())
+        .flatten()
+}
+
+fn completed_text_mut(item: &mut Value, part: u64) -> Option<&mut Value> {
+    item.get_mut("content")?
+        .as_array_mut()?
+        .get_mut(usize::try_from(part).ok()?)?
+        .get_mut("text")
+}
+
+fn compact_closed_text(text: &mut String) {
+    let slack = text.capacity() - text.len();
+    // Do not ask the allocator to repack short or already tight strings.
+    if slack >= 32 * 1024 && slack >= text.len() / 4 {
+        text.shrink_to_fit();
     }
 }
 

@@ -283,3 +283,95 @@ fn move_rejects_final_destination_symlink_and_preserves_both_files() {
         "destination\n"
     );
 }
+
+#[test]
+fn patch_cursor_matches_legacy_lines_and_repeated_peeks() {
+    for input in [
+        "",
+        "plain",
+        "tail\r",
+        "\n",
+        "\r\n",
+        "\r\r\n",
+        "\n\r\r\n\r\r",
+        "é😀\rinner\r\n\nРусский\r\r\r",
+    ] {
+        let expected = input
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line));
+        let mut parser = PatchParser::new(input);
+        for line in expected {
+            assert_eq!(parser.peek(), Some(line));
+            assert_eq!(parser.peek(), Some(line));
+            assert_eq!(parser.next(), Some(line));
+        }
+        assert_eq!(parser.peek(), None);
+        assert_eq!(parser.next(), None);
+        assert_eq!(parser.offset, input.len());
+    }
+}
+
+#[test]
+fn direct_add_borrows_mixed_eol_bundle_and_can_be_updated_before_publication() {
+    use proteus_contracts::{
+        contracts::ExecutionAttribution,
+        domain::{ToolCall, ToolResult, new_execution_id},
+        process_module::{
+            ProcessModuleError, ToolModule, ToolModuleHost, ToolModuleInvocationContext,
+        },
+    };
+    use serde_json::json;
+
+    struct Host;
+    impl ToolModuleHost for Host {
+        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = "+old\r\n";
+    let rows = "+литерал 🦀\r\r\n+\n++literal prefix\r\n+*** End Patch\n".repeat(2048);
+    let patch = format!(
+        "*** Begin Patch\r\n*** Add File: generated.txt\r\n{first}{rows}*** Update File: generated.txt\n@@\n-old\n+new\n*** End Patch"
+    );
+    let [
+        PatchOperation::Add { content, .. },
+        PatchOperation::Update { .. },
+    ] = &parse_patch(&patch).unwrap()[..]
+    else {
+        panic!("fixture must parse as add and update");
+    };
+    assert!(std::ptr::eq(
+        content.raw.as_ptr(),
+        patch[patch.find(first).unwrap()..].as_ptr()
+    ));
+    let expected_rows = "литерал 🦀\n\n+literal prefix\n*** End Patch\n".repeat(2048);
+    let add = content.render();
+    assert_eq!(add, format!("old\n{expected_rows}"));
+    assert_eq!(add.len(), add.capacity());
+
+    let tool = crate::tool::ApplyPatchTool;
+    let call = ToolCall::new("tool-apply", "apply_patch", json!({"patch": patch}));
+    let context = ToolModuleInvocationContext {
+        cwd: dir.path().to_owned(),
+        attribution: ExecutionAttribution::detached(new_execution_id()),
+        skills: Default::default(),
+        config: json!({}),
+    };
+    let wire = tool
+        .invoke_json(
+            serde_json::to_string(&call).unwrap(),
+            serde_json::to_string(&context).unwrap(),
+            &mut Host,
+        )
+        .unwrap();
+    let result: ToolResult = serde_json::from_str(&wire).unwrap();
+    assert!(result.ok);
+    assert_eq!(result.output, "added generated.txt; updated generated.txt");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("generated.txt")).unwrap(),
+        format!("new\n{expected_rows}")
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}

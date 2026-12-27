@@ -29,6 +29,7 @@ use crate::ApplyPatchArgs;
 use crate::streaming_parser::StreamingPatchParser;
 use std::path::Path;
 use std::path::PathBuf;
+use std::str::Lines;
 
 use thiserror::Error;
 
@@ -178,27 +179,18 @@ enum ParseMode {
 }
 
 fn parse_patch_text(patch: &str, mode: ParseMode) -> Result<ApplyPatchArgs, ParseError> {
-    let lines: Vec<&str> = patch.trim().lines().collect();
+    let lines = patch.trim().lines();
     let patch_lines = match mode {
-        ParseMode::Strict => check_patch_boundaries_strict(&lines)?,
-        ParseMode::Lenient => check_patch_boundaries_lenient(&lines)?,
+        ParseMode::Strict => check_patch_boundaries_strict(lines)?,
+        ParseMode::Lenient => check_patch_boundaries_lenient(lines)?,
     };
-
-    let patch = patch_lines.join("\n");
-    let mut parser = StreamingPatchParser::default();
-    parser.push_delta(&patch)?;
-    parser.finish()
+    StreamingPatchParser::parse_complete_lines(patch_lines)
 }
 
 /// Checks the start and end lines of the patch text for `apply_patch`,
 /// returning an error if they do not match the expected markers.
-fn check_patch_boundaries_strict<'a>(lines: &'a [&'a str]) -> Result<&'a [&'a str], ParseError> {
-    let (first_line, last_line) = match lines {
-        [] => (None, None),
-        [first] => (Some(first), Some(first)),
-        [first, .., last] => (Some(first), Some(last)),
-    };
-    check_start_and_end_lines_strict(first_line, last_line)?;
+fn check_patch_boundaries_strict(lines: Lines<'_>) -> Result<Lines<'_>, ParseError> {
+    check_start_and_end_lines_strict(lines.clone().next(), lines.clone().next_back())?;
     Ok(lines)
 }
 
@@ -209,33 +201,25 @@ fn check_patch_boundaries_strict<'a>(lines: &'a [&'a str]) -> Result<&'a [&'a st
 ///
 /// If successful, returns the lines of the patch text that contain the patch
 /// contents, excluding the heredoc markers.
-fn check_patch_boundaries_lenient<'a>(
-    original_lines: &'a [&'a str],
-) -> Result<&'a [&'a str], ParseError> {
-    let original_parse_error = match check_patch_boundaries_strict(original_lines) {
+fn check_patch_boundaries_lenient(mut lines: Lines<'_>) -> Result<Lines<'_>, ParseError> {
+    let original_parse_error = match check_patch_boundaries_strict(lines.clone()) {
         Ok(lines) => return Ok(lines),
         Err(e) => e,
     };
 
-    match original_lines {
-        [first, .., last] => {
-            if (first == &"<<EOF" || first == &"<<'EOF'" || first == &"<<\"EOF\"")
-                && last.ends_with("EOF")
-                && original_lines.len() >= 4
-            {
-                let inner_lines = &original_lines[1..original_lines.len() - 1];
-                check_patch_boundaries_strict(inner_lines)
-            } else {
-                Err(original_parse_error)
-            }
-        }
-        _ => Err(original_parse_error),
+    if matches!(lines.next(), Some("<<EOF" | "<<'EOF'" | "<<\"EOF\""))
+        && lines.next_back().is_some_and(|last| last.ends_with("EOF"))
+        && lines.clone().nth(1).is_some()
+    {
+        check_patch_boundaries_strict(lines)
+    } else {
+        Err(original_parse_error)
     }
 }
 
 fn check_start_and_end_lines_strict(
-    first_line: Option<&&str>,
-    last_line: Option<&&str>,
+    first_line: Option<&str>,
+    last_line: Option<&str>,
 ) -> Result<(), ParseError> {
     let first_line = first_line.map(|line| line.trim());
     let last_line = last_line.map(|line| line.trim());
@@ -250,5 +234,42 @@ fn check_start_and_end_lines_strict(
         _ => Err(InvalidPatchError(String::from(
             "The last line of the patch must be '*** End Patch'",
         ))),
+    }
+}
+
+#[cfg(test)]
+mod complete_tests {
+    use super::*;
+
+    #[test]
+    fn complete_patch_keeps_crlf_normalization_and_quoted_heredoc() {
+        let patch = " \n<<'EOF'\r\n*** Begin Patch\r\n*** Add File: f.txt\r\n+λ \r\n+蟹\r\r\r\n*** End Patch  \r\nclosingEOF\n ";
+        let parsed = parse_patch(patch).unwrap();
+        assert_eq!(
+            parsed.hunks,
+            [Hunk::AddFile {
+                path: "f.txt".into(),
+                contents: "λ \n蟹\r\n".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn complete_patch_keeps_boundary_error_precedence_and_inner_line_numbers() {
+        for (patch, expected) in [
+            ("<<EOF\n*** Begin Patch\nEOF", "first"),
+            ("<<EOF\n*** Begin Patch\noops\nEOF", "last"),
+        ] {
+            match parse_patch(patch) {
+                Err(InvalidPatchError(message)) => assert!(message.contains(expected)),
+                result => panic!("unexpected patch result {result:?}"),
+            }
+        }
+        assert!(matches!(
+            parse_patch(
+                "<<\"EOF\"\n*** Begin Patch\n*** Add File: f.txt\noops\n*** End Patch\nEOF"
+            ),
+            Err(InvalidHunkError { line_number: 3, .. }),
+        ));
     }
 }

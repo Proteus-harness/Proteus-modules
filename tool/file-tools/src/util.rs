@@ -64,9 +64,9 @@ fn collect_lines(
     max_results: usize,
     render_line: fn(&str) -> &str,
 ) -> std::io::Result<(String, usize, bool)> {
-    use proteus_json_byte_count::serialized_json_len;
+    use proteus_json_byte_count::serialized_json_str_len;
 
-    let footer = serialized_json_len(&OUTPUT_TRUNCATED).expect("counting JSON bytes") - 2;
+    let footer = serialized_json_str_len(OUTPUT_TRUNCATED) - 2;
     let mut output = String::new();
     let mut encoded = 2; // output string quotes
     let mut rows = 0;
@@ -85,15 +85,12 @@ fn collect_lines(
             }
             #[cfg(test)]
             JSON_BODY_BYTES_COUNTED.with(|count| count.set(count.get() + line.len()));
-            let body = serialized_json_len(&line).expect("counting JSON bytes") - 2;
+            let body = serialized_json_str_len(line) - 2;
             let next = encoded + body + separator;
             if next > MAX_JSON_OUTPUT_BYTES {
                 return ControlFlow::Break(());
             }
-            if rows != 0 {
-                output.push('\n');
-            }
-            output.push_str(line);
+            append_collected_line(&mut output, line, rows != 0);
             rows += 1;
             encoded = next;
             if encoded + 2 + footer <= MAX_JSON_OUTPUT_BYTES {
@@ -107,12 +104,24 @@ fn collect_lines(
     }
     // Retain a whole-line prefix with space for the explanatory footer.
     output.truncate(with_footer.1);
-    if with_footer.0 != 0 {
-        output.push('\n');
-    }
-    output.push_str(OUTPUT_TRUNCATED);
+    append_collected_line(&mut output, OUTPUT_TRUNCATED, with_footer.0 != 0);
     Ok((output, with_footer.0, true))
 }
+// The caller already admitted each complete row (or footer) against the
+// encoded ceiling. Do not geometrically grow the raw buffer past that budget.
+fn append_collected_line(output: &mut String, line: &str, separator: bool) {
+    let needed = output.len() + usize::from(separator) + line.len();
+    if needed > output.capacity() && output.capacity() > MAX_JSON_OUTPUT_BYTES / 2 {
+        // Otherwise the ordinary growth rule still fits and keeps the small
+        // and typical replies on precisely their existing allocation path.
+        output.reserve_exact(MAX_JSON_OUTPUT_BYTES - output.len());
+    }
+    if separator {
+        output.push('\n');
+    }
+    output.push_str(line);
+}
+
 #[cfg(test)]
 mod tests {
     use super::collect_lines;
@@ -141,6 +150,23 @@ mod tests {
         let (output, rows, capped) =
             collect_lines(Cursor::new(format!("{full}\nx\n")), 9, |line| line).unwrap();
         assert_eq!((output.as_str(), rows, capped), (OUTPUT_TRUNCATED, 0, true));
+    }
+
+    #[test]
+    fn long_result_never_retains_growth_slack_beyond_the_byte_budget() {
+        use super::{MAX_JSON_OUTPUT_BYTES, OUTPUT_TRUNCATED};
+
+        // Ripgrep's permitted 2,000-column rows need not make its buffer
+        // grow at powers of two. This fixture nears the budget with many rows.
+        let row = "x".repeat(1901);
+        let input = format!("{row}\n").repeat(660);
+        let (output, count, capped) =
+            collect_lines(Cursor::new(input.as_bytes()), 660, |line| line).unwrap();
+        assert!(capped);
+        assert_eq!(output, format!("{row}\n").repeat(count) + OUTPUT_TRUNCATED);
+        assert!(count > 500);
+        assert!(output.capacity() <= MAX_JSON_OUTPUT_BYTES);
+        assert!(serde_json::to_vec(&output).unwrap().len() <= MAX_JSON_OUTPUT_BYTES);
     }
 
     #[test]

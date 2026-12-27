@@ -311,17 +311,39 @@ fn finish_git_result(
     tool_result(&call.id, &call.name, ok, rendered, error, metadata).to_string()
 }
 
-fn render_git_output(stdout: Vec<u8>, stderr: Vec<u8>) -> String {
-    let through_lossy = |bytes| match String::from_utf8(bytes) {
+fn owned_lossy_output(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    };
+        Err(error) => {
+            let invalid = error.utf8_error();
+            let mut bytes = error.into_bytes();
+            if bytes.len() >= 8 * 1024 && invalid.error_len().is_none() {
+                // A large byte-bounded diff often stops inside one scalar.
+                // The entire prefix is already known to be valid: replace
+                // only the unfinished tail in the owned capture rather than
+                // allocating a second lossy copy of all the text.
+                const REPLACEMENT: &[u8] = "�".as_bytes();
+                bytes.truncate(invalid.valid_up_to());
+                bytes.reserve_exact(REPLACEMENT.len());
+                bytes.extend_from_slice(REPLACEMENT);
+                let mut text = String::from_utf8(bytes)
+                    .expect("valid UTF-8 prefix followed by a replacement character");
+                // As in the lossy path, don't pin pipe growth slack.
+                text.shrink_to_fit();
+                return text;
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    }
+}
+
+fn render_git_output(stdout: Vec<u8>, stderr: Vec<u8>) -> String {
     // A failed command often has only diagnostics. The captured input
     // already owns those bytes; move its allocation into the reply.
     if stdout.is_empty() {
-        return through_lossy(stderr);
+        return owned_lossy_output(stderr);
     }
-    let mut rendered = through_lossy(stdout);
+    let mut rendered = owned_lossy_output(stdout);
     if !stderr.is_empty() {
         let diagnostic = String::from_utf8_lossy(&stderr);
         // Reserve before the newline rather than doubling a full stdout
@@ -491,8 +513,16 @@ fn read_limited<R: Read>(reader: &mut R, max_bytes: usize) -> std::io::Result<Bo
         }
         original_len += read;
         if output.len() < max_bytes {
-            let remaining = max_bytes - output.len();
-            output.extend_from_slice(&buffer[..read.min(remaining)]);
+            let retained = read.min(max_bytes - output.len());
+            let required = output.len() + retained;
+            if required > output.capacity() {
+                // Grow lazily and geometrically, but the last step must
+                // not reserve more than this stream may retain.
+                let capacity = output.capacity().saturating_mul(2).max(8);
+                let target = capacity.max(required).min(max_bytes);
+                output.reserve_exact(target - output.len());
+            }
+            output.extend_from_slice(&buffer[..retained]);
         }
     }
     Ok(BoundedBuffer {

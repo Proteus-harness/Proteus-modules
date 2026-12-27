@@ -7,7 +7,8 @@ use proteus_contracts::{
     contracts::{WorkflowModelStreamCursor, WorkflowModelStreamItem},
     domain::{MessageId, ToolCall},
     model_standard::{
-        CanonicalMessage, CanonicalModelRequest, ContentPart, FinishReason, TokenUsage,
+        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart, FinishReason,
+        TokenUsage,
     },
     process_module::{ProcessModuleError, WorkflowModuleHostMut, WorkflowModuleInput},
 };
@@ -62,7 +63,7 @@ pub(crate) fn sample(
         let mut sample = SampleProgress::default();
         let mut in_flight = InFlight::default();
         let outcome = (|| {
-            let mut accept = |messages: Items<'_>| {
+            let mut accept = |sample: &mut SampleProgress, messages: Items<'_>| {
                 sample.accept(
                     host,
                     input,
@@ -78,7 +79,7 @@ pub(crate) fn sample(
                 let item = host.next_model_stream(&cursor)?;
                 match item {
                     WorkflowModelStreamItem::MessageCompleted { message } => {
-                        accept(Items::Completed(message))?;
+                        accept(&mut sample, Items::Completed(message))?;
                     }
                     WorkflowModelStreamItem::Response { mut response } => {
                         // Stop can arrive while waiting for this terminal item.
@@ -96,7 +97,10 @@ pub(crate) fn sample(
                         if (response.finish_reason == FinishReason::ToolCalls && tool_count != 0)
                             || response.end_turn == Some(false)
                         {
-                            accept(Items::Validated(response.messages, response.tool_calls))?;
+                            accept(
+                                &mut sample,
+                                Items::Validated(response.messages, response.tool_calls),
+                            )?;
                             return Ok(Sample::FollowUp {
                                 finish_reason: response.finish_reason,
                                 usage: response.usage,
@@ -105,11 +109,11 @@ pub(crate) fn sample(
                         }
                         // Steering anchors can settle at the terminal response.
                         // A checkpoint for an earlier stream item is insufficient.
-                        let text = crate::output_text::message_text(
-                            crate::validation::response_output_message("codex_loop", &response)?,
-                        );
-                        let history_checkpointed =
-                            accept(Items::Validated(response.messages, response.tool_calls))?;
+                        let text = sample.terminal_text(&mut response)?;
+                        let history_checkpointed = accept(
+                            &mut sample,
+                            Items::Validated(response.messages, response.tool_calls),
+                        )?;
                         return Ok(Sample::Final {
                             text,
                             finish_reason: response.finish_reason,
@@ -118,7 +122,7 @@ pub(crate) fn sample(
                         });
                     }
                     WorkflowModelStreamItem::Error { failure } => {
-                        accept(Items::Retained(&failure.completed_messages))?;
+                        accept(&mut sample, Items::Retained(&failure.completed_messages))?;
                         return Err(ProcessModuleError::from_model_failure(failure));
                     }
                 }
@@ -147,6 +151,25 @@ struct SampleProgress {
 }
 
 impl SampleProgress {
+    fn terminal_text(
+        &self,
+        response: &mut CanonicalModelResponse,
+    ) -> Result<String, ProcessModuleError> {
+        let index = crate::validation::response_output_index("codex_loop", response)?;
+        let row = &mut response.messages[index];
+        // A terminal copy of a streamed item is already excluded from the
+        // durable history. Its display text can still differ from the earlier
+        // item: move the terminal buffer, not the checkpointed copy.
+        if self.messages.contains(&row.id)
+            && let [part] = row.parts.as_slice()
+            && matches!(&part.payload, ContentPart::Text { text } if !text.is_empty())
+            && let ContentPart::Text { text } = &mut row.parts[0].payload
+        {
+            return Ok(std::mem::take(text).into_boxed_str().into_string());
+        }
+        Ok(crate::output_text::message_text(row))
+    }
+
     /// Validation proved that the mirrors match the message parts in order.
     /// Reuse their argument buffers, skipping calls on items already accepted
     /// from this stream. No ID set allocation for a single terminal item.

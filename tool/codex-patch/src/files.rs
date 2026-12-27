@@ -37,7 +37,8 @@ pub(super) fn verify(
             Hunk::UpdateFile {
                 chunks, move_path, ..
             } => {
-                updated(&path, chunks)?;
+                let original = read_update_source(&path)?;
+                update::verify_contents(&original, &path.display().to_string(), chunks)?;
                 if let Some(destination) = move_path {
                     let destination = checked_target_path(workspace, destination)?;
                     if reject_self_move && destination == path {
@@ -99,9 +100,13 @@ pub(super) fn apply(hunks: &[Hunk], workspace: &Path) -> Result<String, String> 
 }
 
 fn updated(path: &Path, chunks: &[crate::parser::UpdateFileChunk]) -> Result<String, String> {
-    let original = fs::read_to_string(path)
-        .map_err(|error| format!("Failed to read file to update {}: {error}", path.display()))?;
+    let original = read_update_source(path)?;
     update::contents(&original, &path.display().to_string(), chunks)
+}
+
+fn read_update_source(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path)
+        .map_err(|error| format!("Failed to read file to update {}: {error}", path.display()))
 }
 
 fn write(path: &Path, contents: &str) -> Result<(), String> {

@@ -43,7 +43,7 @@ pub(super) fn candidates(
         visit_candidate_paths(root, workspace, false, cancelled, open)?;
     }
     catalog::check_cancelled(cancelled)?;
-    result.sort_by(catalog_order);
+    sort_catalog(&mut result, catalog_order);
     catalog::check_cancelled(cancelled)?;
     Ok(result)
 }
@@ -52,6 +52,40 @@ fn catalog_order(a: &StorageSessionDescriptor, b: &StorageSessionDescriptor) -> 
     b.updated_at_ms
         .cmp(&a.updated_at_ms)
         .then_with(|| b.session.key.cmp(&a.session.key))
+}
+
+// The stable item sort needs scratch proportional to these wide rows.
+fn sort_catalog<T>(rows: &mut [T], compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    const MIN_INDEXED_ROWS: usize = 512;
+    if rows.len() < MIN_INDEXED_ROWS {
+        rows.sort_by(compare);
+        return;
+    }
+    if rows.is_sorted_by(|a, b| !compare(a, b).is_gt()) {
+        return;
+    }
+    if rows.is_sorted_by(|a, b| compare(a, b).is_gt()) {
+        // Strictly descending order has no ties to reverse by accident.
+        rows.reverse();
+        return;
+    }
+    // Sort only the narrow indices, stably so equal keys (e.g. aliases)
+    // keep discovery order without a wide temporary row buffer.
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| compare(&rows[a], &rows[b]));
+    for start in 0..order.len() {
+        // The order maps new slots to old slots. Walk each cycle, marking
+        // finished slots in place without allocating a second row list.
+        let mut slot = start;
+        loop {
+            let next = std::mem::replace(&mut order[slot], slot);
+            if next == start {
+                break;
+            }
+            rows.swap(slot, next);
+            slot = next;
+        }
+    }
 }
 
 // Audit must report a failed directory entry or a failed summary.
@@ -207,7 +241,9 @@ impl StorageService {
         }
         // A commit can reorder sessions while the list is being built. Sort the
         // descriptors we actually return, not timestamps from discovery.
-        result.sort_by(|a, b| catalog_order(&a.descriptor, &b.descriptor));
+        sort_catalog(&mut result, |a, b| {
+            catalog_order(&a.descriptor, &b.descriptor)
+        });
         catalog::check_cancelled(cancelled)?;
         Ok(SessionStorageResponse::Sessions { sessions: result })
     }
@@ -338,6 +374,22 @@ impl Writer {
 mod tests {
     use super::*;
     use crate::tests::Fixture;
+
+    #[test]
+    fn catalog_index_sort_preserves_discovery_order_for_equal_keys() {
+        for len in [0, 1, 511, 512, 513, 4_096] {
+            for (stride, rank_count) in [(0, 17), (1, len + 1), (117, 31), (61, 113)] {
+                let mut rows: Vec<_> = (0..len)
+                    .rev()
+                    .map(|i| ((i * stride) % rank_count, i))
+                    .collect();
+                let mut expected = rows.clone();
+                expected.sort_by_key(|row| row.0);
+                sort_catalog(&mut rows, |a, b| a.0.cmp(&b.0));
+                assert_eq!(rows, expected);
+            }
+        }
+    }
 
     #[test]
     fn audit_propagates_the_same_directory_entry_error_everywhere() {

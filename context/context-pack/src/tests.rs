@@ -950,3 +950,62 @@ fn workspace_search_provider_does_not_copy_the_whole_query_twice() {
     assert!(result.unwrap().is_empty());
     assert_eq!(allocations, 2);
 }
+
+#[test]
+fn builder_admits_late_small_context_after_a_tight_ranked_prefix() {
+    use proteus_contracts::{
+        contracts::ExecutionAttribution,
+        domain::new_execution_id,
+        process_module::{ContextBuilderModuleHost, ProcessModuleResult},
+    };
+
+    struct WideProvider;
+    impl ContextBuilderModuleHost for WideProvider {
+        fn context_provider_json(&self, _: String, _: String) -> ProcessModuleResult<String> {
+            unreachable!("context pack uses the typed provider callback");
+        }
+
+        fn context_provider_chunks(
+            &self,
+            request: ProcessContextProviderInput,
+        ) -> ProcessModuleResult<Vec<ContextChunk>> {
+            assert_eq!(request.provider_id, "wide-fixture");
+            let mut chunks = vec![
+                ContextChunk::new("rules", "project")
+                    .with_metadata(json!({"provider":"project_instructions"})),
+            ];
+            chunks.extend((0..4096).map(|i| {
+                if i == 233 {
+                    ContextChunk::new("best", "b".repeat(70)).with_score(5000.0)
+                } else {
+                    ContextChunk::new("candidate", "a".repeat(40 + i % 39))
+                        .with_score(((i * 293) % 4096) as f32)
+                }
+            }));
+            chunks.push(ContextChunk::new("late", "c".repeat(18)).with_score(-1.0));
+            chunks.push(ContextChunk::new("empty", "").with_score(-2.0));
+            Ok(chunks)
+        }
+    }
+
+    for builder in [ContextBuilder::RepoAware, ContextBuilder::Codex] {
+        let input = ContextBuilderModuleInput {
+            task: AgentTask::new("inspect wide fixture", ".".into()),
+            config: json!({"providers":["wide-fixture"],"max_context_bytes":97}),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+        };
+        let wire = builder
+            .build_json(serde_json::to_string(&input).unwrap(), &mut WideProvider)
+            .unwrap();
+        let bundle: ContextBundle = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            bundle
+                .chunks
+                .iter()
+                .map(|c| c.source.as_str())
+                .collect::<Vec<_>>(),
+            ["rules", "best", "late", "empty"],
+        );
+        assert_eq!(bundle.token_estimate, Some(26));
+    }
+}

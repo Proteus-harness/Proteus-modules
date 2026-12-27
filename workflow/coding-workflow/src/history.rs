@@ -20,11 +20,17 @@ pub(crate) fn missing_tool_outputs(
     // Opaque Assistant/Tool prefix rows have no parts. Never infer calls or
     // missing outputs from their role, IDs, or digest. A projected tool may
     // still carry the ID of an explicitly visible call.
-    let parts = messages
+    // The common history prefix has each call followed by its result.
+    // Prove those pairs in one walk, only cutting at complete row boundaries.
+    let prefix = closed_tool_prefix(messages);
+    if prefix == messages.len() {
+        return Vec::new();
+    }
+    let parts = messages[prefix..]
         .iter()
         .enumerate()
-        .flat_map(|(index, message)| message.parts.iter().map(move |part| (index, part)));
-    let results = parts.clone().filter_map(|(_, part)| match &part.payload {
+        .flat_map(|(index, message)| message.parts.iter().map(move |part| (prefix + index, part)));
+    let suffix_results = parts.clone().filter_map(|(_, part)| match &part.payload {
         ContentPart::ToolResult { result } => Some(&result.call_id),
         _ => None,
     });
@@ -35,18 +41,27 @@ pub(crate) fn missing_tool_outputs(
     // One forward-only result cursor proves that the usual ordered calls are
     // already closed without indexing the entire history. Non-tool parts do
     // not affect this comparison. Stop at the first mismatch.
-    let mut cursor = results.clone();
+    let mut cursor = suffix_results.clone();
     let Some(first) = calls.find(|(_, id)| cursor.next() != Some(*id)) else {
         return Vec::new();
     };
 
     // Keep references out of the ordered fast path: projected pairs have
     // neither visible part and must not force a full result index.
-    let mut results = results.chain(messages.iter().filter_map(|row| {
-        row.tool_call_id
-            .as_ref()
-            .filter(|_| row.role == MessageRole::Tool && is_history_ref(row))
-    }));
+    // A reused ID in the unresolved suffix can be closed by a result
+    // anywhere in the original chat, including the already proven prefix.
+    let mut results = messages
+        .iter()
+        .flat_map(|row| &row.parts)
+        .filter_map(|part| match &part.payload {
+            ContentPart::ToolResult { result } => Some(&result.call_id),
+            _ => None,
+        })
+        .chain(messages.iter().filter_map(|row| {
+            row.tool_call_id
+                .as_ref()
+                .filter(|_| row.role == MessageRole::Tool && is_history_ref(row))
+        }));
 
     let aborted = |id: &str| {
         let mut output = tool_result_message(ToolResult::error(id.to_owned(), "aborted"));
@@ -75,6 +90,39 @@ pub(crate) fn missing_tool_outputs(
         }
     }
     inserts
+}
+
+fn closed_tool_prefix(messages: &[CanonicalMessage]) -> usize {
+    // Parallel, reversed, or unusually far apart pairs use the general
+    // two-cursor matcher. Bound duplicate work on a pending call whose result
+    // is far away, without imposing any limit on actual history or recovery.
+    const LOOKAHEAD_ROWS: usize = 64;
+    let mut closed = 0;
+    let mut pending: Option<&str> = None;
+    for (index, message) in messages.iter().enumerate() {
+        if index - closed >= LOOKAHEAD_ROWS {
+            break;
+        }
+        for part in &message.parts {
+            match &part.payload {
+                ContentPart::ToolCall { call } => {
+                    if pending.replace(call.id.as_str()).is_some() {
+                        return closed;
+                    }
+                }
+                ContentPart::ToolResult { result } => {
+                    if pending.take() != Some(result.call_id.as_str()) {
+                        return closed;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pending.is_none() {
+            closed = index + 1;
+        }
+    }
+    closed
 }
 
 enum CompletionEvidence<'a> {
@@ -153,6 +201,84 @@ fn short_unproven_tail_does_not_index_the_completed_history() {
         assert_eq!(row.tool_call_id.as_deref(), Some(id));
         assert_eq!(row.parts[0].scope, PartScope::Request);
     }
+}
+
+#[test]
+fn paired_history_skips_only_whole_closed_rows_and_preserves_prior_results() {
+    use proteus_contracts::domain::ToolCall;
+
+    let call = |id| ContentPart::ToolCall {
+        call: ToolCall::new(id, "fixture_read", serde_json::json!({})),
+    };
+    let declaration = |id| CanonicalMessage::new(MessageRole::Assistant, vec![call(id)]);
+    let reply = |id: &str| tool_result_message(ToolResult::ok(id.into(), "saved text"));
+    let mut chat = vec![
+        CanonicalMessage::text(MessageRole::User, "first"),
+        declaration("reused"),
+        reply("reused"),
+        CanonicalMessage::text(MessageRole::Assistant, "worked"),
+    ];
+    assert_eq!(closed_tool_prefix(&chat), chat.len());
+    assert!(missing_tool_outputs(&chat).is_empty());
+
+    // An outstanding call in a row that names multiple calls means the
+    // cut must remain before that entire row.
+    chat.extend([
+        CanonicalMessage::new(MessageRole::Assistant, vec![call("reused"), call("open")]),
+        reply("reused"),
+    ]);
+    assert_eq!(closed_tool_prefix(&chat), 4);
+    let recovered = missing_tool_outputs(&chat);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].0, 5);
+    assert_eq!(recovered[0].1.tool_call_id.as_deref(), Some("open"));
+
+    // No local result closes this repeated declaration. The fallback must
+    // still consult the earlier result in the prefix.
+    chat.truncate(4);
+    let same_row = |last| {
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![
+                call("same-row-complete"),
+                ContentPart::ToolResult {
+                    result: ToolResult::ok("same-row-complete".into(), "done"),
+                },
+                call(last),
+            ],
+        )
+    };
+    chat.push(same_row("open"));
+    assert_eq!(closed_tool_prefix(&chat), 4);
+    let recovered = missing_tool_outputs(&chat);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].0, 5);
+    assert_eq!(recovered[0].1.tool_call_id.as_deref(), Some("open"));
+
+    chat.truncate(4);
+    chat.push(declaration("reused"));
+    assert_eq!(closed_tool_prefix(&chat), 4);
+    assert!(missing_tool_outputs(&chat).is_empty());
+
+    chat.insert(0, reply("open"));
+    assert_eq!(closed_tool_prefix(&chat), 0);
+    assert!(missing_tool_outputs(&chat).is_empty());
+}
+
+#[test]
+fn ordered_history_with_a_late_reply_uses_the_general_matcher() {
+    use proteus_contracts::domain::ToolCall;
+
+    let mut rows = vec![CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![ContentPart::ToolCall {
+            call: ToolCall::new("read", "fixture_read", serde_json::json!({})),
+        }],
+    )];
+    rows.extend((0..2048).map(|_| CanonicalMessage::text(MessageRole::User, "continued")));
+    rows.push(tool_result_message(ToolResult::ok("read".into(), "done")));
+    assert_eq!(closed_tool_prefix(&rows), 0);
+    assert!(missing_tool_outputs(&rows).is_empty());
 }
 
 pub(crate) fn is_history_ref(message: &CanonicalMessage) -> bool {

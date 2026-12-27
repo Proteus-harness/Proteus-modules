@@ -54,6 +54,9 @@ pub(super) fn from_openai_response(
         return Err(anyhow!(incomplete_response_message(&response)));
     }
 
+    // Echoes are not part of the canonical response. Release them before
+    // building any owned answer text, hosted results, or tool arguments.
+    drop_request_echo(&mut response);
     let ids = ids.filter(|map| !map.is_empty());
     let mut messages = Vec::new();
     let mut tool_calls = Vec::new();
@@ -86,7 +89,6 @@ pub(super) fn from_openai_response(
     let mut resp = CanonicalModelResponse::from_messages(messages, tool_calls, finish_reason);
     resp.usage = response.get("usage").and_then(parse_usage);
     resp.end_turn = response.get("end_turn").and_then(Value::as_bool);
-    drop_request_echo(&mut response);
     Ok(resp.with_provider_metadata(response))
 }
 
@@ -129,6 +131,51 @@ mod tests {
             response.provider_metadata,
             json!({"id": "resp", "status": "completed", "output": output,
                 "usage": {"input_tokens": 3, "output_tokens": 2}})
+        );
+    }
+
+    #[test]
+    fn removing_echoes_keeps_canonical_answer_and_failure_diagnostics() {
+        let answer = "Пример 🦀".repeat(8192);
+        let raw = json!({
+            "id": "provider-answer",
+            "end_turn": true,
+            "tools": [{"description": "schema text".repeat(32768)}],
+            "instructions": "setup".repeat(65536),
+            "input_transformations": [{"id":"prior","action":"none"}],
+            "output":[{"type":"message","role":"assistant","phase":"final_answer",
+                "content":[{"type":"output_text","text":&answer}]}],
+            "usage":{"input_tokens":9,"output_tokens":2,"input_tokens_details":{"cached_tokens":4},
+                "attribution": {"details":"large diagnostic".repeat(8192)}}
+        });
+        let mut ids = HashMap::new();
+        let message_id = crate::domain::new_message_id();
+        ids.insert(indexed_item_key(0), message_id);
+        let response = from_openai_response(raw.clone(), Some(&ids)).unwrap();
+        assert_eq!(response.messages[0].id, message_id);
+        assert_eq!(response.end_turn, Some(true));
+        assert_eq!(
+            response.messages[0].phase,
+            Some(crate::model_standard::MessagePhase::FinalAnswer)
+        );
+        assert!(matches!(&response.messages[0].parts[0].payload,
+            crate::model_standard::ContentPart::Text { text } if *text == answer));
+        assert_eq!(response.provider_metadata["output"], raw["output"]);
+        let usage = response.usage.unwrap();
+        assert_eq!(usage.cached_input_tokens, Some(4));
+        assert_eq!(
+            response.provider_metadata["usage"],
+            json!({
+                "input_tokens":9,"output_tokens":2,"input_tokens_details":{"cached_tokens":4}
+            })
+        );
+
+        let mut failed = raw;
+        failed["status"] = json!("incomplete");
+        failed["error"] = json!({"code":"fixture_failure","message":"provider refused"});
+        assert_eq!(
+            from_openai_response(failed, None).unwrap_err().to_string(),
+            "OpenAI API error: {\"code\":\"fixture_failure\",\"message\":\"provider refused\"}",
         );
     }
 }

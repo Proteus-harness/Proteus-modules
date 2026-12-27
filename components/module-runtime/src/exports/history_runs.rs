@@ -18,25 +18,35 @@ fn stub(row: &Row) -> bool {
 
 // One bounded slot per export. In addition to the row count, cap the
 // variable-size names and call IDs retained by an idle hook process.
-pub(super) fn eligible(rows: &[Row]) -> bool {
+fn count_references(rows: &[Row], mut visit: impl FnMut(usize)) -> Option<usize> {
     if rows.len() < MIN_REFS {
-        return false;
+        return None;
     }
     let mut count = 0;
     let mut remaining = 4 * 1024 * 1024usize;
-    for row in rows.iter().filter(|r| r.metadata.is_history_ref()) {
+    for (index, row) in rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.metadata.is_history_ref())
+    {
         if !stub(row) {
-            return false;
+            return None;
         }
         count += 1;
         let bytes = row.name.as_ref().map_or(0, |s| s.len())
             + row.tool_call_id.as_ref().map_or(0, |s| s.as_str().len());
         if count > MAX_REFS || bytes > remaining {
-            return false;
+            return None;
         }
         remaining -= bytes;
+        visit(index);
     }
-    count >= MIN_REFS
+    (count >= MIN_REFS).then_some(count)
+}
+
+#[cfg(test)]
+pub(super) fn eligible(rows: &[Row]) -> bool {
+    count_references(rows, |_| {}).is_some()
 }
 
 fn marker(first: &Row, count: usize) -> Row {
@@ -49,17 +59,25 @@ fn marker(first: &Row, count: usize) -> Row {
 }
 
 pub(super) fn packed(rows: &[Row]) -> Option<Vec<Row>> {
-    if !eligible(rows) {
-        return None;
-    }
-    let refs = rows.iter().filter(|r| stub(r)).count();
+    let mut adjacent = 0;
+    let mut next = None;
+    let refs = count_references(rows, |index| {
+        adjacent += usize::from(next == Some(index));
+        next = Some(index + 1);
+    })?;
 
     // The pinned SDK skips checkpoint_input below 16 rows. Preserve at
     // least that many by limiting how many references we collapse. Count
     // references only, so request inserts cannot change the opening split.
     const CHECKPOINT_ROWS: usize = 16;
     let mut budget = refs - CHECKPOINT_ROWS;
-    let mut result = Vec::with_capacity(rows.len() - budget);
+    let removed = adjacent.min(budget);
+    // Alternating user/assistant history may have thousands of stubs, but
+    // isolated stubs cannot shrink a request. Do not clone a discarded page.
+    if removed < MIN_REFS / 2 {
+        return None;
+    }
+    let mut result = Vec::with_capacity(rows.len() - removed);
     let mut rest = rows;
     while let Some(first) = rest.first() {
         if budget == 0 {
@@ -80,7 +98,8 @@ pub(super) fn packed(rows: &[Row]) -> Option<Vec<Row>> {
         }
         rest = &rest[count..];
     }
-    (result.len() + MIN_REFS / 2 <= rows.len()).then_some(result)
+    debug_assert_eq!(result.len(), rows.len() - removed);
+    Some(result)
 }
 
 pub(super) fn has_runs(rows: &[Row]) -> bool {
@@ -174,9 +193,15 @@ impl HookHistory {
             _ => return Ok(true),
         };
         if !has_runs(rows) {
-            if eligible(rows) {
-                let refs = rows.iter().filter(|r| stub(r)).cloned().collect::<Vec<_>>();
-                *self.0.lock().unwrap() = Some((input.attribution, refs.into()));
+            if let Some(count) = count_references(rows, |_| {}) {
+                // Admission counted these same immutable rows. An exact-length
+                // iterator lets Arc collect straight into its final slice.
+                let mut refs = rows.iter().filter(|r| stub(r));
+                let cached: Arc<[Row]> = (0..count)
+                    .map(|_| refs.next().expect("counted history reference").clone())
+                    .collect();
+                debug_assert!(refs.next().is_none());
+                *self.0.lock().unwrap() = Some((input.attribution, cached));
             }
             return Ok(true);
         }
@@ -246,6 +271,144 @@ mod tests {
         assert!(!prefix.matches(&packed(&rows).unwrap()[1..]));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hook_history_cache_preserves_sdk_miss_learn_and_compact_roundtrip() {
+        use crate::ModuleExport;
+        use proteus_contracts::{
+            contracts::{
+                HOOK_INDEXED_HISTORY_FEATURE, HookResponse, PROCESS_HOOK_CONTRACT_VERSION,
+                PROCESS_HOOK_INVOKE_METHOD, ProcessComponentExportInitialize,
+                ProcessComponentInitialize, ProcessModuleComposition,
+            },
+            process_module::{HookModule, HookModuleHost, ProcessModuleResult},
+        };
+        use serde_json::{Value, json};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixStream,
+            thread,
+            time::Duration,
+        };
+
+        struct Probe(HookInput);
+        impl HookModule for Probe {
+            fn indexes_history(&self) -> bool {
+                true
+            }
+            fn invoke(
+                &self,
+                input: &HookInput,
+                _: &mut dyn HookModuleHost,
+            ) -> ProcessModuleResult<HookResponse> {
+                assert_eq!(
+                    serde_json::to_vec(input).unwrap(),
+                    serde_json::to_vec(&self.0).unwrap()
+                );
+                Ok(HookResponse::Continue)
+            }
+            fn invoke_json(
+                &self,
+                _: String,
+                _: &mut dyn HookModuleHost,
+            ) -> ProcessModuleResult<String> {
+                unreachable!("typed hook")
+            }
+        }
+
+        let mut opening = Vec::new();
+        for i in 0..130 {
+            let mut row = Row::new(MessageRole::Assistant, vec![]);
+            row.metadata = json!({(HISTORY_REF_KEY):format!("{i:064x}")}).into();
+            opening.push(row);
+            if i % 8 == 3 {
+                opening.push(Row::text(MessageRole::User, "строка 🧭\r\n"));
+            }
+        }
+        let short = packed(&opening).unwrap();
+        let attribution = ExecutionAttribution::detached(new_execution_id());
+        let full = invocation(opening, attribution);
+        let compact = invocation(short, attribution);
+        let (host, worker) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut writer = host.try_clone().unwrap();
+        let mut reader = BufReader::new(host);
+        let expected = full.clone();
+        let server = thread::spawn(move || {
+            let out = worker.try_clone().unwrap();
+            proteus_module_sdk::serve(BufReader::new(worker), out, |binding| {
+                Ok(Box::new(ModuleExport::register(
+                    binding,
+                    |registry, _| {
+                        Ok(registry.register_hook(
+                            "history-test".into(),
+                            Box::new(Probe(expected.clone())),
+                        )?)
+                    },
+                    |_| None,
+                )?))
+            })
+        });
+        let features = vec![
+            HOOK_INDEXED_HISTORY_FEATURE.to_owned(),
+            super::super::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE.to_owned(),
+            FEATURE.to_owned(),
+        ];
+        let binding = ProcessComponentExportInitialize::new(
+            "hook",
+            "history-test",
+            PROCESS_HOOK_CONTRACT_VERSION,
+            ProcessModuleComposition::OrderedMany,
+            json!({}),
+            features.clone(),
+        );
+        let mut exchange = |id: &str, method: &str, params: Value| {
+            writeln!(
+                writer,
+                "{}",
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+            )
+            .unwrap();
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let ready = exchange(
+            "h:1:0",
+            "initialize",
+            json!(ProcessComponentInitialize::new(
+                "cache-roundtrip",
+                [binding]
+            )),
+        );
+        assert_eq!(
+            ready["result"]["exports"][0]["module_features"],
+            json!(features)
+        );
+        let mut invoke = |id, input: &HookInput| {
+            exchange(
+                id,
+                PROCESS_HOOK_INVOKE_METHOD,
+                json!({
+                    "export":{"slot":"hook","module_id":"history-test"},
+                    "lineage":{"root_invocation_id":id,"parent_invocation_id":null,"depth":0},
+                    "params":input,
+                }),
+            )
+        };
+        assert_eq!(
+            invoke("h:1:1", &compact)["result"]["result"],
+            json!(HookResponse::RequireHistory)
+        );
+        let learned = invoke("h:1:2", &full);
+        assert_eq!(learned["result"]["result"], json!(HookResponse::Continue));
+        assert_eq!(invoke("h:1:3", &compact)["result"], learned["result"]);
+        writer.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(reader);
+        drop(writer);
+        server.join().unwrap().unwrap();
+    }
+
     #[test]
     fn cache_miss_before_invoke_and_replacement_never_reuse_another_turn() {
         let history = HookHistory::default();
@@ -267,7 +430,12 @@ mod tests {
                 .restore(&mut invocation(opening.clone(), a))
                 .unwrap()
         );
-        assert_eq!(history.0.lock().unwrap().as_ref().unwrap().1.len(), 64);
+        {
+            let cached = history.0.lock().unwrap();
+            let refs = &cached.as_ref().unwrap().1;
+            assert_eq!(refs.len(), 64);
+            assert!(refs.iter().eq(opening.iter().filter(|row| stub(row))));
+        }
         assert!(!history.restore(&mut invocation(wire.clone(), b)).unwrap());
         assert!(history.restore(&mut compact).unwrap());
         let HookEvent::BeforeContext { input, output, .. } = compact.event else {
@@ -282,5 +450,38 @@ mod tests {
         assert!(history.restore(&mut mismatch).is_err());
         assert!(history.restore(&mut invocation(opening, b)).unwrap());
         assert!(!history.restore(&mut invocation(wire, a)).unwrap());
+    }
+}
+
+#[test]
+fn mixed_history_only_allocates_the_rows_the_packer_can_keep() {
+    fn mixed(adjacent: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for i in 0..80 {
+            let mut row = Row::new(MessageRole::Assistant, vec![]);
+            row.metadata = serde_json::json!({(HISTORY_REF_KEY):format!("{i:064x}")}).into();
+            rows.push(row);
+            if i >= adjacent {
+                rows.push(Row::text(MessageRole::User, "visible"));
+            }
+        }
+        rows
+    }
+    for adjacent in [0, 15, 16, 20, 79] {
+        let rows = mixed(adjacent);
+        assert!(
+            eligible(&rows),
+            "format admission remains independent of savings"
+        );
+        let result = packed(&rows);
+        if adjacent < MIN_REFS / 2 {
+            assert!(result.is_none());
+            continue;
+        }
+        let result = result.unwrap();
+        let removed = adjacent.min(80 - 16);
+        assert_eq!(result.len(), rows.len() - removed);
+        assert_eq!(result.capacity(), result.len());
+        assert_eq!(expanded(&result, &rows).unwrap(), rows);
     }
 }

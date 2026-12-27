@@ -112,7 +112,13 @@ fn whole_file_read_does_not_double_the_full_input_buffer() {
     DOUBLING.set(Some(0));
     let reply = tool.invoke_json(call, context, &mut Host);
     let growth = DOUBLING.replace(None).unwrap();
-    let reply: ToolResult = serde_json::from_str(&reply.unwrap()).unwrap();
+    let wire = reply.unwrap();
+    assert_eq!(
+        wire.capacity(),
+        wire.len(),
+        "final reply buffer exceeded encoded size"
+    );
+    let reply: ToolResult = serde_json::from_str(&wire).unwrap();
     assert!(reply.ok, "{:?}", reply.error);
     assert_eq!(reply.output, expected);
     assert_eq!(reply.metadata["total_lines"], 1);

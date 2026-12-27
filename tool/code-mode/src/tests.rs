@@ -164,6 +164,36 @@ fn output_limit_is_utf8_bounded_and_fatal_even_when_caught() {
 }
 
 #[test]
+fn printed_text_keeps_nul_supplementary_scalars_and_the_utf8_limit() {
+    let result = execute(
+        r#"text('before\0🍏'); try { text('🧪'.repeat(250000)); } catch (_) {}"#,
+        json!({"max_output_bytes":32769}),
+        &Host::default(),
+    );
+    assert!(!result.ok);
+    assert_eq!(result.metadata["output_truncated"], true);
+    assert_eq!(result.output.len(), 32768);
+    assert!(result.output.starts_with("before\0🍏\n"));
+    assert!(
+        result.output["before\0🍏\n".len()..]
+            .chars()
+            .all(|c| c == '🧪')
+    );
+}
+
+#[test]
+fn printed_text_rejects_unpaired_surrogates_before_recording_the_value() {
+    let result = execute(
+        r#"text('before'); text('one\uD800two'); text('after');"#,
+        json!({}),
+        &Host::default(),
+    );
+    assert!(!result.ok);
+    assert_eq!(result.output, "before\n");
+    assert_eq!(result.metadata["output_truncated"], false);
+}
+
+#[test]
 fn call_limit_prevents_excess_host_effects_even_when_caught() {
     let host = Host::default();
     let result = execute(

@@ -136,6 +136,15 @@ enum PlanStepStatus {
 
 impl PlanStepStatus {
     const SPEC_OPTIONS: [Self; 3] = [Self::Pending, Self::InProgress, Self::Completed];
+
+    fn from_wire(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "pending" => Some(Self::Pending),
+            "in_progress" => Some(Self::InProgress),
+            "completed" => Some(Self::Completed),
+            _ => None,
+        }
+    }
 }
 
 fn invoke_impl(
@@ -174,41 +183,109 @@ std::thread_local! {
     static PROJECTED_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Only reuse ordinary objects whose values are already in the exact reply
+// representation. Leave everything else to the existing Serde validator,
+// including legacy sequence input and its established error messages.
+fn reusable_plan(args: &Value) -> bool {
+    let Some(object) = args.as_object() else {
+        return false;
+    };
+    object
+        .keys()
+        .all(|key| matches!(key.as_str(), "plan" | "explanation"))
+        && object
+            .get("explanation")
+            .is_none_or(|value| value.is_null() || value.is_string())
+        && object
+            .get("plan")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter().all(|row| {
+                    row.as_object().is_some_and(|fields| {
+                        fields.len() == 2
+                            && fields.get("step").is_some_and(Value::is_string)
+                            && fields
+                                .get("status")
+                                .and_then(PlanStepStatus::from_wire)
+                                .is_some()
+                    })
+                })
+            })
+}
+
 fn evaluate_plan_checked<E>(
     call_id: CallId,
     args: Value,
     mut check: impl FnMut() -> Result<(), E>,
 ) -> Result<ToolResult, E> {
-    let validated = validate_plan(args);
-    check()?;
-    Ok(match validated {
-        Ok(plan_args) => {
-            let mut counts = StatusCounts::default();
-            let mut plan = Vec::with_capacity(plan_args.plan.len());
-            for (index, step) in plan_args.plan.into_iter().enumerate() {
-                if index != 0 && index % PLAN_CHECK_INTERVAL == 0 {
-                    check()?;
-                }
-                #[cfg(test)]
-                PROJECTED_STEPS.update(|count| count + 1);
-                match step.status {
-                    PlanStepStatus::Pending => counts.pending += 1,
-                    PlanStepStatus::InProgress => counts.in_progress += 1,
-                    PlanStepStatus::Completed => counts.completed += 1,
-                }
-                plan.push(step.into_result_value());
-            }
-            ToolResult::ok(call_id, "Plan updated").with_metadata(result_object([
-                ("plan", Value::Array(plan)),
-                ("explanation", plan_args.explanation.into()),
-                ("completed", counts.completed.into()),
-                ("in_progress", counts.in_progress.into()),
-                ("pending", counts.pending.into()),
-            ]))
+    let (plan, explanation, counts) = if reusable_plan(&args) {
+        check()?;
+        let Value::Object(mut args) = args else {
+            unreachable!("prevalidated plan")
+        };
+        let Some(Value::Array(mut plan)) = args.remove("plan") else {
+            unreachable!("prevalidated plan")
+        };
+        let explanation = args.remove("explanation").unwrap_or(Value::Null);
+        let counts = project_steps(&mut plan, &mut check, |row| {
+            let fields = row.as_object_mut().expect("prevalidated plan row");
+            // BTreeMap still sorts keys. With serde_json preserve_order,
+            // move status after step to match the original reply order.
+            let (key, value) = fields.remove_entry("status").expect("prevalidated status");
+            let status = PlanStepStatus::from_wire(&value).expect("prevalidated status");
+            fields.insert(key, value);
+            status
+        })?;
+        // The input parser grows the array geometrically. Keep the same
+        // retained capacity as the old exactly-sized reply during encoding.
+        plan.shrink_to_fit();
+        (plan, explanation, counts)
+    } else {
+        let validated = validate_plan(args);
+        check()?;
+        let plan_args = match validated {
+            Ok(plan) => plan,
+            // Domain refusal is a normal tool result, not an RPC error.
+            Err(problem) => return Ok(ToolResult::error(call_id, problem).with_metadata(json!({}))),
+        };
+        let mut plan = Vec::with_capacity(plan_args.plan.len());
+        let counts = project_steps(plan_args.plan, &mut check, |step| {
+            let status = step.status;
+            plan.push(step.into_result_value());
+            status
+        })?;
+        (plan, plan_args.explanation.into(), counts)
+    };
+    Ok(
+        ToolResult::ok(call_id, "Plan updated").with_metadata(result_object([
+            ("plan", Value::Array(plan)),
+            ("explanation", explanation),
+            ("completed", counts.completed.into()),
+            ("in_progress", counts.in_progress.into()),
+            ("pending", counts.pending.into()),
+        ])),
+    )
+}
+
+fn project_steps<T, E>(
+    rows: impl IntoIterator<Item = T>,
+    mut check: impl FnMut() -> Result<(), E>,
+    mut project: impl FnMut(T) -> PlanStepStatus,
+) -> Result<StatusCounts, E> {
+    let mut counts = StatusCounts::default();
+    for (index, row) in rows.into_iter().enumerate() {
+        if index != 0 && index % PLAN_CHECK_INTERVAL == 0 {
+            check()?;
         }
-        // Domain refusal is a normal tool result, not an RPC error.
-        Err(problem) => ToolResult::error(call_id, problem).with_metadata(json!({})),
-    })
+        #[cfg(test)]
+        PROJECTED_STEPS.update(|count| count + 1);
+        match project(row) {
+            PlanStepStatus::Pending => counts.pending += 1,
+            PlanStepStatus::InProgress => counts.in_progress += 1,
+            PlanStepStatus::Completed => counts.completed += 1,
+        }
+    }
+    Ok(counts)
 }
 
 #[derive(Default)]
@@ -368,6 +445,37 @@ mod tests {
         assert_eq!(
             invoke(json!({ "plan": [], "unexpected": true }))["ok"],
             false
+        );
+    }
+
+    #[test]
+    fn canonical_plan_reuses_the_array_and_restores_step_key_order() {
+        // Supply keys in the opposite order from the reply.
+        let mut args: Value = serde_json::from_str(
+            r#"{"plan":[{"status":"pending","step":"Строка \\u2603"}],"explanation":null}"#,
+        )
+        .unwrap();
+        assert!(reusable_plan(&args));
+        args["plan"].as_array_mut().unwrap().shrink_to_fit();
+        let input = args["plan"].as_array().unwrap().as_ptr();
+        let step = args["plan"][0]["step"].as_str().unwrap().as_ptr();
+        let output = evaluate_plan("fixture".into(), args);
+        assert_eq!(output.metadata["plan"].as_array().unwrap().as_ptr(), input);
+        assert_eq!(
+            output.metadata["plan"][0]["step"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            step
+        );
+        let expected = ToolResult::ok("fixture".into(), "Plan updated").with_metadata(json!({
+            "plan": [PlanStep { step: "Строка \\u2603".into(), status: PlanStepStatus::Pending }],
+            "explanation": null,
+            "completed": 0, "in_progress": 0, "pending": 1,
+        }));
+        assert_eq!(
+            serde_json::to_string(&output).unwrap(),
+            serde_json::to_string(&expected).unwrap()
         );
     }
 

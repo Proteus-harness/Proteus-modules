@@ -17,7 +17,7 @@ use std::{
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
-        Message,
+        Message, Utf8Bytes,
         handshake::{client::generate_key, derive_accept_key},
         protocol::{Role, frame::coding::CloseCode},
     },
@@ -265,10 +265,10 @@ async fn connect(base: &str, headers: &HeaderMap) -> Result<Wire> {
     Ok(WebSocketStream::from_raw_socket(response.upgrade().await?, Role::Client, None).await)
 }
 
-async fn read(wire: &mut Wire) -> Result<String, Disconnect> {
+async fn read(wire: &mut Wire) -> Result<Utf8Bytes, Disconnect> {
     loop {
         match wire.next().await {
-            Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
+            Some(Ok(Message::Text(text))) => return Ok(text),
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             // Report the code without exposing arbitrary peer-supplied text.
             Some(Ok(Message::Close(Some(frame)))) => {
@@ -314,26 +314,30 @@ impl Socket {
                         break;
                     }
                 };
-                if connection_limit(&frame) {
-                    // Not an overload. Discard this connection and its prefix; let
-                    // the workflow checkpoint any completed tools before retrying
-                    // with fresh credentials. Don't replay response.create here.
-                    yield Ok(ModelStreamEvent::Error { failure: ModelFailure::new(
-                        ModelFailureKind::StreamDisconnected,
-                        "Responses WebSocket connection lifetime reached".to_owned(),
-                    ) });
-                    break;
-                }
-                if let Some(original) = full.take() && missing_reference(&frame) {
-                    let retry = serde_json::to_string(&original).expect("JSON value");
-                    drop(original);
-                    if self.wire.send(Message::Text(retry.into())).await.is_err() {
-                        yield Ok(ModelStreamEvent::Error { failure: pool.disconnected(Disconnect::Other("send failed")) });
+                let parsed = match decode_frame(frame, &mut full) {
+                    Incoming::Ignore => continue,
+                    Incoming::Expired => {
+                        // Not an overload. Discard this connection and its prefix; let
+                        // the workflow checkpoint any completed tools before retrying
+                        // with fresh credentials. Don't replay response.create here.
+                        yield Ok(ModelStreamEvent::Error { failure: ModelFailure::new(
+                            ModelFailureKind::StreamDisconnected,
+                            "Responses WebSocket connection lifetime reached".to_owned(),
+                        ) });
                         break;
                     }
-                    continue;
-                }
-                let Some(mut event) = state.translate_frame(frame) else { continue };
+                    Incoming::Replay(original) => {
+                        let retry = serde_json::to_string(&original).expect("JSON value");
+                        drop(original);
+                        if self.wire.send(Message::Text(retry.into())).await.is_err() {
+                            yield Ok(ModelStreamEvent::Error { failure: pool.disconnected(Disconnect::Other("send failed")) });
+                            break;
+                        }
+                        continue;
+                    }
+                    Incoming::Event(parsed) => parsed,
+                };
+                let Some(mut event) = state.translate_parsed(parsed) else { continue };
                 match &mut event {
                     ModelStreamEvent::Response { response } => {
                         self.prefix = prefix.completed(response);
@@ -352,28 +356,48 @@ impl Socket {
     }
 }
 
-fn connection_limit(frame: &str) -> bool {
+enum Incoming {
+    Ignore,
+    Expired,
+    Replay(Value),
+    Event(Value),
+}
+
+fn decode_frame(frame: Utf8Bytes, full: &mut Option<Value>) -> Incoming {
+    // Only the first wire frame can request full replay. Release the
+    // retained request before decoding the usual large reply.
+    let replay = full.take().filter(|_| frame.contains(MISSING_REFERENCE));
+    let Ok(event) = serde_json::from_str::<Value>(frame.as_str()) else {
+        return Incoming::Ignore;
+    };
+    if connection_limit(frame.as_str(), &event) {
+        return Incoming::Expired;
+    }
+    if let Some(original) = replay
+        && missing_reference(&event)
+    {
+        return Incoming::Replay(original);
+    }
+    Incoming::Event(event)
+}
+
+const MISSING_REFERENCE: &str = "previous_response_not_found";
+
+fn connection_limit(frame: &str, event: &Value) -> bool {
     const CODE: &str = "websocket_connection_limit_reached";
     const NOTICE: &str = "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.";
-    if !frame.contains(CODE) && !frame.contains(NOTICE) {
-        return false;
-    }
-    let Ok(event) = serde_json::from_str::<Value>(frame) else {
-        return false;
-    };
     let error = match event["type"].as_str() {
-        Some("error" | "response.error") => event.get("error").unwrap_or(&event),
+        Some("error" | "response.error") => event.get("error").unwrap_or(event),
         Some("response.failed") => &event["response"]["error"],
         _ => return false,
     };
-    error["code"] == CODE || (error["code"].is_null() && error["message"] == NOTICE)
+    // Preserve the literal wire guard but do not search every text response.
+    (error["code"] == CODE || (error["code"].is_null() && error["message"] == NOTICE))
+        && (frame.contains(CODE) || frame.contains(NOTICE))
 }
 
-fn missing_reference(frame: &str) -> bool {
-    frame.contains("previous_response_not_found")
-        && serde_json::from_str::<Value>(frame).is_ok_and(|v| {
-            v["type"] == "error" && v["error"]["code"] == "previous_response_not_found"
-        })
+fn missing_reference(event: &Value) -> bool {
+    event["type"] == "error" && event["error"]["code"] == MISSING_REFERENCE
 }
 
 #[cfg(test)]

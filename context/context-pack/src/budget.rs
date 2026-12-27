@@ -117,15 +117,13 @@ pub(super) fn apply_byte_budget(
         chunks.shrink_to_fit();
         return Ok((chunks, estimate as u32));
     }
-    let ranked = rank_optional_chunks(&chunks, &selected, largest_optional);
-    for index in ranked {
-        let bytes = chunks[index].content.len();
-        if bytes <= max_context_bytes - used {
-            used += bytes;
-            estimate += super::chunk_token_estimate(bytes);
-            selected[index] = true;
-        }
-    }
+    estimate += admit_optional_chunks(
+        &chunks,
+        &mut selected,
+        largest_optional,
+        max_context_bytes - used,
+        has_unordered_score,
+    );
     let mut selected = selected.into_iter();
     chunks.retain(|_| selected.next() == Some(true));
     // A heavily filtered vector must not retain all its original slots.
@@ -133,30 +131,115 @@ pub(super) fn apply_byte_budget(
     Ok((chunks, estimate as u32))
 }
 
-fn rank_optional_chunks(
+fn optional_chunk_indices(
     chunks: &[ContextChunk],
     selected: &[bool],
     largest_optional: usize,
 ) -> Vec<usize> {
-    let mut ranked: Vec<_> = selected
+    selected
         .iter()
         .zip(chunks)
         .enumerate()
         .filter_map(|(index, (&selected, chunk))| {
             (!selected && chunk.content.len() <= largest_optional).then_some(index)
         })
-        .collect();
-    ranked.sort_by(|&left, &right| {
-        #[cfg(test)]
-        RANK_COMPARISONS.with(|count| count.set(count.get() + 1));
-        chunks[right]
-            .score
-            .unwrap_or(0.0)
-            .partial_cmp(&chunks[left].score.unwrap_or(0.0))
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| left.cmp(&right))
-    });
-    ranked
+        .collect()
+}
+
+fn rank_order(chunks: &[ContextChunk], left: usize, right: usize) -> Ordering {
+    #[cfg(test)]
+    RANK_COMPARISONS.with(|count| count.set(count.get() + 1));
+    chunks[right]
+        .score
+        .unwrap_or(0.0)
+        .partial_cmp(&chunks[left].score.unwrap_or(0.0))
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| left.cmp(&right))
+}
+
+fn admit_optional_chunks(
+    chunks: &[ContextChunk],
+    selected: &mut [bool],
+    largest_optional: usize,
+    mut remaining: usize,
+    has_unordered_score: bool,
+) -> usize {
+    let mut ranked = optional_chunk_indices(chunks, selected, largest_optional);
+    let cmp = |&left: &usize, &right: &usize| rank_order(chunks, left, right);
+    if !has_unordered_score && ranked.len() >= 256 {
+        let cutoff = remaining / ranked.len().div_ceil(4);
+        let cheapest = ranked
+            .iter()
+            .map(|&i| chunks[i].content.len())
+            .filter(|&len| len != 0)
+            .try_fold(usize::MAX, |min, len| {
+                (len > cutoff).then_some(min.min(len))
+            });
+        if let Some(cheapest) = cheapest.filter(|&len| len != usize::MAX) {
+            // A tight budget can admit only a few rows. Partition off the
+            // best candidates once, then finish in the same total order as
+            // a full sort. Keep monotone inputs on a linear path.
+            if ranked.is_sorted_by(|l, r| cmp(l, r) != Ordering::Greater) {
+                return take_ranked(chunks, selected, &ranked, &mut remaining);
+            }
+            if ranked.is_sorted_by(|l, r| cmp(l, r) != Ordering::Less) {
+                ranked.reverse();
+                return take_ranked(chunks, selected, &ranked, &mut remaining);
+            }
+            let prefix = (remaining / cheapest).saturating_mul(2).max(16);
+            ranked.select_nth_unstable_by(prefix, cmp);
+            let (first, tail) = ranked.split_at_mut(prefix);
+            first.sort_unstable_by(cmp);
+            let mut estimate = take_ranked(chunks, selected, first, &mut remaining);
+            if remaining < cheapest {
+                // A zero-length candidate can always fit, regardless
+                // of its score or where the partition left it.
+                for &index in tail.iter() {
+                    if chunks[index].content.is_empty() {
+                        selected[index] = true;
+                        estimate += super::chunk_token_estimate(0);
+                    }
+                }
+            } else {
+                // Variable costs can leave useful items deeper in the
+                // ranking. The budget only shrinks, so filter stale
+                // candidates once against the new limit before sorting.
+                let mut possible = 0;
+                for index in 0..tail.len() {
+                    if chunks[tail[index]].content.len() <= remaining {
+                        tail.swap(possible, index);
+                        possible += 1;
+                    }
+                }
+                let tail = &mut tail[..possible];
+                tail.sort_unstable_by(cmp);
+                estimate += take_ranked(chunks, selected, tail, &mut remaining);
+            }
+            return estimate;
+        }
+    }
+    // Keep the original stable comparator behavior for NaN scores and
+    // avoid a partition when the budget or candidate list is ordinary.
+    ranked.sort_by(cmp);
+    take_ranked(chunks, selected, &ranked, &mut remaining)
+}
+
+fn take_ranked(
+    chunks: &[ContextChunk],
+    selected: &mut [bool],
+    ranked: &[usize],
+    remaining: &mut usize,
+) -> usize {
+    let mut estimate = 0usize;
+    for &index in ranked {
+        let bytes = chunks[index].content.len();
+        if let Some(left) = remaining.checked_sub(bytes) {
+            *remaining = left;
+            estimate += super::chunk_token_estimate(bytes);
+            selected[index] = true;
+        }
+    }
+    estimate
 }
 
 #[test]
@@ -180,7 +263,8 @@ fn ranking_ignores_evidence_larger_than_post_instruction_budget() {
     ]);
     let mut admitted = vec![false; chunks.len()];
     admitted[0] = true;
-    let ranked = rank_optional_chunks(&chunks, &admitted, 8);
+    let mut ranked = optional_chunk_indices(&chunks, &admitted, 8);
+    ranked.sort_by(|&l, &r| rank_order(&chunks, l, r));
     assert_eq!(ranked.len(), 4);
     assert_eq!(ranked, [first + 2, first + 1, first, first + 3]);
     let (retained, estimate) = apply_byte_budget(chunks, 1008).unwrap();
@@ -219,4 +303,84 @@ fn ranking_is_unneeded_when_all_individually_eligible_chunks_fit() {
     }
     assert_eq!(estimate, super::token_estimate(&selected));
     assert_eq!(comparisons, 0);
+}
+
+#[test]
+fn partial_ranking_matches_full_admission_for_tight_and_loose_budgets() {
+    // Independent reference for the prior exact stable full-sort admission.
+    for sample in 0..360usize {
+        let n = [31, 257, 390, 1536][sample % 4];
+        let chunks: Vec<_> = (0..n)
+            .map(|i| {
+                let rank = (i * 293 + i / 17 + sample * 19) % 137;
+                let bytes = match sample % 5 {
+                    0 if i % 7 == 0 => 0,
+                    1 if i == n - 1 => 1,
+                    _ => 24 + (i * 29 + sample) % 73,
+                };
+                let score = match (sample % 12, i % 11) {
+                    (1, 1) => f32::NAN,
+                    (1, _) => 0.0,
+                    (3, 2) => f32::INFINITY,
+                    (4, 2) => f32::NEG_INFINITY,
+                    (5, 3) => -0.0,
+                    _ => rank as f32,
+                };
+                ContextChunk::new(i.to_string(), "x".repeat(bytes)).with_score(score)
+            })
+            .collect();
+        let budget = [0usize, 31, 117, 899, 6008, 31_169][sample % 6];
+        let required: Vec<_> = (0..n).map(|i| (i + sample) % 117 == 0).collect();
+        let unordered = chunks
+            .iter()
+            .zip(&required)
+            .any(|(chunk, required)| !required && chunk.score.is_some_and(f32::is_nan));
+        let maximum = if unordered { usize::MAX } else { budget };
+        let mut control = required.clone();
+        let mut left = budget;
+        let mut expectation = 0;
+        let mut choices: Vec<_> = (0..n)
+            .filter(|&i| !required[i] && chunks[i].content.len() <= maximum)
+            .collect();
+        choices.sort_by(|&left, &right| {
+            chunks[right]
+                .score
+                .unwrap_or_default()
+                .partial_cmp(&chunks[left].score.unwrap_or_default())
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| left.cmp(&right))
+        });
+        for i in choices {
+            let len = chunks[i].content.len();
+            if len <= left {
+                control[i] = true;
+                left -= len;
+                expectation += super::chunk_token_estimate(len);
+            }
+        }
+        let mut actual = required;
+        let estimate = admit_optional_chunks(&chunks, &mut actual, maximum, budget, unordered);
+        assert_eq!(actual, control, "fixture {sample}");
+        assert_eq!(estimate, expectation, "fixture {sample}");
+    }
+}
+
+#[test]
+fn tight_budget_ranks_only_a_prefix_and_keeps_late_empty_chunks() {
+    let count = 16_384;
+    let mut chunks: Vec<_> = (0..count)
+        .map(|i| {
+            ContextChunk::new(i.to_string(), "x".repeat(64 + i % 16))
+                .with_score(((i * 6637) % count) as f32)
+        })
+        .collect();
+    chunks.push(ContextChunk::new("empty", "").with_score(-1.0));
+    RANK_COMPARISONS.with(|count| count.set(0));
+    let mut admitted = vec![false; chunks.len()];
+    let _ = admit_optional_chunks(&chunks, &mut admitted, 3380, 3380, false);
+    let comparisons = RANK_COMPARISONS.with(std::cell::Cell::get);
+    assert!(admitted[chunks.len() - 1], "an empty row can always fit");
+    assert!(admitted.iter().filter(|&&x| x).count() >= 40);
+    eprintln!("tight optional ranking comparisons: {comparisons}");
+    assert!(comparisons < 4 * count);
 }

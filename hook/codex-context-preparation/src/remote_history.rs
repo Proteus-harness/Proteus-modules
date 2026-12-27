@@ -9,7 +9,7 @@ use proteus_contracts::{
 use crate::{
     budget::{estimate_text_bytes, estimate_text_tokens, truncate_to_tokens},
     history::{SelectedUserMessages, is_real_user_message},
-    message_text::part_text,
+    message_text::{part_text, part_text_len},
 };
 
 // All current OpenAI ImageRef inputs are encoded with detail:auto. Pinned Codex
@@ -24,29 +24,71 @@ pub(crate) fn estimate_messages_with_estimates(
     messages: &[CanonicalMessage],
     estimates: &ModelInputEstimate,
 ) -> u32 {
-    let total = messages.iter().fold(0usize, |total, message| {
-        let mut fully_estimated_opaque = !message.parts.is_empty();
-        let tokens = message.parts.iter().fold(0usize, |sum, part| {
-            let estimate = estimates.tokens_for(part);
-            fully_estimated_opaque &=
-                estimate.is_some() && matches!(part.payload, ContentPart::Opaque { .. });
-            sum.saturating_add(
-                estimate.map_or_else(|| part_tokens(&part.payload), |tokens| tokens as usize),
-            )
-        });
-        total.saturating_add(if fully_estimated_opaque {
-            tokens
-        } else {
-            tokens.max(1)
-        })
+    estimate_messages_and_tail(messages, estimates, &mut [])
+}
+
+/// Store the per-row estimates requested by the caller, in conversation order.
+/// Estimates for tool-only rows are independent of the opaque provider hints.
+pub(crate) fn estimate_messages_and_tail(
+    messages: &[CanonicalMessage],
+    estimates: &ModelInputEstimate,
+    tail_tokens: &mut [u32],
+) -> u32 {
+    let (prefix, tail) = messages.split_at(messages.len() - tail_tokens.len());
+    let mut total = prefix.iter().fold(0usize, |total, message| {
+        total.saturating_add(estimated_message_tokens(message, estimates))
     });
+    for (message, tokens) in tail.iter().zip(tail_tokens) {
+        let estimate = estimated_message_tokens(message, estimates);
+        *tokens = u32::try_from(estimate).unwrap_or(u32::MAX);
+        total = total.saturating_add(estimate);
+    }
     u32::try_from(if messages.is_empty() { 1 } else { total }).unwrap_or(u32::MAX)
+}
+
+fn estimated_message_tokens(message: &CanonicalMessage, estimates: &ModelInputEstimate) -> usize {
+    let mut fully_estimated_opaque = !message.parts.is_empty();
+    let tokens = message.parts.iter().fold(0usize, |sum, part| {
+        let estimate = estimates.tokens_for(part);
+        fully_estimated_opaque &=
+            estimate.is_some() && matches!(part.payload, ContentPart::Opaque { .. });
+        sum.saturating_add(
+            estimate.map_or_else(|| part_tokens(&part.payload), |tokens| tokens as usize),
+        )
+    });
+    if fully_estimated_opaque {
+        tokens
+    } else {
+        tokens.max(1)
+    }
 }
 
 fn message_tokens(message: &CanonicalMessage) -> usize {
     message.parts.iter().fold(0usize, |total, part| {
         total.saturating_add(part_tokens(&part.payload))
     })
+}
+
+/// The preview has no provider estimates. Replacements consist of one
+/// nonempty text-only tool result, so the byte count gives its exact score.
+pub(crate) fn estimate_excerpt_projection(
+    messages: &[CanonicalMessage],
+    mut lengths: Vec<(usize, usize)>,
+) -> Option<u32> {
+    if lengths.is_empty() {
+        return None;
+    }
+    lengths.sort_unstable_by_key(|&(index, _)| index);
+    let mut lengths = lengths.into_iter().peekable();
+    let total = messages.iter().enumerate().fold(0usize, |total, (i, row)| {
+        let tokens = if lengths.peek().is_some_and(|&(index, _)| index == i) {
+            estimate_text_bytes(lengths.next().unwrap().1)
+        } else {
+            message_tokens(row)
+        };
+        total.saturating_add(tokens.max(1))
+    });
+    Some(u32::try_from(total).unwrap_or(u32::MAX))
 }
 
 fn part_tokens(part: &ContentPart) -> usize {
@@ -119,11 +161,21 @@ fn part_tokens(part: &ContentPart) -> usize {
         // The format is opaque to this hook. Count its serialized payload
         // conservatively rather than treating a checkpoint as zero context.
         ContentPart::Opaque { data, .. } => serialized_tokens(data),
-        _ => part_text(part).map_or(0, |text| estimate_text_tokens(&text)),
+        // This is only a count. Large edit arguments and hosted search
+        // results do not need a second rendered body in memory.
+        _ => part_text_len(part).map_or(0, estimate_text_bytes),
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static SERIALIZED_TOKEN_COUNTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 fn serialized_tokens(value: &serde_json::Value) -> usize {
+    #[cfg(test)]
+    SERIALIZED_TOKEN_COUNTS.update(|n| n + 1);
     struct ByteCount(usize);
     impl std::io::Write for ByteCount {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

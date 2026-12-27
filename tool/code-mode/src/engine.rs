@@ -14,7 +14,10 @@ use proteus_contracts::{
     domain::{ToolCall, ToolResult},
     process_module::ToolModuleHost,
 };
-use rquickjs::{Context, Ctx, Exception, Function, Promise, Runtime, Value, promise::PromiseState};
+use rquickjs::{
+    CString as JsCString, Context, Ctx, Exception, Function, Promise, Runtime, Value,
+    promise::PromiseState,
+};
 use serde_json::json;
 
 use crate::{
@@ -205,9 +208,11 @@ fn install<'js>(
     let max_output = limits.max_output_bytes;
     ctx.globals().set(
         "__codeModePrint",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: String| {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, buffer: JsCString<'js>| {
+            let value = print_utf8(&buffer)?;
             let mut state = state.borrow_mut();
             if state.closed {
+                drop(buffer);
                 state.fail("code_mode has unawaited asynchronous output".into(), &stop);
                 return Err(Exception::throw_message(&ctx, "script has completed"));
             }
@@ -224,18 +229,29 @@ fn install<'js>(
                     end -= 1;
                 }
                 state.output.push_str(&value[..end]);
+                drop(buffer);
                 state.output_truncated = true;
                 let problem =
                     format!("code_mode printed output exceeds max_output_bytes ({max_output})");
                 state.fail(problem.clone(), &stop);
                 return Err(Exception::throw_message(&ctx, &problem));
             }
-            state.output.push_str(&value);
+            state.output.push_str(value);
             state.output.push('\n');
             Ok(())
         })?,
     )?;
     ctx.eval::<(), _>(include_str!("bootstrap.js"))
+}
+
+// QuickJS already owns the bytes. Validate all of them as the former
+// String conversion did, then copy only the bounded printed prefix.
+fn print_utf8<'a>(buffer: &'a JsCString<'_>) -> rquickjs::Result<&'a str> {
+    // SAFETY: JsCString owns and pins its non-null, initialized byte buffer
+    // through Drop. Its explicit length excludes only the C terminator, not
+    // embedded NULs. The returned slice cannot outlive the borrow.
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), buffer.len()) };
+    std::str::from_utf8(bytes).map_err(Into::into)
 }
 
 fn drive<'js>(

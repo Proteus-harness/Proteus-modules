@@ -72,24 +72,29 @@ impl RustLspDiagnosticsTool {
         }
         let args: DiagnosticsArgs = serde_json::from_value(call.args.clone())
             .map_err(|error| anyhow!("invalid lsp_diagnostics arguments: {error}"))?;
-        let document = path::load_rust_document(&context.cwd, &args.path)?;
+        let path::RustDocument {
+            workspace_root,
+            relative_path,
+            uri,
+            text,
+        } = path::load_rust_document(&context.cwd, &args.path)?;
         let mut workspace = lock_workspace(&self.workspace, host)?;
         let needs_workspace = match workspace.as_ref() {
-            Some(client) => client.root() != document.workspace_root,
+            Some(client) => client.root() != workspace_root,
             None => true,
         };
         if needs_workspace {
             *workspace = Some(RustAnalyzerWorkspace::new(
-                document.workspace_root.clone(),
+                workspace_root,
                 self.config.clone(),
             )?);
         }
         let report = workspace
             .as_mut()
             .expect("workspace initialized")
-            .diagnostics(&document, || invocation_is_cancelled(host))?;
-        let output = report.render(&document.relative_path);
-        let metadata = report.metadata(&document.relative_path, &document.uri);
+            .diagnostics(&uri, text, || invocation_is_cancelled(host))?;
+        let output = report.render(&relative_path);
+        let metadata = report.metadata(&relative_path, &uri);
         Ok(ToolResult::ok(call.id.clone(), output).with_metadata(metadata))
     }
 }

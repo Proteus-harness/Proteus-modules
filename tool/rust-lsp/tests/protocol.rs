@@ -130,6 +130,10 @@ fn run_tests() -> Result<()> {
     let tests: &[NamedTest] = &[
         ("bounded_document_working_set", bounded_document_working_set),
         (
+            "large_source_round_trips_in_open_and_change",
+            large_source_round_trips_in_open_and_change,
+        ),
+        (
             "persistent_did_open_and_did_change_diagnostics",
             persistent_did_open_and_did_change_diagnostics,
         ),
@@ -145,6 +149,10 @@ fn run_tests() -> Result<()> {
         (
             "missing_rust_analyzer_is_a_failed_tool_result",
             missing_rust_analyzer_is_a_failed_tool_result,
+        ),
+        (
+            "latest_diagnostic_burst_keeps_bounds",
+            latest_diagnostic_burst_keeps_bounds,
         ),
     ];
     let mut failed = 0usize;
@@ -162,6 +170,39 @@ fn run_tests() -> Result<()> {
     }
     if failed > 0 {
         bail!("{failed} rust-lsp protocol test(s) failed");
+    }
+    Ok(())
+}
+
+fn large_source_round_trips_in_open_and_change() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let path = workspace.path().join("краб crab.rs");
+    let tool = RustLspDiagnosticsTool::with_process(
+        env::current_exe()?.to_string_lossy(),
+        ["__mock_lsp", "--verify-source"],
+        TEST_TIMEOUT,
+        TEST_TIMEOUT,
+    );
+    const FILE_BYTES: usize = 2 * 1024 * 1024;
+    let prefix = "// quote \", backslash \\ and ç 🦀\r\n".repeat(55_000);
+    for (version, code) in [
+        (1, "fn value() -> u32 { broken }\r\n"),
+        (2, "fn value() -> u32 { 42 }\r\n"),
+    ] {
+        let mut source = prefix.clone();
+        source.push_str(code);
+        anyhow::ensure!(source.len() <= FILE_BYTES);
+        let mut source = source.into_bytes();
+        source.resize(FILE_BYTES, b' ');
+        fs::write(&path, source)?;
+        let result = invoke(&tool, workspace.path(), "краб crab.rs")?;
+        anyhow::ensure!(
+            result.ok,
+            "large file diagnostics failed: {}",
+            result.output
+        );
+        anyhow::ensure!(result.metadata["document_version"] == version);
+        anyhow::ensure!(result.output.contains("error[E0308]") == (version == 1));
     }
     Ok(())
 }
@@ -421,6 +462,20 @@ fn invoke_with_host(
 
 fn run_mock_lsp() -> Result<()> {
     let hold_first = env::args().nth(2).as_deref() == Some("--hold-first");
+
+    let verify_source = env::args().nth(2).as_deref() == Some("--verify-source");
+    let verify = |uri: &str, text: &str| -> Result<()> {
+        if verify_source {
+            let file = url::Url::parse(uri)?
+                .to_file_path()
+                .map_err(|_| anyhow!("expected a file URI"))?;
+            anyhow::ensure!(
+                fs::read(file)? == text.as_bytes(),
+                "LSP input body differed from the source"
+            );
+        }
+        Ok(())
+    };
     if let (false, Some(trigger), Some(pid_file)) =
         (hold_first, env::args().nth(2), env::args().nth(3))
     {
@@ -469,6 +524,7 @@ fn run_mock_lsp() -> Result<()> {
                 let uri = string_at(&message, "/params/textDocument/uri")?;
                 let version = integer_at(&message, "/params/textDocument/version")?;
                 let text = string_at(&message, "/params/textDocument/text")?;
+                verify(&uri, &text)?;
                 opened_uri = Some(uri.clone());
                 if hold_first && text.contains("broken") {
                     let entered = env::args()
@@ -498,6 +554,7 @@ fn run_mock_lsp() -> Result<()> {
                 }
                 let version = integer_at(&message, "/params/textDocument/version")?;
                 let text = string_at(&message, "/params/contentChanges/0/text")?;
+                verify(&uri, &text)?;
                 publish_after_configuration(
                     &framing,
                     &mut reader,
@@ -549,6 +606,41 @@ fn publish_after_configuration(
             }
         }),
     )?;
+    if text.contains("wide_diagnostics_fixture") {
+        let position = json!({"line":0,"character":0});
+        let diagnostic = |message: String| {
+            json!({
+                "range":{"start":position,"end":position},
+                "code":23,"source":"rustc","severity":2,"message":message,
+            })
+        };
+        let mut latest: Vec<_> = (0..100)
+            .map(|i| {
+                diagnostic(if i == 0 {
+                    "  Новый\u{2003}report  on the first row\n".to_owned()
+                } else {
+                    format!("current diagnostic {i}")
+                })
+            })
+            .collect();
+        // Oversized result list still reports its total count; unseen rows
+        // need not be valid diagnostics. A stale version ignores its payload.
+        latest.extend((0..26).map(|_| json!({"unread":"out of bound"})));
+        for (report_version, payload) in [
+            (version, json!([diagnostic("preliminary".to_owned())])),
+            (version - 1, json!("ignored stale payload")),
+            (version, Value::Array(latest)),
+        ] {
+            framing.write_frame(
+                writer,
+                &json!({
+                    "jsonrpc":"2.0","method":"textDocument/publishDiagnostics",
+                    "params":{"uri":uri,"version":report_version,"diagnostics":payload},
+                }),
+            )?;
+        }
+        return Ok(());
+    }
     let diagnostics = if text.contains("broken") {
         vec![json!({
             "range": {
@@ -591,4 +683,34 @@ fn integer_at(message: &Value, pointer: &str) -> Result<i64> {
         .pointer(pointer)
         .and_then(Value::as_i64)
         .ok_or_else(|| anyhow!("missing integer at {pointer}: {message}"))
+}
+
+fn latest_diagnostic_burst_keeps_bounds() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    fs::write(
+        workspace.path().join("lib.rs"),
+        "fn wide_diagnostics_fixture() {}",
+    )?;
+    let tool = RustLspDiagnosticsTool::with_process(
+        env::current_exe()?.to_string_lossy(),
+        ["__mock_lsp"],
+        TEST_TIMEOUT,
+        TEST_TIMEOUT,
+    );
+    let reply = invoke(&tool, workspace.path(), "lib.rs")?;
+    anyhow::ensure!(reply.ok, "burst diagnostics failed: {reply:?}");
+    anyhow::ensure!(
+        reply.metadata["diagnostic_count"] == 126
+            && reply.metadata["returned_diagnostics"] == 100
+            && reply.metadata["truncated"] == true,
+        "diagnostic bounds changed",
+    );
+    let rows = reply.metadata["diagnostics"].as_array().unwrap();
+    anyhow::ensure!(
+        rows[0]["message"] == "Новый report on the first row"
+            && rows[99]["message"] == "current diagnostic 99"
+            && rows[1]["code"] == "23",
+        "no longer returning the latest normalized report",
+    );
+    Ok(())
 }

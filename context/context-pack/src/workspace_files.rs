@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
+    ffi::OsStr,
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -211,6 +212,9 @@ fn append_tree_directory(
     };
     let capacity = max_entries - tree.count;
     let mut children: BTreeMap<_, _> = BTreeMap::new();
+    let relative_parent = current.strip_prefix(root).unwrap_or(current);
+    let mut path = PathBuf::new();
+    let check_skips = !skip_entries.is_empty();
     const CHECK_EVERY: usize = 128;
     for (index, child) in entries.enumerate() {
         // A small output limit still requires scanning all sibling names to
@@ -229,14 +233,12 @@ fn append_tree_directory(
         {
             continue;
         }
-        let path = child.path();
-        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
-        let relative = if relative.contains('\\') {
-            Cow::Owned(relative.replace('\\', "/"))
-        } else {
-            relative
-        };
-        if skip_entries.matches(&name.to_string_lossy(), &relative) {
+        if check_skips
+            && skip_entries.matches(
+                &name.to_string_lossy(),
+                &tree_display_path(relative_parent, &name, &mut path),
+            )
+        {
             continue;
         }
         let file_type = child.file_type();
@@ -248,14 +250,15 @@ fn append_tree_directory(
         }
         // Keep any file_type error in lexical order: do not return it unless
         // this child is still needed after emitting earlier descendants.
-        let relative = relative.into_owned();
-        children.insert((name, index), (path, relative, file_type));
+        // Both paths can be rebuilt from the basename, without owning a copy
+        // of either for every candidate in the bounded sibling set.
+        children.insert((name, index), file_type);
         if children.len() > capacity {
             children.pop_last();
         }
     }
 
-    for (index, (_, (path, relative, file_type))) in children.into_iter().enumerate() {
+    for (index, ((name, _), file_type)) in children.into_iter().enumerate() {
         if index % CHECK_EVERY == 0 {
             check_cancelled()?;
         }
@@ -268,14 +271,15 @@ fn append_tree_directory(
         if tree.count > 0 {
             tree.text.push('\n');
         }
-        tree.text.push_str(&relative);
+        tree.text
+            .push_str(&tree_display_path(relative_parent, &name, &mut path));
         tree.count += 1;
         if file_type.is_dir() {
             tree.text.push('/');
             if let Some(child_depth) = remaining_depth.checked_sub(1) {
                 append_tree_directory(
                     root,
-                    &path,
+                    join_child(current, &name, &mut path),
                     max_entries,
                     child_depth,
                     skip_entries,
@@ -286,6 +290,27 @@ fn append_tree_directory(
         }
     }
     Ok(())
+}
+
+fn join_child<'a>(parent: &Path, name: &OsStr, scratch: &'a mut PathBuf) -> &'a Path {
+    scratch.clear();
+    scratch.push(parent);
+    scratch.push(name);
+    scratch
+}
+
+fn tree_display_path<'a>(parent: &Path, name: &'a OsStr, scratch: &'a mut PathBuf) -> Cow<'a, str> {
+    let path = if parent.as_os_str().is_empty() {
+        Path::new(name)
+    } else {
+        join_child(parent, name, scratch)
+    };
+    let relative = path.to_string_lossy();
+    if relative.contains('\\') {
+        Cow::Owned(relative.replace('\\', "/"))
+    } else {
+        relative
+    }
 }
 
 #[cfg(test)]
@@ -307,6 +332,10 @@ impl<'a> TreeSkipEntries<'a> {
         } else {
             Self::Indexed(entries.iter().map(String::as_str).collect())
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Small(entries) if entries.is_empty())
     }
 
     fn matches(&self, file_name: &str, relative: &str) -> bool {
@@ -375,6 +404,32 @@ mod read_tests {
         assert_eq!(
             render_workspace_tree(root, 6, 3, &skip, &|| Ok(())).unwrap(),
             "entry/keep\ninvalid_�"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_tree_reconstructs_normalized_paths_after_reusing_scratch() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".");
+        let nested = root.join("d/alpha\\beta");
+        std::fs::create_dir_all(&nested).unwrap();
+        for name in ["a", "drop\\me", "я"] {
+            std::fs::write(nested.join(name), "").unwrap();
+        }
+        std::fs::write(nested.join(OsStr::from_bytes(b"bad_\xff")), "").unwrap();
+        std::fs::write(root.join("z"), "").unwrap();
+        let skip = ["d/alpha/beta/drop/me".into()];
+        let expected = "d/\nd/alpha/beta/\nd/alpha/beta/a\nd/alpha/beta/bad_�\nd/alpha/beta/я\nz";
+        assert_eq!(
+            render_workspace_tree(&root, 7, 2, &skip, &|| Ok(())).unwrap(),
+            expected
+        );
+        assert_eq!(
+            render_workspace_tree(&root, 3, 2, &skip, &|| Ok(())).unwrap(),
+            "d/\nd/alpha/beta/\nd/alpha/beta/a"
         );
     }
 

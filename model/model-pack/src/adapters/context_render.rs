@@ -57,24 +57,51 @@ pub(super) fn context_text_block(kind: &str, chunk: Cow<'_, ContextChunk>) -> Va
             Cow::Borrowed(chunk) => chunk.content.clone(),
             Cow::Owned(chunk) => chunk.content,
         },
-        ContextRenderMode::SourceAnnotated => {
-            let path = chunk.path.as_deref().map(Path::to_string_lossy);
-            let (before_path, path, after_path) = path
-                .as_deref()
-                .map_or(("", "", ""), |path| (" (", path, ")"));
-            [
-                "Context from ",
-                chunk.source.as_str(),
-                before_path,
-                path,
-                after_path,
-                ":\n",
-                chunk.content.as_str(),
-            ]
-            .concat()
-        }
+        ContextRenderMode::SourceAnnotated => match chunk {
+            Cow::Borrowed(chunk) => annotate_context(
+                &chunk.source,
+                chunk.path.as_deref(),
+                Cow::Borrowed(&chunk.content),
+            ),
+            Cow::Owned(chunk) => annotate_context(
+                &chunk.source,
+                chunk.path.as_deref(),
+                Cow::Owned(chunk.content),
+            ),
+        },
     };
     text_block(kind, text)
+}
+
+fn annotate_context(source: &str, path: Option<&Path>, text: Cow<'_, str>) -> String {
+    let path = path.map(Path::to_string_lossy);
+    let (open, path, close) = path
+        .as_deref()
+        .map_or(("", "", ""), |path| (" (", path, ")"));
+    let header = ["Context from ", source, open, path, close, ":\n"];
+    // Moving the body is only useful if it is large enough to justify a
+    // header buffer. Keep borrowed and unusually overallocated data on the
+    // exact-size copy path, as before.
+    let text = match text {
+        Cow::Owned(mut body) if body.len() >= 8 * 1024 => {
+            let prefix_bytes: usize = header.iter().map(|piece| piece.len()).sum();
+            let final_len = body.len() + prefix_bytes;
+            let existing = body.capacity();
+            if prefix_bytes <= 512
+                && existing <= final_len + 256
+                && (existing >= final_len || body.len() >= 256 * 1024)
+            {
+                let prefix = header.concat();
+                body.reserve_exact(prefix_bytes);
+                body.insert_str(0, &prefix);
+                return body;
+            }
+            Cow::Owned(body)
+        }
+        other => other,
+    };
+    let [lead, source, open, path, close, eol] = header;
+    [lead, source, open, path, close, eol, text.as_ref()].concat()
 }
 
 /// Canonical instruction prefix only; legacy system messages and wire shaping
@@ -132,10 +159,60 @@ pub(super) fn into_instruction_text(mut instructions: Vec<InstructionBlock>) -> 
     let Some((first, rest)) = instructions.split_first_mut() else {
         return String::new();
     };
+    if let Some(text) = join_into_dominant_instruction(first, rest) {
+        return text;
+    }
     let text = std::mem::take(&mut first.text);
     join_paragraphs(text, rest.iter().map(|block| block.text.as_str()))
         .into_boxed_str()
         .into_string()
+}
+
+// A long project/custom instruction often follows a short generated block.
+// Keep the large string as the destination instead of growing the tiny first
+// string to a full second copy. Extremely wide or balanced prefixes stay
+// on the usual path, as do short and borrowed requests.
+fn join_into_dominant_instruction(
+    first: &InstructionBlock,
+    rest: &mut [InstructionBlock],
+) -> Option<String> {
+    const SMALL_SURROUNDING: usize = 8 * 1024;
+    if first.text.len() + 2 > SMALL_SURROUNDING {
+        return None;
+    }
+    let index = rest
+        .iter()
+        .position(|block| block.text.len() >= 32 * 1024)?;
+    let (before, tail) = rest.split_at_mut(index);
+    let (large, after) = tail.split_first_mut()?;
+    let mut prefix_len = first.text.len() + 2;
+    let mut suffix_len = 0;
+    for (bytes, blocks) in [(&mut prefix_len, &*before), (&mut suffix_len, &*after)] {
+        for block in blocks {
+            *bytes += block.text.len() + 2;
+            if *bytes > SMALL_SURROUNDING {
+                return None;
+            }
+        }
+    }
+    if prefix_len + suffix_len > SMALL_SURROUNDING
+        || large.text.capacity() - large.text.len() > SMALL_SURROUNDING
+    {
+        return None;
+    }
+    let mut output = std::mem::take(&mut large.text);
+    output.reserve_exact(prefix_len + suffix_len);
+    let mut prefix = String::with_capacity(prefix_len);
+    for block in std::iter::once(first).chain(before.iter()) {
+        prefix.push_str(&block.text);
+        prefix.push_str("\n\n");
+    }
+    output.insert_str(0, &prefix);
+    for block in after {
+        output.push_str("\n\n");
+        output.push_str(&block.text);
+    }
+    Some(output.into_boxed_str().into_string())
 }
 
 /// An empty prefix means no previous paragraph. Every supplied part, even
@@ -167,6 +244,95 @@ pub(super) fn join_paragraphs<'a>(
         text.push_str(part);
     }
     text
+}
+
+#[test]
+fn owned_instructions_keep_order_and_reuse_a_large_later_block() {
+    use crate::model_standard::InstructionKind;
+    let block = |text, priority| InstructionBlock::new(InstructionKind::Project, text, priority);
+    for (before, same_priority, after, blank) in [
+        (" short ", "", "tail", ""),
+        ("начало", "equal 🦀", "tail", "\u{2003}\t"),
+        ("short", "  line\r\n", "\n tail ", "\t"),
+    ] {
+        let body = " имя🙂\\\n".repeat(8192);
+        let mut large = String::with_capacity(
+            body.len()
+                + [before, same_priority, after]
+                    .into_iter()
+                    .filter(|text| !text.is_empty())
+                    .map(|text| text.len() + 2)
+                    .sum::<usize>(),
+        );
+        large.push_str(&body);
+        let pointer = large.as_ptr();
+        let blocks = vec![
+            block(before.to_owned(), 100),
+            block(blank.to_owned(), 100),
+            block(same_priority.to_owned(), 85),
+            block(large, 85),
+            block(after.to_owned(), 40),
+        ];
+        let expected = instruction_text(&blocks);
+        let actual = into_instruction_text(blocks);
+        assert!(actual == expected);
+        assert_eq!(actual.as_ptr(), pointer);
+    }
+}
+
+#[tokio::test]
+async fn long_later_instruction_uses_identical_text_on_both_model_requests() {
+    use crate::{
+        adapters::{anthropic::AnthropicMessagesClient, openai::OpenAiResponsesClient, test_http},
+        contracts::Model,
+        domain::ModelRef,
+        model_standard::{CanonicalModelRequest, InstructionKind},
+    };
+    use serde_json::json;
+
+    let blocks = || {
+        vec![
+            InstructionBlock::new(InstructionKind::System, "system", 100),
+            InstructionBlock::new(
+                InstructionKind::Project,
+                " инструкции🙂\r\n".repeat(2048),
+                80,
+            ),
+            InstructionBlock::new(InstructionKind::Developer, " later ", 80),
+        ]
+    };
+    let expected = instruction_text(&blocks());
+    for anthropic in [false, true] {
+        let reply = if anthropic {
+            json!({"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"})
+        } else {
+            json!({"status":"completed","output":[]})
+        };
+        let (url, server) =
+            test_http::server(vec![(200, "application/json", reply.to_string())]).await;
+        let config = json!({"base_url": url, "api_key":"local-fixture", "stream":false});
+        let request = CanonicalModelRequest::new(ModelRef::new("fixture", "m"), vec![])
+            .with_instructions(blocks());
+        let field = if anthropic {
+            AnthropicMessagesClient::from_provider_config(config)
+                .unwrap()
+                .complete(request)
+                .await
+                .unwrap();
+            "system"
+        } else {
+            OpenAiResponsesClient::from_provider_config(config)
+                .unwrap()
+                .complete(request)
+                .await
+                .unwrap();
+            "instructions"
+        };
+        let captured = server.await.unwrap();
+        assert_eq!(captured.len(), 1);
+        let body: Value = serde_json::from_str(&captured[0].body).unwrap();
+        assert!(body[field].as_str() == Some(expected.as_str()));
+    }
 }
 
 #[test]
@@ -238,4 +404,37 @@ fn ordered_instruction_text_keeps_equal_priority_and_skips_blank_blocks() {
         instruction_text(&instructions),
         " a \n\nb 🦀\n\n c\r\n\n\nd"
     );
+}
+
+#[test]
+fn owned_source_context_reuses_prepared_body_and_preserves_borrowed_format() {
+    let source = "repo_aware:результат";
+    let path = Path::new("src/файл🦀.rs");
+    let header = format!("Context from {source} ({}):\n", path.display());
+    let body = "line α\r\n\t🦀\"".repeat(4096);
+    let mut storage = String::with_capacity(header.len() + body.len());
+    storage.push_str(&body);
+    let original = storage.as_ptr();
+    let chunk = ContextChunk::new(source, storage).with_path(path.to_owned());
+    let borrowed = context_text_block("input_text", Cow::Borrowed(&chunk));
+    let expected = header + &body;
+    assert_eq!(borrowed["text"].as_str(), Some(expected.as_str()));
+    assert_eq!(chunk.content, body);
+    let owned = context_text_block("input_text", Cow::Owned(chunk));
+    assert_eq!(owned, borrowed);
+    assert_eq!(owned["text"].as_str().unwrap().as_ptr(), original);
+}
+
+#[test]
+fn source_context_does_not_retain_oversized_body_capacity() {
+    let mut storage = String::with_capacity(2 * 1024 * 1024);
+    let body = "🦀 ".repeat(2300);
+    storage.push_str(&body);
+    let result = context_text_block("text", Cow::Owned(ContextChunk::new("source", storage)));
+    let mut result = result;
+    let Value::String(annotated) = result["text"].take() else {
+        panic!("expected owned text")
+    };
+    assert_eq!(annotated, format!("Context from source:\n{body}"));
+    assert_eq!(annotated.len(), annotated.capacity());
 }

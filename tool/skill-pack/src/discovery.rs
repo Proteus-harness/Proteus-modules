@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, btree_map::Entry},
     env, fs,
     io::{self, BufRead, BufReader, Read},
@@ -9,6 +10,7 @@ use proteus_contracts::domain::SkillRuntimeSettings;
 use serde::Deserialize;
 
 const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
+const REUSE_BODY_BYTES: usize = 8 * 1024;
 const MAX_SKILLS: usize = 128;
 const MAX_DESCRIPTION_CHARACTERS: usize = 1024;
 
@@ -114,9 +116,12 @@ pub(crate) fn discover_skills(
                 }
                 let directory = entry.path();
                 let path = directory.join("SKILL.md");
-                if !directory.is_dir() || !path.is_file() {
+                if !directory.is_dir() {
                     return Ok(None);
                 }
+                let Some(size_hint) = skill_file_size(&path) else {
+                    return Ok(None);
+                };
                 let path = path.canonicalize().map_err(|error| error.to_string())?;
                 if !path.starts_with(&package.root) {
                     return Err(format!(
@@ -128,8 +133,14 @@ pub(crate) fn discover_skills(
                     .file_name()
                     .and_then(|name| name.to_str())
                     .ok_or_else(|| "skill directory name is not UTF-8".to_string())?;
-                let mut skill =
-                    parse_skill_file(path, name, SkillSource::Plugin, body_mode, &mut bytes)?;
+                let mut skill = parse_skill_file(
+                    path,
+                    name,
+                    SkillSource::Plugin,
+                    body_mode,
+                    size_hint,
+                    &mut bytes,
+                )?;
                 skill.id = format!("{}:{}", package.id, skill.name);
                 skill.enabled = package.enabled;
                 Ok(Some(skill))
@@ -257,9 +268,9 @@ fn insert_root(
             continue;
         }
         let path = directory.join("SKILL.md");
-        if !path.is_file() {
+        let Some(size_hint) = skill_file_size(&path) else {
             continue;
-        }
+        };
         let canonical_path = path
             .canonicalize()
             .map_err(|error| format!("failed to resolve {}: {error}", path.display()))?;
@@ -274,7 +285,14 @@ fn insert_root(
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("skill directory name is not UTF-8: {}", directory.display()))?;
-        let document = parse_skill_file(canonical_path, directory_name, source, body_mode, bytes)?;
+        let document = parse_skill_file(
+            canonical_path,
+            directory_name,
+            source,
+            body_mode,
+            size_hint,
+            bytes,
+        )?;
         // Each source is scanned once, user before project. The selected
         // document already records both the root identity and duplicate path.
         match skills.entry(document.name.clone()) {
@@ -297,11 +315,19 @@ fn insert_root(
     Ok(())
 }
 
+fn skill_file_size(path: &Path) -> Option<u64> {
+    // This replaces the same metadata lookup as Path::is_file(); a stale
+    // size only affects the reservation, never the read or its validation.
+    let metadata = path.metadata().ok()?;
+    metadata.is_file().then_some(metadata.len())
+}
+
 fn parse_skill_file(
     path: PathBuf,
     directory_name: &str,
     source: SkillSource,
     body_mode: BodyMode<'_>,
+    size_hint: u64,
     bytes: &mut Vec<u8>,
 ) -> Result<SkillDocument, String> {
     let mut file = fs::File::open(&path)
@@ -315,6 +341,11 @@ fn parse_skill_file(
     // that selected document needs to retain the instruction body.
     let keep_body = body_mode.includes(directory_name);
     let (bytes_read, tail_utf8) = if keep_body {
+        if size_hint >= REUSE_BODY_BYTES as u64 {
+            // Include the overflow probe; an exact-cap file doesn't need
+            // a geometric allocation just to detect EOF.
+            bytes.reserve_exact(size_hint.min(MAX_SKILL_FILE_BYTES) as usize + 1);
+        }
         limited.read_to_end(bytes).map(|count| (count, true))
     } else {
         read_skill_metadata(BufReader::new(limited), bytes)
@@ -330,8 +361,17 @@ fn parse_skill_file(
     if !tail_utf8 {
         return Err(invalid_utf8());
     }
-    let content = std::str::from_utf8(bytes).map_err(|_| invalid_utf8())?;
-    let (yaml, body) = split_frontmatter(content)
+    // A large selected skill can keep the bytes already read. Catalog and
+    // small selections continue to reuse their caller's compact scratch buffer.
+    let content = if keep_body && bytes.len() >= REUSE_BODY_BYTES {
+        Cow::Owned(String::from_utf8(std::mem::take(bytes)).map_err(|error| {
+            *bytes = error.into_bytes();
+            invalid_utf8()
+        })?)
+    } else {
+        Cow::Borrowed(std::str::from_utf8(bytes).map_err(|_| invalid_utf8())?)
+    };
+    let (yaml, body) = split_frontmatter(&content)
         .map_err(|error| format!("invalid {}: {error}", path.display()))?;
     let frontmatter: SkillFrontmatter = serde_yaml::from_str(yaml)
         .map_err(|error| format!("invalid YAML frontmatter in {}: {error}", path.display()))?;
@@ -365,7 +405,19 @@ fn parse_skill_file(
         ));
     }
     let body = if keep_body {
-        body.trim().to_owned()
+        let left = body.trim_start();
+        let start = content.len() - left.len();
+        let end = start + left.trim_end().len();
+        match content {
+            Cow::Owned(mut text) if end - start >= text.len() / 2 => {
+                text.truncate(end);
+                text.drain(..start);
+                text.shrink_to_fit();
+                text
+            }
+            // A large header or padding must not pin a mostly empty buffer.
+            content => content[start..end].to_owned(),
+        }
     } else {
         String::new()
     };
@@ -672,6 +724,7 @@ mod tests {
             "review",
             SkillSource::Project,
             BodyMode::Omit,
+            0,
             &mut scratch,
         )
         .unwrap();
@@ -682,6 +735,7 @@ mod tests {
             "review",
             SkillSource::Project,
             BodyMode::Selected("review"),
+            0,
             &mut scratch,
         )
         .unwrap();
@@ -696,6 +750,71 @@ mod tests {
             "catalog scratch grew with a body it does not retain"
         );
     }
+    #[test]
+    fn selected_large_body_reuses_the_owned_input_without_retaining_scan_scratch() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("SKILL.md");
+        let header = "---\r\nname: review\r\ndescription: Review\r\n---\r\n";
+        let mut scratch = Vec::new();
+        for body in [
+            format!("\t\u{2003}{}\u{3000}\r\n", "Пример 🦀\n".repeat(11_000)),
+            format!("{}Пример\r\n", "\u{3000}".repeat(8192)),
+            "\u{3000}".repeat(8192),
+        ] {
+            fs::write(&path, format!("{header}{body}")).unwrap();
+            let skill = parse_skill_file(
+                path.clone(),
+                "review",
+                SkillSource::Plugin,
+                BodyMode::Selected("review"),
+                (header.len() + body.len()) as u64,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(skill.body, body.trim());
+            assert_eq!(skill.body.capacity(), body.trim().len());
+            assert_eq!(scratch.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn selected_file_size_is_only_a_reservation_hint_at_the_byte_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("SKILL.md");
+        let header = b"---\nname: review\ndescription: Review\n---\n";
+        let mut file = header.to_vec();
+        file.resize(MAX_SKILL_FILE_BYTES as usize, b'a');
+        let mut scratch = Vec::new();
+        let mut load = |hint| {
+            parse_skill_file(
+                path.clone(),
+                "review",
+                SkillSource::Project,
+                BodyMode::Selected("review"),
+                hint,
+                &mut scratch,
+            )
+        };
+        fs::write(&path, &file).unwrap();
+        for hint in [0, 10 * 1024, MAX_SKILL_FILE_BYTES, u64::MAX] {
+            let skill = load(hint).unwrap();
+            assert_eq!(skill.body.as_bytes(), &file[header.len()..]);
+        }
+        file.push(0xff);
+        fs::write(&path, &file).unwrap();
+        for hint in [0, MAX_SKILL_FILE_BYTES, u64::MAX] {
+            assert!(load(hint).unwrap_err().contains("skill file exceeds"));
+        }
+        file.pop();
+        file[header.len()] = 0xff;
+        fs::write(&path, &file).unwrap();
+        assert!(
+            load(MAX_SKILL_FILE_BYTES)
+                .unwrap_err()
+                .contains("not UTF-8")
+        );
+    }
+
     #[test]
     fn body_validator_carries_scalars_and_keeps_counting_after_invalid_utf8() {
         struct Chunks<'a> {
@@ -763,6 +882,7 @@ mod tests {
                 "review",
                 SkillSource::Project,
                 BodyMode::Include,
+                0,
                 &mut scratch,
             )
             .expect_err("full mode rejects invalid file");
@@ -771,6 +891,7 @@ mod tests {
                 "review",
                 SkillSource::Project,
                 BodyMode::Omit,
+                0,
                 &mut scratch,
             )
             .expect_err("metadata mode rejects invalid file");
@@ -783,6 +904,7 @@ mod tests {
                 "review",
                 SkillSource::Project,
                 BodyMode::Selected("review"),
+                0,
                 &mut scratch,
             )
             .expect("short selected skill after rejected input");

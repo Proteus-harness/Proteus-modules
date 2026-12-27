@@ -1,7 +1,7 @@
 //! Bound plain-text output without making the call, steering or its status
 //! disappear. The host checks the exact marker and original head and tail.
 use super::{Block, Selection, Store, blocks, reread};
-use proteus_contracts::domain::ToolResult;
+use proteus_contracts::domain::{MessageId, ToolResult};
 use proteus_contracts::model_standard::{
     CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
 };
@@ -45,20 +45,41 @@ fn archive_id(text: &str) -> String {
     hex::encode(&hash.finish().as_ref()[..12])
 }
 
-fn excerpt(result: &ToolResult, id: &str, side: usize) -> CanonicalPart {
-    let text = &result.output;
-    let head = &text[..text.floor_char_boundary(side)];
-    let tail = &text[text.ceil_char_boundary(text.len() - side)..];
-    let output = format!(
-        "{head}\n[OCM: middle omitted; original $PROTEUS_CONTEXT/archive/blocks/{id}.txt]\n{tail}"
-    );
-    let result =
-        ToolResult::ok(result.call_id.clone(), output).with_metadata(result.metadata.clone());
-    CanonicalPart::new(
-        PartProvenance::ContextBuilder,
-        PartScope::Request,
-        ContentPart::ToolResult { result },
-    )
+const MARKER_START: &str = "\n[OCM: middle omitted; original $PROTEUS_CONTEXT/archive/blocks/";
+const MARKER_END: &str = ".txt]\n";
+
+struct Excerpt<'a> {
+    head: &'a str,
+    tail: &'a str,
+    id: &'a str,
+}
+
+impl<'a> Excerpt<'a> {
+    fn new(text: &'a str, id: &'a str, side: usize) -> Self {
+        Self {
+            head: &text[..text.floor_char_boundary(side)],
+            tail: &text[text.ceil_char_boundary(text.len() - side)..],
+            id,
+        }
+    }
+
+    fn pieces(&self) -> [&str; 5] {
+        [self.head, MARKER_START, self.id, MARKER_END, self.tail]
+    }
+
+    fn len(&self) -> usize {
+        self.pieces().into_iter().map(str::len).sum()
+    }
+
+    fn part(self, result: &ToolResult) -> CanonicalPart {
+        let result = ToolResult::ok(result.call_id.clone(), self.pieces().concat())
+            .with_metadata(result.metadata.clone());
+        CanonicalPart::new(
+            PartProvenance::ContextBuilder,
+            PartScope::Request,
+            ContentPart::ToolResult { result },
+        )
+    }
 }
 
 // Like CCM v13 (Kiwunaka/codex-context-manager, 6133fb8), select a
@@ -123,6 +144,58 @@ pub(super) fn apply(
     store: &Store,
     target: u32,
 ) -> Plan {
+    let rows = visible
+        .iter_mut()
+        .filter(|message| message.role == MessageRole::Tool)
+        .map(|message| (message.id, message))
+        .collect();
+    let (mut plan, singles) = visit(
+        original,
+        rows,
+        selection.blocks,
+        store,
+        |row, result, excerpt| {
+            row.parts = vec![excerpt.part(result)].into();
+        },
+    );
+    if !selection.blocks.is_empty() {
+        // The budget must see the excerpts actually written above.
+        protect_recent(&mut plan, original, visible, selection, target);
+    }
+    plan.eligible = singles.into_candidates(&plan);
+    plan
+}
+
+/// Preflight checks the same archive and reread rules as real projection,
+/// but needs only the projected token count, never a second conversation.
+pub(super) fn preview_tokens(
+    original: &[CanonicalMessage],
+    visible: &[CanonicalMessage],
+    store: &Store,
+) -> Option<u32> {
+    let rows: HashMap<_, _> = visible
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == MessageRole::Tool)
+        .map(|(index, message)| (message.id, index))
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut lengths = Vec::new();
+    visit(original, rows, &[], store, |index, _, excerpt| {
+        lengths.push((index, excerpt.len()))
+    });
+    crate::remote_history::estimate_excerpt_projection(visible, lengths)
+}
+
+fn visit<'a, T>(
+    original: &'a [CanonicalMessage],
+    mut rows: HashMap<MessageId, T>,
+    blocks: &[Block],
+    store: &Store,
+    mut replace: impl FnMut(T, &ToolResult, Excerpt<'_>),
+) -> (Plan, reread::Singles<'a>) {
     let mut plan = Plan::default();
     let counts = blocks::counts(original);
     let pairs = blocks::exchanges(original, &counts);
@@ -134,12 +207,6 @@ pub(super) fn apply(
         .rposition(|m| m.role != MessageRole::Tool)
         .map_or(0, |i| i + 1);
     let mut singles = reread::Singles::default();
-    let mut rows: HashMap<_, _> = visible
-        .iter_mut()
-        .filter(|m| m.role == MessageRole::Tool)
-        .map(|m| (m.id, m))
-        .collect();
-    let blocks = selection.blocks;
     let mut groups = blocks.iter().peekable();
     let mut remaining = MAX_ARCHIVE_BYTES;
     for pair in &pairs {
@@ -220,25 +287,18 @@ pub(super) fn apply(
             }
             receipts.insert(receipt);
         }
-        let part = excerpt(result, &id, side);
-        let ContentPart::ToolResult { result: short } = &part.payload else {
-            unreachable!()
-        };
-        let saved = bytes - short.output.len();
+        let excerpt = Excerpt::new(&result.output, &id, side);
+        let saved = bytes - excerpt.len();
         if let Some(block) = group {
             *plan.savings.entry(block.range.start).or_default() += saved;
         }
         plan.bytes += saved;
         plan.count += 1;
-        row.parts = vec![part].into();
+        replace(row, result, excerpt);
     }
-    if !blocks.is_empty() {
-        protect_recent(&mut plan, original, visible, selection, target);
-    }
-    plan.eligible = singles.into_candidates(&plan);
     plan.short_reads = (previous != receipts).then_some(receipts);
     plan.repeated = !plan.recovered && super::overlap::repeated(original, &pairs);
-    plan
+    (plan, singles)
 }
 
 // Bound recommendations, not the model input. Count tool results *after*

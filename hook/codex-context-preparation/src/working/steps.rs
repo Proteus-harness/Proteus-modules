@@ -151,29 +151,58 @@ fn insert(
     if size == 0 {
         return (boundary, 0, 0);
     }
-    let mut count = 0;
+    let mut placements = Vec::new();
+    let mut movements = 0usize;
     let mut shifted = boundary;
-    let mut bytes = 0;
-    let mut output = Vec::with_capacity(rows.len() + size.min(MAX_STEPS).min(rows.len()));
-    let mut messages = std::mem::take(rows).into_iter().enumerate().peekable();
-    while let Some((i, message)) = messages.next() {
-        let id = message.id;
-        let result = message.role == MessageRole::Tool;
-        output.push(message);
-        if result
-            && count < MAX_STEPS
-            && !messages
-                .peek()
-                .is_some_and(|(_, next)| next.role == MessageRole::Tool)
-            && let Some(reading) = reading_at(id)
+    for (i, message) in rows.iter().enumerate() {
+        if message.role == MessageRole::Tool
+            && !rows
+                .get(i + 1)
+                .is_some_and(|next| next.role == MessageRole::Tool)
+            && let Some(reading) = reading_at(message.id)
         {
-            count += 1;
-            let (marker, len) = reading.marker();
-            bytes += len;
-            output.push(marker);
+            let at = i + 1;
+            placements.push((at, reading));
+            movements = movements.saturating_add(rows.len() - at);
             shifted += usize::from(i < boundary);
+            if placements.len() == MAX_STEPS {
+                break;
+            }
         }
     }
-    *rows = output;
+    let count = placements.len();
+    if count == 0 {
+        return (boundary, 0, 0);
+    }
+    let mut bytes = 0;
+    let mut marker = |reading: Reading| {
+        let (marker, len) = reading.marker();
+        bytes += len;
+        marker
+    };
+    // Retain the existing history buffer for sparse placements. Bound the
+    // aggregate shift cost, not just the count: dense or scattered insertions
+    // should move every original row once rather than repeatedly shifting it.
+    if movements <= rows.len() {
+        rows.reserve_exact(count);
+        for (shift, (at, reading)) in placements.into_iter().enumerate() {
+            rows.insert(at + shift, marker(reading));
+        }
+    } else {
+        let mut output = Vec::with_capacity(rows.len() + count);
+        let mut original = std::mem::take(rows).into_iter();
+        let mut previous = 0;
+        for (at, reading) in placements {
+            output.extend(original.by_ref().take(at - previous));
+            output.push(marker(reading));
+            previous = at;
+        }
+        output.extend(original);
+        *rows = output;
+    }
     (shifted, count, bytes)
 }
+
+#[cfg(test)]
+#[path = "steps_tests.rs"]
+mod tests;

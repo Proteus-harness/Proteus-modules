@@ -439,6 +439,88 @@ fn opaque_checkpoint_can_read_original_history_without_interpreting_provider_dat
 }
 
 #[test]
+fn historical_reads_keep_replaced_rows_without_later_suffixes_or_resets() {
+    for kind in backends() {
+        let mut f = Fixture::new(kind);
+        let original = text("earlier revision");
+        let later = CanonicalMessage::text(MessageRole::Assistant, "later reply");
+        f.append_owned(vec![original.clone()]);
+        let earlier_revision = f.revision.history_revision;
+        f.append_owned(vec![later.clone()]);
+        let before_replacement = f.revision;
+        let checkpoint = CanonicalMessage::text(MessageRole::Assistant, "compacted checkpoint");
+        let part = checkpoint.parts[0].part_id;
+
+        let replace = |f: &Fixture, messages, compaction| StorageCommit {
+            lease: f.lease.clone(),
+            operation_id: new_record_id(),
+            expected: f.revision,
+            timestamp_ms: 4567,
+            attribution: StorageRecordAttribution {
+                execution_id: None,
+                thread_id: Some(f.thread),
+                turn_id: None,
+            },
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: f.revision.history_revision,
+                new_revision: f.revision.history_revision + 1,
+                mutation: HistoryMutationKind::Replace,
+                messages,
+                compaction,
+                tool_results: vec![],
+            }),
+        };
+        let mut report = HistoryCompactionReport::unchanged(2, None);
+        report.changed = true;
+        let compact = replace(&f, vec![original.clone(), checkpoint.clone()], Some(report));
+        f.submit_append(compact);
+        let after = text("message after compaction");
+        f.append_owned(vec![after.clone()]);
+        let snapshot = f.snapshot();
+        let prior = StorageHistoryPoint::Revision {
+            history_revision: earlier_revision,
+        };
+        let before = StorageHistoryPoint::BeforeReplacement { part_id: part };
+        let older = f.conversation(snapshot.clone(), prior.clone());
+        assert_eq!(older.revision.history_revision, earlier_revision);
+        assert_eq!(older.messages, [original.clone()]);
+        let retired = f.conversation(snapshot.clone(), before.clone());
+        assert_eq!(retired.revision, before_replacement);
+        assert_eq!(retired.messages, [original.clone(), later]);
+        assert_eq!(
+            f.conversation(snapshot.clone(), StorageHistoryPoint::Current)
+                .messages,
+            [original.clone(), checkpoint, after],
+        );
+
+        let clean = text("fresh branch");
+        let reset = replace(&f, vec![clean.clone()], None);
+        f.submit_append(reset);
+        let after_reset = f.snapshot();
+        for point in [prior.clone(), before] {
+            let error = f
+                .service
+                .execute(SessionStorageRequest::ReadConversation {
+                    snapshot: after_reset.clone(),
+                    point,
+                })
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("unavailable after the latest reset")
+            );
+        }
+        assert_eq!(
+            f.conversation(after_reset, StorageHistoryPoint::Current)
+                .messages,
+            [clean],
+        );
+        assert_eq!(f.conversation(snapshot, prior).messages, [original]);
+    }
+}
+
+#[test]
 fn jsonl_writer_reopen_reuses_the_bounded_spill_for_multi_buffer_lines() {
     use crate::backend::{JournalBackend, Jsonl};
 

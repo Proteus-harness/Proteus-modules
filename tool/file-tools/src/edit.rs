@@ -6,6 +6,7 @@ use std::{
     path::Path,
 };
 
+use memchr::memmem::Finder;
 use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut};
 use serde_json::json;
 
@@ -15,11 +16,14 @@ use crate::util::{
 };
 
 const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const LARGE_EDIT_BYTES: usize = 256 * 1024;
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static MATERIALIZED_EDIT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+const SAVED_MATCH_OFFSETS: usize = 32;
 
 pub struct EditFileTool;
 
@@ -140,14 +144,25 @@ impl ToolModule for EditFileTool {
         };
 
         let mut matches = content.match_indices(old_string);
-        let Some(first) = matches.next() else {
+        let Some((first, _)) = matches.next() else {
             return err_result(
                 &call.id,
                 &call.name,
                 "old_string not found in file content; make sure it matches exactly, including whitespace".to_owned(),
             );
         };
-        let replacements = 1 + matches.clone().count();
+        // Count every match before opening the atomic writer, but retain a
+        // bounded prefix so a sparse edit need not search the file twice.
+        let mut offsets = [0; SAVED_MATCH_OFFSETS];
+        offsets[0] = first;
+        let mut saved = 1;
+        if replace_all {
+            for (slot, (offset, _)) in offsets[1..].iter_mut().zip(&mut matches) {
+                *slot = offset;
+                saved += 1;
+            }
+        }
+        let replacements = saved + matches.clone().count();
         if !replace_all && replacements > 1 {
             return err_result(
                 &call.id,
@@ -175,20 +190,28 @@ impl ToolModule for EditFileTool {
             Ok(file) => file,
             Err(error) => return err_result(&call.id, &call.name, error),
         };
-        // Sparse edits in large documents can write the borrowed spans
-        // directly. Retain the materialized path for dense, non-growing edits.
-        let sparse_large = bytes_written >= 256 * 1024 && replacements <= 32;
+        // Sparse edits in large documents can write borrowed spans directly.
+        // Dense, non-growing edits deliberately coalesce writes.
+        let sparse_large = bytes_written >= LARGE_EDIT_BYTES && replacements <= 32;
         let written = if replacements > 1 && new_string.len() <= old_string.len() && !sparse_large {
-            // A dense, non-growing edit can efficiently coalesce all its writes.
-            let replaced = content.replace(old_string, new_string);
-            #[cfg(test)]
-            MATERIALIZED_EDIT_BYTES.with(|bytes| bytes.set(replaced.len()));
-            target.write_all(replaced.as_bytes())
+            if should_reuse_dense_input(content.len(), old_string, new_string, replacements) {
+                let bytes = replace_nongrowing(content, old_string, new_string);
+                debug_assert_eq!(bytes.len(), bytes_written);
+                target.write_all(&bytes)
+            } else {
+                let replaced = content.replace(old_string, new_string);
+                #[cfg(test)]
+                MATERIALIZED_EDIT_BYTES.with(|bytes| bytes.set(replaced.len()));
+                target.write_all(replaced.as_bytes())
+            }
         } else {
             write_replacements(
                 &mut target,
                 &content,
-                std::iter::once(first).chain(matches.take(replacements - 1)),
+                offsets[..saved]
+                    .iter()
+                    .map(|&offset| (offset, old_string))
+                    .chain(matches.take(replacements - saved)),
                 new_string,
             )
         };
@@ -218,6 +241,48 @@ impl ToolModule for EditFileTool {
             metadata,
         )
     }
+}
+
+fn should_reuse_dense_input(bytes: usize, needle: &str, replacement: &str, count: usize) -> bool {
+    // Keep the library's fast single-byte substitution and very short,
+    // tightly repeated multibyte cases. The general finder restarts at each hit.
+    bytes >= LARGE_EDIT_BYTES
+        && ((needle.len() == 1 && replacement.is_empty())
+            || (needle.len() >= 4 && bytes / count >= 32))
+}
+
+fn replace_nongrowing(content: String, needle: &str, replacement: &str) -> Vec<u8> {
+    debug_assert!(!needle.is_empty() && replacement.len() <= needle.len());
+    let needle = needle.as_bytes();
+    let replacement = replacement.as_bytes();
+    let mut bytes = content.into_bytes();
+    if let ([old], []) = (needle, replacement) {
+        bytes.retain(|byte| byte != old);
+        return bytes;
+    }
+
+    // UTF-8 substring boundaries agree with the byte finder: a valid,
+    // nonempty UTF-8 string never starts with a continuation byte.
+    let finder = Finder::new(needle);
+    let mut read = 0;
+    let mut written = 0;
+    while let Some(offset) = finder.find(&bytes[read..]) {
+        let start = read + offset;
+        if read != written && offset != 0 {
+            bytes.copy_within(read..start, written);
+        }
+        written += offset;
+        bytes[written..written + replacement.len()].copy_from_slice(replacement);
+        written += replacement.len();
+        read = start + needle.len();
+    }
+    // The replacement never grows. Every destination ends at or before
+    // the unread suffix, including when replacement contains the needle.
+    if read != written {
+        bytes.copy_within(read.., written);
+        bytes.truncate(written + bytes.len() - read);
+    }
+    bytes
 }
 
 /// Расширенный результат не хранится целиком. Ошибка отложенной записи

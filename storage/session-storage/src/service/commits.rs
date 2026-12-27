@@ -1,13 +1,55 @@
 use super::*;
 use crate::io::{MAX_PAYLOAD_BYTES, compact_json_len};
-use proteus_contracts::domain::RecordId;
+use proteus_contracts::{domain::RecordId, storage::journal::HistoryMutated};
 
-fn canonicalize_entry(entry: JournalEntry) -> Result<(JournalEntry, bool)> {
+fn clean_history_payload(change: &HistoryMutated) -> bool {
+    // The remaining fields carry only scalar revisions and the mutation kind.
+    // Reports and bindings can contain independent user JSON. Keep them on
+    // the full redaction path even when every history row is clean.
+    let HistoryMutated {
+        previous_revision: _,
+        new_revision: _,
+        mutation,
+        messages,
+        compaction,
+        tool_results,
+    } = change;
+    use proteus_contracts::storage::journal::HistoryMutationKind;
+    match mutation {
+        HistoryMutationKind::Append
+        | HistoryMutationKind::Replace
+        | HistoryMutationKind::Checkpoint
+        | HistoryMutationKind::CheckpointSuffix { prefix_len: _ }
+        | HistoryMutationKind::CheckpointRebase { prefix_len: _ } => {}
+    }
+    compaction.is_none()
+        && tool_results.is_empty()
+        // The newest row can invalidate an otherwise clean prefix. Check it
+        // first so the normal fallback does not walk a long prefix twice.
+        && messages.split_last().is_none_or(|(last, prefix)| {
+            last.can_share_for_redaction()
+                && prefix.iter().all(|message| message.can_share_for_redaction())
+        })
+}
+
+fn canonicalize_entry(entry: JournalEntry, maximum: usize) -> Result<(JournalEntry, bool)> {
+    // The SDK proof checks the mutable message envelope as well as its parts.
+    // On proven-clean history, compact JSON length is invariant to object key
+    // order. Count the typed payload directly, without copying it into a Value.
+    if let JournalEntry::HistoryMutated(change) = &entry
+        && clean_history_payload(change)
+    {
+        ensure!(
+            compact_json_len(change)? <= maximum,
+            "journal payload exceeds maximum"
+        );
+        return Ok((entry, true));
+    }
     let kind = entry.kind();
     let mut payload = entry.payload_value()?;
     let changed = proteus_session_semantics::redact_sensitive_values(&mut payload);
     ensure!(
-        compact_json_len(&payload)? <= MAX_PAYLOAD_BYTES,
+        compact_json_len(&payload)? <= maximum,
         "journal payload exceeds maximum"
     );
     if !changed
@@ -21,6 +63,125 @@ fn canonicalize_entry(entry: JournalEntry) -> Result<(JournalEntry, bool)> {
         return Ok((entry, true));
     }
     Ok((JournalEntry::from_kind_and_payload(kind, payload)?, false))
+}
+
+#[cfg(test)]
+mod canonicalization_tests {
+    use super::*;
+    use proteus_contracts::{
+        contracts::WorkflowToolResultBinding,
+        domain::{HistoryCompactionReport, ToolCall, ToolContent, ToolResult},
+        model_standard::{CanonicalMessage, ContentPart, MessageRole},
+        storage::journal::HistoryMutationKind,
+    };
+    use serde_json::json;
+
+    fn change(messages: Vec<CanonicalMessage>) -> HistoryMutated {
+        HistoryMutated {
+            previous_revision: 0,
+            new_revision: 1,
+            mutation: HistoryMutationKind::Append,
+            messages,
+            compaction: None,
+            tool_results: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn clean_history_keeps_exact_compact_budget_and_original_payload() {
+        let message = CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok("call".into(), "résumé \\ \n 🦀 \0").with_content(vec![
+                    ToolContent::Json {
+                        value: json!({"units":[-0.0, 1e-100, null, "\r\t\"я"]}),
+                    },
+                ]),
+            }],
+        )
+        .with_metadata(json!({"before_meta":[-7, true]}));
+        for mutation in [
+            HistoryMutationKind::Append,
+            HistoryMutationKind::Replace,
+            HistoryMutationKind::CheckpointSuffix { prefix_len: 9 },
+        ] {
+            let mut delta = change(vec![message.clone()]);
+            delta.mutation = mutation;
+            assert!(clean_history_payload(&delta));
+            let entry = JournalEntry::HistoryMutated(delta);
+            let size = compact_json_len(&entry.payload_value().unwrap()).unwrap();
+            assert_eq!(
+                canonicalize_entry(entry.clone(), size).unwrap(),
+                (entry.clone(), true)
+            );
+            assert_eq!(
+                canonicalize_entry(entry, size - 1).unwrap_err().to_string(),
+                "journal payload exceeds maximum",
+            );
+        }
+    }
+
+    #[test]
+    fn nontrivial_history_envelopes_keep_the_full_redaction_boundary() {
+        let row = || CanonicalMessage::text(MessageRole::User, "user");
+        let mut message = change(vec![row().with_metadata(json!({
+            "items":[{"sEt-CoOkIe":"fixture"}],
+            "request":{"tools":[{"input_schema":{"password":"fixture"}}]},
+        }))]);
+        let mut binding = change(vec![row()]);
+        binding
+            .tool_results
+            .push(WorkflowToolResultBinding::new(ToolCall::new(
+                "call",
+                "tool",
+                json!({"items":[{"api-key":42}]}),
+            )));
+        let mut compaction = change(vec![row()]);
+        let mut report = HistoryCompactionReport::unchanged(1, None);
+        report.metadata = json!({"Authorization":{"bytes":"fixture"}});
+        compaction.compaction = Some(report);
+        let opaque = change(vec![CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::Opaque {
+                format: "fixture.thinking".into(),
+                data: json!({"nested":[{"aCcEsS-tOkEn":"fixture"}]}),
+            }],
+        )]);
+        // The mutable envelope and non-row payloads cannot borrow a clean proof.
+        for delta in [message.clone(), binding, compaction, opaque] {
+            assert!(!clean_history_payload(&delta));
+            let entry = JournalEntry::HistoryMutated(delta);
+            let mut expected = entry.payload_value().unwrap();
+            assert!(proteus_session_semantics::redact_sensitive_values(
+                &mut expected
+            ));
+            let size = compact_json_len(&expected).unwrap();
+            let (accepted, unchanged) = canonicalize_entry(entry.clone(), size).unwrap();
+            assert!(!unchanged);
+            assert_eq!(accepted.payload_value().unwrap(), expected);
+            assert!(canonicalize_entry(entry, size - 1).is_err());
+        }
+        // Changing only a previously dirty row's envelope requires a new check.
+        message.messages[0].metadata = Default::default();
+        assert!(clean_history_payload(&message));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_unsupported_payload_keeps_its_serialization_error() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let delta = change(vec![CanonicalMessage::new(
+            MessageRole::User,
+            vec![ContentPart::FileRef {
+                path: OsString::from_vec(vec![0xff]).into(),
+                content: None,
+            }],
+        )]);
+        assert!(!clean_history_payload(&delta));
+        let entry = JournalEntry::HistoryMutated(delta);
+        let error = entry.payload_value().unwrap_err().to_string();
+        assert_eq!(canonicalize_entry(entry, 0).unwrap_err().to_string(), error,); // malformed content is rejected before its byte budget, as before
+    }
 }
 
 // Acknowledgements for fresh and replayed commits both name the accepted row.
@@ -90,7 +251,7 @@ impl State {
         if let JournalEntry::HookInvoked(trace) = &record.entry {
             proteus_session_semantics::journal::hooks::validate_raw_trace(&record, trace)?;
         }
-        let (entry, unchanged) = canonicalize_entry(record.entry)?;
+        let (entry, unchanged) = canonicalize_entry(record.entry, MAX_PAYLOAD_BYTES)?;
         record.entry = entry;
         // This call owns the State borrow through append. Validate the lease
         // once, but still recheck the on-disk locator after a possible recovery.

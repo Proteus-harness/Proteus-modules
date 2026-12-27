@@ -69,9 +69,11 @@ fn authoritative_terminal_or_completed_items_do_not_build_streamed_items() {
             let events = finalize_completed_event(
                 parsed,
                 fallback,
-                iter::from_fn(|| {
-                    panic!("authoritative output must not reconstruct streamed items")
-                }),
+                |_| {
+                    iter::from_fn(|| {
+                        panic!("authoritative output must not reconstruct streamed items")
+                    })
+                },
                 &ids,
             );
             let response = response(&events);
@@ -187,10 +189,12 @@ fn missing_or_nonemittable_output_builds_streamed_items_once() {
         let events = finalize_completed_event(
             parsed,
             Vec::new(),
-            iter::once_with(|| {
-                calls += 1;
-                recovered
-            }),
+            |_| {
+                iter::once_with(|| {
+                    calls += 1;
+                    recovered
+                })
+            },
             &ids,
         );
         assert_eq!(calls, 1);
@@ -234,10 +238,12 @@ fn streamed_repair_preserves_first_same_id_replacement_and_append_order() {
         let events = finalize_completed_event(
             parsed,
             fallback,
-            [&first, &appended, &last, &no_id]
-                .into_iter()
-                .cloned()
-                .inspect(|_| calls += 1),
+            |_| {
+                [&first, &appended, &last, &no_id]
+                    .into_iter()
+                    .cloned()
+                    .inspect(|_| calls += 1)
+            },
             &HashMap::new(),
         );
         assert_eq!(calls, 4);
@@ -277,7 +283,9 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
         let events = finalize_completed_event(
             parsed,
             Vec::new(),
-            iter::from_fn(|| panic!("the unchanged emittable guard wins before parsing errors")),
+            |_| {
+                iter::from_fn(|| panic!("the unchanged emittable guard wins before parsing errors"))
+            },
             &HashMap::new(),
         );
         let ModelStreamEvent::Error { failure } = events else {
@@ -295,10 +303,12 @@ fn lazy_reconstruction_does_not_change_terminal_error_precedence() {
     let events = finalize_completed_event(
         parsed,
         Vec::new(),
-        iter::from_fn(|| {
-            calls += 1;
-            None
-        }),
+        |_| {
+            iter::from_fn(|| {
+                calls += 1;
+                None
+            })
+        },
         &HashMap::new(),
     );
     assert_eq!(calls, 1);

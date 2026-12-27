@@ -128,7 +128,31 @@ fn hook_wire_features_preserve_results_and_old_hosts_receive_full_output() {
                     "params":params},
             }))
         };
-        let input = before_context_input();
+        let mut input = before_context_input();
+        if diagnostics != shared_messages {
+            // Exercise both the legacy full response and the negotiated
+            // compact reply over real SDK framing with a sizeable history.
+            let HookEvent::BeforeContext {
+                input: source,
+                output,
+                ..
+            } = &mut input.event
+            else {
+                unreachable!()
+            };
+            source.messages.extend((0..24).map(|_| {
+                CanonicalMessage::text(
+                    MessageRole::Assistant,
+                    "Previous result and пример 🦀 quoted\n".repeat(512),
+                )
+            }));
+            output.messages.clone_from(&source.messages);
+            input.conversation = Some(proteus_contracts::contracts::ConversationSnapshot {
+                revision: 4,
+                messages: source.messages.clone(),
+                model_context: vec![],
+            });
+        }
         let full = invoke("h:1:1", json!(&input));
         let shared = invoke("h:1:2", reuse_input_messages(&input));
         if shared_messages {
@@ -219,4 +243,133 @@ fn shared_hook_input_requires_an_unambiguous_unchanged_context() {
         .unwrap()
         .remove("messages");
     assert!(decode_hook_input(missing, true).is_err());
+}
+
+#[test]
+fn owned_legacy_diagnostics_keep_exact_messages_and_validation() {
+    use proteus_contracts::contracts::{
+        ConversationSnapshot, ProcessHookResponse, expand_context_preparation_response,
+    };
+
+    let mut input = before_context_input();
+    let HookEvent::BeforeContext {
+        input: source,
+        output,
+        ..
+    } = &mut input.event
+    else {
+        unreachable!()
+    };
+    source.messages.extend((0..24).map(|_| {
+        CanonicalMessage::text(
+            MessageRole::Assistant,
+            "Проверка 🦀 \"JSON\"\n".repeat(4096),
+        )
+    }));
+    output.messages.clone_from(&source.messages);
+    input.conversation = Some(ConversationSnapshot {
+        revision: 19,
+        messages: source.messages.clone(),
+        model_context: vec![],
+    });
+    let mut diagnostics = output.diagnostics();
+    diagnostics.token_estimate = Some(213);
+    let reply = HookResponse::ContextPreparationDiagnostics { diagnostics };
+    let legacy = expand_context_preparation_response(&input.event, &reply).unwrap();
+
+    let expected = serde_json::to_string(&ProcessHookResponse { result: legacy }).unwrap();
+    let actual = finish_hook_response(input.clone(), reply.clone(), &[]).unwrap();
+    assert_eq!(serde_json::to_string(&actual).unwrap(), expected);
+    let expected = serde_json::to_string(&ProcessHookResponse {
+        result: reply.clone(),
+    })
+    .unwrap();
+    let negotiated = finish_hook_response(
+        input,
+        reply,
+        &[HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE.to_owned()],
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_string(&negotiated).unwrap(), expected);
+
+    let mut invalid = before_context_input();
+    let HookEvent::BeforeContext { output, .. } = &mut invalid.event else {
+        unreachable!()
+    };
+    output.messages = vec![CanonicalMessage::text(
+        MessageRole::Assistant,
+        "wrong mapping",
+    )];
+    let response = HookResponse::ContextPreparationDiagnostics {
+        diagnostics: output.diagnostics(),
+    };
+    let original = expand_context_preparation_response(&invalid.event, &response).unwrap_err();
+    let current = finish_hook_response(invalid, response, &[]).unwrap_err();
+    assert_eq!(current.to_string(), original.to_string());
+}
+
+#[test]
+fn instruction_only_peer_never_needs_the_original_model_messages_in_its_reply() {
+    use proteus_contracts::{
+        contracts::{ModelCallOrigin, ProcessHookResponse},
+        model_standard::{CanonicalModelRequest, InstructionBlock, InstructionKind},
+    };
+
+    let message = CanonicalMessage::text(MessageRole::User, "Сохрани строку 🦀");
+    let request = CanonicalModelRequest::new(
+        proteus_contracts::domain::ModelRef::new("fake", "fixture"),
+        vec![message.clone()],
+    );
+    let input = HookInput {
+        event: HookEvent::BeforeModel {
+            origin: ModelCallOrigin::Direct,
+            request,
+        },
+        ..before_context_input()
+    };
+    let instructions = vec![InstructionBlock::new(
+        InstructionKind::Developer,
+        "Пример",
+        3,
+    )];
+    let response = HookResponse::ModelInstructions {
+        instructions: instructions.clone(),
+    };
+    let expected_new = serde_json::to_value(ProcessHookResponse {
+        result: response.clone(),
+    })
+    .unwrap();
+    let expected_old = serde_json::to_value(ProcessHookResponse {
+        result: HookResponse::ModelContext {
+            instructions,
+            messages: vec![message],
+        },
+    })
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(
+            finish_hook_response(
+                input.clone(),
+                response.clone(),
+                &[HOOK_MODEL_INSTRUCTIONS_FEATURE.to_owned()]
+            )
+            .unwrap()
+        )
+        .unwrap(),
+        expected_new,
+    );
+    assert_eq!(
+        serde_json::to_value(finish_hook_response(input, response.clone(), &[]).unwrap()).unwrap(),
+        expected_old,
+    );
+    let invalid = finish_hook_response(
+        before_context_input(),
+        response,
+        &[HOOK_MODEL_INSTRUCTIONS_FEATURE.to_owned()],
+    )
+    .unwrap_err();
+    assert_eq!(
+        invalid.to_string(),
+        "model instructions are only allowed before a model call"
+    );
 }

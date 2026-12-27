@@ -29,7 +29,8 @@ use projection::ModelDelta;
 
 use crate::history::current_user_index;
 use crate::host::{
-    PreparedRequest, RequestHistory, RequestStage, build_context, emit_event, request_from_state,
+    PreparedRequest, RequestHistory, RequestStage, build_context, emit_event, emit_task_received,
+    request_from_state,
 };
 
 pub(crate) enum PersistentRepair {
@@ -170,12 +171,7 @@ impl TurnScaffold {
         host: &mut WorkflowModuleHostMut<'_>,
         input: &mut WorkflowModuleInput,
     ) -> Result<Self, ProcessModuleError> {
-        emit_event(
-            host,
-            &Event::TaskReceived {
-                task: input.task.clone(),
-            },
-        )?;
+        emit_task_received(host, &mut input.task)?;
 
         let current_user_position = match &input.runtime.continuation {
             Some(continuation) => {

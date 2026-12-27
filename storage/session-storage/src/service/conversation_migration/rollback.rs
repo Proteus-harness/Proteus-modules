@@ -91,7 +91,7 @@ fn verify_prefix(
     let mut scratch = Vec::new();
     let mut at_end = false;
     let (snapshot, fold) = conversation::replay(owner, id, &|| false, |fold, mut record, _| {
-        check_images(images, &mut record.entry)?;
+        check_images(images, &record.entry)?;
         attachments::bind_image_paths(dir, &mut record.entry)?;
         if !at_end {
             if let Some(existing) = legacy.next_with_scratch(&mut scratch)? {

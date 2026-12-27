@@ -1065,3 +1065,76 @@ fn measure_working_projection() {
         );
     }
 }
+
+#[test]
+fn preflight_sizes_the_same_excerpts_without_changing_visible_history() {
+    use super::super::{
+        Selection,
+        excerpts::{apply, preview_tokens},
+    };
+    use crate::remote_history::estimate_messages;
+
+    let mut original = vec![
+        CanonicalMessage::text(MessageRole::User, "question"),
+        CanonicalMessage::new(MessageRole::Assistant, vec![]),
+    ];
+    for (id, body, meta) in [
+        ("short", "tiny".to_owned(), json!({"exited":true})),
+        (
+            "unicode",
+            format!("a{}🦀", "中é🦀".repeat(4700)),
+            json!({"exited":true}),
+        ),
+        (
+            "active",
+            "running".repeat(7000),
+            json!({"exited":false,"session_id":3}),
+        ),
+        ("hidden", "hidden".repeat(8000), json!({"exited":true})),
+        ("last", "last".repeat(7200), json!({"exited":true})),
+    ] {
+        original.extend(exchange(id, &body, meta));
+    }
+    original.push(CanonicalMessage::text(MessageRole::User, "next"));
+    let saved = original.clone();
+    let mut visible = original.clone();
+    visible.remove(9); // result "hidden" is not part of the projected history
+    let mut materialized = visible.clone();
+
+    let a = Session::new();
+    let b = Session::new();
+    let a_store = Store::open(a.path(""), "abc").unwrap();
+    let b_store = Store::open(b.path(""), "abc").unwrap();
+    assert_eq!(
+        apply(
+            &original,
+            &mut materialized,
+            &Selection::default(),
+            &a_store,
+            8_000
+        )
+        .count,
+        2
+    );
+    assert_eq!(
+        preview_tokens(&original, &visible, &b_store),
+        Some(estimate_messages(&materialized)),
+    );
+    assert_eq!(b_store.short_reads(), Default::default()); // no model receipt
+    for entry in fs::read_dir(a.path("archive/blocks")).unwrap() {
+        let entry = entry.unwrap();
+        assert_eq!(
+            fs::read(entry.path()).unwrap(),
+            fs::read(b.path("archive/blocks").join(entry.file_name())).unwrap(),
+        );
+    }
+    assert_eq!(fs::read_dir(b.path("archive/blocks")).unwrap().count(), 2);
+    assert_eq!(visible[5], original[5]); // UTF-8 source row remains untouched
+    assert_eq!(original, saved);
+
+    let missing = Session::new();
+    fs::remove_dir(missing.path("archive/blocks")).unwrap();
+    let store = Store::open(missing.path(""), "abc").unwrap();
+    assert_eq!(preview_tokens(&original, &visible, &store), None);
+    assert_eq!(preview_tokens(&original, &visible[..2], &store), None);
+}
