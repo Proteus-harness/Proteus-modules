@@ -16,13 +16,13 @@ fn sparse_or_missing_receipts_keep_the_allocated_history() {
     rows.push(row(MessageRole::Tool));
     let original = rows.as_ptr();
     assert_eq!(
-        insert(&mut rows, 10_000, MAX_STEPS, |_| None),
+        insert(&mut rows, 10_000, MAX_STEPS, None, |_| None),
         (10_000, 0, 0)
     );
     assert_eq!(rows.as_ptr(), original);
     let receipt = rows.last().unwrap().id;
     let probe = std::cell::Cell::new(0);
-    let (boundary, count, bytes) = insert(&mut rows, 10_000, MAX_STEPS, |id| {
+    let (boundary, count, bytes) = insert(&mut rows, 10_000, MAX_STEPS, None, |id| {
         assert_eq!(id, receipt);
         probe.update(|n| n + 1);
         Some(READING)
@@ -54,7 +54,7 @@ fn scattered_receipts_preserve_parallel_groups_and_note_boundaries() {
     let expected_order: Vec<_> = rows.iter().map(|row| row.id).collect();
     let complete_ids: Vec<_> = expected_order.iter().skip(2).step_by(3).copied().collect();
     let mut visited = Vec::new();
-    let (boundary, count, bytes) = insert(&mut rows, 25, MAX_STEPS, |id| {
+    let (boundary, count, bytes) = insert(&mut rows, 25, MAX_STEPS, None, |id| {
         visited.push(id);
         Some(READING)
     });

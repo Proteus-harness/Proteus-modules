@@ -12,6 +12,7 @@ use proteus_contracts::domain::{MessageId, ModelRef};
 pub(super) struct Previous {
     model: Option<ModelRef>,
     revision: Option<u64>,
+    excluded: usize,
     window_tokens: Option<u32>,
     target_tokens: u32,
     estimated_input_tokens: u32,
@@ -26,6 +27,7 @@ pub(super) struct Previous {
 
 pub(super) enum Baseline {
     Cold,
+    Pruned,
     Retry,
     Measured { input: u32, high_cache: bool },
 }
@@ -54,8 +56,14 @@ impl Previous {
         request: &CanonicalModelRequest,
         messages: &[CanonicalMessage],
         revision: u64,
+        hidden: usize,
         reading: Option<(MessageId, steps::Reading)>,
     ) -> Baseline {
+        // A committed exclusion changes the prefix. A notes-only edit,
+        // a retry or ordinary variation in the estimate must not rearm it.
+        if self.revision.is_some_and(|r| revision > r) && hidden > self.excluded {
+            return Baseline::Pruned;
+        }
         if self.model.as_ref() != Some(&request.model)
             || self.revision != Some(revision)
             || self.estimated_input_tokens == 0
@@ -97,6 +105,7 @@ impl Previous {
         selectable_tokens: u32,
     ) -> Advice {
         let step = (target / 5).max(1);
+        let pruned = matches!(baseline, Baseline::Pruned);
         let (projected, growth, batch) = match baseline {
             Baseline::Measured { input, high_cache } => {
                 // Compare like estimates, not the provider's input with a byte
@@ -157,10 +166,14 @@ impl Previous {
         } else {
             0
         };
-        let prev_target = if same_window && self.target_tokens == target && band > 0 {
-            self.target_band
-        } else {
+        let prev_target = if !same_window || self.target_tokens != target || band == 0 {
             0
+        } else if pruned {
+            // Resume counting growth from the remaining size, not the old
+            // peak. Don't issue a second reminder just for doing the edit.
+            self.target_band.min(band)
+        } else {
+            self.target_band
         };
         // A warm prefix normally buys an extra band. Do not wait for it if
         // a single edit could already reach the low end of the working range

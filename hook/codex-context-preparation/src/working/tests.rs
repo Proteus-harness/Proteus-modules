@@ -982,7 +982,7 @@ fn usage_receipt_is_stable_across_retries_and_leaves_with_its_result() {
     };
     assert_eq!(
         chunk.content,
-        "Previous input=17000 tokens, cached=15123 (89.0%)."
+        "Previous input=17000/64000 (26.6%), cached=15123 (89.0%)."
     );
     let meter = s.json("meter.json");
     assert_eq!(meter["stepMeters"], 1);
@@ -1061,7 +1061,7 @@ fn only_the_matching_end_of_a_complete_parallel_group_can_take_a_receipt() {
     let ContentPart::Context { chunk } = &full[6].parts[0].payload else {
         panic!()
     };
-    assert_eq!(chunk.content, "Previous input=512 tokens.");
+    assert_eq!(chunk.content, "Previous input=512/64000 (0.8%).");
     fs::write(s.path("step-usage.json"), b"broken").unwrap();
     assert_eq!(s.send(&req.messages).len(), 6);
 }

@@ -189,3 +189,42 @@ fn hot_large_prefix_needs_meaningful_savings_even_on_a_fast_step() {
     assert_eq!(hard.window_band, 3);
     assert!(hard.notice.unwrap().contains("90% full"));
 }
+
+#[test]
+fn excluding_a_large_block_rearms_the_soft_budget_at_the_remaining_size() {
+    for (remaining, band, next) in [
+        (119_000, 0, 120_000),
+        (121_000, 1, 160_000),
+        (141_000, 2, 180_000),
+    ] {
+        let s = Session::new();
+        let rows = [
+            CanonicalMessage::text(MessageRole::User, "first"),
+            CanonicalMessage::text(
+                MessageRole::Assistant,
+                "x".repeat(4 * (221_000 - remaining)),
+            ),
+            CanonicalMessage::text(MessageRole::User, "next"),
+            CanonicalMessage::text(MessageRole::Assistant, "y".repeat(4 * remaining)),
+            CanonicalMessage::text(MessageRole::User, "continue"),
+        ];
+        let mut req = request(&rows);
+        req.limits.max_input_tokens = Some(300_000);
+        measured(&s, &req);
+        assert_eq!(s.json("meter.json")["targetBand"], 6);
+        s.edit(|m| m["exclude"] = json!([s.first()["id"]]));
+        for _ in 0..2 {
+            let view = measured(&s, &req);
+            assert_eq!(view.last(), rows.last());
+            assert_eq!(s.json("meter.json")["targetBand"], band, "{remaining}");
+        }
+        append(&mut req, next, next - 100, 200);
+        let view = measured(&s, &req);
+        assert!(
+            serde_json::to_string(view.last().unwrap())
+                .unwrap()
+                .contains("Working budget")
+        );
+        assert_eq!(s.json("meter.json")["warningBand"], 0);
+    }
+}

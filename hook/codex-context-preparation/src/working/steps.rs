@@ -66,12 +66,21 @@ impl Reading {
         Self::read(&usage["inputTokens"], &usage["cachedInputTokens"]).map(|r| (id, r))
     }
 
-    fn marker(self) -> (CanonicalMessage, usize) {
+    fn marker(self, window: Option<u32>) -> (CanonicalMessage, usize) {
         let cached = self.cached.map_or_else(String::new, |n| {
             let hit = f64::from(n) * 100. / f64::from(self.input);
             format!(", cached={n} ({hit:.1}%)")
         });
-        let text = format!("Previous input={} tokens{cached}.", self.input);
+        // Compare historical input with the same current limit as the header.
+        // Never use the changing live projection to rewrite earlier meters.
+        let input = self.input;
+        let text = match window.filter(|&limit| limit > 0) {
+            Some(limit) => {
+                let used = f64::from(input) * 100. / f64::from(limit);
+                format!("Previous input={input}/{limit} ({used:.1}%){cached}.")
+            }
+            None => format!("Previous input={input} tokens{cached}."),
+        };
         let len = text.len();
         let marker = CanonicalMessage::new(
             MessageRole::User,
@@ -88,6 +97,7 @@ pub(super) fn annotate(
     original: &[CanonicalMessage],
     store: &Store,
     boundary: usize,
+    window: Option<u32>,
     current: Option<(MessageId, Reading)>,
     journal: Option<&Value>,
 ) -> (usize, usize, usize) {
@@ -96,7 +106,7 @@ pub(super) fn annotate(
     if let Some(usage) = journal {
         let size = usage.as_object().map_or(0, |map| map.len());
         let mut source = original.iter().enumerate();
-        return insert(rows, boundary, size, |id| {
+        return insert(rows, boundary, size, window, |id| {
             let (i, _) = source.find(|(_, m)| m.id == id)?;
             match original.get(i + 1) {
                 None => current.map(|(_, reading)| reading),
@@ -114,7 +124,7 @@ pub(super) fn annotate(
     }
     let changed = readings.len() != old_len;
     let mut retained = Readings::new();
-    let (shifted, count, bytes) = insert(rows, boundary, readings.len(), |id| {
+    let (shifted, count, bytes) = insert(rows, boundary, readings.len(), window, |id| {
         let reading = *readings.get(&id).filter(|r| r.valid())?;
         retained.insert(id, reading);
         Some(reading)
@@ -146,6 +156,7 @@ fn insert(
     rows: &mut Vec<CanonicalMessage>,
     boundary: usize,
     size: usize,
+    window: Option<u32>,
     mut reading_at: impl FnMut(MessageId) -> Option<Reading>,
 ) -> (usize, usize, usize) {
     if size == 0 {
@@ -176,7 +187,7 @@ fn insert(
     }
     let mut bytes = 0;
     let mut marker = |reading: Reading| {
-        let (marker, len) = reading.marker();
+        let (marker, len) = reading.marker(window);
         bytes += len;
         marker
     };
