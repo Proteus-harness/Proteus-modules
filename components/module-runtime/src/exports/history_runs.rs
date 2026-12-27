@@ -155,6 +155,70 @@ pub(super) fn expanded(rows: &[Row], opening: &[Row]) -> Result<Vec<Row>> {
 // Optional wire feature. No new method or dependency on a newer SDK.
 pub(super) const FEATURE: &str = "proteus.history_runs.v1";
 
+// Optional alongside FEATURE; older hosts and the pinned SDK need no changes.
+pub(super) const COMPACT_REFS: &str = "hook.compact_refs.v1";
+
+// The handshake changes only the representation of existing v1 stubs.
+// Consume the wire array before deserializing the tagged HookEvent: don't
+// build a second untyped tree for the whole opening.
+pub(super) fn take_opening(params: &mut serde_json::Value) -> Result<Vec<Row>> {
+    use proteus_contracts::{
+        domain::{CallId, MessageId},
+        model_standard::MessagePhase,
+    };
+    use serde_json::Value;
+    #[derive(serde::Deserialize)]
+    struct Stub(
+        MessageId,
+        MessageRole,
+        Option<MessagePhase>,
+        Option<String>,
+        Option<CallId>,
+        String,
+    );
+    let field = params
+        .pointer_mut("/event/input/messages")
+        .ok_or_else(|| anyhow::anyhow!("missing compact hook input"))?;
+    let Value::Array(wire) = field.take() else {
+        anyhow::bail!("invalid compact hook input")
+    };
+    *field = Value::Array(Vec::new());
+    let empty = Row::new(MessageRole::Assistant, vec![]);
+    let mut rows = Vec::with_capacity(wire.len().min(MAX_REFS));
+    let mut count = 0;
+    for item in wire {
+        if item.is_array() {
+            count += 1;
+            ensure!(count <= MAX_REFS, "too many compact references");
+            let Stub(id, role, phase, name, call_id, digest) = serde_json::from_value(item)?;
+            let mut row = empty.clone().with_id(id);
+            row.role = role;
+            row.phase = phase;
+            row.name = name;
+            row.tool_call_id = call_id;
+            // One temporary metadata map at a time. The canonical type checks
+            // the exact lowercase digest and retains only its compact form.
+            let mut metadata = serde_json::Map::new();
+            metadata.insert(HISTORY_REF_KEY.to_owned(), Value::String(digest));
+            row.metadata = Value::Object(metadata).into();
+            ensure!(stub(&row), "invalid compact reference");
+            rows.push(row);
+        } else {
+            let row: Row = serde_json::from_value(item)?;
+            ensure!(
+                !row.metadata.is_history_ref(),
+                "mixed history reference encodings"
+            );
+            rows.push(row);
+        }
+    }
+    ensure!(
+        count_references(&rows, |_| {}).is_some(),
+        "invalid compact opening"
+    );
+    Ok(rows)
+}
+
 impl super::BoundModule {
     pub(super) fn workflow_runs(&self) -> bool {
         [
@@ -271,9 +335,76 @@ mod tests {
         assert!(!prefix.matches(&packed(&rows).unwrap()[1..]));
     }
 
+    fn compact_params(input: &HookInput) -> serde_json::Value {
+        use serde_json::json;
+        let mut params = json!(input);
+        params["compact_refs"] = json!(true);
+        params["reuse_input_messages"] = json!(true);
+        params["event"]["output"]["messages"] = json!([]);
+        for row in params["event"]["input"]["messages"].as_array_mut().unwrap() {
+            if let Some(digest) = row["metadata"].get(HISTORY_REF_KEY) {
+                *row = json!([
+                    row["id"],
+                    row["role"],
+                    row["phase"],
+                    row["name"],
+                    row["tool_call_id"],
+                    digest
+                ]);
+            }
+        }
+        params
+    }
+
+    #[test]
+    fn compact_opening_preserves_visible_rows_and_rejects_noncanonical_stubs() {
+        use super::super::decode_hook_input;
+        use serde_json::{Value, json};
+        let mut row = Row::new(MessageRole::Tool, vec![])
+            .with_name("чтение")
+            .with_tool_call_id("call_🙂".into());
+        row.metadata = json!({(HISTORY_REF_KEY):"ab".repeat(32)}).into();
+        let mut rows = vec![row; MIN_REFS];
+        rows.insert(7, Row::text(MessageRole::User, "строка 🧭"));
+        let expected = invocation(rows, ExecutionAttribution::detached(new_execution_id()));
+        let params = compact_params(&expected);
+        assert_eq!(decode_hook_input(params.clone(), true).unwrap(), expected);
+        assert!(decode_hook_input(params.clone(), false).is_err());
+        for (pointer, value) in [
+            ("/reuse_input_messages", json!(false)),
+            ("/compact_refs", Value::Null),
+            ("/event/output/changed", json!(true)),
+            ("/event/input/messages/0/1", json!("User")),
+            ("/event/input/messages/0/5", json!("AB".repeat(32))),
+            ("/event/input/messages/0/5", json!({"run_v1":2})),
+            ("/event/input/messages/0", json!([])),
+            (
+                "/event/input/messages/0",
+                json!(expected)["event"]["input"]["messages"][0].take(),
+            ),
+        ] {
+            let mut bad = params.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(decode_hook_input(bad, true).is_err(), "{pointer}");
+        }
+        let mut bad = params;
+        bad["event"]["input"]["messages"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(decode_hook_input(bad, true).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn hook_history_cache_preserves_sdk_miss_learn_and_compact_roundtrip() {
+        for negotiated in [false, true] {
+            hook_roundtrip(negotiated);
+        }
+    }
+
+    #[cfg(unix)]
+    fn hook_roundtrip(negotiated: bool) {
         use crate::ModuleExport;
         use proteus_contracts::{
             contracts::{
@@ -349,11 +480,14 @@ mod tests {
                 )?))
             })
         });
-        let features = vec![
+        let mut features = vec![
             HOOK_INDEXED_HISTORY_FEATURE.to_owned(),
             super::super::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE.to_owned(),
             FEATURE.to_owned(),
         ];
+        if negotiated {
+            features.push(COMPACT_REFS.to_owned());
+        }
         let binding = ProcessComponentExportInitialize::new(
             "hook",
             "history-test",
@@ -385,7 +519,7 @@ mod tests {
             ready["result"]["exports"][0]["module_features"],
             json!(features)
         );
-        let mut invoke = |id, input: &HookInput| {
+        let mut invoke = |id, input: Value| {
             exchange(
                 id,
                 PROCESS_HOOK_INVOKE_METHOD,
@@ -397,12 +531,25 @@ mod tests {
             )
         };
         assert_eq!(
-            invoke("h:1:1", &compact)["result"]["result"],
+            invoke("h:1:1", json!(compact))["result"]["result"],
             json!(HookResponse::RequireHistory)
         );
-        let learned = invoke("h:1:2", &full);
+        let reply = invoke("h:1:2", compact_params(&full));
+        let learned = if negotiated {
+            reply
+        } else {
+            assert!(
+                reply.get("error").is_some(),
+                "unnegotiated opening accepted: {reply}"
+            );
+            assert_eq!(
+                invoke("h:1:3", json!(compact))["result"]["result"],
+                json!(HookResponse::RequireHistory)
+            );
+            invoke("h:1:4", json!(full))
+        };
         assert_eq!(learned["result"]["result"], json!(HookResponse::Continue));
-        assert_eq!(invoke("h:1:3", &compact)["result"], learned["result"]);
+        assert_eq!(invoke("h:1:5", json!(compact))["result"], learned["result"]);
         writer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(reader);
         drop(writer);

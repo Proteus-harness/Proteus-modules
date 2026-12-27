@@ -185,7 +185,7 @@ impl BoundModule {
                                 || (feature.as_str() == history_runs::FEATURE && self.workflow_runs())) && workflow.supports_history_refs())
                         || matches!(&self.selected, BoundExport::Hook(Some(hook))
                             if (feature.as_str() == proteus_contracts::contracts::HOOK_INDEXED_HISTORY_FEATURE
-                                || (feature.as_str() == history_runs::FEATURE && self.hook_runs())) && hook.indexes_history())
+                                || (matches!(feature.as_str(), history_runs::FEATURE | history_runs::COMPACT_REFS) && self.hook_runs())) && hook.indexes_history())
                         || (self.binding.slot == "hook"
                         && matches!(
                             feature.as_str(),
@@ -270,6 +270,18 @@ impl BoundModule {
             }
             let request: proteus_contracts::contracts::HistorySelectionRequest = decode(params)?;
             return encode(hook.select_history(&request.select_history)?);
+        }
+        if params.get("compact_refs").is_some() {
+            ensure!(
+                hook.indexes_history()
+                    && self.hook_runs()
+                    && self
+                        .binding
+                        .host_features
+                        .iter()
+                        .any(|f| f == history_runs::COMPACT_REFS),
+                "compact hook references were not negotiated"
+            );
         }
         let mut input = decode_hook_input(
             params,
@@ -648,6 +660,10 @@ fn decode_hook_input(mut params: Value, shared_messages_negotiated: bool) -> Res
         .as_object_mut()
         .and_then(|fields| fields.remove("reuse_input_messages"))
     else {
+        ensure!(
+            params.get("compact_refs").is_none(),
+            "compact_refs requires reuse_input_messages"
+        );
         return decode(params);
     };
     ensure!(
@@ -658,10 +674,21 @@ fn decode_hook_input(mut params: Value, shared_messages_negotiated: bool) -> Res
         shared_messages_negotiated,
         "reuse_input_messages was not negotiated"
     );
+    let compact = match params
+        .as_object_mut()
+        .and_then(|object| object.remove("compact_refs"))
+    {
+        None => None,
+        Some(Value::Bool(true)) => Some(history_runs::take_opening(&mut params)?),
+        _ => bail!("compact_refs must be true"),
+    };
     let mut decoded: HookInput = decode(params)?;
     let HookEvent::BeforeContext { input, output, .. } = &mut decoded.event else {
         bail!("reuse_input_messages requires BeforeContext");
     };
+    if let Some(rows) = compact {
+        input.messages = rows;
+    }
     ensure!(
         !output.changed && !input.messages.is_empty() && output.messages.is_empty(),
         "reuse_input_messages requires unchanged output with empty messages and nonempty input messages"
