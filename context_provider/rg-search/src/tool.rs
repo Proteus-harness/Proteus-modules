@@ -153,19 +153,40 @@ fn workspace_metadata(chunks: Vec<ContextChunk>) -> ProcessModuleResult<Value> {
     let results = chunks.len();
     let chunks = chunks
         .into_iter()
-        .map(|mut chunk| {
-            // Workspace snippets already have bounded spare capacity. Let Serde
-            // define the DTO shape, but do not clone the snippet into its slot.
-            let text = std::mem::take(&mut chunk.content);
-            let mut value = serde_json::to_value(chunk).map_err(error)?;
-            let slot = value
-                .get_mut("content")
-                .filter(|slot| slot.as_str() == Some(""))
-                .ok_or_else(|| {
-                    ProcessModuleError::new("serialized search chunk omitted its content slot")
-                })?;
-            *slot = Value::String(text);
-            Ok(value)
+        .map(|chunk| {
+            let ContextChunk {
+                source,
+                path,
+                content,
+                render_mode,
+                score,
+                metadata,
+                ..
+            } = chunk;
+            // Consume owned fields into the same Value shape instead of
+            // serializing them into freshly allocated strings and maps.
+            let path = match path.map(|path| path.into_os_string().into_string()) {
+                Some(Ok(path)) => Value::String(path.into_boxed_str().into_string()),
+                Some(Err(path)) => {
+                    serde_json::to_value(std::path::PathBuf::from(path)).map_err(error)?
+                }
+                None => Value::Null,
+            };
+            let mut row = serde_json::Map::with_capacity(6);
+            row.insert("source".into(), Value::String(source));
+            row.insert("path".into(), path);
+            row.insert("content".into(), Value::String(content));
+            row.insert(
+                "render_mode".into(),
+                serde_json::to_value(render_mode).map_err(error)?,
+            );
+            // serde_json's Value serializer expands f32 to f64 before writing.
+            row.insert(
+                "score".into(),
+                score.map_or(Value::Null, |value| Value::from(f64::from(value))),
+            );
+            row.insert("metadata".into(), metadata);
+            Ok(Value::Object(row))
         })
         .collect::<ProcessModuleResult<Vec<_>>>()?;
     let mut metadata = serde_json::Map::new();
@@ -313,21 +334,68 @@ fn detailed_search_output_does_not_retain_a_second_page_of_slack() {
 
 #[test]
 fn workspace_tool_reply_moves_search_chunks_into_metadata() {
+    use proteus_contracts::domain::ContextRenderMode;
+
     let chunks: Vec<_> = (0..64)
         .map(|line| {
-            ContextChunk::new("rg", "needle 🙂".repeat(200))
-                .with_path("src/café.rs".into())
-                .with_metadata(json!({"line":line, "nested":[true, 17, null]}))
+            let row = ContextChunk::new("rg", "needle 🙂".repeat(200))
+                .with_metadata(json!({"line":line, "nested":{"z": [true, 17, null], "a": 1.2}}))
+                .with_render_mode(ContextRenderMode::Verbatim)
+                .with_score([0.1, -0.0, 32., f32::NAN, f32::INFINITY, f32::MIN_POSITIVE][line % 6]);
+            if line % 3 == 0 {
+                row
+            } else {
+                row.with_path("src/café.rs".into())
+            }
         })
         .collect();
     let expected = json!({"results": chunks.len(), "chunks": chunks});
-    let ptr = chunks[30].content.as_ptr();
+    let ptr = chunks[31].content.as_ptr();
+    let src = chunks[31].source.as_ptr();
+    #[cfg(unix)]
+    let path = chunks[31].path.as_ref().unwrap().to_str().unwrap().as_ptr();
+    let nested = chunks[31].metadata["nested"]["z"]
+        .as_array()
+        .unwrap()
+        .as_ptr();
     let actual = workspace_metadata(chunks).unwrap();
-    assert!(serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&expected).unwrap());
     assert_eq!(
-        actual["chunks"][30]["content"].as_str().unwrap().as_ptr(),
-        ptr
+        serde_json::to_vec(&actual).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
     );
+    let row = &actual["chunks"][31];
+    assert_eq!(row["content"].as_str().unwrap().as_ptr(), ptr);
+    assert_eq!(row["source"].as_str().unwrap().as_ptr(), src);
+    #[cfg(unix)]
+    assert_eq!(row["path"].as_str().unwrap().as_ptr(), path);
+    assert_eq!(
+        row["metadata"]["nested"]["z"].as_array().unwrap().as_ptr(),
+        nested
+    );
+}
+
+#[test]
+fn workspace_tool_does_not_retain_path_spare_capacity() {
+    let mut path = String::with_capacity(32768);
+    path.push_str("src/café.rs");
+    let row = ContextChunk::new("rg", "text").with_path(path.into());
+    let actual = workspace_metadata(vec![row]).unwrap();
+    let Value::String(path) = &actual["chunks"][0]["path"] else {
+        panic!("expected workspace path");
+    };
+    assert_eq!(path, "src/café.rs");
+    assert_eq!(path.capacity(), path.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_tool_preserves_invalid_utf8_path_error() {
+    use std::os::unix::ffi::OsStringExt;
+    let row = ContextChunk::new("rg", "text")
+        .with_path(std::ffi::OsString::from_vec(vec![b'a', 0xff]).into());
+    let expected = serde_json::to_value(&row).unwrap_err();
+    let actual = encode_workspace_reply("call", vec![row]).unwrap_err();
+    assert_eq!(actual.message, expected.to_string());
 }
 
 #[test]

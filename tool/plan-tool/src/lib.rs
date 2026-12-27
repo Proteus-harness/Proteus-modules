@@ -227,14 +227,12 @@ fn evaluate_plan_checked<E>(
             unreachable!("prevalidated plan")
         };
         let explanation = args.remove("explanation").unwrap_or(Value::Null);
+        let step_first = plan.first_mut().is_some_and(normalize_first_step);
         let counts = project_steps(&mut plan, &mut check, |row| {
-            let fields = row.as_object_mut().expect("prevalidated plan row");
-            // BTreeMap still sorts keys. With serde_json preserve_order,
-            // move status after step to match the original reply order.
-            let (key, value) = fields.remove_entry("status").expect("prevalidated status");
-            let status = PlanStepStatus::from_wire(&value).expect("prevalidated status");
-            fields.insert(key, value);
-            status
+            reusable_step_status(
+                row.as_object_mut().expect("prevalidated plan row"),
+                step_first,
+            )
         })?;
         // The input parser grows the array geometrically. Keep the same
         // retained capacity as the old exactly-sized reply during encoding.
@@ -265,6 +263,39 @@ fn evaluate_plan_checked<E>(
             ("pending", counts.pending.into()),
         ])),
     )
+}
+
+fn normalize_first_step(row: &mut Value) -> bool {
+    let fields = row.as_object_mut().expect("prevalidated plan row");
+    if fields.keys().next().is_some_and(|name| name == "step") {
+        return true;
+    }
+    // Use the actual map backend's normal projection on the first row.
+    // Cargo can unify serde_json preserve_order even through another package.
+    move_status_after_step(fields);
+    fields.keys().next().is_some_and(|name| name == "step")
+}
+
+fn move_status_after_step(fields: &mut Map<String, Value>) {
+    let (key, value) = fields.remove_entry("status").expect("prevalidated status");
+    fields.insert(key, value);
+}
+
+fn reusable_step_status(fields: &mut Map<String, Value>, step_first: bool) -> PlanStepStatus {
+    let mut entries = fields.iter();
+    let (first, value) = entries.next().expect("prevalidated plan fields");
+    let status_first = first == "status";
+    let value = if status_first {
+        value
+    } else {
+        entries.next().expect("prevalidated status").1
+    };
+    let status = PlanStepStatus::from_wire(value).expect("prevalidated status");
+    // Sorted maps and already canonical insertion order need no mutation.
+    if step_first && status_first {
+        move_status_after_step(fields);
+    }
+    status
 }
 
 fn project_steps<T, E>(
@@ -477,6 +508,44 @@ mod tests {
             serde_json::to_string(&output).unwrap(),
             serde_json::to_string(&expected).unwrap()
         );
+    }
+
+    #[test]
+    fn normalized_and_reversed_plan_rows_match_the_typed_wire() {
+        let plan: Vec<PlanStep> = (0..18)
+            .map(|i| PlanStep {
+                step: format!("Проверить {i} 🦀"),
+                status: PlanStepStatus::SPEC_OPTIONS[i % 3],
+            })
+            .collect();
+        let expected = ToolResult::ok("fixture".into(), "Plan updated").with_metadata(json!({
+            "plan": plan,
+            "explanation": "  пояснение\n",
+            "completed": 6,
+            "in_progress": 6,
+            "pending": 6,
+        }));
+        let expected = serde_json::to_string(&expected).unwrap();
+        let ordered_metadata: Value = serde_json::from_str(&expected).unwrap();
+        let rows = ordered_metadata["metadata"]["plan"].as_array().unwrap();
+        for reverse_head in [false, true] {
+            let rows: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    let step = ("step", row["step"].clone());
+                    let status = ("status", row["status"].clone());
+                    result_object(if (i % 2 == 0) != reverse_head {
+                        [step, status]
+                    } else {
+                        [status, step]
+                    })
+                })
+                .collect();
+            let args = json!({"plan": rows, "explanation": "  пояснение\n"});
+            let actual = evaluate_plan("fixture".into(), args);
+            assert_eq!(serde_json::to_string(&actual).unwrap(), expected);
+        }
     }
 
     #[test]

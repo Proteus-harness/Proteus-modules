@@ -33,6 +33,10 @@ pub(crate) fn seek_sequence(
         return None;
     }
 
+    if let [needle] = pattern {
+        return seek_line(tail, needle).map(|offset| search_start + offset);
+    }
+
     // Apply the first successful equivalence, not simply the first window
     // accepted by any pass. In particular, an exact match later in the
     // document still wins over an earlier whitespace-normalized match.
@@ -50,6 +54,26 @@ pub(crate) fn seek_sequence(
             })
         })
         .map(|offset| search_start + offset)
+}
+
+// Context anchors and single edited lines have no window to compare. Keep
+// the global pass priority and prepare the pattern once per tolerance.
+fn seek_line(lines: &[&str], needle: &str) -> Option<usize> {
+    if let Some(index) = lines.iter().position(|&line| line == needle) {
+        return Some(index);
+    }
+    let needle = needle.trim_end();
+    if let Some(index) = lines.iter().position(|line| line.trim_end() == needle) {
+        return Some(index);
+    }
+    let needle = needle.trim_start();
+    if let Some(index) = lines.iter().position(|line| line.trim() == needle) {
+        return Some(index);
+    }
+    let needle = normalise(needle);
+    lines
+        .iter()
+        .position(|line| normalise(line).eq(needle.clone()))
 }
 
 fn search_pass(
@@ -93,7 +117,7 @@ fn search_pass(
 
 // The last pass maps common typographic punctuation to ASCII. Compare the
 // normalized characters lazily rather than allocating normalized copies.
-fn normalise(s: &str) -> impl Iterator<Item = char> + '_ {
+pub(super) fn normalise(s: &str) -> impl Iterator<Item = char> + Clone + '_ {
     s.trim().chars().map(|c| match c {
         // Various dash / hyphen code-points → ASCII '-'
         '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
@@ -121,6 +145,69 @@ mod tests {
         lines.extend(["entry"; 64]);
         assert_eq!(seek_sequence(&lines, &pattern, 0, false), Some(64));
         assert_eq!(seek_sequence(&lines, &pattern, 1, true), Some(64));
+    }
+
+    #[test]
+    fn single_line_keeps_pass_priority_whitespace_and_eof() {
+        let rows = [
+            "",
+            "  ",
+            "x-y",
+            "x-y ",
+            "x—y",
+            " x−y ",
+            "\t x-y",
+            "x-y\r",
+            "\u{2003}я🦀",
+            "я🦀\n",
+            "я🦀",
+            "left\u{00a0}right",
+            "left right",
+            "\u{201c}é\u{201d}",
+            "\"é\"",
+        ];
+        let reference = |lines: &[&str], needle: &str, start, eof| {
+            if lines.is_empty() {
+                return None;
+            }
+            let start = if eof { lines.len() - 1 } else { start };
+            let search = lines.get(start..)?;
+            search
+                .iter()
+                .position(|&line| line == needle)
+                .or_else(|| {
+                    search
+                        .iter()
+                        .position(|line| line.trim_end() == needle.trim_end())
+                })
+                .or_else(|| search.iter().position(|line| line.trim() == needle.trim()))
+                .or_else(|| {
+                    search
+                        .iter()
+                        .position(|line| super::normalise(line).eq(super::normalise(needle)))
+                })
+                .map(|offset| start + offset)
+        };
+        for &needle in &rows {
+            let pattern = [needle.to_owned()];
+            for &a in &rows {
+                for &b in &rows {
+                    for &c in &rows {
+                        let history = [a, b, c];
+                        for prefix in [0, 1, 2, 3, usize::MAX] {
+                            for eof in [false, true] {
+                                assert_eq!(
+                                    seek_sequence(&history, &pattern, prefix, eof),
+                                    reference(&history, needle, prefix, eof),
+                                    "{history:?} {needle:?} {prefix} {eof}",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(seek_sequence(&[], &pattern, 0, false), None);
+        }
     }
 
     #[test]

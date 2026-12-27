@@ -50,7 +50,23 @@ pub(crate) fn missing_tool_outputs(
     // neither visible part and must not force a full result index.
     // A reused ID in the unresolved suffix can be closed by a result
     // anywhere in the original chat, including the already proven prefix.
-    let mut results = messages
+
+    let aborted = |id: &str| {
+        let mut output = tool_result_message(ToolResult::error(id.to_owned(), "aborted"));
+        output.parts[0].scope = PartScope::Request;
+        output
+    };
+    // A single unproven call needs one membership check, not an index
+    // of the whole chat. An earlier result can still close a reused ID.
+    let Some(second) = calls.next() else {
+        let (index, id) = first;
+        if !has_completion(messages, id) {
+            return vec![(index + 1, aborted(id))];
+        }
+        return Vec::new();
+    };
+
+    let results = messages
         .iter()
         .flat_map(|row| &row.parts)
         .filter_map(|part| match &part.payload {
@@ -62,21 +78,6 @@ pub(crate) fn missing_tool_outputs(
                 .as_ref()
                 .filter(|_| row.role == MessageRole::Tool && is_history_ref(row))
         }));
-
-    let aborted = |id: &str| {
-        let mut output = tool_result_message(ToolResult::error(id.to_owned(), "aborted"));
-        output.parts[0].scope = PartScope::Request;
-        output
-    };
-    // A single unproven call needs one membership check, not an index
-    // of the whole chat. An earlier result can still close a reused ID.
-    let Some(second) = calls.next() else {
-        let (index, id) = first;
-        if !results.any(|result| result == id) {
-            return vec![(index + 1, aborted(id))];
-        }
-        return Vec::new();
-    };
 
     let pending = [first, second].into_iter().chain(calls);
     let completed = completion_evidence(
@@ -90,6 +91,22 @@ pub(crate) fn missing_tool_outputs(
         }
     }
     inserts
+}
+
+// For one pending call, test that ID before looking up an opaque row's
+// marker, and consult both kinds of evidence in a single history walk.
+fn has_completion(messages: &[CanonicalMessage], id: &str) -> bool {
+    messages.iter().any(|row| {
+        if row.parts.is_empty() {
+            row.role == MessageRole::Tool
+                && row.tool_call_id.as_deref() == Some(id)
+                && is_history_ref(row)
+        } else {
+            row.parts.iter().any(|part| {
+                matches!(&part.payload, ContentPart::ToolResult { result } if result.call_id == id)
+            })
+        }
+    })
 }
 
 fn closed_tool_prefix(messages: &[CanonicalMessage]) -> usize {
@@ -263,6 +280,57 @@ fn paired_history_skips_only_whole_closed_rows_and_preserves_prior_results() {
     chat.insert(0, reply("open"));
     assert_eq!(closed_tool_prefix(&chat), 0);
     assert!(missing_tool_outputs(&chat).is_empty());
+}
+
+#[test]
+fn single_pending_call_preserves_visible_and_projected_completion_evidence() {
+    use proteus_contracts::{contracts::HISTORY_REF_KEY, domain::ToolCall};
+    use serde_json::json;
+
+    let marker = || json!({ (HISTORY_REF_KEY): "ab".repeat(32) });
+    let prefix = [
+        CanonicalMessage::new(MessageRole::Tool, vec![])
+            .with_tool_call_id("opaque".into())
+            .with_metadata(marker()),
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok("visible".into(), "kept"),
+            }],
+        ),
+        CanonicalMessage::new(MessageRole::Assistant, vec![])
+            .with_tool_call_id("assistant".into())
+            .with_metadata(marker()),
+        CanonicalMessage::text(MessageRole::Tool, "not an opaque result")
+            .with_tool_call_id("nonempty".into())
+            .with_metadata(marker()),
+        CanonicalMessage::new(MessageRole::Tool, vec![]).with_tool_call_id("bare".into()),
+    ];
+    for (id, present) in [
+        ("opaque", true),
+        ("visible", true),
+        ("assistant", false),
+        ("nonempty", false),
+        ("bare", false),
+        ("absent", false),
+    ] {
+        let mut messages = prefix.to_vec();
+        messages.push(CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: ToolCall::new(id, "read_file", json!({})),
+            }],
+        ));
+        let actual = missing_tool_outputs(&messages);
+        if present {
+            assert!(actual.is_empty(), "{id}");
+        } else {
+            assert_eq!(actual.len(), 1, "{id}");
+            assert_eq!(actual[0].0, messages.len());
+            assert_eq!(actual[0].1.tool_call_id.as_deref(), Some(id));
+            assert_eq!(actual[0].1.parts[0].scope, PartScope::Request);
+        }
+    }
 }
 
 #[test]

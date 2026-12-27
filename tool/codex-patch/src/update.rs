@@ -2,7 +2,10 @@
 // Apache-2.0; see ../UPSTREAM.md, ../LICENSE and ../NOTICE.
 //! The pinned default NormalizeToLf branch of file_update.rs.
 
-use crate::{parser::UpdateFileChunk, seek_sequence::seek_sequence};
+use crate::{
+    parser::UpdateFileChunk,
+    seek_sequence::{normalise, seek_sequence},
+};
 
 type Replacement<'a> = (usize, usize, &'a [String]);
 
@@ -56,7 +59,73 @@ pub(super) fn verify_contents(
     // Preflight checks the same anchors and errors, without constructing
     // an edited copy. Application still reopens the latest source and reruns
     // matching after preceding hunks have changed the workspace.
+    if original.len() >= 64 * 1024
+        && let [chunk] = chunks
+        && chunk.change_context.is_none()
+        && !chunk.is_end_of_file
+        && let [old_line] = chunk.old_lines.as_slice()
+        && (8..=MAX_VERIFICATION_LINE_BYTES).contains(&old_line.len())
+        && !old_line.contains('\n')
+    {
+        // With no preceding context or EOF anchor, verification only needs
+        // existence. Every stricter match also satisfies the final tolerance.
+        // Application still rereads, indexes and resolves the source.
+        return verify_single_line(original, old_line)
+            .then_some(())
+            .ok_or_else(|| expected_lines_error(path, &chunk.old_lines));
+    }
     locate_replacements(&source_lines(original), path, chunks, |_| {})
+}
+
+const MAX_VERIFICATION_LINE_BYTES: usize = 192;
+
+#[inline(never)]
+fn verify_single_line(source: &str, needle: &str) -> bool {
+    let trailing_match = |tail: &str| {
+        tail.chars()
+            .take_while(|&ch| ch != '\n')
+            .all(char::is_whitespace)
+    };
+    let exact = needle.trim_end();
+    if !exact.is_empty() {
+        if source.strip_prefix(exact).is_some_and(trailing_match) {
+            return true;
+        }
+        // A whole line equal after trimming its suffix is sufficient for
+        // this verifier (we do not have to choose the actual edit position).
+        let mut framed = [b'\n'; MAX_VERIFICATION_LINE_BYTES + 1];
+        framed[1..1 + exact.len()].copy_from_slice(exact.as_bytes());
+        let framed = std::str::from_utf8(&framed[..exact.len() + 1]).expect("framed UTF-8");
+        // Cap work at misleading prefixes; the single scan below remains
+        // authoritative after a miss or more than these probes.
+        if source
+            .match_indices(framed)
+            .take(16)
+            .any(|(offset, _)| trailing_match(&source[offset + framed.len()..]))
+        {
+            return true;
+        }
+    }
+
+    let trimmed = needle.trim();
+    let normalized = normalise(trimmed);
+    let ascii = trimmed.is_ascii();
+    let max_original_bytes = trimmed.len().saturating_mul(4);
+    for line in source.split_terminator('\n') {
+        let line = line.trim();
+        if line == trimmed {
+            return true;
+        }
+        // Normalization preserves the number of characters. A Unicode
+        // scalar occupies at most four bytes, even before normalization.
+        if line.len() > max_original_bytes || (ascii && line.is_ascii()) {
+            continue;
+        }
+        if normalise(line).eq(normalized.clone()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn source_lines(original: &str) -> Vec<&str> {
@@ -181,16 +250,21 @@ fn locate_replacements<'a>(
             }
             found = seek_sequence(lines, pattern, line_index, chunk.is_end_of_file);
         }
-        let index = found.ok_or_else(|| {
-            format!(
-                "Failed to find expected lines in {path}:\n{}",
-                chunk.old_lines.join("\n")
-            )
-        })?;
+        let index = found.ok_or_else(|| expected_lines_error(path, &chunk.old_lines))?;
         visit((index, pattern.len(), new_lines));
         line_index = index + pattern.len();
     }
     Ok(())
+}
+
+fn expected_lines_error(path: &str, lines: &[String]) -> String {
+    let [line] = lines else {
+        return format!(
+            "Failed to find expected lines in {path}:\n{}",
+            lines.join("\n")
+        );
+    };
+    format!("Failed to find expected lines in {path}:\n{line}")
 }
 
 #[cfg(test)]
@@ -200,6 +274,70 @@ mod tests {
         cell::Cell,
         fmt::Write,
     };
+
+    #[test]
+    fn direct_preflight_agrees_with_position_based_validation() {
+        use super::{locate_replacements, source_lines, verify_contents, verify_single_line};
+        use crate::parser::UpdateFileChunk;
+
+        let rows = [
+            "missing line",
+            "    let value = 10 - 1;",
+            "\u{2003}let value = 10 — 1;\u{2002}",
+            "    let value = 10 - 1;\t ",
+            "    let value = 10 - 10; // not a match",
+            "left\u{00a0}right",
+            "left right",
+            "\"Привет 🦀\"",
+            "“Привет 🦀”",
+            "  八十个 chars   ",
+            "\t\t        ",
+            "embedded\rbreak",
+        ];
+        let padding = "irrelevant source row & 🦀\n".repeat(2950);
+        let mut n = 0;
+        for &needle in &rows {
+            let chunk = UpdateFileChunk {
+                change_context: None,
+                old_lines: vec![needle.to_owned()],
+                new_lines: vec!["replacement".into()],
+                context_line_indices: vec![],
+                is_end_of_file: false,
+            };
+            let chunks = std::slice::from_ref(&chunk);
+            for &row in &rows {
+                for text in [
+                    row.to_string(),
+                    format!("{row}\n"),
+                    format!("{row}\r\n"),
+                    format!("prefix {row} suffix\n"),
+                ] {
+                    let template = [
+                        format!("{text}\n{padding}"),
+                        format!("{padding}{text}"),
+                        format!("{padding}{text}\n{padding}"),
+                    ];
+                    assert!(template.iter().all(|s| s.len() >= 64 * 1024));
+                    for source in template {
+                        let expected =
+                            locate_replacements(&source_lines(&source), "x.rs", chunks, |_| {});
+                        assert_eq!(verify_single_line(&source, needle), expected.is_ok());
+                        assert_eq!(verify_contents(&source, "x.rs", chunks), expected);
+                        n += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(n, 1_728);
+
+        // Reaching the prefix probe cap may miss a later candidate, but
+        // must never accept a line with a non-whitespace suffix.
+        let needle = "whole source row";
+        let ambiguous = format!("{needle} suffix\n").repeat(3700);
+        assert!(!verify_single_line(&ambiguous, needle));
+        let later = format!("{ambiguous}{needle}\t ");
+        assert!(verify_single_line(&later, needle));
+    }
 
     const ROW_BYTES: usize = 347;
     thread_local! {

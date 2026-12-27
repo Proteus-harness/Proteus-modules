@@ -158,3 +158,50 @@ fn large_dense_edits_reuse_the_input_allocation() {
         assert_eq!(MATERIALIZED_EDIT_BYTES.get(), 0, "needle {needle:?}");
     }
 }
+
+#[test]
+fn edit_file_counts_only_unsaved_single_byte_matches_in_large_utf8_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.txt");
+    let gap = "α🦀日\n".repeat(4200);
+    for needle in [";", "\0", "\n"] {
+        let gap = if needle == "\n" {
+            gap.replace('\n', "")
+        } else {
+            gap.clone()
+        };
+        for count in [1, 2, 31, 32, 33, 97] {
+            let head = needle.repeat(count - 1);
+            let input = format!("{head}{gap}{needle}");
+            for replace_all in [false, true] {
+                std::fs::write(&path, &input).unwrap();
+                let replacement = "готово";
+                let result = invoke(
+                    &EditFileTool,
+                    dir.path(),
+                    json!({
+                        "path": "large.txt", "old_string": needle, "new_string": replacement,
+                        "replace_all": replace_all,
+                    }),
+                );
+                if replace_all || count == 1 {
+                    let expected = input.replace(needle, replacement);
+                    assert_eq!(result["ok"], true, "{result}");
+                    assert_eq!(result["metadata"]["replacements"], count);
+                    assert_eq!(result["metadata"]["bytes_written"], expected.len());
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+                } else {
+                    assert_eq!(result["ok"], false, "{result}");
+                    assert_eq!(
+                        result["error"],
+                        format!(
+                            "old_string matches {count} locations; provide more surrounding context to make it unique or set replace_all"
+                        )
+                    );
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+                }
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
+        }
+    }
+}

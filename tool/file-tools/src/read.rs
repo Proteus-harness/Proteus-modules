@@ -397,6 +397,7 @@ fn render_range(
     let mut output = Vec::new();
     let mut separator = "";
     let mut number = itoa::Buffer::new();
+    let mut can_batch = true;
     let truncation_reason = loop {
         if returned >= limit {
             // Do not read a new buffer merely to discover a total after the
@@ -425,6 +426,36 @@ fn render_range(
                 break Some("line_budget");
             }
             continue;
+        }
+        if can_batch && limit - returned >= MIN_RANGE_BATCH_LINES {
+            match append_range_batch(
+                &mut reader,
+                remaining_scan as usize,
+                limit - returned,
+                separator,
+                options.line_numbers.then_some(scanned_lines + 1),
+                &mut number,
+                &mut output,
+            )
+            .map_err(read_error)?
+            {
+                RangeBatch::Appended {
+                    bytes,
+                    rows,
+                    line_ending,
+                } => {
+                    scanned_bytes += bytes as u64;
+                    scanned_lines += rows;
+                    returned += rows;
+                    separator = line_ending;
+                    continue;
+                }
+                RangeBatch::Eof => break None,
+                // Let the old per-row decoder report its precise error. Do
+                // not retry validation of overlapping groups on this range.
+                RangeBatch::Invalid => can_batch = false,
+                RangeBatch::Unavailable => {}
+            }
         }
         let digits = if options.line_numbers {
             number.format(scanned_lines + 1)
@@ -547,6 +578,135 @@ fn render_range(
     ))
 }
 
+const MIN_RANGE_BATCH_LINES: usize = 8;
+
+enum RangeBatch {
+    Unavailable,
+    Eof,
+    Invalid,
+    Appended {
+        bytes: usize,
+        rows: usize,
+        line_ending: &'static str,
+    },
+}
+
+// A group of short complete lines already in this input buffer can share
+// one UTF-8 validation. Copy unnumbered runs verbatim and keep their last
+// delimiter pending; numbered runs still write their individual labels.
+#[inline(never)]
+fn append_range_batch(
+    reader: &mut impl BufRead,
+    scan_budget: usize,
+    row_limit: usize,
+    prior_separator: &str,
+    first_number: Option<usize>,
+    number: &mut itoa::Buffer,
+    output: &mut Vec<u8>,
+) -> std::io::Result<RangeBatch> {
+    const MIN_BATCH_BYTES: usize = 512;
+    const MAX_BATCH_BYTES: usize = 4096;
+    const MAX_BATCH_ROWS: usize = 128;
+    const MAX_ROW_BYTES: usize = 256;
+    let base = output.len() + prior_separator.len();
+    let labels = if first_number.is_some() {
+        // Each optional label is a decimal usize, a tab and at most one LF.
+        row_limit.min(MAX_BATCH_ROWS) * (usize::MAX.ilog10() as usize + 3)
+    } else {
+        0
+    };
+    // Keep budget edges on the old path, including its precedence when
+    // reaching the final selected row and output limit together.
+    let allowance = (MAX_READ_FILE_BYTES as usize)
+        .saturating_sub(base + labels + 1)
+        .min(scan_budget)
+        .min(MAX_BATCH_BYTES);
+    if allowance < MIN_BATCH_BYTES {
+        return Ok(RangeBatch::Unavailable);
+    }
+    let available = loop {
+        match reader.fill_buf() {
+            Ok(available) => break available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    if available.is_empty() {
+        return Ok(RangeBatch::Eof);
+    }
+    if available.len() < MIN_BATCH_BYTES {
+        return Ok(RangeBatch::Unavailable);
+    }
+    let buffer = &available[..available.len().min(allowance)];
+
+    let Some(first) = memchr::memchr(b'\n', &buffer[..MAX_ROW_BYTES]) else {
+        return Ok(RangeBatch::Unavailable);
+    };
+    let first = first + 1;
+    let mut ends = [0u16; MAX_BATCH_ROWS];
+    ends[0] = first as u16;
+    let mut rows = 1;
+    let mut bytes = first;
+    let mut capacity = range_output_capacity(output.capacity(), base + bytes);
+    for end in memchr::memchr_iter(b'\n', &buffer[first..]).take(row_limit.min(MAX_BATCH_ROWS) - 1)
+    {
+        let next = first + end + 1;
+        if next - bytes > MAX_ROW_BYTES {
+            break;
+        }
+        ends[rows] = next as u16;
+        rows += 1;
+        bytes = next;
+        capacity = range_output_capacity(capacity, base + bytes);
+    }
+    if rows < MIN_RANGE_BATCH_LINES {
+        return Ok(RangeBatch::Unavailable);
+    }
+    if std::str::from_utf8(&buffer[..bytes]).is_err() {
+        return Ok(RangeBatch::Invalid);
+    }
+
+    let line_ending = if let Some(first_number) = first_number {
+        let mut start = 0;
+        let mut separator = prior_separator;
+        for (index, &end) in ends[..rows].iter().enumerate() {
+            let end = end as usize;
+            let digits = number.format(first_number + index);
+            reserve_range_output(output, separator.len() + digits.len() + 1);
+            output.extend_from_slice(separator.as_bytes());
+            output.extend_from_slice(digits.as_bytes());
+            output.push(b'\t');
+            let raw = &buffer[start..end];
+            // Preserve the scalar path's capacity growth without writing
+            // the line's discarded LF/CRLF to the output.
+            reserve_range_output(output, raw.len());
+            let text = raw.strip_suffix(b"\r\n").unwrap_or(&raw[..raw.len() - 1]);
+            output.extend_from_slice(text);
+            start = end;
+            separator = "\n";
+        }
+        "\n"
+    } else {
+        let ending = if buffer[bytes - 2] == b'\r' {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        if output.capacity() < capacity {
+            output.reserve_exact(capacity - output.len());
+        }
+        output.extend_from_slice(prior_separator.as_bytes());
+        output.extend_from_slice(&buffer[..bytes - ending.len()]);
+        ending
+    };
+    reader.consume(bytes);
+    Ok(RangeBatch::Appended {
+        bytes,
+        rows,
+        line_ending,
+    })
+}
+
 // Like read_until, but cap geometric buffer growth near the output budget.
 fn append_range_prefix(
     reader: &mut impl BufRead,
@@ -584,6 +744,17 @@ fn reserve_range_output(output: &mut Vec<u8>, additional: usize) {
             .max(needed)
             .min(MAX_READ_FILE_BYTES as usize + 2);
         output.reserve_exact(capacity - output.len());
+    }
+}
+
+fn range_output_capacity(capacity: usize, needed: usize) -> usize {
+    if needed <= capacity {
+        capacity
+    } else {
+        (capacity * 2)
+            .max(64)
+            .max(needed)
+            .min(MAX_READ_FILE_BYTES as usize + 2)
     }
 }
 

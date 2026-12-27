@@ -315,3 +315,51 @@ fn preview_matches_flattened_utf8_across_both_omission_marks() {
         }
     }
 }
+
+#[test]
+fn large_lossy_previews_match_incomplete_scalars_and_both_omission_boundaries() {
+    let layer = b"log \xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\xff\xe0\x80end\r\n";
+    let mixed = (0..SESSION_BUFFER_LIMIT)
+        .map(|i| layer[i % layer.len()])
+        .collect::<Vec<_>>();
+    let mut divided = mixed.clone();
+    let split = SESSION_BUFFER_LIMIT / 2;
+    divided[split - 2..split + 2].copy_from_slice(b"\xf0\x9f\x98\x80");
+    let malformed_ends = [
+        b"\xff".as_slice(),
+        b"\xe2\x82".as_slice(),
+        b"\xf0\x90\x80".as_slice(),
+        b"\x80\xc0\xf6".as_slice(),
+        b"\xc3\xa9\xf0\x9f\x98\x80".as_slice(),
+    ];
+    let mut checks = 0;
+    for replacement in malformed_ends {
+        for budget in [
+            0usize, 1, 2, 3, 5, 9, 39, 127, 1025, 8192, 40_001, 65_536, 65_537,
+        ] {
+            for (base, dropped) in [(&mixed, 0), (&divided, 713)] {
+                let mut raw = base.clone();
+                let target = (raw.len() - (budget - budget / 2)).min(raw.len() - replacement.len());
+                raw[target..target + replacement.len()].copy_from_slice(replacement);
+                raw[..replacement.len()].copy_from_slice(replacement);
+                let mut output = "before\n".to_owned();
+                let cut = append_preview(&mut output, &raw, dropped, budget);
+                let (expected, expected_cut) = reference_preview(&raw, dropped, budget);
+                assert_eq!(
+                    output,
+                    format!("before\n{expected}"),
+                    "budget {budget}, dropped {dropped}"
+                );
+                assert_eq!(cut, expected_cut);
+                checks += 1;
+            }
+        }
+    }
+    assert_eq!(checks, 130);
+    let bytes = b"\xff\x80\xc0\xf5\x9f\xc1\xfe\xbf".repeat(20_480);
+    for budget in [0, 1, 2, 5, 23, 40_001, 65_537] {
+        let mut output = String::new();
+        let cut = append_preview(&mut output, &bytes, 0, budget);
+        assert_eq!((output, cut), reference_preview(&bytes, 0, budget));
+    }
+}

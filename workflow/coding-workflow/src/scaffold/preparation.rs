@@ -151,10 +151,23 @@ fn project_tool_bindings(
     bindings: &mut BindingMap,
     history: &[CanonicalMessage],
 ) -> Vec<WorkflowToolResultBinding> {
-    let mut projected = Vec::with_capacity(bindings.len());
     if bindings.is_empty() {
-        return projected;
+        return Vec::new();
     }
+    // A serial tool checkpoint usually has just one binding. For a long
+    // history, compare the ID directly rather than hashing every old call.
+    // A bounded hint avoids dispatching to the specialized scan for
+    // long text-only or projected histories. It does not filter any parts.
+    if bindings.len() == 1
+        && history.len() >= 128
+        && history
+            .iter()
+            .take(8)
+            .any(|row| row.role == MessageRole::Tool && !row.parts.is_empty())
+    {
+        return project_single_tool_binding(bindings, history);
+    }
+    let mut projected = Vec::with_capacity(bindings.len());
     let mut seen = PriorBindings::new(bindings.len());
     // Conversation order, independent of completion order. If a call
     // ID is repeated the host must still see both declarations.
@@ -167,6 +180,35 @@ fn project_tool_bindings(
                 projected.push(repeated.clone());
             }
         }
+    }
+    projected
+}
+
+#[inline(never)]
+fn project_single_tool_binding(
+    bindings: &mut BindingMap,
+    history: &[CanonicalMessage],
+) -> Vec<WorkflowToolResultBinding> {
+    let key = bindings.keys().next().expect("one pending tool binding");
+    let mut matched = None;
+    let mut occurrences = 0;
+    for row in history {
+        for part in &row.parts {
+            if let ContentPart::ToolCall { call } = &part.payload
+                && call.id == *key
+            {
+                matched = Some(call.id.as_str());
+                occurrences += 1;
+            }
+        }
+    }
+    let Some(id) = matched else { return Vec::new() };
+    let mut projected = Vec::with_capacity(occurrences);
+    projected.push(bindings.remove(id).expect("matched pending tool binding"));
+    // Every occurrence projects this same binding, including repeated
+    // declarations in one row or throughout the history.
+    for _ in 1..occurrences {
+        projected.push(projected[0].clone());
     }
     projected
 }
@@ -255,6 +297,71 @@ fn large_checkpoint_projects_repeated_tool_bindings_in_conversation_order() {
         &projected[PENDING..],
         &[projected[15].clone(), projected[0].clone()]
     );
+}
+
+#[test]
+fn one_checkpoint_binding_preserves_repeated_declarations_and_absent_keys() {
+    use proteus_contracts::{
+        domain::ToolCall,
+        model_standard::{MessageRole, PartScope},
+    };
+    use serde_json::json;
+
+    let make_call = |id: &str| ToolCall::new(id, "fixture_read", json!({"id":id}));
+    for key in ["wanted", "", "инструмент 🦀", "absent"] {
+        for first in [0, 1, 127, 399] {
+            for repeat in [false, true] {
+                let mut rows: Vec<_> = (0..400)
+                    .map(|i| {
+                        CanonicalMessage::new(
+                            MessageRole::Assistant,
+                            vec![ContentPart::ToolCall {
+                                call: make_call(&format!("old-{i}")),
+                            }],
+                        )
+                    })
+                    .collect();
+                if key != "absent" {
+                    rows[first].parts[0].payload = ContentPart::ToolCall {
+                        call: make_call(key),
+                    };
+                    if repeat {
+                        let prior = rows[first].parts[0].clone();
+                        rows[first].parts.push(prior.clone());
+                        rows[399].parts.push(prior);
+                        rows[first].parts[0].scope = PartScope::Trace;
+                    }
+                }
+                rows.insert(
+                    1,
+                    crate::history::tool_result_message(ToolResult::ok(
+                        "old-0".into(),
+                        "prior result",
+                    )),
+                );
+                let entry = WorkflowToolResultBinding::new(ToolCall::new(
+                    key,
+                    "resolved_read",
+                    json!({"original":false}),
+                ));
+                let mut pending = BindingMap::from([(key.to_owned(), entry.clone())]);
+                let projected = project_tool_bindings(&mut pending, &rows);
+                let count = if key == "absent" {
+                    0
+                } else if repeat {
+                    3
+                } else {
+                    1
+                };
+                assert_eq!(projected, vec![entry.clone(); count]);
+                if key == "absent" {
+                    assert_eq!(pending, BindingMap::from([(key.to_owned(), entry)]));
+                } else {
+                    assert!(pending.is_empty());
+                }
+            }
+        }
+    }
 }
 
 impl Drop for CheckpointLoan<'_> {

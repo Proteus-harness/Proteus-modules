@@ -1,6 +1,9 @@
 //! Shared text representation for compaction, independent of selection and model calls.
 use std::{borrow::Cow, fmt, io, io::Write, path::Path};
 
+use proteus_json_byte_count::serialized_json_str_len;
+use serde_json::Value;
+
 use proteus_contracts::{
     domain::{HostedToolActivity, ToolCall},
     model_standard::{CanonicalMessage, ContentPart},
@@ -53,6 +56,17 @@ pub(crate) fn part_text_len(part: &ContentPart) -> Option<usize> {
         ContentPart::ToolCall { call } => {
             // Calls can include an entire edit. Count the exact display JSON
             // without owning a second copy during compaction preflight.
+            if let Some(bytes) = wide_flat_json_len(&call.args) {
+                return Some(
+                    "tool call "
+                        .len()
+                        .checked_add(call.name.len())
+                        .and_then(|prefix| prefix.checked_add(1))
+                        .and_then(|prefix| prefix.checked_add(bytes))
+                        .filter(|length| *length <= isize::MAX as usize)
+                        .expect("capacity overflow"),
+                );
+            }
             with_tool_call_text(call, |args| count.write_fmt(args))
         }
         ContentPart::HostedToolActivity { activity } => {
@@ -74,6 +88,49 @@ pub(crate) fn part_text_len(part: &ContentPart) -> Option<usize> {
     .expect("counting rendered text cannot fail");
     assert!(count.0 <= isize::MAX as usize, "capacity overflow");
     Some(count.0)
+}
+
+/// Count wide strings and their small flat envelopes without visiting every
+/// serializer escape. More complex shapes keep the generic Serde path.
+pub(crate) fn wide_flat_json_len(value: &Value) -> Option<usize> {
+    const WIDE: usize = 2 * 1024;
+    // Eight capped fields (four keys and four values), even with six bytes
+    // per escaped byte, fit within isize::MAX on 32-bit and 64-bit targets.
+    const MAX_FIELD: usize = 32 * 1024 * 1024;
+    let map = match value {
+        Value::String(text) if (WIDE..=MAX_FIELD).contains(&text.len()) => {
+            return Some(serialized_json_str_len(text));
+        }
+        Value::Object(map) if (1..=4).contains(&map.len()) => map,
+        _ => return None,
+    };
+    let mut wide = false;
+    for (key, value) in map {
+        if key.len() > MAX_FIELD {
+            return None;
+        }
+        match value {
+            Value::String(text) if text.len() <= MAX_FIELD => wide |= text.len() >= WIDE,
+            Value::Bool(_) | Value::Null => {}
+            _ => return None,
+        }
+    }
+    if !wide {
+        return None;
+    }
+    let mut total = 2usize + map.len() + (map.len() - 1); // braces, colons, commas
+    for (key, value) in map {
+        let value_bytes = match value {
+            Value::String(text) => serialized_json_str_len(text),
+            Value::Bool(true) | Value::Null => 4,
+            Value::Bool(false) => 5,
+            _ => unreachable!("flat value checked before measuring"),
+        };
+        total = total
+            .checked_add(serialized_json_str_len(key))?
+            .checked_add(value_bytes)?;
+    }
+    Some(total)
 }
 
 struct TextByteCount(usize);
@@ -180,6 +237,40 @@ mod tests {
         file_reference_matches_display(PathBuf::new(), None);
         file_reference_matches_display(PathBuf::new(), Some(String::new()));
         file_reference_matches_display(PathBuf::from("α/файл"), Some("漢字\n🙂".repeat(64 * 1024)));
+    }
+
+    #[test]
+    fn wide_flat_json_count_matches_serde_escaping_and_envelopes() {
+        let all_ascii: String = (0..=127).map(char::from).collect();
+        let body = all_ascii.repeat(17) + "а 文 🦀 \t \u{2028}";
+        for value in [
+            serde_json::json!(&body),
+            serde_json::json!({"body": &body}),
+            serde_json::json!({"body": &body, "путь\n": "a\"\\/z", "skip": false, "x": null}),
+            serde_json::json!({"a": true, "body": &body, "also": "文", "extra": &body}),
+            serde_json::json!("x".repeat(2048)),
+        ] {
+            let measured = wide_flat_json_len(&value);
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(measured, Some(json.len()));
+            let call = ToolCall::new("fixture", "méthode", value);
+            let part = ContentPart::ToolCall { call };
+            assert_eq!(part_text_len(&part), Some(part_text(&part).unwrap().len()));
+        }
+        for value in [
+            serde_json::json!("x".repeat(2047)),
+            serde_json::json!({"body": "x".repeat(2047)}),
+            serde_json::json!({"body": &body, "items": [1, null]}),
+            serde_json::json!({"body": &body, "size": 0.75}),
+            serde_json::json!({"body": &body, "object": {}}),
+            serde_json::json!({"body": &body, "a": "", "b": null, "c": true, "d": false}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(wide_flat_json_len(&value), None);
+            let call = ToolCall::new("fixture", "méthode", value);
+            let part = ContentPart::ToolCall { call };
+            assert_eq!(part_text_len(&part), Some(part_text(&part).unwrap().len()));
+        }
     }
 
     #[test]

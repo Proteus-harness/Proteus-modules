@@ -9,7 +9,7 @@ use proteus_contracts::{
 use crate::{
     budget::{estimate_text_bytes, estimate_text_tokens, truncate_to_tokens},
     history::{SelectedUserMessages, is_real_user_message},
-    message_text::{part_text, part_text_len},
+    message_text::{part_text, part_text_len, wide_flat_json_len},
 };
 
 // All current OpenAI ImageRef inputs are encoded with detail:auto. Pinned Codex
@@ -176,6 +176,9 @@ std::thread_local! {
 fn serialized_tokens(value: &serde_json::Value) -> usize {
     #[cfg(test)]
     SERIALIZED_TOKEN_COUNTS.update(|n| n + 1);
+    if let Some(bytes) = wide_flat_json_len(value) {
+        return bytes.div_ceil(4);
+    }
     struct ByteCount(usize);
     impl std::io::Write for ByteCount {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

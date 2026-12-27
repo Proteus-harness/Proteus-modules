@@ -24,6 +24,7 @@ thread_local! {
 }
 
 const SAVED_MATCH_OFFSETS: usize = 32;
+const BULK_MATCH_BYTES: usize = 32 * 1024;
 
 pub struct EditFileTool;
 
@@ -162,7 +163,17 @@ impl ToolModule for EditFileTool {
                 saved += 1;
             }
         }
-        let replacements = saved + matches.clone().count();
+        let remaining = match old_string.as_bytes() {
+            &[byte] if content.len() - offsets[saved - 1] > BULK_MATCH_BYTES => {
+                // A one-byte UTF-8 string is ASCII, and that byte cannot be
+                // part of a multibyte character. Count the unsaved suffix
+                // in bulk, leaving the original iterator for the writer.
+                let suffix = &content.as_bytes()[offsets[saved - 1] + 1..];
+                memchr::memchr_iter(byte, suffix).count()
+            }
+            _ => matches.clone().count(),
+        };
+        let replacements = saved + remaining;
         if !replace_all && replacements > 1 {
             return err_result(
                 &call.id,

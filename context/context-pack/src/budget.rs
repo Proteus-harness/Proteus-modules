@@ -218,10 +218,68 @@ fn admit_optional_chunks(
             return estimate;
         }
     }
-    // Keep the original stable comparator behavior for NaN scores and
-    // avoid a partition when the budget or candidate list is ordinary.
-    ranked.sort_by(cmp);
+    // This is the full-ranking fallback, not the tight-budget partition
+    // above. Keep the stable path for NaN and nearly ordered evidence.
+    if has_unordered_score
+        || usize::BITS < 64
+        || ranked.len() < 256
+        || !sort_mixed_scores(chunks, &mut ranked)
+    {
+        ranked.sort_by(cmp);
+    }
     take_ranked(chunks, selected, &ranked, &mut remaining)
+}
+
+#[inline(never)]
+fn sort_mixed_scores(chunks: &[ContextChunk], ranked: &mut [usize]) -> bool {
+    if u32::try_from(chunks.len()).is_err() {
+        return false;
+    }
+    // Check several small runs, so a mostly ordered provider does not
+    // lose the natural-run optimization of the stock stable sort.
+    let mixed = |sample: &[usize]| {
+        let grades = |i: usize| chunks[i].score.unwrap_or_default();
+        let (mut rises, mut falls) = (false, false);
+        for pair in sample.windows(2) {
+            let (left, right) = (grades(pair[0]), grades(pair[1]));
+            rises |= right > left;
+            falls |= right < left;
+            if rises && falls {
+                return true;
+            }
+        }
+        false
+    };
+    let middle = ranked.len() / 2;
+    if !(mixed(&ranked[..8])
+        && mixed(&ranked[middle..middle + 8])
+        && mixed(&ranked[ranked.len() - 8..]))
+    {
+        return false;
+    }
+
+    // Reuse the index buffer. Load each score once, and include the
+    // original index so ties have precisely the previous priority.
+    for index in &mut *ranked {
+        *index = packed_rank(chunks[*index].score.unwrap_or_default(), *index);
+    }
+    ranked.sort_unstable();
+    for index in ranked {
+        *index = (*index as u32) as usize;
+    }
+    true
+}
+
+fn packed_rank(score: f32, index: usize) -> usize {
+    // NaN never takes this route. Signed zero compares equal in the stock
+    // comparator; normalize both encodings before using float bit order.
+    let bits = if score == 0.0 { 0 } else { score.to_bits() };
+    let ascending = if bits & (1 << 31) == 0 {
+        bits ^ (1 << 31)
+    } else {
+        !bits
+    };
+    ((u64::from(!ascending) << 32) | index as u64) as usize
 }
 
 fn take_ranked(
@@ -240,6 +298,49 @@ fn take_ranked(
         }
     }
     estimate
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn packed_ranking_agrees_with_legacy_float_priority_and_index_ties() {
+    let edges = [
+        None,
+        Some(f32::NEG_INFINITY),
+        Some(-f32::MAX),
+        Some(-0.0),
+        Some(0.0),
+        Some(-f32::from_bits(1)),
+        Some(f32::from_bits(1)),
+        Some(f32::MAX),
+        Some(f32::INFINITY),
+    ];
+    for seed in 0..8 {
+        let size = 320 + seed * 137;
+        let mut chunks = (0..size)
+            .map(|i| {
+                let mut item = ContextChunk::new(i.to_string(), "fixture");
+                item.score = if i % 4 == 0 {
+                    edges[(i * 23 + seed) % edges.len()]
+                } else {
+                    Some(((i * 1213 + i / 13 + seed * 211) % size) as f32 - 512.0)
+                };
+                item
+            })
+            .collect::<Vec<_>>();
+        // Keep each probe run disordered even if a seed's modulo sequence
+        // happens to be monotone there.
+        for offset in [0, size / 2, size - 8] {
+            for (i, score) in [3.0, -3.0, 6.0, -6.0].into_iter().enumerate() {
+                chunks[offset + i].score = Some(score);
+            }
+        }
+        let mut expected: Vec<_> = (0..size).collect();
+        let mut actual = expected.clone();
+        expected.sort_by(|&l, &r| rank_order(&chunks, l, r));
+        assert!(sort_mixed_scores(&chunks, &mut actual));
+        assert_eq!(actual, expected, "seed {seed}");
+        assert!(!sort_mixed_scores(&chunks, &mut actual), "already ranked");
+    }
 }
 
 #[test]

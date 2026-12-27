@@ -13,6 +13,7 @@ const SKIP: &[&str] = &[
     "embed", "img",
 ];
 const MAX_RENDERED: usize = 4 * 1024 * 1024;
+const MAX_HTML_MARKERS: usize = 50_000;
 
 // Walk the same parsed tree for depth checks and for plain text. Sparse
 // formatting around inline tags should not insert spaces inside words.
@@ -255,10 +256,17 @@ fn ascii_whitespace_lanes(word: u64) -> u64 {
     ASCII_LANE_HIGH & ((tab_or_after & !after_cr) | !not_space)
 }
 
+fn html_marker_limit_ok(html: &str) -> bool {
+    // A UTF-8 continuation byte cannot be the ASCII '<'. Small documents
+    // cannot exceed the marker cap; larger ones keep exactly the same count.
+    html.len() <= MAX_HTML_MARKERS
+        || memchr::memchr_iter(b'<', html.as_bytes()).count() <= MAX_HTML_MARKERS
+}
+
 fn html_page(owned: String, request: &Arguments) -> Result<(String, Option<usize>)> {
     let html = owned.strip_prefix('\u{feff}').unwrap_or(&owned);
     ensure!(
-        html.matches('<').count() <= 50_000,
+        html_marker_limit_ok(html),
         "HTML contains too many elements"
     );
     let converter = HtmlToMarkdown::builder().skip_tags(SKIP.to_vec()).build();
@@ -279,6 +287,32 @@ fn html_page(owned: String, request: &Arguments) -> Result<(String, Option<usize
             let document = converter.convert(&tree)?;
             drop(tree);
             document_page(document, false, request)
+        }
+    }
+}
+
+#[test]
+fn html_marker_limit_counts_literal_utf8_markers_at_the_same_boundary() {
+    for n in [
+        0,
+        1,
+        MAX_HTML_MARKERS - 1,
+        MAX_HTML_MARKERS,
+        MAX_HTML_MARKERS + 1,
+    ] {
+        let ascii = "<".repeat(n);
+        for input in [
+            ascii.clone(),
+            format!("я🦀{ascii}є"),
+            format!("{ascii}{}", " é".repeat(18_000)),
+            format!("{}{}", "＜&lt;".repeat(14_000), ascii),
+        ] {
+            assert_eq!(
+                html_marker_limit_ok(&input),
+                input.matches('<').count() <= MAX_HTML_MARKERS,
+                "literal markers={n}, input bytes={}",
+                input.len(),
+            );
         }
     }
 }

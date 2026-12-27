@@ -31,24 +31,47 @@ pub fn visit_bounded_lines_until(
 ) -> io::Result<(usize, bool)> {
     let mut line = String::new();
     let mut accepted = 0;
-    while accepted < max_results {
+    let mut batchable = true;
+    'rows: while accepted < max_results {
         // Most rg rows fit the BufRead window. Give the visitor that
         // exact slice rather than copying it through a scratch String.
         let buffered = loop {
             match reader.fill_buf() {
                 Ok([]) => return Ok((accepted, false)),
                 Ok(bytes) => {
-                    break memchr::memchr(b'\n', bytes).map(|end| {
-                        let data = &bytes[..end];
-                        let data = data.strip_suffix(b"\r").unwrap_or(data);
-                        let visited = std::str::from_utf8(data).map(&mut accept).map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "stream did not contain valid UTF-8",
-                            )
-                        });
-                        (end + 1, visited)
+                    let Some(end) = memchr::memchr(b'\n', bytes) else {
+                        break None;
+                    };
+                    if bytes.len() >= 512
+                        && end < 128
+                        && max_results - accepted >= 2 * BUFFERED_BATCH
+                        && batchable
+                    {
+                        let prefix = &bytes[..bytes.len().min(1024)];
+                        if let Some((used, added, stop)) =
+                            visit_buffered_batch(prefix, end, &mut accept)
+                        {
+                            // Do not eat buffered rows after a visitor break or result cap.
+                            reader.consume(used);
+                            accepted += added;
+                            if stop {
+                                return Ok((accepted, true));
+                            }
+                            continue 'rows;
+                        }
+                        // Do not repeatedly probe long, split or invalid rows on
+                        // the fallback path.
+                        batchable = false;
+                    }
+                    let data = &bytes[..end];
+                    let data = data.strip_suffix(b"\r").unwrap_or(data);
+                    let visited = std::str::from_utf8(data).map(&mut accept).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "stream did not contain valid UTF-8",
+                        )
                     });
+                    break Some((end + 1, visited));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -86,6 +109,39 @@ pub fn visit_bounded_lines_until(
         }
     }
     Ok((accepted, false))
+}
+
+const BUFFERED_BATCH: usize = 8;
+
+// Validate one complete, small group of rows in the current BufRead window.
+// Retain the delimiter positions from that scan. If any part of the group is
+// invalid, the ordinary per-line path still owns validation and error order.
+#[cold]
+#[inline(never)]
+fn visit_buffered_batch(
+    bytes: &[u8],
+    first_end: usize,
+    accept: &mut impl FnMut(&str) -> ControlFlow<(), bool>,
+) -> Option<(usize, usize, bool)> {
+    let begin = first_end + 1;
+    let mut ends = [first_end; BUFFERED_BATCH];
+    let mut delimiters = memchr::memchr_iter(b'\n', &bytes[begin..]);
+    for end in &mut ends[1..] {
+        *end = begin + delimiters.next()?;
+    }
+    let block = std::str::from_utf8(&bytes[..=ends[BUFFERED_BATCH - 1]]).ok()?;
+    let mut start = 0;
+    let mut accepted = 0;
+    for end in ends {
+        let text = &block[start..end];
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        start = end + 1;
+        match accept(text) {
+            ControlFlow::Continue(include) => accepted += usize::from(include),
+            ControlFlow::Break(()) => return Some((start, accepted, true)),
+        }
+    }
+    Some((start, accepted, false))
 }
 
 /// Run the existing rg command with concurrent stderr draining (retain 8 KiB).
@@ -485,5 +541,79 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "parser rejected rows");
+    }
+}
+
+#[cfg(test)]
+mod buffered_batch_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn buffered_batch_preserves_stop_and_utf8_error_order() {
+        let row = "a UTF-8 line 🦀 with trailing CR\r\n";
+        let bytes = row.repeat(32);
+        let mut reader = Cursor::new(bytes.as_bytes());
+        let mut seen = 0;
+        let result = visit_bounded_lines_until(&mut reader, 20, 8192, |line| {
+            assert_eq!(line, row.trim_end_matches(['\r', '\n']));
+            seen += 1;
+            if seen == 4 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(seen % 2 != 0)
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            (result, reader.position()),
+            ((2, true), (row.len() * 4) as u64)
+        );
+
+        let mut invalid = row.repeat(5).into_bytes();
+        invalid.extend([0xff, b'\n']);
+        invalid.extend_from_slice(bytes.as_bytes());
+        let mut visits = 0;
+        let result = visit_bounded_lines_until(Cursor::new(&invalid), 20, 8192, |_| {
+            visits += 1;
+            if visits == 4 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(true)
+            }
+        })
+        .unwrap();
+        assert_eq!((result, visits), ((3, true), 4));
+
+        let mut visits = 0;
+        let error = visit_bounded_lines_until(Cursor::new(&invalid), 20, 8192, |_| {
+            visits += 1;
+            ControlFlow::Continue(true)
+        })
+        .unwrap_err();
+        assert_eq!((error.kind(), visits), (io::ErrorKind::InvalidData, 5));
+    }
+
+    #[test]
+    fn buffered_batch_keeps_result_limit_and_cross_window_rows() {
+        let row = "é🦀 and text\r\n";
+        let input = row.repeat(36) + "late\r";
+        for capacity in [3, 17, 255, 256, 4096] {
+            for limit in [0, 1, 7, 8, 9, 16, 23, 36, 37, 48] {
+                let mut seen = Vec::new();
+                let parsed = visit_bounded_lines_until(
+                    BufReader::with_capacity(capacity, Cursor::new(&input)),
+                    limit,
+                    8192,
+                    |line| {
+                        seen.push(line.to_owned());
+                        ControlFlow::Continue(true)
+                    },
+                )
+                .unwrap();
+                assert_eq!(seen, input.lines().take(limit).collect::<Vec<_>>());
+                assert_eq!(parsed, (seen.len(), false));
+            }
+        }
     }
 }

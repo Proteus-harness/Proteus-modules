@@ -254,14 +254,123 @@ pub(super) fn render_result(
     .to_string()
 }
 
+enum PreviewPiece<'a> {
+    Text(Cow<'a, str>),
+    ClippedLossy {
+        raw: &'a [u8],
+        decoded_bytes: usize,
+        suffix: usize,
+        before_suffix: usize,
+    },
+}
+
+impl<'a> PreviewPiece<'a> {
+    fn decode(raw: &'a [u8], budget: usize) -> Self {
+        // Only plan around large clipped pieces. A small or fully visible
+        // piece keeps the single standard conversion.
+        if raw.len() < 128 * 1024 || budget > 64 * 1024 || raw.len() <= budget * 4 {
+            return Self::Text(String::from_utf8_lossy(raw));
+        }
+        // Keep the vectorized ASCII case separate, but never validate a
+        // long mixed/Unicode prefix twice before planning the lossy edges.
+        if raw.is_ascii() {
+            let text = std::str::from_utf8(raw).expect("ASCII is UTF-8");
+            return Self::Text(Cow::Borrowed(text));
+        }
+        let tail_bytes = budget - budget / 2;
+        let target = raw.len() - tail_bytes;
+        // Continuations, overlong leads, and leads above U+10FFFF each
+        // become one replacement when no byte can start a valid scalar.
+        let always_invalid = |&byte: &u8| matches!(byte, 0x80..=0xc1 | 0xf5..=0xff);
+        if raw.iter().all(always_invalid) {
+            return Self::ClippedLossy {
+                raw,
+                decoded_bytes: raw.len() * 3,
+                suffix: target,
+                before_suffix: target * 3,
+            };
+        }
+        let mut chunks = raw.utf8_chunks();
+        let mut chunk = chunks.next().expect("nonempty retained edge");
+        if chunk.invalid().is_empty() {
+            return Self::Text(Cow::Borrowed(chunk.valid()));
+        }
+
+        // A replacement is three bytes and consumes at most three raw
+        // bytes. A decoder boundary before the last tail_bytes raw bytes
+        // therefore precedes the entire final tail in decoded positions.
+        let mut raw_at = 0;
+        let mut decoded_bytes = 0;
+        let (suffix, before_suffix) = loop {
+            let valid = chunk.valid();
+            let invalid = chunk.invalid();
+            let next = raw_at + valid.len() + invalid.len();
+            let decoded = valid.len() + 3 * usize::from(!invalid.is_empty());
+            if target <= next {
+                let boundary = valid.floor_char_boundary((target - raw_at).min(valid.len()));
+                let result = (raw_at + boundary, decoded_bytes + boundary);
+                decoded_bytes += decoded;
+                break result;
+            }
+            raw_at = next;
+            decoded_bytes += decoded;
+            chunk = chunks
+                .next()
+                .expect("decoder covered the retained raw edge");
+        };
+        decoded_bytes += chunks
+            .map(|chunk| chunk.valid().len() + 3 * usize::from(!chunk.invalid().is_empty()))
+            .sum::<usize>();
+        Self::ClippedLossy {
+            raw,
+            decoded_bytes,
+            suffix,
+            before_suffix,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::ClippedLossy { decoded_bytes, .. } => *decoded_bytes,
+        }
+    }
+
+    fn prefix(&self, budget: usize) -> Cow<'_, str> {
+        match self {
+            Self::Text(text) => Cow::Borrowed(text),
+            // Up to three additional raw bytes suffice to finish any
+            // scalar starting before the decoded head boundary.
+            Self::ClippedLossy { raw, .. } => {
+                String::from_utf8_lossy(&raw[..raw.len().min(budget.saturating_add(3))])
+            }
+        }
+    }
+
+    fn suffix(&self, start: usize) -> (usize, Cow<'_, str>) {
+        match self {
+            Self::Text(text) => (0, Cow::Borrowed(text)),
+            Self::ClippedLossy {
+                raw,
+                suffix,
+                before_suffix,
+                ..
+            } if start >= *before_suffix => {
+                (*before_suffix, String::from_utf8_lossy(&raw[*suffix..]))
+            }
+            Self::ClippedLossy { raw, .. } => (0, String::from_utf8_lossy(raw)),
+        }
+    }
+}
+
 /// Render only the visible head and tail of the logical lossy UTF-8 stream.
 fn append_preview(out: &mut String, bytes: &[u8], dropped_bytes: usize, max_bytes: usize) -> bool {
     let gap;
     let pieces = if dropped_bytes == 0 {
         [
-            String::from_utf8_lossy(bytes),
-            Cow::Borrowed(""),
-            Cow::Borrowed(""),
+            PreviewPiece::decode(bytes, max_bytes),
+            PreviewPiece::Text(Cow::Borrowed("")),
+            PreviewPiece::Text(Cow::Borrowed("")),
         ]
     } else {
         let (head, tail) = bytes.split_at(SESSION_BUFFER_LIMIT / 2);
@@ -272,17 +381,17 @@ fn append_preview(out: &mut String, bytes: &[u8], dropped_bytes: usize, max_byte
         // Decode each retained edge independently, as they were separated by
         // raw dropped bytes. One incomplete scalar cannot consume another edge.
         [
-            String::from_utf8_lossy(head),
-            Cow::Borrowed(&gap),
-            String::from_utf8_lossy(tail),
+            PreviewPiece::decode(head, max_bytes),
+            PreviewPiece::Text(Cow::Borrowed(&gap)),
+            PreviewPiece::decode(tail, max_bytes),
         ]
     };
 
-    let len: usize = pieces.iter().map(|text| text.len()).sum();
+    let len: usize = pieces.iter().map(PreviewPiece::len).sum();
     if len <= max_bytes {
         out.reserve(len);
         for part in pieces {
-            out.push_str(&part);
+            out.push_str(&part.prefix(part.len()));
         }
         return false;
     }
@@ -298,16 +407,20 @@ fn append_preview(out: &mut String, bytes: &[u8], dropped_bytes: usize, max_byte
     for part in pieces {
         let end = position + part.len();
         if position < head {
-            let boundary = part.floor_char_boundary((head - position).min(part.len()));
-            out.push_str(&part[..boundary]);
+            let budget = (head - position).min(part.len());
+            let text = part.prefix(budget);
+            let boundary = text.floor_char_boundary(budget.min(text.len()));
+            out.push_str(&text[..boundary]);
         }
         if end > tail {
-            let boundary = part.ceil_char_boundary(tail.saturating_sub(position));
+            let start_in_piece = tail.saturating_sub(position);
+            let (offset, text) = part.suffix(start_in_piece);
+            let boundary = text.ceil_char_boundary(start_in_piece - offset);
             if needs_marker {
-                append_omission(out, position + boundary - (out.len() - start), len);
+                append_omission(out, position + offset + boundary - (out.len() - start), len);
                 needs_marker = false;
             }
-            out.push_str(&part[boundary..]);
+            out.push_str(&text[boundary..]);
         }
         position = end;
     }

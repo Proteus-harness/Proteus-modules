@@ -132,3 +132,90 @@ fn range_metadata_keeps_raw_scan_counts_and_existing_final_eol_policy() {
     assert_eq!(metadata["returned_lines"], 2);
     assert_eq!(metadata["truncated"], false);
 }
+
+#[test]
+fn buffered_runs_match_scalar_ranges_and_raw_eols() {
+    let source = [
+        "the first kind\r\n",
+        "длиннее 🦀\n",
+        "\r\n",
+        "carry an extra return\r\r\n",
+        "a wide but still ordinary line here\n",
+        "\n",
+    ]
+    .concat()
+    .repeat(115);
+    let source = format!("{source}unterminated хвост");
+    for numbered in [false, true] {
+        for start in [1, 5, 31, 129] {
+            for limit in [
+                Some(1),
+                Some(7),
+                Some(8),
+                Some(16),
+                Some(127),
+                Some(128),
+                Some(129),
+                None,
+            ] {
+                let options = ReadOptions {
+                    start_line: Some(start),
+                    limit,
+                    line_numbers: numbered,
+                };
+                let path = Path::new("mixed-eols");
+                let expected = render_range(
+                    BufReader::with_capacity(47, Cursor::new(source.as_bytes())),
+                    path,
+                    options,
+                )
+                .unwrap();
+                for capacity in [512, 1024, 8192] {
+                    let got = render_range(
+                        BufReader::with_capacity(capacity, Cursor::new(source.as_bytes())),
+                        path,
+                        options,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        got, expected,
+                        "start {start}, limit {limit:?}, capacity {capacity}, numbered={numbered}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn buffered_batch_preserves_invalid_row_error_and_does_not_require_unselected_text() {
+    let mut raw = "ж🙂\r\nword\n".repeat(122).into_bytes();
+    raw.extend_from_slice(b"prefix\xf0\x9f\n");
+    raw.extend_from_slice("more rows\r\n".repeat(550).as_bytes());
+    for numbered in [false, true] {
+        for limit in [Some(9), Some(243), Some(244), Some(245), Some(300), None] {
+            for start_line in [1, 11, 246] {
+                let options = ReadOptions {
+                    start_line: Some(start_line),
+                    limit,
+                    line_numbers: numbered,
+                };
+                let path = Path::new("invalid-row");
+                let expected = render_range(
+                    BufReader::with_capacity(31, Cursor::new(&raw)),
+                    path,
+                    options,
+                );
+                let got = render_range(
+                    BufReader::with_capacity(8192, Cursor::new(&raw)),
+                    path,
+                    options,
+                );
+                assert_eq!(
+                    got, expected,
+                    "start {start_line}, limit {limit:?}, numbered={numbered}"
+                );
+            }
+        }
+    }
+}
