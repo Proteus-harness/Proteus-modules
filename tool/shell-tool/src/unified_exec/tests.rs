@@ -438,6 +438,9 @@ fn exec_command_rejects_external_workdir_without_escalation() {
     );
     assert!(error.contains(&format!("{external:?}")), "{error}");
     assert!(error.contains("Omit workdir"), "{error}");
+    assert!(error.contains("does not request approval"), "{error}");
+    assert!(error.contains("with_escalated_permissions=true"), "{error}");
+    assert!(error.contains("justification"), "{error}");
     assert!(!workspace.join("must-not-run").exists());
     assert!(!external.join("must-not-run").exists());
 }

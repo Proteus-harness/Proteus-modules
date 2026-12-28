@@ -35,7 +35,7 @@ impl ToolModule for ExecCommandTool {
                     "tty": { "type": "boolean", "description": "Allocate a PTY and keep stdin open for interactive input; defaults to false (pipes with closed stdin)." },
                     "workdir": {
                         "type": "string",
-                        "description": "Working directory for the command; relative paths resolve against the workspace root. Defaults to the workspace root."
+                        "description": crate::WORKDIR_DESCRIPTION
                     },
                     "yield_time_ms": {
                         "type": "integer",
@@ -47,7 +47,7 @@ impl ToolModule for ExecCommandTool {
                     },
                     "with_escalated_permissions": {
                         "type": "boolean",
-                        "description": "Request an unsandboxed run (network / writes outside workspace). Requires user approval."
+                        "description": crate::ESCALATION_DESCRIPTION
                     },
                     "justification": {
                         "type": "string",

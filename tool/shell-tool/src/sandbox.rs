@@ -284,8 +284,10 @@ pub(crate) fn resolve_workdir(
     if !escalated && !canonical_workdir.starts_with(&canonical_workspace) {
         return Err(anyhow!(
             "workdir {requested:?} resolves outside the workspace {canonical_workspace:?}. \
-             Omit workdir to use the workspace root or choose a subdirectory. \
-             External directories require with_escalated_permissions=true and approval."
+             The command did not run. This error does not request approval. \
+             Omit workdir to use the workspace root. If this external directory is required, \
+             retry with with_escalated_permissions=true (boolean) and a short justification \
+             in the same call, even after a turn grant."
         ));
     }
     Ok(ResolvedWorkdir {

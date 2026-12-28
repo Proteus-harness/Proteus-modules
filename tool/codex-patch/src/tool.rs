@@ -14,7 +14,7 @@ impl ToolModule for ApplyPatchTool {
     fn spec_json(&self) -> String {
         let mut spec = ToolSpec::new(
             "apply_patch",
-            "Apply a workspace patch using the Codex format documented in the profile instructions. Patch paths may be relative to the selected working directory or absolute inside it; parent traversal and symlink components are rejected.",
+            "Apply a workspace patch using the Codex format documented in the profile instructions. Patch paths may be relative to the selected working directory or absolute inside it; parent traversal and symlink components are rejected. Shell permissions cannot expand this boundary.",
             json!({
                 "type": "object",
                 "properties": {
@@ -83,7 +83,10 @@ impl ToolModule for ApplyPatchTool {
             return Err(ProcessModuleError::new("patch workdir must be a directory"));
         }
         if !cwd.starts_with(&workspace) {
-            return Err(ProcessModuleError::new("patch workdir escapes workspace"));
+            return Err(ProcessModuleError::new(format!(
+                "patch workdir escapes workspace: {cwd:?} is outside {workspace:?}. \
+                 apply_patch cannot request external access. Open the target project instead."
+            )));
         }
         let summary =
             super::apply_patch(patch, &cwd, &self.config).map_err(ProcessModuleError::new)?;

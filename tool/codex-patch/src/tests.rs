@@ -405,6 +405,26 @@ fn absolute_aliases_keep_duplicate_and_self_move_verification_before_writes() {
     }
 }
 
+#[test]
+fn escaped_patch_paths_report_the_selected_root_without_writing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    for path in [root.join("outside"), std::path::PathBuf::from("../outside")] {
+        let input = patch(&format!(
+            "*** Add File: first\n+ok\n*** Add File: {}\n+bad",
+            path.display()
+        ));
+        let err = apply_patch(&input, &nested).unwrap_err();
+        assert!(err.contains("path escapes workspace"), "{err}");
+        assert!(err.contains(&format!("{nested:?}")), "{err}");
+        assert!(err.contains("do not extend apply_patch"), "{err}");
+        assert!(!nested.join("first").exists());
+        assert!(!root.join("outside").exists());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn absolute_symlinks_and_paths_outside_nested_workdir_remain_rejected() {

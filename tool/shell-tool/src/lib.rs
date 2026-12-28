@@ -71,6 +71,9 @@ const EXTERNAL_TERMINAL_ENV: &str = "PROTEUS_SHELL_EXTERNAL_TERMINAL";
 const EXTERNAL_TERMINAL_DBUS_ADDRESS_ENV: &str = "PROTEUS_SHELL_EXTERNAL_DBUS_ADDRESS";
 const PTYXIS_TERMINAL: &str = "ptyxis";
 
+const WORKDIR_DESCRIPTION: &str = "Defaults to the workspace root; relative paths start there. Outside it, set with_escalated_permissions=true and provide justification in this call.";
+const ESCALATION_DESCRIPTION: &str = "Request an unsandboxed run (external workdir, network or writes outside the workspace). Required even with an escalated_exec grant.";
+
 struct ShellTool;
 
 impl ToolModule for ShellTool {
@@ -84,7 +87,7 @@ impl ToolModule for ShellTool {
                     "command": { "type": "string" },
                     "workdir": {
                         "type": "string",
-                        "description": "Working directory for the command; relative paths resolve against the workspace root. Defaults to the workspace root."
+                        "description": WORKDIR_DESCRIPTION
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -92,7 +95,7 @@ impl ToolModule for ShellTool {
                     },
                     "with_escalated_permissions": {
                         "type": "boolean",
-                        "description": "Request an unsandboxed run (network / writes outside workspace). Requires user approval."
+                        "description": ESCALATION_DESCRIPTION
                     },
                     "justification": {
                         "type": "string",
