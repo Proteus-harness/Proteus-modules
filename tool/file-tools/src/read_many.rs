@@ -314,8 +314,28 @@ fn reserve_raw_append(
     }
 }
 
+// A numbered line replaces its consumed LF/CRLF and adds at least two
+// ASCII bytes (number and tab). Full numbered output therefore cannot be
+// shorter than the source. A partial UTF-8 output can lose at most three
+// bytes at the last boundary. Only reserve when even that lower bound
+// proves that the stock growth would exceed the whole batch budget.
+fn reserve_certain_numbered_growth(output: &mut String, text_len: usize, budget: usize) {
+    let capacity = output.capacity();
+    let ceiling = output.len().saturating_add(budget);
+    // A marginal fit does not justify retiring the allocator's ordinary
+    // growth pattern. Require a meaningful difference from Vec's doubling.
+    const MIN_SAVING: usize = 16 * 1024;
+    if capacity < ceiling
+        && capacity.saturating_mul(2).saturating_sub(ceiling) >= MIN_SAVING
+        && text_len.min(budget).saturating_sub(3) > capacity - output.len()
+    {
+        output.reserve_exact(budget);
+    }
+}
+
 /// Appends at most budget UTF-8 bytes and reports a cut in the numbered output.
 fn append_line_numbers(output: &mut String, text: &str, mut remaining: usize) -> bool {
+    reserve_certain_numbered_growth(output, text.len(), remaining);
     let mut number = itoa::Buffer::new();
     for (index, line) in text.lines().enumerate() {
         let separator = if index == 0 { "" } else { "\n" };
@@ -367,6 +387,44 @@ fn numbered_append_matches_utf8_prefix_at_every_budget_boundary() {
             ),
         );
     }
+}
+
+#[test]
+fn proven_numbered_growth_uses_the_batch_limit_instead_of_doubling() {
+    let text = "я文🦀\r\n".repeat(8_192) + &"x".repeat(96_000);
+    let expected = text
+        .lines()
+        .enumerate()
+        .map(|(i, line)| format!("{}\t{line}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (prefix, total) in [(49_152, 65_537), (90_000, 122_880), (131_072, 204_800)] {
+        for adjustment in 0..=3 {
+            let total = total + adjustment;
+            let mut out = "a".repeat(prefix);
+            let remaining = total - prefix;
+            let actual_cut = append_line_numbers(&mut out, &text, remaining);
+            assert_eq!(actual_cut, expected.len() > remaining);
+            assert_eq!(
+                &out[prefix..],
+                &expected[..expected.floor_char_boundary(remaining.min(expected.len()))]
+            );
+            assert_eq!(out.capacity(), total);
+        }
+    }
+    // A potentially incomplete scalar at the cutoff is not proof of growth.
+    let mut uncertain = String::with_capacity(96_009);
+    uncertain.push_str(&"a".repeat(96_000));
+    let capacity = uncertain.capacity();
+    assert!(capacity - uncertain.len() >= 9);
+    reserve_certain_numbered_growth(&mut uncertain, 100_000, 12);
+    assert_eq!(uncertain.capacity(), capacity);
+    reserve_certain_numbered_growth(&mut uncertain, 5, 20_000);
+    assert_eq!(uncertain.capacity(), capacity);
+
+    let mut marginal = "a".repeat(65_536);
+    reserve_certain_numbered_growth(&mut marginal, 45_000, 63_391);
+    assert_eq!(marginal.capacity(), 65_536);
 }
 
 #[test]

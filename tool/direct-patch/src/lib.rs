@@ -30,7 +30,7 @@ enum PatchOperation<'a> {
     Update {
         path: PathBuf,
         move_to: Option<PathBuf>,
-        hunks: Vec<Hunk>,
+        hunks: Vec<Hunk<'a>>,
         no_newline_at_eof: bool,
     },
     Delete {
@@ -39,15 +39,17 @@ enum PatchOperation<'a> {
 }
 
 #[derive(Debug)]
-struct Hunk {
-    lines: Vec<HunkLine>,
+struct Hunk<'a> {
+    lines: Vec<HunkLine<'a>>,
 }
 
+/// A syntax-checked row borrowed from the request's patch text. The
+/// synchronous planner retains the request until all hunks have been applied.
 #[derive(Debug)]
-enum HunkLine {
-    Context(String),
-    Remove(String),
-    Add(String),
+enum HunkLine<'a> {
+    Context(&'a str),
+    Remove(&'a str),
+    Add(&'a str),
 }
 
 /// A fully validated run of '+' lines. Borrow the original patch bytes
@@ -243,7 +245,7 @@ fn parse_update_file<'a>(
     })
 }
 
-fn parse_hunk(parser: &mut PatchParser<'_>) -> Result<Hunk, String> {
+fn parse_hunk<'a>(parser: &mut PatchParser<'a>) -> Result<Hunk<'a>, String> {
     let mut lines = Vec::new();
     while let Some(line) = parser.peek() {
         if line.starts_with("@@")
@@ -259,7 +261,7 @@ fn parse_hunk(parser: &mut PatchParser<'_>) -> Result<Hunk, String> {
         let prefix = chars
             .next()
             .ok_or_else(|| "empty line inside update hunk".to_owned())?;
-        let text = chars.as_str().to_owned();
+        let text = chars.as_str();
         match prefix {
             ' ' => lines.push(HunkLine::Context(text)),
             '-' => lines.push(HunkLine::Remove(text)),

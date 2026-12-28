@@ -1,5 +1,5 @@
 use proteus_contracts::{
-    domain::{TokenUsageCategory, TokenUsageSnapshot, TokenUsageSource, ToolResult},
+    domain::{TokenUsageCategory, TokenUsageSnapshot, TokenUsageSource, ToolContent, ToolResult},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, ContentPart, MessageMetadata, MessageRole,
         TokenUsage,
@@ -302,6 +302,12 @@ fn tool_result_text_bytes(result: &ToolResult) -> usize {
         Some(error) => error.len(),
         None if !result.output.is_empty() => result.output.len(),
         None => {
+            // A lone JSON item renders as compact JSON, with no separator
+            // or fallback status. Count it without formatting through a
+            // display adapter for each escaped byte or collection item.
+            if let [ToolContent::Json { value }] = result.content.as_slice() {
+                return json_value_bytes(value);
+            }
             // Empty direct fields use the canonical joined text/status
             // formatter, but accounting needs no owned rendering.
             let mut bytes = ByteCounter::default();
@@ -613,6 +619,42 @@ mod tool_result_text_tests {
     use super::*;
     use proteus_contracts::domain::ToolContent;
     use serde_json::json;
+
+    #[test]
+    fn one_json_tool_result_counts_the_exact_display_bytes() {
+        for value in [
+            Value::Null,
+            Value::Bool(false),
+            Value::from("    Пример 文🙂\t\r\n\u{0000}\u{000b}\"".repeat(1_024)),
+            json!({"rows": [null, [], {}, "𐐷\t\n", 1.25, -42, u64::MAX]}),
+            serde_json::from_str(
+                r#"[1E+17,-0,-0.0,9223372036854775808,18446744073709551616,1.00]"#,
+            )
+            .unwrap(),
+        ] {
+            for (output, error) in [
+                ("", None),
+                ("", Some("")),
+                ("plain output", Some("")),
+                ("plain output", Some("error first")),
+            ] {
+                let result = ToolResult::new(
+                    "fixture".into(),
+                    error.is_none(),
+                    output.into(),
+                    vec![ToolContent::Json {
+                        value: value.clone(),
+                    }],
+                    error.map(str::to_owned),
+                    Value::Null,
+                );
+                assert_eq!(
+                    tool_result_text_bytes(&result),
+                    result.text_or_status().len()
+                );
+            }
+        }
+    }
 
     #[test]
     fn counts_the_canonical_tool_result_text_without_changing_precedence() {

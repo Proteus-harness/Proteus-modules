@@ -14,6 +14,12 @@ pub(super) fn contents(
     path: &str,
     chunks: &[UpdateFileChunk],
 ) -> Result<String, String> {
+    if original.len() >= 64 * 1024
+        && let [chunk] = chunks
+        && let Some(updated) = render_single_line_without_index(original, chunk)
+    {
+        return Ok(updated);
+    }
     let mut lines = source_lines(original);
     let mut replacements = Vec::new();
     locate_replacements(&lines, path, chunks, |replacement| {
@@ -49,6 +55,99 @@ pub(super) fn contents(
         lines.splice(start..end, new_lines.iter().map(String::as_str));
     }
     Ok(join_lines(lines))
+}
+
+// Only a single replacement may use the raw source. Preserve the old
+// priority (first exact, then first ignoring trailing whitespace); other
+// tolerances, contextual edits and EOF hunks keep the indexed matcher.
+#[inline(never)]
+fn render_single_line_without_index(original: &str, chunk: &UpdateFileChunk) -> Option<String> {
+    let [old_line] = chunk.old_lines.as_slice() else {
+        return None;
+    };
+    let [new_line] = chunk.new_lines.as_slice() else {
+        return None;
+    };
+    if chunk.change_context.is_some()
+        || chunk.is_end_of_file
+        || !(8..=MAX_VERIFICATION_LINE_BYTES).contains(&old_line.len())
+        || old_line.contains('\n')
+        || new_line.is_empty()
+        || original.ends_with("\n\n")
+    {
+        return None;
+    }
+
+    // No need to probe large single lines or the uniform CRLF case, where
+    // ordinary patch lines need the old trailing-whitespace pass.
+    let first = original[..original.floor_char_boundary(256)].find('\n')?;
+    if first != 0 && original.as_bytes()[first - 1] == b'\r' {
+        return None;
+    }
+
+    let (start, end) = if original
+        .strip_prefix(old_line)
+        .is_some_and(|rest| rest.starts_with('\n'))
+    {
+        (0, old_line.len())
+    } else {
+        find_exact_or_trailing_line(original, old_line)?
+    };
+
+    // With nonempty final line content, join_lines emits exactly one final
+    // LF. A replacement in any other position leaves the remaining slices
+    // byte-identical, including any internal empty lines and CR characters.
+    let terminal = if original.ends_with('\n') { "" } else { "\n" };
+    Some(
+        [
+            &original[..start],
+            new_line.as_str(),
+            &original[end..],
+            terminal,
+        ]
+        .concat(),
+    )
+}
+
+fn find_exact_or_trailing_line(source: &str, raw: &str) -> Option<(usize, usize)> {
+    const SUFFIX: usize = 8;
+    let trimmed = raw.trim_end().as_bytes();
+    let offset = trimmed.len().checked_sub(SUFFIX)?;
+    let source_bytes = source.as_bytes();
+    let finder = memchr::memmem::Finder::new(&trimmed[offset..]);
+    let mut search = 0;
+    let mut first_trailing = None;
+    for _ in 0..32 {
+        let Some(relative) = finder.find(&source_bytes[search..]) else {
+            return first_trailing;
+        };
+        let hit = search + relative;
+        // Retain overlapping candidates. A byte suffix is allowed to begin
+        // within a UTF-8 scalar; check whole-line bytes before slicing text.
+        search = hit + 1;
+        let Some(start) = hit.checked_sub(offset) else {
+            continue;
+        };
+        if (start != 0 && source_bytes[start - 1] != b'\n')
+            || source_bytes[start..hit] != trimmed[..offset]
+        {
+            continue;
+        }
+        let tail_at = hit + SUFFIX;
+        let tail = &source[tail_at..];
+        let end = tail
+            .find('\n')
+            .map_or(source.len(), |position| tail_at + position);
+        let line = &source[start..end];
+        if line == raw {
+            return Some((start, end));
+        }
+        if first_trailing.is_none() && source[tail_at..end].trim_end().is_empty() {
+            first_trailing = Some((start, end));
+        }
+    }
+    // More candidates might contain a higher-priority exact match.
+    None
 }
 
 pub(super) fn verify_contents(
@@ -274,6 +373,91 @@ mod tests {
         cell::Cell,
         fmt::Write,
     };
+
+    #[test]
+    fn single_line_renderer_keeps_global_match_priority_and_terminal_bytes() {
+        use super::{
+            contents, join_lines, locate_replacements, render_single_line_without_index,
+            source_lines,
+        };
+        use crate::parser::UpdateFileChunk;
+
+        let needle = "    let число = left - right; 🧪";
+        let replacement = "    let число = left + right; 🦀";
+        let old = needle.to_owned();
+        let new = replacement.to_owned();
+        let hunk = UpdateFileChunk {
+            change_context: None,
+            old_lines: vec![old],
+            context_line_indices: Vec::new(),
+            new_lines: vec![new],
+            is_end_of_file: false,
+        };
+        let padding = "// ordinary line of source\n".repeat(4096);
+        for (source, optimized) in [
+            (format!("{needle}\n{padding}{needle}\n"), true),
+            (format!("{padding}{needle}"), true),
+            (format!("{padding}{needle}\n"), true),
+            (format!("{padding}{needle} \t\u{2009}"), true),
+            (format!("{padding}{needle} \t\n{needle} \t\n"), true),
+            (
+                format!("{padding}{needle} suffix\n{needle}\n{needle}\n"),
+                true,
+            ),
+            (
+                format!(
+                    "{padding}{needle}   \n{}\n{needle}\n",
+                    needle.replace('-', "—")
+                ),
+                true,
+            ),
+            (format!("{padding}{needle}\n\n"), false),
+            (
+                format!("{padding}{needle}\r\n").replace('\n', "\r\n"),
+                false,
+            ),
+        ] {
+            let mut lines = source_lines(&source);
+            let mut replacement = None;
+            locate_replacements(&lines, "fixture", std::slice::from_ref(&hunk), |found| {
+                replacement = Some(found);
+            })
+            .unwrap();
+            let (start, count, insert) = replacement.unwrap();
+            lines.splice(start..start + count, insert.iter().map(String::as_str));
+            let expected = join_lines(lines);
+            let direct = render_single_line_without_index(&source, &hunk);
+            assert_eq!(direct.is_some(), optimized);
+            if let Some(direct) = direct {
+                assert_eq!(direct, expected);
+            }
+            assert_eq!(
+                contents(&source, "fixture", std::slice::from_ref(&hunk)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_suffixes_fall_back_before_accepting_a_lower_priority_match() {
+        use super::{contents, render_single_line_without_index};
+        use crate::parser::UpdateFileChunk;
+
+        let needle = "wanted shared-ending";
+        let replacement = "changed row";
+        let repeated = "different shared-ending\n".repeat(4000);
+        let source = format!("{needle} \t\n{repeated}{needle}\n");
+        let hunk = UpdateFileChunk {
+            change_context: None,
+            old_lines: vec![needle.into()],
+            context_line_indices: Vec::new(),
+            new_lines: vec![replacement.into()],
+            is_end_of_file: false,
+        };
+        assert!(render_single_line_without_index(&source, &hunk).is_none());
+        let output = contents(&source, "fixture", &[hunk]).unwrap();
+        assert_eq!(output, format!("{needle} \t\n{repeated}{replacement}\n"));
+    }
 
     #[test]
     fn direct_preflight_agrees_with_position_based_validation() {

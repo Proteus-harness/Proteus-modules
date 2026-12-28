@@ -203,10 +203,9 @@ impl StreamingPatchParser {
     }
 
     fn process_line(&mut self, line: &str) -> Result<(), ParseError> {
-        let trimmed = line.trim();
         match self.state.mode {
             StreamingParserMode::NotStarted => {
-                if trimmed == BEGIN_PATCH_MARKER {
+                if line.trim() == BEGIN_PATCH_MARKER {
                     self.state.mode = StreamingParserMode::StartedPatch;
                     return Ok(());
                 }
@@ -215,6 +214,7 @@ impl StreamingPatchParser {
                 ))
             }
             StreamingParserMode::StartedPatch => {
+                let trimmed = line.trim();
                 if self.handle_hunk_headers_and_end_patch(trimmed)? {
                     return Ok(());
                 }
@@ -226,14 +226,16 @@ impl StreamingPatchParser {
                 })
             }
             StreamingParserMode::AddFile => {
-                if self.handle_hunk_headers_and_end_patch(trimmed)? {
-                    return Ok(());
-                }
+                // A leading '+' cannot become a header after trimming.
                 if let Some(line_to_add) = line.strip_prefix('+')
                     && let Some(AddFile { contents, .. }) = self.state.hunks.last_mut()
                 {
                     contents.push_str(line_to_add);
                     contents.push('\n');
+                    return Ok(());
+                }
+                let trimmed = line.trim();
+                if self.handle_hunk_headers_and_end_patch(trimmed)? {
                     return Ok(());
                 }
                 Err(InvalidHunkError {
@@ -244,6 +246,7 @@ impl StreamingPatchParser {
                 })
             }
             StreamingParserMode::DeleteFile => {
+                let trimmed = line.trim();
                 if self.handle_hunk_headers_and_end_patch(trimmed)? {
                     return Ok(());
                 }
@@ -255,6 +258,27 @@ impl StreamingPatchParser {
                 })
             }
             StreamingParserMode::UpdateFile { hunk_line_number } => {
+                // Update directives are recognized without trimming leading
+                // spaces. An ordinary data line cannot be a directive.
+                let prefix = line.as_bytes().first().copied();
+                if matches!(prefix, Some(b' ' | b'+' | b'-') | None)
+                    && let Some(UpdateFile { chunks, .. }) = self.state.hunks.last_mut()
+                    && chunks.last().is_none_or(|chunk| !chunk.is_end_of_file)
+                {
+                    if chunks.is_empty() {
+                        chunks.push(UpdateFileChunk::default());
+                    }
+                    let chunk = chunks.last_mut().expect("update data has a chunk");
+                    // The prefix is one ASCII byte; an empty row is context.
+                    let text = line.get(usize::from(prefix.is_some())..).unwrap();
+                    match prefix {
+                        Some(b'+') => chunk.new_lines.push(text.to_owned()),
+                        Some(b'-') => chunk.old_lines.push(text.to_owned()),
+                        _ => chunk.push_context_line(text.to_owned()),
+                    }
+                    return Ok(());
+                }
+
                 let update_line = line.trim_end();
                 if self.handle_hunk_headers_and_end_patch(update_line)? {
                     return Ok(());
@@ -334,50 +358,6 @@ impl StreamingPatchParser {
                         return Ok(());
                     }
 
-                    if line.is_empty() {
-                        if chunks.is_empty() {
-                            chunks.push(UpdateFileChunk::default());
-                        }
-                        if let Some(chunk) = chunks.last_mut() {
-                            chunk.push_context_line(String::new());
-                        }
-                        self.state.mode = StreamingParserMode::UpdateFile { hunk_line_number };
-                        return Ok(());
-                    }
-
-                    if let Some(line_to_add) = line.strip_prefix(' ') {
-                        if chunks.is_empty() {
-                            chunks.push(UpdateFileChunk::default());
-                        }
-                        if let Some(chunk) = chunks.last_mut() {
-                            chunk.push_context_line(line_to_add.to_string());
-                        }
-                        self.state.mode = StreamingParserMode::UpdateFile { hunk_line_number };
-                        return Ok(());
-                    }
-
-                    if let Some(line_to_add) = line.strip_prefix('+') {
-                        if chunks.is_empty() {
-                            chunks.push(UpdateFileChunk::default());
-                        }
-                        if let Some(chunk) = chunks.last_mut() {
-                            chunk.new_lines.push(line_to_add.to_string());
-                        }
-                        self.state.mode = StreamingParserMode::UpdateFile { hunk_line_number };
-                        return Ok(());
-                    }
-
-                    if let Some(line_to_remove) = line.strip_prefix('-') {
-                        if chunks.is_empty() {
-                            chunks.push(UpdateFileChunk::default());
-                        }
-                        if let Some(chunk) = chunks.last_mut() {
-                            chunk.old_lines.push(line_to_remove.to_string());
-                        }
-                        self.state.mode = StreamingParserMode::UpdateFile { hunk_line_number };
-                        return Ok(());
-                    }
-
                     if chunks.last().is_some_and(|chunk| {
                         !chunk.old_lines.is_empty() || !chunk.new_lines.is_empty()
                     }) {
@@ -397,6 +377,7 @@ impl StreamingPatchParser {
                 })
             }
             StreamingParserMode::EndedPatch => {
+                let trimmed = line.trim();
                 if trimmed.is_empty() {
                     Ok(())
                 } else {

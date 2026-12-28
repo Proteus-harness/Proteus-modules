@@ -80,9 +80,11 @@ fn insert_many(
     // Remember the first canonical position of only the relevant IDs.
     // Emission can then skip unrelated history and keeps first-duplicate order.
     let mut canonical = Vec::new();
-    for (position, row) in messages.iter().enumerate() {
+    let mut rows = messages.iter().enumerate().inspect(|_| {
         #[cfg(test)]
         RECOVERY_ROWS_VISITED.update(|count| count + 1);
+    });
+    let mut remember = |(position, row): (usize, &CanonicalMessage)| {
         if let Some(anchor) = anchors.get_mut(&row.id)
             && !anchor.present
         {
@@ -92,11 +94,30 @@ fn insert_many(
                 // Every interruption already has its marker. Missing anchors
                 // and remaining history cannot change the empty result.
                 if missing_markers == 0 {
-                    return Vec::new();
+                    return true;
                 }
             }
             canonical.push((position, row.id));
         }
+        false
+    };
+    let all_present = if messages.len() >= 4_096 && interruptions.len() <= 32 {
+        const EARLY_ROWS: usize = 64;
+        // Warm sessions may already contain all markers near the front.
+        // Leave their early exit intact before building a sparse filter.
+        if rows.by_ref().take(EARLY_ROWS).any(&mut remember) {
+            return Vec::new();
+        }
+        if let Some(mask) = sparse_anchor_bytes(&messages[EARLY_ROWS..], interruptions) {
+            rows.filter(|(_, row)| mask.contains(&row.id)).any(remember)
+        } else {
+            rows.any(remember)
+        }
+    } else {
+        rows.any(remember)
+    };
+    if all_present {
+        return Vec::new();
     }
     let mut added = 0;
     for fact in interruptions {
@@ -132,6 +153,48 @@ fn insert_many(
         }
     }
     inserts
+}
+
+// This is only a negative filter for nominated IDs; every positive
+// still goes through the original full equality lookup.
+#[derive(Default)]
+struct AnchorBytes([u64; 4]);
+
+impl AnchorBytes {
+    fn lane(id: &TurnId) -> (usize, u64) {
+        let byte = id.as_bytes()[15] as usize;
+        (byte >> 6, 1 << (byte & 63))
+    }
+
+    fn insert(&mut self, id: &TurnId) {
+        let (word, bit) = Self::lane(id);
+        self.0[word] |= bit;
+    }
+
+    fn contains(&self, id: &TurnId) -> bool {
+        let (word, bit) = Self::lane(id);
+        self.0[word] & bit != 0
+    }
+}
+
+fn sparse_anchor_bytes(
+    rows: &[CanonicalMessage],
+    interruptions: &[WorkflowHistoryInterruption],
+) -> Option<AnchorBytes> {
+    let mut mask = AnchorBytes::default();
+    for fact in interruptions {
+        mask.insert(&fact.turn_id);
+        mask.insert(&fact.after_message_id);
+    }
+    // Imported IDs can share the same final byte. If the cheap test
+    // does not reject most of a small sample, leave the original scan alone.
+    let possible = rows
+        .iter()
+        .step_by(rows.len().div_ceil(32))
+        .filter(|row| mask.contains(&row.id))
+        .take(8)
+        .count();
+    (possible < 8).then_some(mask)
 }
 
 #[cfg(test)]
@@ -294,6 +357,46 @@ mod tests {
             ]
         );
         EMISSION_ANCHORS.with(|count| assert_eq!(count.get(), 2));
+    }
+
+    #[test]
+    fn sparse_anchor_filter_preserves_exact_missing_and_colliding_ids() {
+        for clustered in [false, true] {
+            let id = |i: u128| TurnId::from_u128((i << 8) | if clustered { 1 } else { i & 255 });
+            let mut messages: Vec<_> = (0..5_000)
+                .map(|i| {
+                    let mut row = CanonicalMessage::text(MessageRole::Assistant, "fixture");
+                    row.id = id(i + 1);
+                    row
+                })
+                .collect();
+            messages[4_899].id = messages[4_800].id;
+            let facts = [
+                WorkflowHistoryInterruption {
+                    turn_id: id(15_000),
+                    after_message_id: messages[4_800].id,
+                },
+                WorkflowHistoryInterruption {
+                    turn_id: id(15_001),
+                    after_message_id: id(15_000),
+                },
+                WorkflowHistoryInterruption {
+                    turn_id: id(15_002),
+                    after_message_id: id(40_000),
+                },
+                WorkflowHistoryInterruption {
+                    turn_id: messages[4_999].id,
+                    after_message_id: messages[4_800].id,
+                },
+            ];
+            assert_eq!(sparse_anchor_bytes(&messages, &facts).is_some(), !clustered);
+            let mut expected = messages.clone();
+            for fact in &facts {
+                prepare_interrupted_turns(&mut expected, std::slice::from_ref(fact));
+            }
+            prepare_interrupted_turns(&mut messages, &facts);
+            assert_eq!(messages, expected);
+        }
     }
 
     #[test]

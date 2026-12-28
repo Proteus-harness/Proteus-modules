@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, sync::LazyLock};
 
 use proteus_contracts::{
     domain::{ContextChunk, SearchQuery, ToolCall, ToolSafety, ToolSpec},
@@ -7,7 +7,10 @@ use proteus_contracts::{
         ToolModuleInvocationContext,
     },
 };
-use serde::{Serialize, Serializer};
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeSeq, SerializeStruct},
+};
 use serde_json::{Value, json};
 
 pub(crate) struct SearchTool {
@@ -107,24 +110,22 @@ struct WorkspaceReply<'a> {
     output: WorkspaceOutput<'a>,
     content: [(); 0],
     error: Option<()>,
-    metadata: &'a Value,
+    metadata: WorkspaceMetadata<'a>,
 }
 
 fn encode_workspace_reply(call_id: &str, chunks: Vec<ContextChunk>) -> ProcessModuleResult<String> {
-    let metadata = workspace_metadata(chunks)?;
-    let output = WorkspaceOutput(metadata["chunks"].as_array().expect("search chunks array"));
     let reply = WorkspaceReply {
         call_id,
         ok: true,
-        output,
+        output: WorkspaceOutput(&chunks),
         content: [],
         error: None,
-        metadata: &metadata,
+        metadata: WorkspaceMetadata(&chunks),
     };
     serde_json::to_string(&reply).map_err(error)
 }
 
-struct WorkspaceOutput<'a>(&'a [Value]);
+struct WorkspaceOutput<'a>(&'a [ContextChunk]);
 
 impl Serialize for WorkspaceOutput<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -138,61 +139,90 @@ impl fmt::Display for WorkspaceOutput<'_> {
             formatter,
             self.0.iter().map(|chunk| {
                 (
-                    chunk["path"]
-                        .as_str()
-                        .unwrap_or_else(|| chunk["source"].as_str().expect("search chunk source")),
-                    chunk["metadata"]["line"].as_u64(),
-                    chunk["content"].as_str().expect("search chunk content"),
+                    chunk
+                        .path
+                        .as_deref()
+                        .and_then(std::path::Path::to_str)
+                        .unwrap_or(&chunk.source),
+                    chunk.metadata["line"].as_u64(),
+                    chunk.content.as_str(),
                 )
             }),
         )
     }
 }
 
+struct WorkspaceMetadata<'a>(&'a [ContextChunk]);
+
+// The old Value maps used the active serde_json key order. Dependency feature
+// unification can enable preserve_order even though this crate never asks for
+// it; observe that order once instead of building a map for every match.
+static INSERTION_ORDER: LazyLock<bool> = LazyLock::new(|| {
+    let example = json!({"z": null, "a": null});
+    example
+        .as_object()
+        .and_then(|m| m.keys().next())
+        .is_some_and(|key| key == "z")
+});
+
+impl Serialize for WorkspaceMetadata<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_struct("WorkspaceMetadata", 2)?;
+        if *INSERTION_ORDER {
+            map.serialize_field("results", &self.0.len())?;
+            map.serialize_field("chunks", &WorkspaceRows::<true>(self.0))?;
+        } else {
+            map.serialize_field("chunks", &WorkspaceRows::<false>(self.0))?;
+            map.serialize_field("results", &self.0.len())?;
+        }
+        map.end()
+    }
+}
+
+struct WorkspaceRows<'a, const INSERTION: bool>(&'a [ContextChunk]);
+
+impl<const INSERTION: bool> Serialize for WorkspaceRows<'_, INSERTION> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut rows = serializer.serialize_seq(Some(self.0.len()))?;
+        for chunk in self.0 {
+            rows.serialize_element(&WorkspaceRow::<INSERTION>(chunk))?;
+        }
+        rows.end()
+    }
+}
+
+struct WorkspaceRow<'a, const INSERTION: bool>(&'a ContextChunk);
+
+impl<const INSERTION: bool> Serialize for WorkspaceRow<'_, INSERTION> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let chunk = self.0;
+        // Match the f64 expansion (and null for nonfinite scores) from Value.
+        let score = chunk.score.map(f64::from);
+        let mut row = serializer.serialize_struct("WorkspaceRow", 6)?;
+        if INSERTION {
+            row.serialize_field("source", &chunk.source)?;
+            row.serialize_field("path", &chunk.path)?;
+            row.serialize_field("content", &chunk.content)?;
+            row.serialize_field("render_mode", &chunk.render_mode)?;
+            row.serialize_field("score", &score)?;
+            row.serialize_field("metadata", &chunk.metadata)?;
+        } else {
+            row.serialize_field("content", &chunk.content)?;
+            row.serialize_field("metadata", &chunk.metadata)?;
+            row.serialize_field("path", &chunk.path)?;
+            row.serialize_field("render_mode", &chunk.render_mode)?;
+            row.serialize_field("score", &score)?;
+            row.serialize_field("source", &chunk.source)?;
+        }
+        row.end()
+    }
+}
+
+#[cfg(test)]
 fn workspace_metadata(chunks: Vec<ContextChunk>) -> ProcessModuleResult<Value> {
     let results = chunks.len();
-    let chunks = chunks
-        .into_iter()
-        .map(|chunk| {
-            let ContextChunk {
-                source,
-                path,
-                content,
-                render_mode,
-                score,
-                metadata,
-                ..
-            } = chunk;
-            // Consume owned fields into the same Value shape instead of
-            // serializing them into freshly allocated strings and maps.
-            let path = match path.map(|path| path.into_os_string().into_string()) {
-                Some(Ok(path)) => Value::String(path.into_boxed_str().into_string()),
-                Some(Err(path)) => {
-                    serde_json::to_value(std::path::PathBuf::from(path)).map_err(error)?
-                }
-                None => Value::Null,
-            };
-            let mut row = serde_json::Map::with_capacity(6);
-            row.insert("source".into(), Value::String(source));
-            row.insert("path".into(), path);
-            row.insert("content".into(), Value::String(content));
-            row.insert(
-                "render_mode".into(),
-                serde_json::to_value(render_mode).map_err(error)?,
-            );
-            // serde_json's Value serializer expands f32 to f64 before writing.
-            row.insert(
-                "score".into(),
-                score.map_or(Value::Null, |value| Value::from(f64::from(value))),
-            );
-            row.insert("metadata".into(), metadata);
-            Ok(Value::Object(row))
-        })
-        .collect::<ProcessModuleResult<Vec<_>>>()?;
-    let mut metadata = serde_json::Map::new();
-    metadata.insert("results".into(), results.into());
-    metadata.insert("chunks".into(), Value::Array(chunks));
-    Ok(Value::Object(metadata))
+    let rows = serde_json::to_value(chunks).map_err(error)?;
+    Ok(json!({"results": results, "chunks": rows}))
 }
 
 pub(super) fn format_search_output(chunks: &[ContextChunk]) -> String {
@@ -333,7 +363,7 @@ fn detailed_search_output_does_not_retain_a_second_page_of_slack() {
 }
 
 #[test]
-fn workspace_tool_reply_moves_search_chunks_into_metadata() {
+fn workspace_tool_reply_preserves_unusual_chunk_metadata() {
     use proteus_contracts::domain::ContextRenderMode;
 
     let chunks: Vec<_> = (0..64)
@@ -349,42 +379,18 @@ fn workspace_tool_reply_moves_search_chunks_into_metadata() {
             }
         })
         .collect();
-    let expected = json!({"results": chunks.len(), "chunks": chunks});
-    let ptr = chunks[31].content.as_ptr();
-    let src = chunks[31].source.as_ptr();
-    #[cfg(unix)]
-    let path = chunks[31].path.as_ref().unwrap().to_str().unwrap().as_ptr();
-    let nested = chunks[31].metadata["nested"]["z"]
-        .as_array()
-        .unwrap()
-        .as_ptr();
-    let actual = workspace_metadata(chunks).unwrap();
-    assert_eq!(
-        serde_json::to_vec(&actual).unwrap(),
-        serde_json::to_vec(&expected).unwrap()
+    let expected = proteus_contracts::domain::ToolResult::new(
+        "call".into(),
+        true,
+        format_search_output(&chunks),
+        vec![],
+        None,
+        workspace_metadata(chunks.clone()).unwrap(),
     );
-    let row = &actual["chunks"][31];
-    assert_eq!(row["content"].as_str().unwrap().as_ptr(), ptr);
-    assert_eq!(row["source"].as_str().unwrap().as_ptr(), src);
-    #[cfg(unix)]
-    assert_eq!(row["path"].as_str().unwrap().as_ptr(), path);
     assert_eq!(
-        row["metadata"]["nested"]["z"].as_array().unwrap().as_ptr(),
-        nested
+        encode_workspace_reply("call", chunks).unwrap(),
+        serde_json::to_string(&expected).unwrap(),
     );
-}
-
-#[test]
-fn workspace_tool_does_not_retain_path_spare_capacity() {
-    let mut path = String::with_capacity(32768);
-    path.push_str("src/café.rs");
-    let row = ContextChunk::new("rg", "text").with_path(path.into());
-    let actual = workspace_metadata(vec![row]).unwrap();
-    let Value::String(path) = &actual["chunks"][0]["path"] else {
-        panic!("expected workspace path");
-    };
-    assert_eq!(path, "src/café.rs");
-    assert_eq!(path.capacity(), path.len());
 }
 
 #[cfg(unix)]

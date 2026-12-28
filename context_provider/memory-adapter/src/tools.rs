@@ -7,7 +7,10 @@ use proteus_contracts::{
 };
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, LazyLock},
+};
 
 const DEFAULT_RECALL_LIMIT: u64 = 20;
 
@@ -60,8 +63,13 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
         let (id, args) = invocation_args(call_json, context_json)?;
         check_cancelled(&|| host.is_cancelled())?;
         let result = if self.remember {
-            let item = memory_item(args)?;
+            let mut item = memory_item(args)?;
             self.store.remember(&item)?;
+            if (WIDE_NOTE_MIN..=WIDE_NOTE_MAX).contains(&item.content.len())
+                && let Some(reply) = remembered_literal_reply(&id, &mut item)
+            {
+                return Ok(reply);
+            }
             ToolResult::ok(id, format!("Remembered ({}): {}", item.kind, item.content))
         } else {
             let cancelled = || host.is_cancelled();
@@ -72,6 +80,57 @@ impl<S: super::MemoryStore> ToolModule for MemoryTool<S> {
         };
         serde_json::to_string(&result).map_err(error)
     }
+}
+
+const WIDE_NOTE_MIN: usize = 192 * 1024;
+const WIDE_NOTE_MAX: usize = 512 * 1024;
+
+/// For a wide note with no escape bytes, write the existing acknowledgement
+/// straight into the exact ToolResult JSON instead of owning a display copy.
+#[cold]
+#[inline(never)]
+fn remembered_literal_reply(id: &CallId, item: &mut MemoryItem) -> Option<String> {
+    const WINDOW: usize = 32;
+    let kind = item.kind.as_str();
+    let text = item.content.as_str();
+    debug_assert!((WIDE_NOTE_MIN..=WIDE_NOTE_MAX).contains(&text.len()));
+    if !matches!(kind, "fact" | "preference") {
+        return None;
+    }
+    // Every UTF-8 byte above ASCII is literal. Reduce whole blocks so this
+    // proof can vectorize, but check the two ends before the body.
+    let escaped = |span: &[u8]| {
+        span.iter().copied().fold(false, |any, byte| {
+            any | (byte < 32) | (byte == b'"') | (byte == b'\\')
+        })
+    };
+    let bytes = text.as_bytes();
+    let (middle, last) = bytes.split_at(bytes.len() - WINDOW);
+    let (first, middle) = middle.split_at(WINDOW);
+    let (blocks, tail) = middle.as_chunks::<WINDOW>();
+    let mid = middle.len() / 2;
+    if escaped(first)
+        || escaped(last)
+        || escaped(&middle[mid - WINDOW / 2..mid + WINDOW / 2])
+        || blocks.iter().any(|span| escaped(span))
+        || escaped(tail)
+    {
+        return None;
+    }
+    drop(std::mem::take(&mut item.metadata));
+    let id = serde_json::to_string(id).expect("a string call id encodes as JSON");
+    Some(
+        [
+            r#"{"call_id":"#,
+            &id,
+            r#","ok":true,"output":"Remembered ("#,
+            kind,
+            "): ",
+            text,
+            r#"","content":[],"error":null,"metadata":null}"#,
+        ]
+        .concat(),
+    )
 }
 
 #[cfg(test)]
@@ -206,13 +265,12 @@ fn check_recall_field(
     Ok(())
 }
 
-fn project_recalled_metadata(
-    items: Vec<MemoryItem>,
+fn check_recalled_items(
+    items: &[MemoryItem],
     cancelled: &dyn Fn() -> ProcessModuleResult<bool>,
-) -> ProcessModuleResult<Value> {
+) -> ProcessModuleResult<()> {
     const MIN_ITEM_COST: usize = 4 * 1024;
     check_cancelled(cancelled)?;
-    let mut rows = Vec::with_capacity(items.len());
     let mut projected = 0usize;
     for item in items {
         if projected >= RECALL_PROJECTION_BUDGET {
@@ -228,20 +286,12 @@ fn project_recalled_metadata(
         check_recall_field(&item.kind, cancelled)?;
         check_recall_field(&item.content, cancelled)?;
 
-        let mut row = serde_json::Map::with_capacity(3);
-        row.insert("kind".into(), Value::String(item.kind));
-        row.insert("content".into(), Value::String(item.content));
-        row.insert("metadata".into(), item.metadata);
-        rows.push(Value::Object(row));
         #[cfg(test)]
         PROJECTED_RECALL_ROWS.with(|count| count.set(count.get() + 1));
     }
-    let mut metadata = serde_json::Map::with_capacity(1);
-    metadata.insert("items".into(), Value::Array(rows));
     // Stop before serializing the entire response, including a small batch
     // whose last row did not cross the polling budget.
-    check_cancelled(cancelled)?;
-    Ok(Value::Object(metadata))
+    check_cancelled(cancelled)
 }
 
 // Successful recall's ToolResult wire layout. The rendered output borrows
@@ -253,10 +303,61 @@ struct RecallReply<'a> {
     output: RecalledOutput<'a>,
     content: [(); 0],
     error: Option<()>,
+    metadata: RecallMetadata<'a>,
+}
+
+#[derive(Serialize)]
+struct RecallMetadata<'a> {
+    items: RecalledRows<'a>,
+}
+
+struct RecalledRows<'a>(&'a [MemoryItem]);
+
+impl Serialize for RecalledRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.is_empty() {
+            return serializer.collect_seq(std::iter::empty::<()>());
+        }
+        // The old intermediate JSON map wrote sorted keys by default and
+        // insertion-order keys when the workspace enabled preserve_order.
+        // Detect that order once, without constructing a map for each note.
+        static KIND_FIRST: LazyLock<bool> = LazyLock::new(|| {
+            let mut map = serde_json::Map::new();
+            map.insert("kind".into(), Value::Null);
+            map.insert("content".into(), Value::Null);
+            map.keys().next().is_some_and(|name| name == "kind")
+        });
+        if *KIND_FIRST {
+            serializer.collect_seq(self.0.iter().map(|item| InsertionRecallRow {
+                kind: &item.kind,
+                content: &item.content,
+                metadata: &item.metadata,
+            }))
+        } else {
+            serializer.collect_seq(self.0.iter().map(|item| SortedRecallRow {
+                content: &item.content,
+                kind: &item.kind,
+                metadata: &item.metadata,
+            }))
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct InsertionRecallRow<'a> {
+    kind: &'a str,
+    content: &'a str,
     metadata: &'a Value,
 }
 
-struct RecalledOutput<'a>(&'a [Value]);
+#[derive(Serialize)]
+struct SortedRecallRow<'a> {
+    content: &'a str,
+    kind: &'a str,
+    metadata: &'a Value,
+}
+
+struct RecalledOutput<'a>(&'a [MemoryItem]);
 
 impl Serialize for RecalledOutput<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -273,9 +374,9 @@ impl fmt::Display for RecalledOutput<'_> {
             if index != 0 {
                 out.write_str("\n")?;
             }
-            out.write_str(row["kind"].as_str().expect("recall kind string"))?;
+            out.write_str(&row.kind)?;
             out.write_str(": ")?;
-            out.write_str(row["content"].as_str().expect("recall content string"))?;
+            out.write_str(&row.content)?;
         }
         Ok(())
     }
@@ -286,15 +387,16 @@ fn encode_recalled_items(
     items: Vec<MemoryItem>,
     cancelled: &dyn Fn() -> ProcessModuleResult<bool>,
 ) -> ProcessModuleResult<String> {
-    let metadata = project_recalled_metadata(items, cancelled)?;
-    let output = RecalledOutput(metadata["items"].as_array().expect("recall items array"));
+    check_recalled_items(&items, cancelled)?;
     let reply = RecallReply {
         call_id: id,
         ok: true,
-        output,
+        output: RecalledOutput(&items),
         content: [],
         error: None,
-        metadata: &metadata,
+        metadata: RecallMetadata {
+            items: RecalledRows(&items),
+        },
     };
     encode_recall(&reply, cancelled)
 }
@@ -349,11 +451,60 @@ mod tests {
     }
 
     #[test]
+    fn wide_literal_remember_reply_matches_exact_tool_result_and_rejects_escapes() {
+        let id = "id\"🦀\n".to_owned();
+        let encode = |kind: &str, body: &str| {
+            let mut item = MemoryItem::new(kind, body, json!({"ignored": "must not appear"}));
+            (WIDE_NOTE_MIN..=WIDE_NOTE_MAX)
+                .contains(&body.len())
+                .then(|| remembered_literal_reply(&id, &mut item))
+                .flatten()
+        };
+        for (kind, body) in [
+            ("fact", "plain preserved memory note. ".repeat(8_000)),
+            (
+                "preference",
+                "Память 🦀 漢字 \u{2028}\u{2029}".repeat(8_000),
+            ),
+            ("fact", "x".repeat(WIDE_NOTE_MIN)),
+            ("fact", "x".repeat(WIDE_NOTE_MAX)),
+        ] {
+            let expected = serde_json::to_string(&ToolResult::ok(
+                id.clone(),
+                format!("Remembered ({kind}): {body}"),
+            ))
+            .unwrap();
+            assert_eq!(encode(kind, &body).as_deref(), Some(expected.as_str()));
+        }
+        let plain = "x".repeat(WIDE_NOTE_MIN);
+        for byte in (0..32).chain([b'"', b'\\']) {
+            for at in [
+                0,
+                1,
+                31,
+                32,
+                33,
+                64,
+                47121,
+                plain.len() - 33,
+                plain.len() - 1,
+            ] {
+                let mut note = plain.clone();
+                note.replace_range(at..at + 1, &char::from(byte).to_string());
+                assert!(encode("fact", &note).is_none());
+            }
+        }
+        assert!(encode("another-kind", &plain).is_none());
+        assert!(encode("fact", &plain[..WIDE_NOTE_MIN - 1]).is_none());
+        assert!(encode("fact", &"x".repeat(WIDE_NOTE_MAX + 1)).is_none());
+    }
+
+    #[test]
     fn stops_before_finishing_one_large_recalled_item() {
         let item = || MemoryItem::new("note", format!("x{}", "🙂".repeat(800_000)), Value::Null);
         PROJECTED_RECALL_ROWS.set(0);
         let polls = std::cell::Cell::new(0);
-        let result = project_recalled_metadata(vec![item()], &|| {
+        let result = check_recalled_items(&[item()], &|| {
             polls.set(polls.get() + 1);
             Ok(polls.get() >= 2)
         });
@@ -379,9 +530,37 @@ mod tests {
             MemoryItem::new("", "", Value::Null),
         ];
         let expected = serde_json::to_string(&json!({"items": items})).unwrap();
-        let metadata = project_recalled_metadata(items, &|| Ok(false)).unwrap();
+        let metadata = RecallMetadata {
+            items: RecalledRows(&items),
+        };
         let actual = serde_json::to_string(&metadata).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn typed_recall_rows_match_the_inserted_map_layout_and_keep_nested_values() {
+        let items = [
+            MemoryItem::new(
+                "fact\0",
+                "line\n\"🦀",
+                json!({"z": {"a": -0.0}, "a": [false, "中"]}),
+            ),
+            MemoryItem::new("", "", Value::Null),
+            MemoryItem::new("third", "tail", json!([{}, [], true, 13])),
+        ];
+        let expected = items
+            .iter()
+            .map(|item| {
+                let mut map = serde_json::Map::with_capacity(3);
+                map.insert("kind".into(), Value::String(item.kind.clone()));
+                map.insert("content".into(), Value::String(item.content.clone()));
+                map.insert("metadata".into(), item.metadata.clone());
+                Value::Object(map)
+            })
+            .collect::<Vec<_>>();
+        let expected = serde_json::to_vec(&expected).unwrap();
+        assert_eq!(serde_json::to_vec(&RecalledRows(&items)).unwrap(), expected);
+        assert_eq!(serde_json::to_vec(&RecalledRows(&[])).unwrap(), b"[]");
     }
 
     #[test]

@@ -199,6 +199,39 @@ fn large_user_excerpt(message: &CanonicalMessage, remaining: usize) -> Option<(S
     Some((excerpt, estimate_text_bytes(total)))
 }
 
+// A fitting, ordinary text + file user survives unchanged. Determine its
+// budget from the same two render spans without copying either file body.
+fn fitting_file_user_tokens(message: &CanonicalMessage, remaining: usize) -> Option<usize> {
+    let [leading, attachment] = message.parts.as_slice() else {
+        return None;
+    };
+    let ContentPart::FileRef {
+        path,
+        content: Some(body),
+    } = &attachment.payload
+    else {
+        return None;
+    };
+    if !(16 * 1024..=remaining.saturating_mul(4)).contains(&body.len()) {
+        return None;
+    }
+    let ContentPart::Text { text } = &leading.payload else {
+        return None;
+    };
+    if !ordinary_leading_text(text) || is_structured_ephemeral_context_message(message) {
+        return None;
+    }
+    // This UTF-8 path has the exact normal display spelling. The three
+    // delimiter bytes are the joining LF and the FileRef's ":\n".
+    let bytes = text
+        .len()
+        .checked_add(path.to_str()?.len())?
+        .checked_add(body.len())?
+        .checked_add(3)?;
+    let tokens = estimate_text_bytes(bytes);
+    (tokens <= remaining).then_some(tokens)
+}
+
 fn classify_user_message(message: &CanonicalMessage) -> Option<RealUserMessage<'_>> {
     if message.role != MessageRole::User || is_structured_ephemeral_context_message(message) {
         return None;
@@ -265,25 +298,27 @@ pub(crate) fn select_recent_user_messages(
         if message.role != MessageRole::User {
             continue;
         }
-        let (replacement_text, tokens) = if let Some((text, tokens)) =
-            has_wide_file_tail(message, remaining)
+        let (replacement_text, tokens) =
+            if let Some(tokens) = fitting_file_user_tokens(message, remaining) {
+                (None, tokens)
+            } else if let Some((text, tokens)) = has_wide_file_tail(message, remaining)
                 .then(|| large_user_excerpt(message, remaining))
                 .flatten()
-        {
-            (Some(text), tokens)
-        } else {
-            let (text, has_images) = match classify_user_message(message) {
-                Some(RealUserMessage::Text(text)) => (text, false),
-                Some(RealUserMessage::WithImages) => {
-                    (message_text(message).unwrap_or_default(), true)
-                }
-                None => continue,
+            {
+                (Some(text), tokens)
+            } else {
+                let (text, has_images) = match classify_user_message(message) {
+                    Some(RealUserMessage::Text(text)) => (text, false),
+                    Some(RealUserMessage::WithImages) => {
+                        (message_text(message).unwrap_or_default(), true)
+                    }
+                    None => continue,
+                };
+                let tokens = estimate_text_tokens(&text);
+                let replacement = (has_images || tokens > remaining)
+                    .then(|| truncate_to_tokens(&text, remaining));
+                (replacement, tokens)
             };
-            let tokens = estimate_text_tokens(&text);
-            let replacement =
-                (has_images || tokens > remaining).then(|| truncate_to_tokens(&text, remaining));
-            (replacement, tokens)
-        };
         if let Some(text) = replacement_text {
             // Pinned Codex compact.rs::build_compacted_history_with_limit
             // rebuilds retained users as InputText only. Original image refs
@@ -401,6 +436,81 @@ mod excerpt_tests {
             assert_eq!(
                 message_text(replacement).as_deref(),
                 Some(expected.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn fitting_wide_file_counts_exact_join_and_preserves_history_identity() {
+        let make = |prefix: &str, body: String| {
+            CanonicalMessage::new(
+                MessageRole::User,
+                vec![
+                    ContentPart::Text {
+                        text: prefix.to_owned(),
+                    },
+                    ContentPart::FileRef {
+                        path: "файлы/🧪.txt".into(),
+                        content: Some(body),
+                    },
+                ],
+            )
+        };
+        let body = "строка 🦀\r\n".repeat(4_000);
+        let message = make("Посмотри эту правку", body.clone());
+        let text = message_text(&message).unwrap();
+        let expected = estimate_text_tokens(&text);
+        assert_eq!(fitting_file_user_tokens(&message, expected), Some(expected));
+        assert_eq!(fitting_file_user_tokens(&message, expected - 1), None);
+        let kept = select_recent_user_messages(std::slice::from_ref(&message), expected);
+        assert_eq!(kept.messages, std::slice::from_ref(&message));
+        assert!(kept.replacements.is_empty());
+        let cropped = select_recent_user_messages(std::slice::from_ref(&message), expected - 1);
+        assert_eq!(cropped.replacements[0].source_message_id, message.id);
+        assert_eq!(
+            message_text(&cropped.messages[0]).as_deref(),
+            Some(truncate_to_tokens(&text, expected - 1).as_str())
+        );
+        for prefix in ["", " ", "<turn_", "<turn_aborted>", SUMMARY_PREFIX] {
+            assert_eq!(
+                fitting_file_user_tokens(&make(prefix, body.clone()), expected + 100),
+                None
+            );
+        }
+        let request_scoped = CanonicalMessage::from_parts(
+            MessageRole::User,
+            message
+                .parts
+                .iter()
+                .map(|part| {
+                    CanonicalPart::new(
+                        PartProvenance::User,
+                        PartScope::Request,
+                        part.payload.clone(),
+                    )
+                })
+                .collect(),
+        );
+        assert_eq!(fitting_file_user_tokens(&request_scoped, expected), None);
+        assert!(
+            select_recent_user_messages(&[request_scoped], expected)
+                .messages
+                .is_empty()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+            let mut opaque_path = message.clone();
+            let ContentPart::FileRef { path, .. } = &mut opaque_path.parts[1].payload else {
+                unreachable!();
+            };
+            *path = OsString::from_vec(vec![b'a', 0xff, b'b']).into();
+            assert_eq!(fitting_file_user_tokens(&opaque_path, expected + 100), None);
+            assert_eq!(
+                select_recent_user_messages(std::slice::from_ref(&opaque_path), expected + 100)
+                    .messages,
+                vec![opaque_path]
             );
         }
     }

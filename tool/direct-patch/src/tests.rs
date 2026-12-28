@@ -375,3 +375,42 @@ fn direct_add_borrows_mixed_eol_bundle_and_can_be_updated_before_publication() {
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn update_hunk_rows_borrow_checked_patch_text_and_keep_the_file_bytes() {
+    let removed = "old 🐈";
+    let added = "новое 🦀";
+    let context = "trailing context";
+    let patch = format!(
+        "*** Begin Patch\r\n*** Update File: sample.txt\r\n@@\r\n-{removed}\r\r\n+{added}\r\n {context}\r\n*** End Patch"
+    );
+    let parsed = parse_patch(&patch).unwrap();
+    let [PatchOperation::Update { hunks, .. }] = parsed.as_slice() else {
+        panic!("expected the parsed update");
+    };
+    let [
+        HunkLine::Remove(old),
+        HunkLine::Add(new),
+        HunkLine::Context(unchanged),
+    ] = hunks[0].lines.as_slice()
+    else {
+        panic!("expected all three update row kinds");
+    };
+    for (actual, expected) in [(*old, removed), (*new, added), (*unchanged, context)] {
+        assert_eq!(actual, expected);
+        let from_source = patch.find(expected).unwrap();
+        assert_eq!(actual.as_ptr(), patch[from_source..].as_ptr());
+    }
+
+    let dir = workspace();
+    let target = dir.path().join("sample.txt");
+    fs::write(&target, format!("{removed}\r\n{context}\r\n")).unwrap();
+    assert_eq!(
+        apply_patch(&patch, dir.path()).unwrap(),
+        "updated sample.txt"
+    );
+    assert_eq!(
+        fs::read_to_string(target).unwrap(),
+        format!("{added}\r\n{context}\r\n")
+    );
+}

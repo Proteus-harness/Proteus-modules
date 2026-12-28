@@ -33,6 +33,12 @@ impl ContextProviderModule for SkillsContextProvider {
                 )));
             }
         };
+        // The decoded request owns its data. Retire a medium ingress
+        // buffer before catalog work, while retaining the existing
+        // deallocation order for small and large inputs.
+        if (8 * 1024..=192 * 1024).contains(&input_json.capacity()) {
+            drop(input_json);
+        }
         let chunks = self.provide(request)?;
         serde_json::to_string(&chunks).map_err(|error| {
             ProcessModuleError::new(format!("failed to serialize skills context: {error}"))
@@ -136,8 +142,45 @@ impl ToolModule for SkillTool {
             }
         };
         let result = invoke_skill(call, &context.cwd, &context.skills);
-        Ok(String::from(result.to_string()))
+        encode_skill_result(&result)
     }
+}
+
+fn encode_skill_result(result: &Value) -> Result<String, ProcessModuleError> {
+    // Keep the established formatter for ordinary prose and small replies.
+    // Samples only decide which identical compact serializer to use.
+    if result["output"].as_str().is_some_and(wide_escape_dense) {
+        return encode_escaped_skill_result(result);
+    }
+    Ok(result.to_string())
+}
+
+fn wide_escape_dense(body: &str) -> bool {
+    const SAMPLE: usize = 128;
+    let bytes = body.as_bytes();
+    if bytes.len() < 8 * 1024 {
+        return false;
+    }
+    let dense = |sample: &[u8]| {
+        sample
+            .iter()
+            .map(|&byte| u8::from(byte < b' ' || matches!(byte, b'"' | b'\\')))
+            .sum::<u8>()
+            >= 8
+    };
+    let mid = bytes.len() / 2;
+    dense(&bytes[..SAMPLE])
+        && dense(&bytes[mid..mid + SAMPLE])
+        && dense(&bytes[bytes.len() - SAMPLE..])
+}
+
+#[inline(never)]
+fn encode_escaped_skill_result(result: &Value) -> Result<String, ProcessModuleError> {
+    // Dense escapes emit many small fragments. Write the compact JSON bytes
+    // directly instead of validating each fragment in the display adapter.
+    serde_json::to_string(result).map_err(|error| {
+        ProcessModuleError::new(format!("failed to serialize skill result: {error}"))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -238,6 +281,10 @@ fn push_xml_description(output: &mut String, value: &str) {
         return;
     }
     let value = value.trim();
+    if value.len() >= 96 && literal_ascii_description(value.as_bytes()) {
+        push_description_span(output, value);
+        return;
+    }
     let mut start = 0;
     let mut gap = None;
     for (index, character) in value.char_indices() {
@@ -261,6 +308,37 @@ fn push_xml_description(output: &mut String, value: &str) {
         }
     }
     push_description_span(output, &value[start..]);
+}
+
+// Long catalog descriptions usually contain ordinary prose. Rule out any
+// character that needs normalizing or escaping before copying one span.
+#[inline(never)]
+fn literal_ascii_description(value: &[u8]) -> bool {
+    let exceptional_byte = |byte: u8| {
+        (byte < b' ')
+            | (byte >= 0x80)
+            | ((byte & !1) == b'&')
+            | ((byte & !2) == b'<')
+            | (byte == b'"')
+    };
+    let exceptional_pair =
+        |left, right| exceptional_byte(left) | ((left == b' ') & (right == b' '));
+    if value[..24]
+        .iter()
+        .chain(&value[value.len() - 24..])
+        .copied()
+        .any(exceptional_byte)
+    {
+        return false;
+    }
+    // A branchless reduction allows the release compiler to test many ASCII
+    // lanes together. Checking neighbors preserves every whitespace run.
+    !value
+        .iter()
+        .zip(&value[1..])
+        .fold(false, |bad, (&left, &right)| {
+            bad | exceptional_pair(left, right)
+        })
 }
 
 // When a batched literal needs growth, keep the ordinary geometric
@@ -312,6 +390,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skill_context_uses_only_the_workspace_from_the_owned_task() {
+        use proteus_contracts::{
+            contracts::{ExecutionAttribution, ProcessContextProviderInput},
+            domain::{AgentTask, new_execution_id},
+        };
+
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir(workspace.path().join(".git")).unwrap();
+        let skill = workspace.path().join(".proteus/skills/review/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(
+            skill,
+            "---\nname: review\ndescription: Review the package\n---\nInstructions\n",
+        )
+        .unwrap();
+        let provider = SkillsContextProvider;
+        let request = |text: String, metadata| ProcessContextProviderRequest {
+            input: ProcessContextProviderInput {
+                provider_id: PROVIDER_ID.to_owned(),
+                task: AgentTask::new(text, workspace.path().to_owned()),
+                metadata,
+            },
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            skills: Default::default(),
+        };
+        let compact = request("check package".to_owned(), Value::Null);
+        let expected = serde_json::to_string(&provider.provide(compact).unwrap()).unwrap();
+        for repetitions in [512, 8192] {
+            let request = request(
+                "Проверь \"длинный\" отчёт.\n".repeat(repetitions),
+                json!({"ignored": "metadata\trow".repeat(repetitions)}),
+            );
+            assert_eq!(
+                provider
+                    .provide_json(serde_json::to_string(&request).unwrap())
+                    .unwrap(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn skill_description_matches_whitespace_join_and_xml_escaping() {
         let text = ["", "a", "&<>\"'", "xx&\u{200d}a", "тест🦀", "&amp; <xml>"];
         let gaps = [
@@ -358,6 +478,26 @@ mod tests {
             let mut actual = String::with_capacity(91);
             push_xml_description(&mut actual, &description);
             assert_eq!(actual, xml);
+        }
+    }
+
+    #[test]
+    fn wide_literal_description_proves_all_word_boundaries() {
+        let clean = "Review source files and compare focused tests. ".repeat(5);
+        let clean = clean.trim();
+        assert!(literal_ascii_description(clean.as_bytes()));
+        for i in 0..clean.len() {
+            for middle in [
+                "<", ">", "&", "'", "\"", "  ", "\t", "\u{000b}", "\n", "\r", "🙂", "\u{2003}",
+            ] {
+                let text = format!("{}{}{}", &clean[..i], middle, &clean[i..]);
+                let expected = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut xml = String::new();
+                push_xml_escaped(&mut xml, &expected);
+                let mut actual = String::new();
+                push_xml_description(&mut actual, &text);
+                assert_eq!(actual, xml, "{i} {middle:?}");
+            }
         }
     }
 
@@ -439,6 +579,74 @@ mod tests {
         });
         let response = invoke_skill(call, workspace.path(), &Default::default());
         assert_eq!(response.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn escape_samples_preserve_the_fast_path_for_dense_instruction_code() {
+        let literal = "ordinary non-ASCII prose, русский текст.\n".repeat(400);
+        let dense = " \n \t \r \0 \" \\ 🦀 ".repeat(900);
+        assert!(wide_escape_dense(&dense));
+        assert!(!wide_escape_dense(
+            &dense[..dense.floor_char_boundary(7 * 1024)]
+        ));
+        assert!(!wide_escape_dense(&literal));
+        // Do not change the path for one escaped passage in a long file.
+        assert!(!wide_escape_dense(&format!(
+            "{}{literal}",
+            &dense[..dense.floor_char_boundary(128)]
+        )));
+        assert!(!wide_escape_dense(&format!("{literal}{dense}")));
+    }
+
+    #[test]
+    fn large_loaded_skill_keeps_exact_output_and_metadata_bytes() {
+        use proteus_contracts::{contracts::ExecutionAttribution, domain::new_execution_id};
+
+        struct Host;
+        impl proteus_contracts::process_module::ToolModuleHost for Host {
+            fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+                Ok(false)
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir(workspace.path().join(".git")).unwrap();
+        let file = workspace.path().join(".proteus/skills/review/SKILL.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let context = ToolModuleInvocationContext {
+            cwd: workspace.path().to_owned(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            skills: Default::default(),
+            config: Value::Null,
+        };
+        let context_json = serde_json::to_string(&context).unwrap();
+        for body in [
+            "a".repeat(8 * 1024 - 1),
+            "a".repeat(8 * 1024),
+            "текст 🦀 \" \\ \n \t \r \0 detail ".repeat(2_000),
+            "wide literal text. ".repeat(12_000),
+        ] {
+            fs::write(
+                &file,
+                format!("---\nname: review\ndescription: Review a note\n---\n\n{body}\n"),
+            )
+            .unwrap();
+            let call = r#"{"id":"call-ю","name":"skill","args":{"name":"review"}}"#;
+            let expected = invoke_skill(
+                serde_json::from_str(call).unwrap(),
+                workspace.path(),
+                &Default::default(),
+            )
+            .to_string();
+            let actual = SkillTool
+                .invoke_json(call.into(), context_json.clone(), &mut Host)
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                serde_json::from_str::<Value>(&actual).unwrap()["output"],
+                body.trim()
+            );
+        }
     }
 
     #[test]

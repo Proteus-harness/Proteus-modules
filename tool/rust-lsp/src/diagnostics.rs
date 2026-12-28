@@ -419,6 +419,11 @@ fn normalize_message(message: &str) -> String {
         return output;
     }
     let mut rest = message.trim_start();
+    if let Some(prefix) = overflowing_ascii_word_prefix(rest) {
+        // The next byte is still in the same word. Do not scan its suffix
+        // or double the output allocation just to append the marker.
+        return [prefix, "..."].concat();
+    }
     while !rest.is_empty() {
         if !output.is_empty() && output.len() < MAX_MESSAGE_BYTES {
             output.push(' ');
@@ -448,9 +453,71 @@ fn normalize_message(message: &str) -> String {
     output
 }
 
+// These bytes prove a single word through the very first omitted byte.
+// Leave control bytes, separators and all Unicode to the existing renderer.
+fn overflowing_ascii_word_prefix(rest: &str) -> Option<&str> {
+    let prefix = rest.as_bytes().get(..=MAX_MESSAGE_BYTES)?;
+    let (&next, prefix) = prefix.split_last()?;
+    let nonspace_ascii = |b: u8| b > b' ' && b.is_ascii();
+    if !nonspace_ascii(next) {
+        return None;
+    }
+    let (words, tail) = prefix.as_chunks::<8>();
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const BIAS: u64 = 0x5f5f_5f5f_5f5f_5f5f;
+    if !words.iter().all(|&word| {
+        let word = u64::from_ne_bytes(word);
+        // Every ASCII byte lane adds at most 127 + 95, with no carry
+        // between bytes. The top bit is set exactly for bytes above space.
+        word & HIGH == 0 && (word + BIAS) & HIGH == HIGH
+    }) || !tail.iter().copied().all(nonspace_ascii)
+    {
+        return None;
+    }
+    Some(&rest[..MAX_MESSAGE_BYTES])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_ascii_word_prefix_checks_boundaries_and_entire_visible_span() {
+        for len in [
+            MAX_MESSAGE_BYTES - 1,
+            MAX_MESSAGE_BYTES,
+            MAX_MESSAGE_BYTES + 1,
+            16384,
+        ] {
+            let word = "x".repeat(len);
+            assert_eq!(
+                overflowing_ascii_word_prefix(&word),
+                (len > MAX_MESSAGE_BYTES).then(|| &word[..MAX_MESSAGE_BYTES])
+            );
+            if len > MAX_MESSAGE_BYTES {
+                let full = format!("  {word} полная заметка");
+                let normalized = normalize_message(&full);
+                assert_eq!(normalized, format!("{}...", &word[..MAX_MESSAGE_BYTES]));
+                assert_eq!(normalized.capacity(), normalized.len());
+            }
+        }
+        for control in [
+            ' ', '\t', '\r', '\n', '\u{000b}', '\0', '\u{2003}', 'П', '🐚',
+        ] {
+            for position in [0, 3, 7, 8, 9, 175, MAX_MESSAGE_BYTES - 1, MAX_MESSAGE_BYTES] {
+                let mut word = "x".repeat(MAX_MESSAGE_BYTES * 2);
+                word.replace_range(position..position + 1, &control.to_string());
+                assert!(overflowing_ascii_word_prefix(&word).is_none());
+            }
+        }
+        let exact = format!("{}  \n", "i".repeat(MAX_MESSAGE_BYTES));
+        assert_eq!(normalize_message(&exact), "i".repeat(MAX_MESSAGE_BYTES));
+        let more = format!("{} q", "i".repeat(MAX_MESSAGE_BYTES));
+        assert_eq!(
+            normalize_message(&more),
+            format!("{}...", "i".repeat(MAX_MESSAGE_BYTES))
+        );
+    }
 
     fn parse_report(message: Value, uri: &str, version: i64) -> Result<Option<DiagnosticReport>> {
         super::parse_publish_diagnostics(message, uri, version)?

@@ -162,6 +162,63 @@ impl DisplayWriter {
         Ok(())
     }
 
+    // Reconstruct an already validated Append by borrowing its still
+    // resident range. This is separate from the common display serializer.
+    #[cfg(all(unix, feature = "private-conversation"))]
+    pub fn push_replayed_append(
+        &mut self,
+        record: &JournalRecord,
+        messages: &[CanonicalMessage],
+        at_end: bool,
+    ) -> Result<bool> {
+        let JournalEntry::HistoryMutated(change) = &record.entry else {
+            unreachable!("deferred display row is an Append");
+        };
+        debug_assert_eq!(change.mutation, HistoryMutationKind::Append);
+        debug_assert_eq!(record.session_seq - 1, self.append_records);
+        debug_assert!(self.checkpoint.is_none());
+        let before = self.writer.remaining;
+        let start = self.budget - before;
+        if at_end
+            && crate::fold::remaining_payload_bytes(
+                messages,
+                (SESSION_STORAGE_PAGE_BYTE_BUDGET as u64).saturating_sub(start) as usize,
+            ) == 0
+        {
+            return Ok(false);
+        }
+        let append = CheckpointSuffix {
+            previous_revision: change.previous_revision,
+            new_revision: change.new_revision,
+            mutation: change.mutation,
+            messages,
+            compaction: &change.compaction,
+            tool_results: &change.tool_results,
+        };
+        serde_json::to_writer(
+            &mut self.writer,
+            &crate::codec::Record::with_payload(record, append),
+        )?;
+
+        // Same byte/seek bookkeeping as write_record for a full Append.
+        let record_bytes = before - self.writer.remaining;
+        ensure!(
+            record_bytes <= SESSION_STORAGE_MAX_RECORD_BYTES as u64,
+            "display record exceeds maximum"
+        );
+        self.writer.write_all(b"\n")?;
+        self.last_staged_seq = record.session_seq;
+        let offset = self.budget - self.writer.remaining;
+        if offset - self.seek_points.last().map_or(0, |point| point.1) >= DISPLAY_SEEK_STRIDE {
+            self.seek_points.push((record.session_seq, offset));
+        }
+        self.append_records += 1;
+        if record_bytes >= DISPLAY_SEEK_STRIDE {
+            self.large_lines.push((start, record_bytes as usize + 1));
+        }
+        Ok(true)
+    }
+
     fn write_record(
         &mut self,
         record: &JournalRecord,

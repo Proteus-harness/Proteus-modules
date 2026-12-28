@@ -144,24 +144,39 @@ impl ToolModule for EditFileTool {
             }
         };
 
-        let mut matches = content.match_indices(old_string);
-        let Some((first, _)) = matches.next() else {
-            return err_result(
+        let missing = || {
+            err_result(
                 &call.id,
                 &call.name,
                 "old_string not found in file content; make sure it matches exactly, including whitespace".to_owned(),
-            );
+            )
         };
-        // Count every match before opening the atomic writer, but retain a
-        // bounded prefix so a sparse edit need not search the file twice.
+        // Wide multi-byte needles can skip clean prefixes in bulk. Keep the
+        // same 32 offsets: on a dense tail the ordinary iterator resumes at
+        // the first unsaved match, not the beginning of the file.
         let mut offsets = [0; SAVED_MATCH_OFFSETS];
-        offsets[0] = first;
-        let mut saved = 1;
-        if replace_all {
-            for (slot, (offset, _)) in offsets[1..].iter_mut().zip(&mut matches) {
-                *slot = offset;
-                saved += 1;
+        let (matches, match_base, saved) = if content.len() >= 512 * 1024
+            && (8..=128).contains(&old_string.len())
+            && let Some((saved, base)) = wide_edit_prefix(&content, old_string, &mut offsets)
+        {
+            (content[base..].match_indices(old_string), base, saved)
+        } else {
+            let mut matches = content.match_indices(old_string);
+            let Some((first, _)) = matches.next() else {
+                return missing();
+            };
+            offsets[0] = first;
+            let mut saved = 1;
+            if replace_all {
+                for (slot, (offset, _)) in offsets[1..].iter_mut().zip(&mut matches) {
+                    *slot = offset;
+                    saved += 1;
+                }
             }
+            (matches, 0, saved)
+        };
+        if saved == 0 {
+            return missing();
         }
         let remaining = match old_string.as_bytes() {
             &[byte] if content.len() - offsets[saved - 1] > BULK_MATCH_BYTES => {
@@ -205,7 +220,14 @@ impl ToolModule for EditFileTool {
         // Dense, non-growing edits deliberately coalesce writes.
         let sparse_large = bytes_written >= LARGE_EDIT_BYTES && replacements <= 32;
         let written = if replacements > 1 && new_string.len() <= old_string.len() && !sparse_large {
-            if should_reuse_dense_input(content.len(), old_string, new_string, replacements) {
+            if content.len() >= LARGE_EDIT_BYTES
+                && let ([old], [new]) = (old_string.as_bytes(), new_string.as_bytes())
+            {
+                let bytes = replace_ascii_byte(content, *old, *new);
+                debug_assert_eq!(bytes.len(), bytes_written);
+                target.write_all(&bytes)
+            } else if should_reuse_dense_input(content.len(), old_string, new_string, replacements)
+            {
                 let bytes = replace_nongrowing(content, old_string, new_string);
                 debug_assert_eq!(bytes.len(), bytes_written);
                 target.write_all(&bytes)
@@ -215,6 +237,15 @@ impl ToolModule for EditFileTool {
                 MATERIALIZED_EDIT_BYTES.with(|bytes| bytes.set(replaced.len()));
                 target.write_all(replaced.as_bytes())
             }
+        } else if match_base != 0 && replacements > saved {
+            write_replacements_from_suffix(
+                &mut target,
+                &content,
+                offsets[..saved].iter().map(|&offset| (offset, old_string)),
+                matches.take(replacements - saved),
+                match_base,
+                new_string,
+            )
         } else {
             write_replacements(
                 &mut target,
@@ -252,6 +283,86 @@ impl ToolModule for EditFileTool {
             metadata,
         )
     }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn wide_edit_prefix(
+    content: &str,
+    needle: &str,
+    offsets: &mut [usize; SAVED_MATCH_OFFSETS],
+) -> Option<(usize, usize)> {
+    // A nonempty valid UTF-8 needle cannot start with a continuation byte.
+    // The byte finder's non-overlap therefore matches str::match_indices.
+    let finder = Finder::new(needle.as_bytes());
+    let mut found = finder.find_iter(content.as_bytes());
+    for (index, saved) in offsets.iter_mut().enumerate() {
+        let Some(offset) = found.next() else {
+            return Some((index, content.len()));
+        };
+        *saved = offset;
+    }
+    match found.next() {
+        // A dense cluster at the beginning has no useful prefix to skip.
+        // After a small probe, keep its original iterator and writer path.
+        Some(offset) if offset < 16 * 1024 => None,
+        next => Some((offsets.len(), next.unwrap_or(content.len()))),
+    }
+}
+
+#[test]
+fn wide_edit_prefix_preserves_exact_nonoverlapping_offsets_and_resume() {
+    for needle in ["fn anchor()", "запись語🦀", "aaaaaaaaa", "nul\0token"] {
+        for count in [0, 1, 9, 31, 32, 33, 64] {
+            let filler = "other fixture rows and text\n".repeat(13_000);
+            let content = format!(
+                "first\n{filler}{}last\n{filler}",
+                format!("{needle}{needle} abc\n").repeat(count)
+            );
+            let expected: Vec<_> = content
+                .match_indices(needle)
+                .map(|(offset, _)| offset)
+                .collect();
+            let mut offsets = [0; SAVED_MATCH_OFFSETS];
+            let (saved, restart) = wide_edit_prefix(&content, needle, &mut offsets).unwrap();
+            let actual: Vec<_> = offsets[..saved]
+                .iter()
+                .copied()
+                .chain(
+                    content[restart..]
+                        .match_indices(needle)
+                        .map(|(offset, _)| restart + offset),
+                )
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                restart,
+                expected
+                    .get(SAVED_MATCH_OFFSETS)
+                    .copied()
+                    .unwrap_or(content.len())
+            );
+        }
+    }
+}
+
+#[test]
+fn clustered_early_edits_keep_the_regular_iterator() {
+    let content = "fn repeated_source_anchor()\n".repeat(20_000);
+    let mut offsets = [0; SAVED_MATCH_OFFSETS];
+    assert!(wide_edit_prefix(&content, "fn repeated_source_anchor()", &mut offsets).is_none());
+}
+
+#[inline(never)]
+fn replace_ascii_byte(content: String, old: u8, new: u8) -> Vec<u8> {
+    // Both bytes come from one-byte UTF-8 strings. Change only their ASCII
+    // lanes, in place; the mask keeps the hot loop branch-free.
+    let mut bytes = content.into_bytes();
+    let delta = old ^ new;
+    for byte in &mut bytes {
+        *byte ^= 0_u8.wrapping_sub(u8::from(*byte == old)) & delta;
+    }
+    bytes
 }
 
 fn should_reuse_dense_input(bytes: usize, needle: &str, replacement: &str, count: usize) -> bool {
@@ -294,6 +405,26 @@ fn replace_nongrowing(content: String, needle: &str, replacement: &str) -> Vec<u
         bytes.truncate(written + bytes.len() - read);
     }
     bytes
+}
+
+// Preserve the original writer's iterator type in every ordinary or early
+// dense edit; only late resumed iterators need absolute offset translation.
+#[cold]
+#[inline(never)]
+fn write_replacements_from_suffix<'a>(
+    target: impl Write,
+    content: &str,
+    prefix: impl Iterator<Item = (usize, &'a str)>,
+    suffix: impl Iterator<Item = (usize, &'a str)>,
+    base: usize,
+    replacement: &str,
+) -> io::Result<()> {
+    write_replacements(
+        target,
+        content,
+        prefix.chain(suffix.map(|(offset, text)| (base + offset, text))),
+        replacement,
+    )
 }
 
 /// Расширенный результат не хранится целиком. Ошибка отложенной записи

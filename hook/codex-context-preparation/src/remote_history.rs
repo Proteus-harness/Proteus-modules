@@ -176,7 +176,7 @@ std::thread_local! {
 fn serialized_tokens(value: &serde_json::Value) -> usize {
     #[cfg(test)]
     SERIALIZED_TOKEN_COUNTS.update(|n| n + 1);
-    if let Some(bytes) = wide_flat_json_len(value) {
+    if let Some(bytes) = wide_flat_json_len(value).or_else(|| wide_record_list_json_len(value)) {
         return bytes.div_ceil(4);
     }
     struct ByteCount(usize);
@@ -194,6 +194,118 @@ fn serialized_tokens(value: &serde_json::Value) -> usize {
         return usize::MAX;
     }
     count.0.div_ceil(4)
+}
+
+/// Tool results often wrap a small list of file or search records, with
+/// most of the bytes in an excerpt. Prove this shape and its work limits
+/// before scanning any field. The general serializer still handles other
+/// values, including deep, wide or small structured results.
+#[cold]
+fn wide_record_list_json_len(value: &serde_json::Value) -> Option<usize> {
+    use proteus_json_byte_count::{serialized_json_len, serialized_json_str_len};
+    use serde_json::Value;
+
+    const WIDE: usize = 2 * 1024;
+    const MAX_FIELD: usize = 32 * 1024 * 1024;
+    const MAX_NODES: usize = 40;
+    let rows = match value {
+        Value::Array(rows) => rows,
+        Value::Object(fields) if (1..=4).contains(&fields.len()) => {
+            fields.values().find_map(Value::as_array)?
+        }
+        _ => return None,
+    };
+    let first = rows.first()?.as_object()?;
+    if rows.len() > 8
+        || first.len() > 8
+        || !first.values().any(|v| {
+            v.as_str()
+                .is_some_and(|s| (WIDE..=MAX_FIELD).contains(&s.len()))
+        })
+    {
+        return None;
+    }
+
+    fn bounded(value: &Value, depth: u8, left: &mut usize) -> bool {
+        let Some(next) = left.checked_sub(1) else {
+            return false;
+        };
+        *left = next;
+        match value {
+            Value::Object(fields) if depth > 0 && fields.len() <= 8 => fields
+                .iter()
+                .all(|(k, v)| k.len() <= MAX_FIELD && bounded(v, depth - 1, left)),
+            Value::Array(items) if depth > 0 && items.len() <= 8 => {
+                items.iter().all(|item| bounded(item, depth - 1, left))
+            }
+            Value::String(text) => text.len() <= MAX_FIELD,
+            Value::Bool(_) | Value::Null | Value::Number(_) => true,
+            _ => false,
+        }
+    }
+
+    fn exact(value: &Value) -> Option<usize> {
+        match value {
+            Value::Object(fields) => fields.iter().try_fold(
+                2 + fields.len() + fields.len().saturating_sub(1),
+                |total, (key, item)| {
+                    total
+                        .checked_add(serialized_json_str_len(key))?
+                        .checked_add(exact(item)?)
+                },
+            ),
+            Value::Array(items) => items
+                .iter()
+                .try_fold(2 + items.len().saturating_sub(1), |total, item| {
+                    total.checked_add(exact(item)?)
+                }),
+            Value::String(text) => Some(serialized_json_str_len(text)),
+            Value::Bool(true) | Value::Null => Some(4),
+            Value::Bool(false) => Some(5),
+            Value::Number(number) => serialized_json_len(number).ok(),
+        }
+    }
+
+    let mut left = MAX_NODES;
+    if !bounded(value, 4, &mut left) {
+        return None;
+    }
+    exact(value).filter(|bytes| *bytes <= isize::MAX as usize)
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_record_list_estimate_matches_compact_serde_without_allocating_a_body() {
+    use serde_json::json;
+    let escapes: String = (0..=127).map(char::from).collect();
+    for n in [16, 17, 33, 128] {
+        let body = format!("{} {}", escapes.repeat(n), "🦀 кириллица".repeat(220));
+        let rows = json!([
+            {"file":"src/é.rs","body":body,"line":0,"spans":[true,null,7.8,-9]},
+            {"file":"src/next.rs","content":"small","spans":[]}
+        ]);
+        for value in [
+            rows.clone(),
+            json!({"ok":true, "entries":rows.clone()}),
+            json!({"entries":rows, "score": -2.0e19, "extra":{"escaped\\key":"\n"}}),
+        ] {
+            let bytes = serde_json::to_vec(&value).unwrap().len();
+            assert_eq!(wide_record_list_json_len(&value), Some(bytes));
+            assert_eq!(serialized_tokens(&value), bytes.div_ceil(4));
+        }
+    }
+    let body = "x".repeat(4096);
+    let too_nested = json!({"entries":[{"body":body,"unknown":[[[[[0]]]]]}]});
+    for value in [
+        json!({"body":"short","results":[{"text":"short"}]}),
+        json!({"entries":[{"body":"short"},{"body":body}]}),
+        json!({"entries":vec![json!({"body":body});9]}),
+        too_nested,
+    ] {
+        let bytes = serde_json::to_vec(&value).unwrap().len();
+        assert_eq!(wide_record_list_json_len(&value), None);
+        assert_eq!(serialized_tokens(&value), bytes.div_ceil(4));
+    }
 }
 
 pub(crate) fn select_recent_users(
@@ -266,6 +378,31 @@ fn truncate_text_message(parts: &[CanonicalPart], mut remaining: usize) -> Vec<C
 }
 
 fn truncate_text_part(payload: &ContentPart, remaining: &mut usize) -> Option<ContentPart> {
+    if let ContentPart::FileRef {
+        path,
+        content: Some(body),
+    } = payload
+        && body.len() >= 96 * 1024
+        && let Some(path) = path.to_str()
+    {
+        let header_len = path.len() + ":\n".len();
+        let max_bytes = remaining.saturating_mul(4);
+        if let Some(total) = header_len.checked_add(body.len()) {
+            if total <= max_bytes {
+                *remaining -= estimate_text_bytes(total);
+                return Some(payload.clone());
+            }
+            // If both excerpt edges are in the attached body, assembling
+            // only those spans avoids copying the omitted middle. Leave
+            // lossy paths and very small budgets on the ordinary renderer.
+            if header_len <= max_bytes / 2 {
+                *remaining = 0;
+                return Some(ContentPart::Text {
+                    text: file_excerpt(path, body, header_len, total, max_bytes),
+                });
+            }
+        }
+    }
     let text = part_text(payload)?;
     if text.is_empty() {
         return None;
@@ -279,6 +416,93 @@ fn truncate_text_part(payload: &ContentPart, remaining: &mut usize) -> Option<Co
         *remaining = 0;
         Some(ContentPart::Text { text })
     }
+}
+
+#[cold]
+fn file_excerpt(
+    path: &str,
+    body: &str,
+    header_len: usize,
+    total: usize,
+    max_bytes: usize,
+) -> String {
+    use std::fmt::Write as _;
+
+    let left_budget = max_bytes / 2;
+    let right_budget = max_bytes - left_budget;
+    let prefix_end = body.floor_char_boundary(left_budget - header_len);
+    let suffix_start = body.ceil_char_boundary(body.len() - right_budget);
+    let omitted = estimate_text_bytes(total - max_bytes);
+    let marker_len = "… tokens truncated…".len() + omitted.ilog10() as usize + 1;
+    let mut text = String::with_capacity(max_bytes + marker_len);
+    text.push_str(path);
+    text.push_str(":\n");
+    text.push_str(&body[..prefix_end]);
+    write!(text, "…{omitted} tokens truncated…").expect("writing to String");
+    text.push_str(&body[suffix_start..]);
+    text
+}
+
+#[cfg(test)]
+#[test]
+fn wide_remote_attachment_matches_existing_excerpt_and_budget() {
+    use std::path::PathBuf;
+
+    let threshold = 96 * 1024;
+    for path in [
+        PathBuf::new(),
+        PathBuf::from("глава/文🐚.txt"),
+        PathBuf::from("file:\nreport.txt"),
+        PathBuf::from("абв🐚".repeat(128)),
+    ] {
+        for body in [
+            "x".repeat(threshold - 1),
+            "p".repeat(threshold),
+            "Проекция 🦀 — текст
+"
+            .repeat(4_000),
+        ] {
+            let payload = ContentPart::FileRef {
+                path: path.clone(),
+                content: Some(body),
+            };
+            let full = part_text(&payload).unwrap();
+            for budget in [0, 1, 3, 6, 8192, 8193, 16001, 24576, 30000, 64000] {
+                let tokens = estimate_text_tokens(&full);
+                let mut remaining = budget;
+                let actual = truncate_text_part(&payload, &mut remaining).unwrap();
+                let expected = if budget < tokens {
+                    ContentPart::Text {
+                        text: truncate_to_tokens(&full, budget),
+                    }
+                } else {
+                    payload.clone()
+                };
+                assert_eq!(actual, expected, "budget {budget}");
+                assert_eq!(remaining, budget.saturating_sub(tokens));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn wide_remote_attachment_keeps_lossy_non_utf8_path() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let payload = ContentPart::FileRef {
+        path: OsString::from_vec(b"a\xfffile".to_vec()).into(),
+        content: Some("文".repeat(64 * 1024)),
+    };
+    let mut budget = 20;
+    let rendered = part_text(&payload).unwrap();
+    assert_eq!(
+        truncate_text_part(&payload, &mut budget),
+        Some(ContentPart::Text {
+            text: truncate_to_tokens(&rendered, 20),
+        }),
+    );
+    assert_eq!(budget, 0);
 }
 
 fn truncate_image_message(parts: &[CanonicalPart], mut remaining: usize) -> Vec<CanonicalPart> {

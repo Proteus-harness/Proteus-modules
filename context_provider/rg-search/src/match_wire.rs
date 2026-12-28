@@ -163,11 +163,10 @@ impl Fields {
         if !matches!(self, Self::LineText) {
             return Projection::default();
         }
-        // More than four UTF-8 bytes per allowed character cannot fit.
-        // Short/borderline lines still use the usual trim/character check.
-        let upper_bytes = super::MATCH_LINE_MAX_CHARS * 4;
-        let text = if value.len() > upper_bytes
-            && value.trim_end_matches(['\n', '\r']).len() > upper_bytes
+        let max = super::MATCH_LINE_MAX_CHARS;
+        let decoded = borrowed.is_none();
+        let text = if (value.len() > max * 4 || (decoded && value.len() > max))
+            && omit_before_copy(value, decoded)
         {
             Cow::Borrowed(super::OMITTED_MATCH_LINE)
         } else {
@@ -178,6 +177,15 @@ impl Fields {
             ..Projection::default()
         }
     }
+}
+
+fn omit_before_copy(value: &str, decoded: bool) -> bool {
+    let max = super::MATCH_LINE_MAX_CHARS;
+    let bytes = value.trim_end_matches(['\n', '\r']).as_bytes();
+    // More than four bytes per scalar cannot fit. For an escaped line,
+    // also avoid owning the decoder's scratch string when its first
+    // max+1 bytes alone prove that it contains too many ASCII scalars.
+    bytes.len() > max * 4 || (decoded && bytes.get(..=max).is_some_and(<[u8]>::is_ascii))
 }
 
 // Submatches and other unused values still take the normal Serde validation
@@ -239,6 +247,28 @@ impl<'de> Visitor<'de> for Discard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_overlong_ascii_prefix_is_omitted_before_ownership() {
+        let max = super::super::MATCH_LINE_MAX_CHARS;
+        let ascii = format!("{}\r\n", "a".repeat(max + 1));
+        let mixed = format!("{}я\n", "a".repeat(max + 1));
+        let limit = format!("{}\r\n", "a".repeat(max));
+        let unicode_at_limit = format!("{}я\n", "a".repeat(max - 1));
+        for input in [&ascii, &mixed] {
+            let view = Fields::LineText.project_string(input, None);
+            assert!(matches!(
+                view.text,
+                Some(Cow::Borrowed(super::super::OMITTED_MATCH_LINE))
+            ));
+        }
+        for input in [&limit, &unicode_at_limit] {
+            let view = Fields::LineText.project_string(input, None);
+            assert!(matches!(view.text, Some(Cow::Owned(ref text)) if text == input));
+        }
+        let view = Fields::LineText.project_string(&ascii, Some(&ascii));
+        assert_eq!(view.text.as_deref(), Some(ascii.as_str()));
+    }
 
     #[test]
     fn discarded_submatch_values_keep_normal_json_validation_and_projection() {

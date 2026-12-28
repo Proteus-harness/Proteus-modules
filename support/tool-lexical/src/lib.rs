@@ -6,7 +6,68 @@ use proteus_contracts::domain::ToolSpec;
 use serde_json::Value;
 
 pub fn tokenize(value: &str) -> HashSet<String> {
-    words(&value.to_lowercase()).map(str::to_owned).collect()
+    // An explicit tool search may carry a long report or log excerpt. Its
+    // lowercase ASCII already has the exact spelling used for tokenization.
+    let lowercase = if value.len() >= 8 * 1024 && already_lowercase_ascii(value.as_bytes()) {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(value.to_lowercase())
+    };
+    words(&lowercase).map(str::to_owned).collect()
+}
+
+fn already_lowercase_ascii(bytes: &[u8]) -> bool {
+    fn needs_lowercase(byte: u8) -> bool {
+        !byte.is_ascii() | byte.is_ascii_uppercase()
+    }
+
+    let (groups, tail) = bytes.as_chunks::<32>();
+    // Combine a bounded group without short-circuiting its byte checks so
+    // the compiler can scan it in parallel. Stop at the first affected group.
+    groups.iter().all(|group| {
+        !group
+            .iter()
+            .copied()
+            .fold(false, |needs, byte| needs | needs_lowercase(byte))
+    }) && !tail.iter().copied().any(needs_lowercase)
+}
+
+#[cfg(test)]
+#[test]
+fn lowercase_ascii_probe_checks_all_bytes_in_groups_and_tail() {
+    let mut input = [b'a'; 97];
+    for offset in [0, 1, 15, 16, 31, 32, 63, 64, 95, 96] {
+        for byte in 0..=u8::MAX {
+            input[offset] = byte;
+            assert_eq!(
+                already_lowercase_ascii(&input),
+                byte.is_ascii() && !byte.is_ascii_uppercase(),
+                "{byte} at {offset}"
+            );
+        }
+        input[offset] = b'a';
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wide_queries_match_the_stock_whole_string_case_mapping() {
+    let prefix = "error read_file body x!? \t".repeat(800);
+    for suffix in [
+        "",
+        "upper VALUE",
+        "греческий ΟΣ",
+        "java İı",
+        "éclair",
+        "a\0b c",
+    ] {
+        for value in [format!("{prefix}{suffix}"), format!("{suffix}{prefix}")] {
+            let stock = words(&value.to_lowercase())
+                .map(str::to_owned)
+                .collect::<HashSet<_>>();
+            assert_eq!(tokenize(&value), stock, "{suffix:?}");
+        }
+    }
 }
 
 fn words(lowercase: &str) -> impl Iterator<Item = &str> {

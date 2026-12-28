@@ -21,6 +21,114 @@ fn stage_display(display: &mut Option<DisplayWriter>, record: &JournalRecord, at
     }
 }
 
+// Only short, wide, all-mutation imports are candidates. Store each Append
+// envelope and its range in the strict fold, never a second copy of the rows.
+#[cfg(all(unix, feature = "private-conversation"))]
+struct DeferredAppend {
+    envelope: JournalRecord,
+    start: usize,
+    end: usize,
+}
+
+#[cfg(all(unix, feature = "private-conversation"))]
+impl DeferredAppend {
+    fn candidate_head(sequence: u64, history_revision: u64) -> bool {
+        (2..=16).contains(&sequence) && sequence == history_revision
+    }
+
+    fn candidate_tail(
+        base: StorageRevision,
+        tail: &record_store::sqlite_conversation::CanonicalSnapshot,
+    ) -> Option<StorageRevision> {
+        use proteus_contracts::contracts::session_storage::SESSION_STORAGE_PAGE_BYTE_BUDGET;
+        let head = tail.head();
+        // The length hint covers the live tail, not the sealed donor. Never
+        // use it for an existing prefix or close to the paging threshold.
+        (base.session_seq == 0
+            && Self::candidate_head(head.session_seq, head.history_revision)
+            && matches!(
+                tail.tail_bytes_at_least(2 * SESSION_STORAGE_PAGE_BYTE_BUDGET, 16),
+                Ok(true)
+            )
+            && matches!(
+                tail.tail_bytes_at_least(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, 16),
+                Ok(false)
+            ))
+        .then_some(StorageRevision {
+            session_seq: head.session_seq,
+            history_revision: head.history_revision,
+        })
+    }
+
+    fn capture(fold: &Fold, record: &JournalRecord, head: StorageRevision) -> Option<Self> {
+        use proteus_contracts::contracts::session_storage::SESSION_STORAGE_PAGE_BYTE_BUDGET;
+        use proteus_contracts::storage::journal::{HistoryMutated, HistoryMutationKind};
+        if !Self::candidate_head(head.session_seq, head.history_revision) {
+            return None;
+        }
+        let JournalEntry::HistoryMutated(change) = &record.entry else {
+            return None;
+        };
+        if change.mutation != HistoryMutationKind::Append
+            || change.compaction.is_some()
+            || !change.tool_results.is_empty()
+        {
+            return None;
+        }
+
+        // Do not defer tiny imports, and flush before the fold could spill a
+        // pending range to disk. A late replacement then costs no extra reads.
+        let remaining = SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES
+            - fold.payload_bytes_up_to(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES);
+        let left = crate::fold::remaining_payload_bytes(&change.messages, remaining);
+        if left == 0
+            || (record.session_seq == 1 && remaining - left < SESSION_STORAGE_PAGE_BYTE_BUDGET / 2)
+        {
+            return None;
+        }
+        let start = fold.validation.history().len();
+        Some(Self {
+            envelope: JournalRecord {
+                entry: JournalEntry::HistoryMutated(HistoryMutated {
+                    messages: Vec::new(),
+                    compaction: None,
+                    tool_results: Vec::new(),
+                    ..*change
+                }),
+                ..*record
+            },
+            start,
+            end: start.checked_add(change.messages.len())?,
+        })
+    }
+
+    fn flush(
+        pending: &mut Vec<Self>,
+        history: &[CanonicalMessage],
+        display: &mut Option<DisplayWriter>,
+        at_end: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let count = pending.len();
+        for (i, row) in pending.drain(..).enumerate() {
+            ensure!(!cancelled(), "Conversation read canceled");
+            if let Some(writer) = display
+                && !matches!(
+                    writer.push_replayed_append(
+                        &row.envelope,
+                        &history[row.start..row.end],
+                        at_end && i + 1 == count,
+                    ),
+                    Ok(true)
+                )
+            {
+                *display = None;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct PreparingWriter<'a>(&'a Mutex<State>);
 
 impl Drop for PreparingWriter<'_> {
@@ -53,7 +161,7 @@ impl StorageService {
         // Only one capture can use the remaining staging budget at a time.
         // While it runs, resident display stages can only be released or evicted.
         let _scan = lock_for_read(&self.display_scan, cancelled)?;
-        let (descriptor, cut, budget, prepare_writer) = {
+        let (descriptor, cut, budget, prepare_writer, _defer_appends) = {
             let mut state = lock_for_read(&self.state, cancelled)?;
             let descriptor = state.describe(&session)?;
             // A large live Conversation will use canonical pages. Do not
@@ -95,13 +203,30 @@ impl StorageService {
             // A writer with its own SQLite recovery boundary does not need the
             // display projection to reconstruct execution state.
             #[cfg(all(unix, feature = "private-conversation"))]
-            let prepare_writer = prepare_writer
-                && !descriptor
+            let (prepare_writer, defer_appends) = if prepare_writer {
+                let tail = descriptor
                     .local_path
                     .as_deref()
                     .and_then(|dir| conversation::owner(dir).ok().flatten())
-                    .and_then(|owner| conversation::open_tail(&owner).ok())
-                    .is_some_and(|tail| tail.has_working_state());
+                    .and_then(|owner| {
+                        conversation::open_tail(&owner)
+                            .ok()
+                            .map(|tail| (owner.source_revision, tail))
+                    });
+                // This is a routing hint from the existing recovery probe.
+                // The live pinned replay still checks each actual row.
+                (
+                    !tail
+                        .as_ref()
+                        .is_some_and(|(_, tail)| tail.has_working_state()),
+                    tail.as_ref()
+                        .and_then(|&(base, ref tail)| DeferredAppend::candidate_tail(base, tail)),
+                )
+            } else {
+                (false, None)
+            };
+            #[cfg(not(all(unix, feature = "private-conversation")))]
+            let defer_appends: Option<StorageRevision> = None;
             if prepare_writer {
                 state.preparing_writer = Some(session.clone());
             }
@@ -110,6 +235,7 @@ impl StorageService {
                 cut,
                 MAX_STAGING_BYTES.saturating_sub(staged),
                 prepare_writer,
+                defer_appends,
             )
         };
         let _clear_preparation = prepare_writer.then(|| PreparingWriter(&self.state));
@@ -124,6 +250,7 @@ impl StorageService {
                 &owner,
                 budget,
                 prepare_writer,
+                _defer_appends,
                 cancelled,
             );
         }
@@ -283,12 +410,17 @@ impl StorageService {
         owner: &control::ConversationOwner,
         budget: u64,
         prepare_writer: bool,
+        defer_appends: Option<StorageRevision>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionStorageResponse> {
         let id = session.session_id;
         let mut display = DisplayWriter::new(budget, None);
         let observed = cache::SourceFiles::observe(owner);
-        let (mut source, mut fold) =
+        let (mut source, mut fold) = if let Some(hint) = defer_appends
+            && owner.source_revision.session_seq == 0
+        {
+            replay_deferred_display(owner, id, &mut display, prepare_writer, hint, cancelled)?
+        } else {
             conversation::replay(owner, id, cancelled, |fold, record, head| {
                 // A display-only fold is consumed by into_resume. As with
                 // JSONL, skip copying all observations at each TurnOpened.
@@ -300,7 +432,8 @@ impl StorageService {
                 fold.apply_replayed(id, record.into(), |record| {
                     stage_display(&mut display, record, record.session_seq == head.session_seq)
                 })
-            })?;
+            })?
+        };
         let revision = fold.revision();
         // An oversized replay can move into the admission slot instead of
         // producing a display state. Decide before handing off that fold.
@@ -349,5 +482,245 @@ impl StorageService {
         service.cache_source = observed.and_then(|files| files.verified(&identity, owner));
         let snapshot = SnapshotState::new(identity, Box::new(source), true, None)?;
         service.publish_display(Some(snapshot.project(state, display)))
+    }
+}
+
+// Keep the ordinary callback and serializer out of this optional import
+// route, including the one-mutation case and a source whose hint is absent.
+#[cfg(all(unix, feature = "private-conversation"))]
+#[inline(never)]
+fn replay_deferred_display(
+    owner: &control::ConversationOwner,
+    id: SessionId,
+    display: &mut Option<DisplayWriter>,
+    prepare_writer: bool,
+    hint: StorageRevision,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(conversation::ConversationSnapshot, Fold)> {
+    use proteus_contracts::contracts::session_storage::SESSION_STORAGE_PAGE_BYTE_BUDGET;
+
+    let mut defer = true;
+    let mut pending = Vec::new();
+    let result = conversation::replay(owner, id, cancelled, |fold, record, head| {
+        if record.session_seq == 1 {
+            // The actual pin can differ from the advisory probe. Retain the
+            // ordinary staging route when the tail advanced in between.
+            defer = head == hint;
+            if !prepare_writer {
+                fold.model_context =
+                    proteus_session_semantics::ModelContextProjection::current_only();
+            }
+        }
+        if defer && display.is_some() {
+            if let Some(append) = DeferredAppend::capture(fold, &record, head) {
+                fold.apply_replayed(id, record.into(), |_| {})?;
+                pending.push(append);
+                return Ok(());
+            }
+            // A checkpoint, replacement or paging could change the prefix.
+            // Materialize its ordinary byte representation first.
+            defer = false;
+            DeferredAppend::flush(
+                &mut pending,
+                fold.validation.history(),
+                display,
+                false,
+                cancelled,
+            )?;
+        }
+        fold.apply_replayed(id, record.into(), |record| {
+            stage_display(display, record, record.session_seq == head.session_seq)
+        })
+    })?;
+    if !pending.is_empty() {
+        // The complete strictly validated replay kept only Appends. Its
+        // canonical pages already contain the same data, and this lower
+        // bound activates the display stage's existing discard criterion.
+        if result.1.payload_at_least(SESSION_STORAGE_PAGE_BYTE_BUDGET) {
+            *display = None;
+        } else {
+            DeferredAppend::flush(
+                &mut pending,
+                result.1.validation.history(),
+                display,
+                true,
+                cancelled,
+            )?;
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(all(test, unix, feature = "private-conversation"))]
+#[test]
+fn deferred_appends_keep_exact_rows_when_a_later_replacement_needs_the_stage() {
+    use proteus_contracts::{
+        domain::{new_record_id, new_session_id, new_thread_id},
+        model_standard::MessageRole,
+        storage::journal::{HistoryMutated, HistoryMutationKind},
+    };
+
+    let id = new_session_id();
+    let thread = new_thread_id();
+    let records = [
+        (HistoryMutationKind::Append, "первый\n".repeat(188_000)),
+        (HistoryMutationKind::Append, "a second append".into()),
+        (HistoryMutationKind::Replace, "the replacement".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (mutation, text))| JournalRecord {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        session_id: id,
+        record_id: new_record_id(),
+        session_seq: i as u64 + 1,
+        timestamp_ms: i as i64 + 10,
+        execution_id: None,
+        thread_id: Some(thread),
+        turn_id: None,
+        entry: JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision: i as u64,
+            new_revision: i as u64 + 1,
+            mutation,
+            messages: vec![CanonicalMessage::text(MessageRole::Assistant, text)],
+            compaction: None,
+            tool_results: Vec::new(),
+        }),
+    })
+    .collect::<Vec<_>>();
+    let head = StorageRevision {
+        session_seq: 3,
+        history_revision: 3,
+    };
+    let mut fold = Fold::default();
+    let mut deferred = DisplayWriter::new(MAX_STAGING_BYTES, None);
+    let mut ordinary = DisplayWriter::new(MAX_STAGING_BYTES, None);
+    let mut pending = Vec::new();
+    for row in &records[..2] {
+        let captured = DeferredAppend::capture(&fold, row, head).unwrap();
+        pending.push(captured);
+        fold.apply_replayed(id, row.clone().into(), |actual| {
+            stage_display(&mut ordinary, actual, false)
+        })
+        .unwrap();
+    }
+    let replace = &records[2];
+    assert!(DeferredAppend::capture(&fold, replace, head).is_none());
+    DeferredAppend::flush(
+        &mut pending,
+        fold.validation.history(),
+        &mut deferred,
+        false,
+        &|| false,
+    )
+    .unwrap();
+    fold.apply_replayed(id, replace.clone().into(), |actual| {
+        stage_display(&mut ordinary, actual, true);
+        stage_display(&mut deferred, actual, true);
+    })
+    .unwrap();
+    let mut ordinary = ordinary.unwrap().finish_projection(head).unwrap();
+    let mut deferred = deferred.unwrap().finish_projection(head).unwrap();
+    assert_eq!(ordinary.bytes, deferred.bytes);
+    assert_eq!(
+        ordinary.page(3, 0, 10, &|| false).unwrap(),
+        deferred.page(3, 0, 10, &|| false).unwrap()
+    );
+}
+
+#[cfg(all(test, unix, feature = "private-conversation"))]
+#[test]
+fn display_append_hint_only_uses_an_unsealed_tail_in_the_bounded_size_band() {
+    use crate::tests::{Fixture, text};
+    use proteus_contracts::domain::new_record_id;
+    use proteus_contracts::storage::journal::{HistoryMutated, HistoryMutationKind};
+    use record_store::sqlite_conversation::{CanonicalAppend, CanonicalRevision, CanonicalWriter};
+
+    const MIB: usize = 1024 * 1024;
+    for sealed in [false, true] {
+        let mut fixture = Fixture::new(BackendKind::Jsonl);
+        if sealed {
+            fixture.append(vec![text("sealed prefix")]);
+        }
+        fixture
+            .service
+            .execute(SessionStorageRequest::ReleaseWriter {
+                lease: fixture.lease.clone(),
+            })
+            .unwrap();
+        let id = fixture.descriptor.session.session_id;
+        let dir = fixture.descriptor.local_path.as_deref().unwrap();
+        if !sealed {
+            // A legacy writer without commits has not materialized its file.
+            std::fs::File::create_new(dir.join(crate::backend::JSONL_JOURNAL_FILE)).unwrap();
+        }
+        activate_conversation(dir, id).unwrap();
+        let owner = conversation::owner(dir).unwrap().unwrap();
+        let base = owner.source_revision;
+        assert_eq!(base.session_seq, u64::from(sealed));
+        let mut writer = CanonicalWriter::open(
+            &owner.root,
+            &prepared::carrier(&owner.launch),
+            base.session_seq,
+        )
+        .unwrap();
+        let mut previous = writer.head().unwrap();
+        let mut total = 0;
+        for (i, bytes) in [4, 2, 2, 4, 4, 4, 4, 4, 4].into_iter().enumerate() {
+            let current = CanonicalRevision {
+                session_seq: previous.session_seq + 1,
+                history_revision: previous.history_revision + 1,
+            };
+            let mut row = JournalRecord {
+                schema_version: JOURNAL_SCHEMA_VERSION,
+                record_id: new_record_id(),
+                session_id: id,
+                session_seq: current.session_seq,
+                timestamp_ms: i as i64 + 100,
+                execution_id: None,
+                thread_id: None,
+                turn_id: None,
+                entry: JournalEntry::HistoryMutated(HistoryMutated {
+                    previous_revision: previous.history_revision,
+                    new_revision: current.history_revision,
+                    mutation: HistoryMutationKind::Append,
+                    messages: vec![text("")],
+                    compaction: None,
+                    tool_results: vec![],
+                }),
+            };
+            let padding = bytes * MIB - serde_json::to_vec(&row).unwrap().len();
+            let JournalEntry::HistoryMutated(change) = &mut row.entry else {
+                unreachable!()
+            };
+            change.messages[0] = text(&"x".repeat(padding));
+            let body = serde_json::to_vec(&row).unwrap();
+            assert_eq!(body.len(), bytes * MIB);
+            writer
+                .append(CanonicalAppend {
+                    previous,
+                    current,
+                    record_id: row.record_id,
+                    body: &body,
+                })
+                .unwrap();
+            previous = current;
+            total += bytes;
+            if matches!(total, 6 | 8 | 28 | 32) {
+                let tail = conversation::open_tail(&owner).unwrap();
+                let expected = (!sealed && (8..32).contains(&total)).then_some(StorageRevision {
+                    session_seq: current.session_seq,
+                    history_revision: current.history_revision,
+                });
+                assert_eq!(
+                    DeferredAppend::candidate_tail(base, &tail),
+                    expected,
+                    "sealed={sealed}, logical tail={total} MiB"
+                );
+            }
+            if sealed && total == 8 {
+                break;
+            }
+        }
     }
 }

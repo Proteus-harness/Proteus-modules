@@ -427,6 +427,25 @@ fn render_range(
             }
             continue;
         }
+        if returned == 0 && !options.line_numbers && limit <= MAX_DIRECT_RANGE_LINES {
+            match complete_buffered_range(&mut reader, remaining_scan as usize, limit)
+                .map_err(read_error)?
+            {
+                DirectRange::Complete { text, bytes } => {
+                    return Ok(range_reply(
+                        text,
+                        path,
+                        options,
+                        limit,
+                        scanned_lines + limit,
+                        scanned_bytes + bytes as u64,
+                        Some("line_limit"),
+                    ));
+                }
+                DirectRange::Eof => break None,
+                DirectRange::Unavailable => {}
+            }
+        }
         if can_batch && limit - returned >= MIN_RANGE_BATCH_LINES {
             match append_range_batch(
                 &mut reader,
@@ -549,11 +568,6 @@ fn render_range(
         }
     };
 
-    let end_line = if returned == 0 {
-        None
-    } else {
-        Some(start_line + returned - 1)
-    };
     let output = String::from_utf8(output).map_err(|error| {
         format!(
             "invalid UTF-8 in {}: {}",
@@ -561,7 +575,33 @@ fn render_range(
             error.utf8_error()
         )
     })?;
-    Ok((
+    Ok(range_reply(
+        output,
+        path,
+        options,
+        returned,
+        scanned_lines,
+        scanned_bytes,
+        truncation_reason,
+    ))
+}
+
+fn range_reply(
+    output: String,
+    path: &Path,
+    options: ReadOptions,
+    returned: usize,
+    scanned_lines: usize,
+    scanned_bytes: u64,
+    truncation_reason: Option<&'static str>,
+) -> (String, serde_json::Value) {
+    let start_line = options.start_line.unwrap_or(1);
+    let end_line = if returned == 0 {
+        None
+    } else {
+        Some(start_line + returned - 1)
+    };
+    (
         output,
         json!({
             "path": path.display().to_string(),
@@ -575,7 +615,90 @@ fn render_range(
             "truncation_reason": truncation_reason,
             "scanned_bytes": scanned_bytes,
         }),
-    ))
+    )
+}
+
+const MAX_DIRECT_RANGE_LINES: usize = 128;
+const MAX_DIRECT_RANGE_BYTES: usize = 8 * 1024;
+
+enum DirectRange {
+    Unavailable,
+    Eof,
+    Complete { text: String, bytes: usize },
+}
+
+// The complete unnumbered selection already lies in this read window.
+// Validate it once and copy directly into the final owned String. Do not
+// guess whether a missing delimiter is EOF or just a buffer boundary.
+#[inline(never)]
+fn complete_buffered_range(
+    reader: &mut impl BufRead,
+    scan_budget: usize,
+    rows: usize,
+) -> std::io::Result<DirectRange> {
+    let bytes = loop {
+        match reader.fill_buf() {
+            Ok(bytes) => break bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    if bytes.is_empty() {
+        return Ok(DirectRange::Eof);
+    }
+    let bounded = &bytes[..bytes.len().min(scan_budget).min(MAX_DIRECT_RANGE_BYTES)];
+    let Some(last) = memchr::memchr_iter(b'\n', bounded).nth(rows - 1) else {
+        return Ok(DirectRange::Unavailable);
+    };
+    let prefix = &bounded[..last];
+    let prefix = prefix.strip_suffix(b"\r").unwrap_or(prefix);
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        // The scalar renderer reports malformed bytes relative to their row.
+        return Ok(DirectRange::Unavailable);
+    };
+    let text = text.to_owned();
+    reader.consume(last + 1);
+    Ok(DirectRange::Complete {
+        text,
+        bytes: last + 1,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_complete_unnumbered_selection_borrows_the_window_and_keeps_range_semantics() {
+    use std::io::Cursor;
+    let bytes = "pre\r\nА\r\nrow\nпоследняя🦀\r\nследующая".as_bytes();
+    let options = ReadOptions {
+        start_line: Some(2),
+        limit: Some(3),
+        line_numbers: false,
+    };
+    let path = Path::new("fixture");
+    let (out, meta) = render_range(Cursor::new(bytes), path, options).unwrap();
+    assert_eq!(out, "А\r\nrow\nпоследняя🦀");
+    assert_eq!(out.capacity(), out.len());
+    assert_eq!(meta["scanned_bytes"], bytes.len() - "следующая".len());
+    assert_eq!(meta["truncation_reason"], "line_limit");
+    assert_eq!(meta["total_lines"], serde_json::Value::Null);
+    let mut too_short = Cursor::new(bytes);
+    assert!(matches!(
+        complete_buffered_range(&mut too_short, 4, 2).unwrap(),
+        DirectRange::Unavailable
+    ));
+    assert_eq!(too_short.position(), 0);
+
+    let invalid = b"before\nraw\xff\nlate\n";
+    let mut cursor = Cursor::new(invalid);
+    assert!(matches!(
+        complete_buffered_range(&mut cursor, invalid.len(), 2).unwrap(),
+        DirectRange::Unavailable
+    ));
+    assert_eq!(cursor.position(), 0);
+    assert_eq!(
+        render_range(Cursor::new(invalid), path, options).unwrap_err(),
+        "invalid UTF-8 in fixture: invalid utf-8 sequence of 1 bytes from index 3",
+    );
 }
 
 const MIN_RANGE_BATCH_LINES: usize = 8;

@@ -575,3 +575,75 @@ fn test_streaming_patch_parser_returns_errors() {
             })
         );
 }
+
+#[test]
+fn data_rows_preserve_whitespace_and_marker_spellings_in_both_parsers() {
+    let text = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: added.txt\n",
+        "+*** End Patch \t\u{2003}\n",
+        "  *** Update File: changed.txt\t \n",
+        "@@ section \t\n",
+        " *** End Patch \t\n",
+        "-old 文 \n",
+        "+new 🦀 \t\n",
+        "\n",
+        "*** End Patch\n",
+    );
+    let complete = crate::parser::parse_patch(text).unwrap();
+    let mut streaming = StreamingPatchParser::default();
+    for line in text.split_inclusive('\n') {
+        let split = line.floor_char_boundary(5.min(line.len()));
+        streaming.push_delta(&line[..split]).unwrap();
+        streaming.push_delta(&line[split..]).unwrap();
+    }
+    assert_eq!(complete, streaming.finish().unwrap());
+    assert_eq!(
+        complete.hunks,
+        [
+            AddFile {
+                path: "added.txt".into(),
+                contents: "*** End Patch \t\u{2003}\n".into(),
+            },
+            UpdateFile {
+                path: "changed.txt".into(),
+                move_path: None,
+                chunks: vec![UpdateFileChunk {
+                    change_context: Some("section".into()),
+                    old_lines: vec![
+                        "*** End Patch \t".to_owned(),
+                        "old 文 ".to_owned(),
+                        String::new()
+                    ],
+                    new_lines: vec![
+                        "*** End Patch \t".to_owned(),
+                        "new 🦀 \t".to_owned(),
+                        String::new()
+                    ],
+                    context_line_indices: vec![(0, 0), (2, 2)],
+                    is_end_of_file: false,
+                }],
+            },
+        ]
+    );
+}
+
+#[test]
+fn data_after_eof_still_requires_a_new_chunk() {
+    for row in ["+extra ", "-extra\t", " context  ", " *** End Patch"] {
+        let text = format!(
+            "*** Begin Patch\n*** Update File: doc.txt\n@@\n+keep\n*** End of File\n \u{2003}\t\n{row}\n*** End Patch\n"
+        );
+        let expected = InvalidHunkError {
+            line_number: 7,
+            message: format!(
+                "Expected update hunk to start with a @@ context marker, got: '{row}'"
+            ),
+        };
+        assert_eq!(crate::parser::parse_patch(&text), Err(expected.clone()));
+        assert_eq!(
+            StreamingPatchParser::default().push_delta(&text),
+            Err(expected)
+        );
+    }
+}

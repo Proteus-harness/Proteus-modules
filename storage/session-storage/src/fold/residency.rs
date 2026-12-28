@@ -174,7 +174,7 @@ impl Fold {
         self.payload_bytes_up_to(minimum) == minimum
     }
 
-    pub(super) fn payload_bytes_up_to(&self, limit: usize) -> usize {
+    pub(crate) fn payload_bytes_up_to(&self, limit: usize) -> usize {
         let remaining = limit.saturating_sub(self.residency.measured());
         if remaining == 0 {
             return limit;

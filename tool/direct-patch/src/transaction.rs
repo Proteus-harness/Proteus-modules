@@ -286,7 +286,11 @@ fn source_line_ending(source: &str) -> &'static str {
     }
 }
 
-fn apply_hunks(original: &str, hunks: &[Hunk], no_newline_at_eof: bool) -> Result<String, String> {
+fn apply_hunks(
+    original: &str,
+    hunks: &[Hunk<'_>],
+    no_newline_at_eof: bool,
+) -> Result<String, String> {
     let line_ending = source_line_ending(original);
     let trailing_newline = original.ends_with(line_ending) && !no_newline_at_eof;
     let mut spans = Vec::new();
@@ -300,7 +304,7 @@ fn apply_hunks(original: &str, hunks: &[Hunk], no_newline_at_eof: bool) -> Resul
             spans.push(&source[..start - line_ending.len()]);
         }
         spans.extend(hunk.lines.iter().filter_map(|line| match line {
-            HunkLine::Context(text) | HunkLine::Add(text) => Some(text.as_str()),
+            HunkLine::Context(text) | HunkLine::Add(text) => Some(*text),
             HunkLine::Remove(_) => None,
         }));
         source = &source[end..];
@@ -311,9 +315,9 @@ fn apply_hunks(original: &str, hunks: &[Hunk], no_newline_at_eof: bool) -> Resul
     Ok(render_text(&spans, trailing_newline, line_ending))
 }
 
-fn find_hunk(source: &str, hunk: &Hunk, ending: &str) -> Result<(usize, usize), String> {
+fn find_hunk(source: &str, hunk: &Hunk<'_>, ending: &str) -> Result<(usize, usize), String> {
     let mut old = hunk.lines.iter().filter_map(|line| match line {
-        HunkLine::Context(text) | HunkLine::Remove(text) => Some(text.as_str()),
+        HunkLine::Context(text) | HunkLine::Remove(text) => Some(*text),
         HunkLine::Add(_) => None,
     });
     let Some(first) = old.next() else {

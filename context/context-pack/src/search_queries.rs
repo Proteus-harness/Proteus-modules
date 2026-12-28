@@ -8,17 +8,28 @@ std::thread_local! {
 // boundaries even if the cursor crossed multibyte punctuation.
 fn next_search_token<'a>(task: &'a str, cursor: &mut usize) -> Option<(&'a str, bool, bool)> {
     let bytes = task.as_bytes();
-    let start = *cursor
-        + bytes[*cursor..]
-            .iter()
-            .position(u8::is_ascii_alphanumeric)?;
-    let mut end = start;
+    let start = *cursor + next_word_start(&bytes[*cursor..])?;
+    let suffix = &bytes[start..];
+    // A pasted identifier or a long uninterrupted run needs no per-byte
+    // state changes as long as every byte is a lowercase ASCII letter.
+    // An ordinary short token or the first group with any other byte
+    // remains on the exact scalar classifier.
+    let lowercase_prefix = if suffix.len() >= 4096 && suffix[31].is_ascii_lowercase() {
+        lowercase_word_groups(suffix)
+    } else {
+        0
+    };
+    let mut end = start + lowercase_prefix;
+    #[cfg(test)]
+    CLASSIFIED.with(|count| count.set(count.get() + lowercase_prefix));
+
     let mut separator = false;
     let mut code_like = false;
     let mut has_digit = false;
     *cursor = bytes.len();
 
-    for (index, &byte) in bytes[start..].iter().enumerate() {
+    for (offset, &byte) in suffix[lowercase_prefix..].iter().enumerate() {
+        let index = lowercase_prefix + offset;
         match byte {
             b'a'..=b'z' => {}
             b'A'..=b'Z' => code_like = true,
@@ -40,6 +51,58 @@ fn next_search_token<'a>(task: &'a str, cursor: &mut usize) -> Option<(&'a str, 
         end = start + index + 1;
     }
     Some((&task[start..end], code_like, has_digit))
+}
+
+#[inline(never)]
+fn lowercase_word_groups(bytes: &[u8]) -> usize {
+    let (blocks, _) = bytes.as_chunks::<32>();
+    blocks
+        .iter()
+        .position(|block| {
+            !block
+                .iter()
+                .fold(true, |same, byte| same & byte.is_ascii_lowercase())
+        })
+        .unwrap_or(blocks.len())
+        * 32
+}
+
+fn next_word_start(bytes: &[u8]) -> Option<usize> {
+    // Real query terms are usually close to the cursor. Keep those and
+    // short tasks on the early-exit path before probing full blocks.
+    const SHORT_PREFIX: usize = 16;
+    let (prefix, remaining) = bytes.split_at(bytes.len().min(SHORT_PREFIX));
+    prefix
+        .iter()
+        .position(u8::is_ascii_alphanumeric)
+        .or_else(|| {
+            (!remaining.is_empty())
+                .then(|| word_start_in_blocks(remaining))?
+                .map(|index| SHORT_PREFIX + index)
+        })
+}
+
+#[inline(never)]
+fn word_start_in_blocks(bytes: &[u8]) -> Option<usize> {
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    for (index, block) in blocks.iter().enumerate() {
+        // These two unsigned byte ranges are exactly ASCII letters/digits.
+        // Once a group can contain a match, use the same scalar predicate
+        // for the first position. No UTF-8 scalar can contain an ASCII byte.
+        let has_start = block.iter().fold(false, |found, &byte| {
+            found | ((byte | 0x20).wrapping_sub(b'a') < 26) | (byte.wrapping_sub(b'0') < 10)
+        });
+        if has_start {
+            let offset = block
+                .iter()
+                .position(u8::is_ascii_alphanumeric)
+                .expect("group contains an ASCII word starter");
+            return Some(index * 32 + offset);
+        }
+    }
+    tail.iter()
+        .position(u8::is_ascii_alphanumeric)
+        .map(|offset| blocks.len() * 32 + offset)
 }
 
 pub(crate) fn extract_search_queries(task: &str) -> Vec<&str> {
@@ -86,6 +149,69 @@ const REPO_SEARCH_STOPWORDS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowercase_groups_stop_before_separators_uppercase_and_digits() {
+        for stop in [31, 32, 33, 64, 77, 512, 4_128] {
+            for byte in [b'A', b'7', b'_', b'-', b' ', b'.', 0xd0, 0xf0] {
+                let mut source = vec![b'a'; 4_256];
+                source[stop] = byte;
+                assert_eq!(lowercase_word_groups(&source), stop / 32 * 32);
+            }
+        }
+        let left = "x".repeat(4_300);
+        for (joined, expected) in [
+            (format!("{left}Z"), Some(format!("{left}Z"))),
+            (format!("{left}7"), None),
+            (format!("{left}-z"), Some(format!("{left}-z"))),
+            (format!("{left}__"), Some(left.clone())),
+            (format!("{left}🦀"), Some(left.clone())),
+        ] {
+            // A second word prevents the 80-scalar fallback from hiding
+            // a wrongly classified first token.
+            let task = format!("{joined} ZOOM");
+            let queries = extract_search_queries(&task);
+            let mut reference = Vec::new();
+            reference.extend(expected.as_deref());
+            reference.push("ZOOM");
+            assert_eq!(queries, reference);
+        }
+    }
+
+    #[test]
+    fn word_start_groups_match_the_scalar_predicate_for_every_byte() {
+        for len in [0, 15, 16, 17, 47, 48, 49, 80, 81, 143, 511, 512] {
+            let mut input = vec![b'_'; len];
+            assert_eq!(next_word_start(&input), None);
+            for first in [0, 15, 16, 17, 31, 32, 47, 48, 49, len.saturating_sub(1)] {
+                if first >= len {
+                    continue;
+                }
+                for byte in 0..=u8::MAX {
+                    input[first] = byte;
+                    assert_eq!(
+                        next_word_start(&input),
+                        byte.is_ascii_alphanumeric().then_some(first)
+                    );
+                }
+                input[first] = b'_';
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_search_preserves_unicode_fallback_and_late_ascii_tokens() {
+        let prose = "Разбор кода на русском; дополнительных строк нет. ".repeat(502);
+        assert_eq!(
+            extract_search_queries(&prose),
+            [&prose[..prose.char_indices().nth(80).unwrap().0]],
+        );
+        let task = format!("{prose} ～🦀 _LateCache_ 7 -- route path-id PACK");
+        assert_eq!(
+            extract_search_queries(&task),
+            ["LateCache", "route", "path-id", "PACK"]
+        );
+    }
 
     #[test]
     fn long_ascii_word_has_one_classification_pass() {

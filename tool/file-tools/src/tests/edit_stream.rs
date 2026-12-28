@@ -205,3 +205,31 @@ fn edit_file_counts_only_unsaved_single_byte_matches_in_large_utf8_files() {
         }
     }
 }
+
+#[test]
+fn large_single_ascii_substitutions_reuse_the_input_and_preserve_utf8() {
+    use crate::edit::MATERIALIZED_EDIT_BYTES;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("separators.txt");
+    let input = "Пример; retained 🦀; поля\0разделены\0\r\n".repeat(24_000);
+    for (old, new) in [(";", ","), ("\0", "\t"), ("\r", " ")] {
+        let want = input.replace(old, new);
+        let count = input.matches(old).count();
+        std::fs::write(&path, &input).unwrap();
+        MATERIALIZED_EDIT_BYTES.set(0);
+        let result = invoke(
+            &EditFileTool,
+            dir.path(),
+            json!({
+                "path": "separators.txt", "old_string": old, "new_string": new,
+                "replace_all": true
+            }),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["metadata"]["replacements"], count);
+        assert_eq!(result["metadata"]["bytes_written"], input.len());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+        assert_eq!(MATERIALIZED_EDIT_BYTES.get(), 0, "needle {old:?}");
+    }
+}

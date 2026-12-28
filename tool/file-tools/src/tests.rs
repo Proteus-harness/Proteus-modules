@@ -196,6 +196,30 @@ fn edit_file_replaces_unique_match() {
 }
 
 #[test]
+fn growing_wide_edits_resume_at_the_first_unsaved_match() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let path = dir.path().join("wide.txt");
+    let needle = "replace_🧭";
+    let replacement = "добавить содержимое";
+    let source = format!(
+        "{}{}end",
+        "x".repeat(512 * 1024),
+        "replace_🧭\r\n".repeat(35)
+    );
+    std::fs::write(&path, &source).unwrap();
+    let result = invoke(
+        &EditFileTool,
+        dir.path(),
+        json!({ "path": "wide.txt", "old_string": needle, "new_string": replacement, "replace_all": true }),
+    );
+    let expected = source.replace(needle, replacement);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["metadata"]["replacements"], 35);
+    assert_eq!(result["metadata"]["bytes_written"], expected.len());
+    assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+}
+
+#[test]
 fn edit_file_requires_unique_match_unless_replace_all() {
     let dir = tempfile::tempdir().expect("workspace");
     std::fs::write(dir.path().join("dup.txt"), "x\nx\n").expect("file");

@@ -55,6 +55,38 @@ struct Row<'a, 'needle>(&'a RecallMatcher<'needle>);
 #[serde(transparent)]
 struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
 
+// JSON with escapes calls visit_str with the decoder's scratch. Look for
+// the query while that scratch is borrowed; only a hit needs its own text.
+struct MatchingText<'a, 'needle>(&'a RecallMatcher<'needle>);
+
+impl<'de> DeserializeSeed<'de> for MatchingText<'_, '_> {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
+        decoder.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MatchingText<'_, '_> {
+    type Value = Option<Cow<'de, str>>;
+
+    fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str("a string")
+    }
+
+    fn visit_borrowed_str<E: Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        Ok(self.0.matches(value).then_some(Cow::Borrowed(value)))
+    }
+
+    fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(self.0.matches(value).then(|| Cow::Owned(value.to_owned())))
+    }
+
+    fn visit_string<E: Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(self.0.matches(&value).then_some(Cow::Owned(value)))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(field_identifier, rename_all = "snake_case")]
 enum Key {
@@ -74,21 +106,19 @@ impl<'de> Visitor<'de> for Row<'_, '_> {
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut kind = None;
+        // Outer Some records presence, even when the decoded text did not match.
         let mut content = None;
-        let mut matched = None;
         let mut metadata = None;
         while let Some(field) = map.next_key()? {
             match field {
                 Key::Kind if kind.is_none() => kind = Some(map.next_value::<Text>()?.0),
                 Key::Content if content.is_none() => {
-                    let text = map.next_value::<Text>()?.0;
-                    matched = Some(self.0.matches(&text));
-                    content = Some(text);
+                    content = Some(map.next_value_seed(MatchingText(self.0))?);
                 }
                 // Our writer puts content before metadata. Imported rows may
                 // put metadata first; decode normally until the match is known.
                 Key::Metadata if metadata.is_none() => {
-                    metadata = Some(if matched == Some(false) {
+                    metadata = Some(if matches!(content, Some(None)) {
                         map.next_value_seed(Validate)?;
                         None
                     } else {
@@ -106,11 +136,9 @@ impl<'de> Visitor<'de> for Row<'_, '_> {
         let kind = kind.ok_or_else(|| M::Error::missing_field("kind"))?;
         let content = content.ok_or_else(|| M::Error::missing_field("content"))?;
         let metadata = metadata.ok_or_else(|| M::Error::missing_field("metadata"))?;
-        Ok(metadata.and_then(|meta| {
-            matched
-                .is_some_and(|m| m)
-                .then(|| MemoryItem::new(kind, content, meta))
-        }))
+        Ok(content
+            .zip(metadata)
+            .map(|(text, meta)| MemoryItem::new(kind, text, meta)))
     }
 }
 
@@ -210,6 +238,46 @@ mod tests {
                     recall_line(row, &RecallMatcher::new(query)).map_err(|error| error.to_string());
                 assert_eq!(actual, expected, "{row}, query={query:?}");
             }
+        }
+    }
+
+    #[test]
+    fn escaped_note_matching_uses_the_decoded_text_without_changing_errors() {
+        let body = "Заметка: «цитата»\"\n\t\0🦀 AND ".repeat(4096) + "trailing";
+        let item = MemoryItem::new("fact", &body, serde_json::json!({"norm":[7,true]}));
+        let line = serde_json::to_string(&item).unwrap();
+        for query in [
+            "",
+            "quote",
+            "\n\t\0🦀",
+            "AND trailing",
+            "\\n",
+            "trailing",
+            "not present",
+        ] {
+            assert_eq!(
+                project(&line, &RecallMatcher::new(query)).unwrap(),
+                body.contains(query).then(|| item.clone())
+            );
+        }
+
+        // A miss still parses the complete row, including metadata and
+        // duplicate fields; the ordinary parser still owns the diagnostics.
+        let content = serde_json::to_string(&body).unwrap();
+        for tail in [
+            r#" "metadata":{"invalid":[1e999]}}"#,
+            r#" "metadata":"\ud800"}"#,
+            r#" "metadata":null,"content":"second"}"#,
+            r#" "unrelated":true}"#,
+        ] {
+            let malformed = format!(r#"{{"kind":"fact","content":{content},{tail}"#);
+            let expected = serde_json::from_str::<MemoryItem>(&malformed)
+                .unwrap_err()
+                .to_string();
+            let actual = recall_line(&malformed, &RecallMatcher::new("absent"))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(actual, expected);
         }
     }
 
