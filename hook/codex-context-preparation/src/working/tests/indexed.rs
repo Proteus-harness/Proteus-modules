@@ -731,3 +731,140 @@ fn small_additions_batch_only_the_restart_hint_not_the_visible_edit() {
     let _ = send(&session, &cache, &rows);
     assert_eq!(persisted(), 545, "an explicit restore must drop its hint");
 }
+
+#[test]
+fn restart_with_a_pending_edit_reuses_only_accepted_groups() {
+    let plain = Session::new();
+    let indexed = Session::new();
+    let mut rows = vec![CanonicalMessage::text(MessageRole::User, "anchor")];
+    rows.push(hidden_item());
+    rows.extend(exchange("old", &"archived\n".repeat(32_768)));
+    rows.push(hidden_item());
+    rows.extend(exchange("new", "следующий ответ 🦀"));
+    rows.push(CanonicalMessage::text(MessageRole::User, "continue"));
+    let ids: Vec<_> = blocks::scan(&rows).into_iter().map(|b| b.id).collect();
+    assert_eq!(ids.len(), 2);
+    for session in [&plain, &indexed] {
+        seed(session, &ids[..1], false);
+        let _ = send(session, &index::Cache::default(), &rows);
+        session.edit(|m| m["exclude"] = json!(ids));
+    }
+    let cache = index::Cache::default();
+    let plan = cache
+        .select(&indexed.path(""), "abc", &query(&rows))
+        .unwrap();
+    assert_eq!(plan.hidden.as_slice(), &[1..4]);
+    let reduced = refs(&rows, &plan);
+    let archive = format!("archive/blocks/{}.txt", ids[1]);
+    assert!(!indexed.path(&archive).exists());
+    assert_eq!(indexed.json("last-good.json")["exclude"], json!(ids[..1]));
+    let full = index::Cache::default();
+    let end = rows.len() - 1;
+    assert_eq!(
+        before(&plain, &full, &rows[..end], 64_000),
+        before(&indexed, &cache, &reduced[..end], 64_000)
+    );
+    assert_eq!(indexed.json("last-good.json")["exclude"], json!(ids));
+    assert_eq!(
+        fs::read(indexed.path(&archive)).unwrap(),
+        fs::read(plain.path(&archive)).unwrap()
+    );
+    same_projection(send(&plain, &full, &rows), send(&indexed, &cache, &reduced));
+    for path in [
+        "index.jsonl",
+        "meter.json",
+        "last-good.json",
+        "work/memory.json",
+    ] {
+        assert_eq!(
+            fs::read(indexed.path(path)).unwrap(),
+            fs::read(plain.path(path)).unwrap()
+        );
+    }
+    assert_eq!(
+        cache
+            .select(&indexed.path(""), "abc", &query(&rows))
+            .unwrap()
+            .hidden,
+        [1..4, 4..7]
+    );
+}
+
+#[test]
+fn pending_edit_is_rechecked_before_committing_any_archive() {
+    let session = Session::new();
+    let rows = conversation();
+    let ids: Vec<_> = blocks::scan(&rows).into_iter().map(|b| b.id).collect();
+    assert_eq!(ids.len(), 2);
+    seed(&session, &ids[..1], false);
+    let _ = send(&session, &index::Cache::default(), &rows);
+    let good = session.json("last-good.json");
+    session.edit(|m| m["exclude"] = json!(ids));
+    let cache = index::Cache::default();
+    let plan = cache
+        .select(&session.path(""), "abc", &query(&rows))
+        .unwrap();
+    assert_eq!(plan.hidden.as_slice(), &[1..3]);
+    let reduced = refs(&rows, &plan);
+    // The user restores the one group represented by references after selection.
+    session.edit(|m| m["exclude"] = json!(ids[1..]));
+    let draft = session.json("work/memory.json");
+    assert_eq!(
+        before(&session, &cache, &reduced[..4], 64_000),
+        HookResponse::RequireHistory
+    );
+    assert_eq!(
+        send(&session, &cache, &reduced),
+        HookResponse::RequireHistory
+    );
+    assert_eq!(session.json("last-good.json"), good);
+    assert_eq!(session.json("work/memory.json"), draft);
+    let archive = session.path(&format!("archive/blocks/{}.txt", ids[1]));
+    assert!(!archive.exists());
+    let _ = send(&session, &cache, &rows);
+    assert!(archive.is_file());
+    assert_eq!(session.json("last-good.json")["exclude"], json!(ids[1..]));
+}
+
+#[test]
+fn pending_edit_uses_total_archive_bytes_and_rows_or_requests_bounded_pages() {
+    let session = Session::new();
+    let mut rows = conversation();
+    rows.insert(4, CanonicalMessage::text(MessageRole::Assistant, "another"));
+    let ids: Vec<_> = blocks::scan(&rows).into_iter().map(|b| b.id).collect();
+    assert_eq!(ids.len(), 3);
+    seed(&session, &ids[..1], false);
+    let _ = send(&session, &index::Cache::default(), &rows);
+    session.edit(|m| m["exclude"] = json!(ids));
+    let q = query(&rows);
+    let select = |last: Value| {
+        let first = json!({"id": ids[0]}); // Already accepted: no estimate needed.
+        let second = json!({"id": ids[1], "bytes": 32768, "first": 2, "end": 66});
+        let path = session.path("index.jsonl");
+        fs::write(path, format!("{first}\n{second}\n{last}\n")).unwrap();
+        index::Cache::default()
+            .select(&session.path(""), "abc", &q)
+            .unwrap()
+            .hidden
+    };
+    let at_limit =
+        json!({"id": ids[2], "bytes": 32768, "first": 66, "end": 130, "visibleBytes": 0});
+    assert_eq!(select(at_limit.clone()).as_slice(), &[1..3]);
+    for (field, value) in [
+        ("bytes", json!(32769)),
+        ("end", json!(131)),
+        ("end", json!(1)),
+        ("bytes", json!("invalid")),
+    ] {
+        let mut line = at_limit.clone();
+        line[field] = value;
+        assert!(select(line).is_empty());
+    }
+    assert!(select(json!({"id": ids[2]})).is_empty());
+    // Legacy entries are still published; they only lack size hints.
+    let cache = index::Cache::default();
+    let plan = cold(&session, &cache, &rows, 1);
+    assert_eq!(plan.hidden.len(), 3);
+    let _ = send(&session, &cache, &refs(&rows, &plan));
+    assert_eq!(session.json("last-good.json")["exclude"], json!(ids));
+}

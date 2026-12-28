@@ -158,7 +158,11 @@ impl Cache {
         if !(2..=MAX_ROWS).contains(&rows.len()) {
             return None;
         }
-        let (excluded, accepted) = Store::candidates(path, session)?;
+        let store::Candidates {
+            excluded,
+            accepted,
+            needs_staging,
+        } = Store::candidates(path, session)?;
         let index = if let Some(index) = self.get(path) {
             index
         } else if let Some(restored) = restart::load(path, session) {
@@ -202,17 +206,17 @@ impl Cache {
             // anchor without forcing all adjacent archived bodies back in.
             hidden.push(i..end);
         }
-        // Non-local receipts cannot be cached. If all reusable entries
-        // matched and nothing needs staging, pass just those other bodies
-        // through the normal scan instead of priming the whole archive.
-        let reusable_subset = !hidden.is_empty()
-            && matched.len() == index.entries.len()
-            && excluded.is_subset(&accepted);
+        // When all cached entries match, non-local receipts and a small
+        // pending edit can travel as ordinary bodies. Only the verified,
+        // accepted groups above become references. Scan::plan rechecks the
+        // draft under lock and Store::commit archives additions from originals.
+        let reusable_subset =
+            !hidden.is_empty() && matched.len() == index.entries.len() && !needs_staging;
         if !reusable_subset
             && matched.len() != excluded.len()
             && index.primed != Some((query.attribution, query.revision))
         {
-            // A new draft needs its original archive, even on the first turn.
+            // Keep large or unknown additions on the bounded page path.
             // Only a complete, verified stream may replace the active index.
             *self.building.lock().ok()? =
                 Some(prime::Builder::new(path, query, excluded, accepted));

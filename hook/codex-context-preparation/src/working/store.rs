@@ -59,6 +59,32 @@ impl Memory {
     }
 }
 
+pub(super) struct Candidates {
+    pub excluded: HashSet<String>,
+    pub accepted: HashSet<String>,
+    pub needs_staging: bool,
+}
+
+// A restart can carry a few newly excluded originals in the normal invocation
+// instead of priming *every* row. Published sizes only choose the transport;
+// they never prove membership or replace the locked, full draft check.
+const PENDING_BUDGET: (usize, usize) = (128, 64 * 1024);
+
+fn charge_pending((rows, bytes): (usize, usize), line: &str) -> Option<(usize, usize)> {
+    #[derive(Deserialize)]
+    struct Size {
+        first: usize,
+        end: usize,
+        bytes: usize,
+    }
+    let size: Size = serde_json::from_str(line).ok()?;
+    let count = size.end.checked_sub(size.first)?;
+    if count == 0 || size.bytes == 0 {
+        return None;
+    }
+    Some((rows.checked_sub(count)?, bytes.checked_sub(size.bytes)?))
+}
+
 pub(super) struct Store {
     path: PathBuf,
     _lock: File,
@@ -152,33 +178,42 @@ impl Store {
 
     // Prime only previously published IDs. The live scan still has to check
     // eligibility and re-read the actual draft under the store lock.
-    pub fn candidates(path: &Path, session: &str) -> Option<(HashSet<String>, HashSet<String>)> {
+    pub fn candidates(path: &Path, session: &str) -> Option<Candidates> {
         let good = read_memory(&path.join(GOOD)).ok()??;
         if !good.valid(session) {
             return None;
         }
         let draft = read_memory(&path.join(DRAFT)).ok().flatten();
-        let exclude = match draft {
-            Some(m)
-                if m.valid(session)
-                    && m.revision == good.revision
-                    && (m.exclude == good.exclude
-                        || m.exclude.is_empty()
-                        || Self::published(
-                            path,
-                            m.exclude.iter().map(String::as_str).collect(),
-                        )
-                        .unwrap_or(false)) =>
-            {
-                m.exclude
+        let changed = draft.filter(|m| {
+            m.valid(session) && m.revision == good.revision && m.exclude != good.exclude
+        });
+        let accepted: HashSet<_> = good.exclude.into_iter().collect();
+        let (excluded, needs_staging) = if let Some(draft) = changed {
+            if draft.exclude.is_empty() {
+                return None;
             }
-            _ => good.exclude.clone(),
+            let requested = draft.exclude.iter().map(String::as_str).collect();
+            // Without any prior acceptance there is no reusable subset.
+            let mut budget = (!accepted.is_empty()).then_some(PENDING_BUDGET);
+            let published = Self::published(path, requested, |id, line| {
+                if let Some(left) = budget
+                    && !accepted.contains(id)
+                {
+                    budget = charge_pending(left, line);
+                }
+            });
+            if published.unwrap_or(false) {
+                (draft.exclude.into_iter().collect(), budget.is_none())
+            } else {
+                (accepted.clone(), false)
+            }
+        } else {
+            (accepted.clone(), false)
         };
-        (!exclude.is_empty()).then(|| {
-            (
-                exclude.into_iter().collect(),
-                good.exclude.into_iter().collect(),
-            )
+        (!excluded.is_empty()).then_some(Candidates {
+            excluded,
+            accepted,
+            needs_staging,
         })
     }
 
@@ -266,18 +301,25 @@ impl Store {
         {
             return Ok(false);
         }
-        Self::published(&self.path, requested)
+        Self::published(&self.path, requested, |_, _| {})
     }
 
-    fn published(path: &Path, mut requested: HashSet<&str>) -> io::Result<bool> {
+    fn published(
+        path: &Path,
+        mut requested: HashSet<&str>,
+        mut matched: impl FnMut(&str, &str),
+    ) -> io::Result<bool> {
         #[derive(Deserialize)]
         struct Entry {
             id: String,
         }
         let index = regular(&path.join(INDEX), false)?;
         for line in BufReader::new(index).lines() {
-            let entry: Entry = serde_json::from_str(&line?)?;
-            requested.remove(entry.id.as_str());
+            let line = line?;
+            let entry: Entry = serde_json::from_str(&line)?;
+            if requested.remove(entry.id.as_str()) {
+                matched(&entry.id, &line);
+            }
             if requested.is_empty() {
                 break;
             }
