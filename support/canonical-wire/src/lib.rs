@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use proteus_contracts::{
     domain::{ToolCall, ToolContent, ToolResult},
-    model_standard::{CanonicalMessage, CanonicalPart, ContentPart},
+    model_standard::{CanonicalMessage, CanonicalPart, ContentPart, MessageParts},
 };
 use serde_json::Value;
 use std::mem;
@@ -287,14 +287,23 @@ pub fn restore_messages(
     let serialized_messages = slot_at(envelope, path)
         .and_then(Value::as_array_mut)
         .context(missing)?;
+    if messages.is_empty() {
+        *serialized_messages = Vec::new();
+        return Ok(());
+    }
+    // Reuse one empty backing page for DTO serialization instead of
+    // allocating an empty MessageParts for every row. The real parts still
+    // move into the existing per-row wire projection after the shell.
+    let mut empty = MessageParts::default();
     // Map directly from the owned vector so the collector can reuse its
     // allocation. Box the result to discard spare input capacity before enqueueing it.
     *serialized_messages = messages
         .into_iter()
         .map(|mut message| {
-            let parts = mem::take(&mut message.parts);
-            let mut value = serde_json::to_value(message)?;
-            restore_parts(&mut value, parts.into())?;
+            mem::swap(&mut empty, &mut message.parts);
+            let mut value = serde_json::to_value(&message)?;
+            mem::swap(&mut empty, &mut message.parts);
+            restore_parts(&mut value, message.parts.into())?;
             Ok(value)
         })
         .collect::<Result<Box<[_]>>>()?
@@ -596,4 +605,34 @@ fn structured_tool_walk_does_not_scan_past_the_bound_or_skip_direct_leaves() {
         deep = Value::Array(vec![deep]);
     }
     assert!(CompactJsonText::take_tool_content(&mut deep).is_none());
+}
+
+#[test]
+fn message_shell_reuse_keeps_distinct_shared_and_empty_parts() {
+    use proteus_contracts::model_standard::{HistoryPages, MessageRole};
+
+    let mut rows = vec![
+        CanonicalMessage::text(MessageRole::Assistant, "старое 🦀".repeat(210_000)),
+        CanonicalMessage::text(MessageRole::User, "second row"),
+        CanonicalMessage::new(MessageRole::Assistant, Vec::new()),
+    ];
+    assert!(HistoryPages::default().evict(&mut rows).unwrap() > 0);
+    assert!(rows[0].parts.is_cold());
+    let retained = rows[0].clone();
+    let old_parts = retained.parts.with_parts(|parts| parts.to_vec());
+    let expected = serde_json::to_value(&rows).unwrap();
+
+    let mut envelope = serde_json::json!({"messages":["replace me"],"other":true});
+    restore_messages(&mut envelope, (rows, &["messages"], "missing")).unwrap();
+    assert_eq!(envelope["messages"], expected);
+    assert_eq!(
+        serde_json::to_vec(&envelope["messages"]).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    assert_eq!(envelope["other"], true);
+    assert_eq!(retained.parts.with_parts(|parts| parts.to_vec()), old_parts);
+    assert!(retained.parts.is_cold());
+
+    restore_messages(&mut envelope, (Vec::new(), &["messages"], "missing")).unwrap();
+    assert_eq!(envelope["messages"], serde_json::json!([]));
 }

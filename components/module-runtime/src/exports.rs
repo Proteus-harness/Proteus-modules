@@ -29,7 +29,7 @@ use proteus_module_sdk::hosts::{
 };
 use serde_json::Value;
 
-use crate::{registry::CollectedModules, slots};
+use crate::{NativeContextBuild, NativeToolInvoke, registry::CollectedModules, slots};
 
 mod context_chunks_wire;
 mod history_runs;
@@ -62,9 +62,13 @@ enum BoundExport {
     Tool {
         tools: Vec<ToolModuleObject>,
         catalog: ToolCatalog,
+        native: Option<NativeToolInvoke>,
     },
     Policy(Option<PolicyModuleObject>),
-    Context(Option<ContextBuilderModuleObject>),
+    Context {
+        legacy: Option<ContextBuilderModuleObject>,
+        native: Option<NativeContextBuild>,
+    },
     ContextProvider(Option<ContextProviderModuleObject>),
     Workflow(Option<WorkflowModuleObject>),
     Unsupported,
@@ -123,10 +127,17 @@ impl ModuleExport {
             slots::TOOL => {
                 let tools = std::mem::take(&mut modules.tools);
                 let catalog = ToolCatalog::new(&tools);
-                BoundExport::Tool { tools, catalog }
+                BoundExport::Tool {
+                    tools,
+                    catalog,
+                    native: None,
+                }
             }
             slots::POLICY => BoundExport::Policy(modules.policies.remove(id)),
-            slots::CONTEXT => BoundExport::Context(modules.contexts.remove(id)),
+            slots::CONTEXT => BoundExport::Context {
+                legacy: modules.contexts.remove(id),
+                native: None,
+            },
             slots::CONTEXT_PROVIDER => {
                 BoundExport::ContextProvider(modules.context_providers.remove(id))
             }
@@ -148,6 +159,21 @@ impl ModuleExport {
             },
             config_schema,
         })
+    }
+
+    pub(super) fn with_native_context(mut self, build: NativeContextBuild) -> Self {
+        if let BoundExport::Context { native, .. } = &mut self.module.selected {
+            *native = Some(build);
+        }
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_native_tool(mut self, invoke: NativeToolInvoke) -> Self {
+        if let BoundExport::Tool { native, .. } = &mut self.module.selected {
+            *native = Some(invoke);
+        }
+        self
     }
 
     pub(super) fn into_stock<const SLOTS: u8>(self) -> StockExport<SLOTS> {
@@ -240,14 +266,18 @@ impl BoundModule {
             BoundExport::Model(model) if SLOTS & slots::MODEL != 0 => {
                 self.model(model.as_deref(), method, params, bridge)
             }
-            BoundExport::Tool { tools, catalog } if SLOTS & slots::TOOL != 0 => {
-                self.tool(tools, catalog, method, params, bridge)
+            BoundExport::Tool {
+                tools,
+                catalog,
+                native,
+            } if SLOTS & slots::TOOL != 0 => {
+                self.tool(tools, catalog, *native, method, params, bridge)
             }
             BoundExport::Policy(policy) if SLOTS & slots::POLICY != 0 => {
                 self.policy(policy.as_deref(), method, params, bridge)
             }
-            BoundExport::Context(builder) if SLOTS & slots::CONTEXT != 0 => {
-                self.context(builder.as_deref(), params, bridge)
+            BoundExport::Context { legacy, native } if SLOTS & slots::CONTEXT != 0 => {
+                self.context(legacy.as_deref(), *native, params, bridge)
             }
             BoundExport::ContextProvider(provider) if SLOTS & slots::CONTEXT_PROVIDER != 0 => {
                 self.context_provider(provider.as_deref(), method, params, bridge)
@@ -336,6 +366,7 @@ impl BoundModule {
         &self,
         tools: &[ToolModuleObject],
         catalog: &ToolCatalog,
+        native: Option<NativeToolInvoke>,
         method: &str,
         params: Value,
         bridge: &HostBridge,
@@ -366,6 +397,9 @@ impl BoundModule {
                     .index(&input.call.name)
                     .ok_or_else(|| anyhow!("tool module does not provide {}", input.call.name))?;
                 let tool = &tools[index];
+                if let Some(output) = native.and_then(|invoke| invoke(&input)) {
+                    return finish_legacy_json::<ToolResult>(output?);
+                }
                 let call_json = serde_json::to_string(&input.call)?;
                 // Legacy tools own their JSON arguments and may decode them
                 // into a large write/edit payload. Do not keep our typed
@@ -521,16 +555,27 @@ impl BoundModule {
     fn context(
         &self,
         builder: Option<&dyn ContextBuilderModule>,
+        native: Option<NativeContextBuild>,
         params: Value,
         bridge: &HostBridge,
     ) -> Result<Value> {
         let input: ProcessContextInput = decode(params)?;
         let builder = builder.ok_or_else(|| anyhow!("context module was not registered"))?;
-        let input_json = serde_json::to_string(&ContextBuilderModuleInput {
+        let input = ContextBuilderModuleInput {
             task: input.task,
             attribution: input.attribution,
             config: self.binding.module_config.clone(),
-        })?;
+        };
+        if let Some(build) = native {
+            let result = build(
+                &self.binding.module_id,
+                input,
+                &mut ContextHostBridge(bridge.clone()),
+            )?;
+            return encode(ProcessModuleResponse::new(result));
+        }
+        let input_json = serde_json::to_string(&input)?;
+        drop(input);
         let mut host = ContextHostBridge(bridge.clone());
         let output = builder.build_json(input_json, &mut host)?;
         finish_legacy_json::<ContextBundle>(output)

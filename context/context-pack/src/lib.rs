@@ -52,10 +52,24 @@ impl ContextBuilderModule for ContextBuilder {
         input_json: String,
         host: &mut ContextBuilderModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
+        let input = serde_json::from_str(&input_json)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+        drop(input_json);
+        let bundle = self.build(input, host)?;
+        serde_json::to_string(&bundle).map_err(|error| ProcessModuleError::new(error.to_string()))
+    }
+}
+
+impl ContextBuilder {
+    fn build(
+        &self,
+        input: ContextBuilderModuleInput,
+        host: &mut ContextBuilderModuleHostMut<'_>,
+    ) -> Result<ContextBundle, ProcessModuleError> {
         match self {
-            Self::Simple => build_json(input_json, host, build_simple_context),
-            Self::RepoAware => build_json(input_json, host, build_repo_aware_context),
-            Self::Codex => build_json(input_json, host, build_codex_context),
+            Self::Simple => build_typed(input, host, build_simple_context),
+            Self::RepoAware => build_typed(input, host, build_repo_aware_context),
+            Self::Codex => build_typed(input, host, build_codex_context),
         }
     }
 }
@@ -479,33 +493,51 @@ fn config_or_default<T: DeserializeOwned>(value: Value) -> serde_json::Result<T>
     })
 }
 
-fn build_json<T: DeserializeOwned>(
-    input_json: String,
+fn build_typed<T: DeserializeOwned>(
+    input: ContextBuilderModuleInput,
     host: &mut ContextBuilderModuleHostMut<'_>,
     build: impl FnOnce(
         AgentTask,
         &mut ContextBuilderModuleHostMut<'_>,
         T,
     ) -> anyhow::Result<ContextBundle>,
-) -> Result<String, ProcessModuleError> {
+) -> Result<ContextBundle, ProcessModuleError> {
     (|| -> anyhow::Result<_> {
-        let ContextBuilderModuleInput { task, config, .. } = serde_json::from_str(&input_json)?;
-        drop(input_json);
+        let ContextBuilderModuleInput { task, config, .. } = input;
         let config = config_or_default(config)?;
         check_context_cancelled(host)?;
         let bundle = build(task, host, config)?;
         check_context_cancelled(host)?;
-        Ok(serde_json::to_string(&bundle)?)
+        Ok(bundle)
     })()
     .map_err(|error| ProcessModuleError::new(error.to_string()))
 }
 
-pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
-    for (id, builder) in [
+fn builders() -> [(&'static str, ContextBuilder); 3] {
+    [
         (SIMPLE_MODULE_ID, ContextBuilder::Simple),
         (REPO_AWARE_MODULE_ID, ContextBuilder::RepoAware),
         (CODEX_CONTEXT_MODULE_ID, ContextBuilder::Codex),
-    ] {
+    ]
+}
+
+// The registry continues to provide the legacy SDK adapter. The stock
+// process worker can call this same implementation with the decoded DTO.
+#[doc(hidden)]
+pub fn build_native(
+    module_id: &str,
+    input: ContextBuilderModuleInput,
+    host: &mut ContextBuilderModuleHostMut<'_>,
+) -> Result<ContextBundle, ProcessModuleError> {
+    let (_, builder) = builders()
+        .into_iter()
+        .find(|(id, _)| *id == module_id)
+        .ok_or_else(|| ProcessModuleError::new("context module was not registered"))?;
+    builder.build(input, host)
+}
+
+pub fn register_modules(registry: &mut dyn ModuleRegistry) -> Result<(), ProcessModuleError> {
+    for (id, builder) in builders() {
         let builder: ContextBuilderModuleObject = Box::new(builder);
         registry.register_context(id.into(), builder)?;
     }

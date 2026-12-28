@@ -33,6 +33,9 @@ mod write;
 
 use proteus_contracts::process_module::{ModuleRegistry, ProcessModuleError, ToolModuleObject};
 
+#[doc(hidden)]
+pub use write::native_invoke;
+
 use crate::{
     edit::EditFileTool, find::FindFilesTool, list::ListDirTool, read::ReadFileTool,
     read_many::ReadManyFilesTool, search::GrepTool, write::WriteFileTool,

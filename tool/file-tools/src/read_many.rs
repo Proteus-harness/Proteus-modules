@@ -337,7 +337,7 @@ fn reserve_certain_numbered_growth(output: &mut String, text_len: usize, budget:
 fn append_line_numbers(output: &mut String, text: &str, mut remaining: usize) -> bool {
     reserve_certain_numbered_growth(output, text.len(), remaining);
     let mut number = itoa::Buffer::new();
-    for (index, line) in text.lines().enumerate() {
+    for (index, line) in numbered_lines(text).enumerate() {
         let separator = if index == 0 { "" } else { "\n" };
         let digits = number.format(index + 1);
         let size = separator.len() + digits.len() + 1 + line.len();
@@ -362,6 +362,31 @@ fn append_line_numbers(output: &mut String, text: &str, mut remaining: usize) ->
         }
     }
     false
+}
+
+// A LF ends one valid UTF-8 line. CRLF removes only that preceding CR;
+// a bare carriage return in the final unterminated line is content.
+fn numbered_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    let tail = (!text.is_empty() && !text.ends_with('\n')).then_some(text.len());
+    memchr::memchr_iter(b'\n', text.as_bytes())
+        .chain(tail)
+        .map(move |end| {
+            let line = &text[start..end];
+            start = end + 1;
+            if end < text.len() {
+                line.strip_suffix('\r').unwrap_or(line)
+            } else {
+                line
+            }
+        })
+}
+
+#[test]
+fn numbered_line_iteration_keeps_bare_cr_and_empty_tail_rules() {
+    for text in ["", "\n", "\r", "\r\r\n", "a\n\n", "я\r🦀\r\n\n尾\r"] {
+        assert!(numbered_lines(text).eq(text.lines()), "input {text:?}");
+    }
 }
 
 #[test]

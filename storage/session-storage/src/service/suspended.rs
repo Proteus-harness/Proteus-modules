@@ -159,6 +159,71 @@ impl StagedFold {
         Self::capture_bounded(dir, fold, CONVERSATION_BYTES)
     }
 
+    // This is only a lower bound on the existing anonymous file size.
+    // The writer's budget, serializer and all journal verification stay put.
+    #[cfg(all(unix, feature = "private-conversation"))]
+    #[inline(never)]
+    pub(super) fn conversation_cannot_fit(fold: &Fold) -> bool {
+        use proteus_contracts::model_standard::{CanonicalMessage, ContentPart, MessageRole};
+        const LIMIT: usize = CONVERSATION_BYTES;
+        const MAX_REMAINING: usize = LIMIT / 4;
+        const OVERFLOW: &str = "suspended writer lower bound exceeded";
+        let history = fold.validation.history();
+        // Small/ordinary and oversized paged admissions follow their prior routes.
+        if history.len() < 8192 || fold.payload_at_least(LIMIT) {
+            return false;
+        }
+        let user = CanonicalMessage::text(MessageRole::User, "");
+        let assistant = CanonicalMessage::text(MessageRole::Assistant, "");
+        let (Ok(user_bytes), Ok(assistant_bytes)) = (
+            crate::io::compact_json_len(&user),
+            crate::io::compact_json_len(&assistant),
+        ) else {
+            return false;
+        };
+        let mut body = 0usize;
+        for row in history {
+            if row.phase.is_some()
+                || row.name.is_some()
+                || row.tool_call_id.is_some()
+                || !row.metadata.is_null()
+                || row.parts.is_cold()
+                || row.parts.len() != 1
+            {
+                return false;
+            }
+            let (unit, shell_bytes) = match row.role {
+                MessageRole::User => (&user.parts[0], user_bytes),
+                MessageRole::Assistant => (&assistant.parts[0], assistant_bytes),
+                _ => return false,
+            };
+            let part = &row.parts[0];
+            let ContentPart::Text { text } = &part.payload else {
+                return false;
+            };
+            if part.provenance != unit.provenance || part.scope != unit.scope {
+                return false;
+            }
+            // IDs and the fixed shell have the same encoding length; JSON
+            // string escaping can only increase the raw UTF-8 byte length.
+            body = body
+                .saturating_add(shell_bytes)
+                .saturating_add(text.len())
+                .saturating_add(1);
+        }
+        let remaining = LIMIT.saturating_sub(body - 1);
+        if remaining > MAX_REMAINING {
+            return false;
+        }
+        // This clone stays detached and is never applied or published.
+        // Its Serde form is the same validator with an empty history array;
+        // all omitted outer Fold fields only increase the staging bytes.
+        let metadata = fold.validation.checkpoint_suffix(history.len());
+        let sink = crate::io::limited_writer(std::io::sink(), remaining, OVERFLOW);
+        serde_json::to_writer(sink, &metadata)
+            .is_err_and(|error| error.is_io() && error.to_string() == OVERFLOW)
+    }
+
     fn capture_bounded(dir: &Path, fold: &Fold, limit: usize) -> Option<Self> {
         if fold.payload_at_least(limit) {
             return None;

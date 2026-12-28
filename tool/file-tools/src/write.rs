@@ -2,7 +2,11 @@
 
 use std::{io::Write, path::Path};
 
-use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut};
+use proteus_contracts::{
+    contracts::ProcessToolInvokeInput,
+    domain::ToolCallSurface,
+    process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut},
+};
 use serde_json::json;
 
 use crate::util::{
@@ -56,35 +60,69 @@ impl ToolModule for WriteFileTool {
             Ok(c) => c,
             Err(e) => return err_result(&call.id, &call.name, e),
         };
-        let cwd_path = context.cwd.as_path();
-        let mut target = match workspace_file_for_atomic_write(cwd_path, Path::new(path_str)) {
-            Ok(p) => p,
-            Err(e) => return err_result(&call.id, &call.name, e),
-        };
-
-        let written_path = target.path().to_path_buf();
-        let bytes_written = content.len();
-        if let Err(e) = target.write_all(content.as_bytes()) {
-            return err_result(
-                &call.id,
-                &call.name,
-                format!("failed to write {}: {e}", written_path.display()),
-            );
-        }
-
-        if let Err(error) = target.commit() {
-            return err_result(&call.id, &call.name, error);
-        }
-
-        let metadata = json!({
-            "path": written_path.display().to_string(),
-            "bytes_written": bytes_written,
-        });
-        ok_result(
-            &call.id,
-            &call.name,
-            format!("Wrote {bytes_written} bytes to {}", written_path.display()),
-            metadata,
-        )
+        write_content(&call.id, &call.name, &context.cwd, path_str, content)
     }
+}
+
+/// Reuse the decoded strings for the canonical form. Other tools, opaque
+/// arguments and nonstandard calls still use the existing tool adapter.
+pub fn native_invoke(input: &ProcessToolInvokeInput) -> Option<Result<String, ProcessModuleError>> {
+    let call = &input.call;
+    if call.name != "write_file"
+        || call.surface != ToolCallSurface::Function
+        || call.raw_arguments.is_some()
+    {
+        return None;
+    }
+    let args = call.args.as_object()?;
+    if args.len() != 2 {
+        return None;
+    }
+    let path_str = args.get("path")?.as_str()?;
+    let content = args.get("content")?.as_str()?;
+    Some(write_content(
+        call.id.as_str(),
+        &call.name,
+        &input.cwd,
+        path_str,
+        content,
+    ))
+}
+
+fn write_content(
+    id: &str,
+    name: &str,
+    cwd: &Path,
+    path_str: &str,
+    content: &str,
+) -> Result<String, ProcessModuleError> {
+    let mut target = match workspace_file_for_atomic_write(cwd, Path::new(path_str)) {
+        Ok(p) => p,
+        Err(e) => return err_result(id, name, e),
+    };
+
+    let written_path = target.path().to_path_buf();
+    let bytes_written = content.len();
+    if let Err(e) = target.write_all(content.as_bytes()) {
+        return err_result(
+            id,
+            name,
+            format!("failed to write {}: {e}", written_path.display()),
+        );
+    }
+
+    if let Err(error) = target.commit() {
+        return err_result(id, name, error);
+    }
+
+    let metadata = json!({
+        "path": written_path.display().to_string(),
+        "bytes_written": bytes_written,
+    });
+    ok_result(
+        id,
+        name,
+        format!("Wrote {bytes_written} bytes to {}", written_path.display()),
+        metadata,
+    )
 }

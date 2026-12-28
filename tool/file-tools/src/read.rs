@@ -913,6 +913,20 @@ fn skip_range_lines(
                     ),
                     None => (0, None),
                 }
+            } else if row_limit >= 2048 {
+                // Long seeks usually span the available window. Count its
+                // complete rows together, and locate only the wanted delimiter.
+                // Keep a short seek on the original early-exit path.
+                let total = memchr::memchr_iter(b'\n', bytes).count();
+                let end = match total.saturating_sub(row_limit) {
+                    0 if total == 0 => None,
+                    0 => memchr::memrchr(b'\n', bytes),
+                    after if after < row_limit => {
+                        memchr::memchr_iter(b'\n', bytes).rev().nth(after)
+                    }
+                    _ => memchr::memchr_iter(b'\n', bytes).nth(row_limit - 1),
+                };
+                (total.min(row_limit), end)
             } else {
                 memchr::memchr_iter(b'\n', bytes)
                     .take(row_limit)
@@ -931,6 +945,32 @@ fn skip_range_lines(
     }
     // The allowance ended inside a line even if it also happened to be EOF.
     Ok((read, usize::from(read != 0), false))
+}
+
+#[test]
+fn bulk_range_skip_preserves_the_exact_last_consumed_delimiter() {
+    for input in [
+        "\n".repeat(8193),
+        "ab é\r\n".repeat(2200),
+        "行🙂\n".repeat(600),
+    ] {
+        let bytes = input.as_bytes();
+        let allowance = bytes.len().min(8192);
+        for limit in [1, 2047, 2048, 2500, 8190] {
+            let (rows, consumed) = bytes[..allowance]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| (b == b'\n').then_some(i + 1))
+                .take(limit)
+                .fold((0, 0), |(rows, _), next| (rows + 1, next));
+            let mut reader = std::io::Cursor::new(bytes);
+            assert_eq!(
+                skip_range_lines(&mut reader, allowance, limit).unwrap(),
+                (consumed, rows, true)
+            );
+            assert_eq!(reader.position(), consumed as u64);
+        }
+    }
 }
 
 #[cfg(test)]

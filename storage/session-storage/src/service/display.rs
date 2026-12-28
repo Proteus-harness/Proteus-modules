@@ -470,9 +470,12 @@ impl StorageService {
         }
         // A display can exceed its staging budget while the verified working
         // state still fits. Preserve admission independently of display paging.
-        let admission = prepare_writer
-            .then(|| source.stage_writer(owner, &mut fold, observed.as_ref()))
-            .flatten();
+        let admission = (prepare_writer
+            && !(display.is_none()
+                && defer_appends.is_some()
+                && suspended::StagedFold::conversation_cannot_fit(&fold)))
+        .then(|| source.stage_writer(owner, &mut fold, observed.as_ref()))
+        .flatten();
         let prepared = display
             .and_then(|writer| writer.finish_projection(revision))
             .and_then(move |display| {

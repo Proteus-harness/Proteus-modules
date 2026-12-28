@@ -37,8 +37,11 @@ pub fn initialize_process() {
 
 use anyhow::{Result, bail};
 use proteus_contracts::{
-    contracts::ProcessComponentExportInitialize, domain::ModuleConfigSchema,
-    process_module::ModuleRegistry,
+    contracts::{ProcessComponentExportInitialize, ProcessToolInvokeInput},
+    domain::{ContextBundle, ModuleConfigSchema},
+    process_module::{
+        ContextBuilderModuleHostMut, ContextBuilderModuleInput, ModuleRegistry, ProcessModuleResult,
+    },
 };
 
 /// One package admits only its declared exports. A `*` module id permits
@@ -53,6 +56,35 @@ pub fn main(
     run_registry::<{ slots::ALL }>(name, version, exports, register, schema);
 }
 
+// Private stock-package interface, not part of the process protocol or SDK.
+#[doc(hidden)]
+pub type NativeContextBuild = fn(
+    &str,
+    ContextBuilderModuleInput,
+    &mut ContextBuilderModuleHostMut<'_>,
+) -> ProcessModuleResult<ContextBundle>;
+
+/// Start one stock context package with its typed implementation. Registry
+/// selection, scope and contract dispatch are the same as for legacy builders.
+#[doc(hidden)]
+pub fn run_native_context_registry(
+    name: &str,
+    version: &str,
+    exports: &str,
+    register: impl Fn(&mut dyn ModuleRegistry, &ProcessComponentExportInitialize) -> Result<()>,
+    schema: impl Fn(&ProcessComponentExportInitialize) -> Option<ModuleConfigSchema>,
+    build: NativeContextBuild,
+) {
+    run_registry_with::<{ slots::CONTEXT }>(name, version, exports, register, schema, |module| {
+        module.with_native_context(build)
+    });
+}
+
+// Private opt-in for a linked tool adapter. Returning None goes through the
+// original JSON contract, and the result always uses the existing decoder.
+#[doc(hidden)]
+pub type NativeToolInvoke = fn(&ProcessToolInvokeInput) -> Option<ProcessModuleResult<String>>;
+
 #[doc(hidden)]
 pub fn run_registry<const SLOTS: u8>(
     name: &str,
@@ -61,10 +93,22 @@ pub fn run_registry<const SLOTS: u8>(
     register: impl Fn(&mut dyn ModuleRegistry, &ProcessComponentExportInitialize) -> Result<()>,
     schema: impl Fn(&ProcessComponentExportInitialize) -> Option<ModuleConfigSchema>,
 ) {
+    run_registry_with::<SLOTS>(name, version, exports, register, schema, |module| module);
+}
+
+/// Attach an in-process adapter after the unchanged registry selection.
+#[doc(hidden)]
+pub fn run_registry_with<const SLOTS: u8>(
+    name: &str,
+    version: &str,
+    exports: &str,
+    register: impl Fn(&mut dyn ModuleRegistry, &ProcessComponentExportInitialize) -> Result<()>,
+    schema: impl Fn(&ProcessComponentExportInitialize) -> Option<ModuleConfigSchema>,
+    bind: impl Fn(ModuleExport) -> ModuleExport,
+) {
     main_with_export(name, version, exports, |binding| {
-        Ok(Box::new(
-            ModuleExport::register(binding, &register, &schema)?.into_stock::<SLOTS>(),
-        ))
+        let module = ModuleExport::register(binding, &register, &schema)?;
+        Ok(Box::new(bind(module).into_stock::<SLOTS>()))
     });
 }
 
