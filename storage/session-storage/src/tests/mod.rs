@@ -31,7 +31,7 @@ impl Fixture {
     pub(crate) fn new(kind: BackendKind) -> Self {
         Self::with_service(StorageService::new(kind))
     }
-    fn with_service(service: StorageService) -> Self {
+    pub(crate) fn with_service(service: StorageService) -> Self {
         let root = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
 

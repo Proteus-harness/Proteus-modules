@@ -236,8 +236,30 @@ fn replay_pinned(
     mut apply: impl FnMut(&mut Fold, JournalRecord, StorageRevision) -> Result<()>,
 ) -> Result<(Arc<VerifiedPrefix>, CanonicalSnapshot, HashContext, Fold)> {
     let mut fold = Fold::default();
-    let (prefix, tail, hash) = capture(owner, id, tail, cancelled, |record, head| {
+    use proteus_contracts::contracts::session_storage::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES;
+    use proteus_contracts::storage::journal::HistoryMutationKind;
+
+    // The size hint only schedules paging. A long tail can contain replacements,
+    // so even a hit must never reject a display or bypass verification. Leave
+    // short imports on the deferred-display path (up to 16 records).
+    let tail = match tail {
+        Some(tail) => tail,
+        None => open_tail(owner)?,
+    };
+    let wide = tail.head().session_seq > 16
+        && tail
+            .tail_bytes_at_least(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, 128)
+            .unwrap_or(false);
+    let (prefix, tail, hash) = capture(owner, id, Some(tail), cancelled, |record, head| {
+        // Keep the normal replay budget for sealed donors and full checkpoints.
+        // Batch new bodies at the writer threshold instead of another 32 MiB.
+        let append = wide
+            && record.session_seq > owner.source_revision.session_seq
+            && matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.mutation == HistoryMutationKind::Append);
         apply(&mut fold, record, head)?;
+        if append {
+            fold.evict_history();
+        }
         Ok(fold.revision())
     })?;
     Ok((prefix, tail, hash, fold))

@@ -51,6 +51,35 @@ fn mixed_request_metadata_round_trips_through_detached_and_replay_usage() {
 }
 
 #[test]
+fn wide_replay_pages_appends_before_the_display_limit_without_losing_rows() {
+    use crate::tests::{Fixture, text};
+    let mut f = Fixture::with_service(StorageService::conversation());
+    let id = f.descriptor.session.session_id;
+    let payload = "z".repeat(2 * 1024 * 1024);
+    let mut messages = Vec::new();
+    let first = text(&payload);
+    for row in std::iter::once(first.clone()).chain((1..17).map(|_| text(&payload))) {
+        messages.push(row.id);
+        f.append(vec![row]);
+    }
+    let owner = owner(f.descriptor.local_path.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    drop(f.service);
+    let (snapshot, fold) = replay(&owner, id, &|| false, |fold, record, _| {
+        if record.session_seq == 4 {
+            assert!(fold.validation.history()[0].parts.is_cold());
+        }
+        fold.apply_replayed(id, record.into(), |_| {})
+    })
+    .unwrap();
+    assert_eq!(snapshot.revision(), fold.revision());
+    let rows = fold.validation.history();
+    assert!(rows.iter().map(|m| m.id).eq(messages));
+    assert!(rows[0] == first, "replay changed the paged message");
+}
+
+#[test]
 fn replay_live_suffix_persists_exact_order_and_fingerprint_across_small_batches() {
     use crate::tests::{Fixture, text};
     use proteus_contracts::storage::journal::{HistoryMutated, HistoryMutationKind};
