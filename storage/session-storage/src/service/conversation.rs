@@ -98,7 +98,7 @@ fn usage_cost(entry: &JournalEntry) -> usize {
 
 // Imports and long tool results can fill many MiB in only a few records.
 // A routing miss must not change validation or prevent the normal replay.
-fn heavyweight_tail(tail: &CanonicalSnapshot) -> bool {
+pub(super) fn heavyweight_tail(tail: &CanonicalSnapshot) -> bool {
     tail.tail_bytes_at_least(suspended::CONVERSATION_BYTES, 128)
         .unwrap_or(false)
 }

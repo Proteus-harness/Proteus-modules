@@ -161,6 +161,8 @@ impl StorageService {
         // Only one capture can use the remaining staging budget at a time.
         // While it runs, resident display stages can only be released or evicted.
         let _scan = lock_for_read(&self.display_scan, cancelled)?;
+        #[cfg(all(unix, feature = "private-conversation"))]
+        let probe_working;
         let (descriptor, cut, budget, prepare_writer, _defer_appends) = {
             let mut state = lock_for_read(&self.state, cancelled)?;
             let descriptor = state.describe(&session)?;
@@ -213,16 +215,23 @@ impl StorageService {
                             .ok()
                             .map(|tail| (owner.source_revision, tail))
                     });
-                // This is a routing hint from the existing recovery probe.
-                // The live pinned replay still checks each actual row.
-                (
-                    !tail
+                // A large journal may now contain a *small* conversation
+                // after a replace. Length only routes the checkpoint probe.
+                let working = tail
+                    .as_ref()
+                    .is_some_and(|(_, tail)| tail.has_working_state());
+                probe_working = working
+                    && !state.writers.contains_key(&session)
+                    && tail
                         .as_ref()
-                        .is_some_and(|(_, tail)| tail.has_working_state()),
+                        .is_some_and(|(_, tail)| conversation::heavyweight_tail(tail));
+                (
+                    !working,
                     tail.as_ref()
                         .and_then(|&(base, ref tail)| DeferredAppend::candidate_tail(base, tail)),
                 )
             } else {
+                probe_working = false;
                 (false, None)
             };
             #[cfg(not(all(unix, feature = "private-conversation")))]
@@ -245,6 +254,25 @@ impl StorageService {
             .context("missing local session path")?;
         #[cfg(all(unix, feature = "private-conversation"))]
         if let Some(owner) = conversation::owner(&dir)? {
+            // OpenSnapshot would restore this same checkpoint immediately
+            // after a refused projection. Do it once, outside the service lock.
+            // Only decline a display, never serve display records from a fold.
+            check_cancelled(cancelled)?;
+            if probe_working
+                && let Some((mut snapshot, mut saved)) = conversation::load_checkpoint(&owner)
+            {
+                check_cancelled(cancelled)?;
+                saved.page_history(&mut snapshot);
+                let mut state = lock_for_read(&self.state, cancelled)?;
+                if !state.writers.contains_key(&session)
+                    && conversation::owner(&checked_path(&session)?)?.as_ref() == Some(&owner)
+                    && saved.oversized_display(&owner)
+                {
+                    check_cancelled(cancelled)?;
+                    state.admission = Some(saved);
+                    return state.publish_display(None);
+                }
+            }
             return self.open_conversation_display(
                 session,
                 &owner,

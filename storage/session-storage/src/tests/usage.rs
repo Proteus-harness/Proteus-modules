@@ -1232,3 +1232,71 @@ fn split_checkpoint_keeps_its_own_pages_across_idle_reads_and_writes() {
     assert!(std::ptr::eq(original.as_slice(), after_read.as_slice()));
     assert!(std::ptr::eq(original.as_slice(), after_write.as_slice()));
 }
+
+#[cfg(all(unix, feature = "private-conversation"))]
+#[test]
+fn cold_oversized_display_reuses_verified_working_state_for_canonical_pages() {
+    use SessionStorageRequest::*;
+    use SessionStorageResponse::*;
+    let mut f = Fixture::with_service(StorageService::conversation());
+    let session = f.descriptor.session.clone();
+    for i in 0..8 {
+        f.append_owned(vec![text(&format!(
+            "{i}:{}",
+            "x".repeat(SESSION_STORAGE_PAGE_BYTE_BUDGET)
+        ))]);
+    }
+    add_turn(&mut f, false);
+    // The checkpoint is not the head: recovery still has to apply this suffix.
+    f.append_owned(vec![text("verified suffix")]);
+    let expected = f.snapshot();
+    let usage = read(&f, &expected);
+    f.service = StorageService::conversation();
+    let request = OpenDisplaySnapshot {
+        session: session.clone(),
+    };
+    crate::diagnostics::reset();
+    assert!(matches!(
+        f.service.execute(request.clone()).unwrap(),
+        DisplaySnapshot { projection: None }
+    ));
+    assert_eq!(
+        crate::diagnostics::get().decoded,
+        1,
+        "only the suffix needs decoding"
+    );
+    crate::diagnostics::reset();
+    let snapshot = f.snapshot();
+    assert_eq!(snapshot.content_sha256, expected.content_sha256);
+    assert_eq!(snapshot.revision, expected.revision);
+    assert_eq!(read(&f, &snapshot), usage);
+    let current = f.conversation(snapshot, StorageHistoryPoint::Current);
+    assert_eq!(current.messages.len(), 9);
+    assert!(current.messages[..8].iter().all(|m| m.parts.is_cold()));
+    assert_eq!(current.messages[8].display_text(), "verified suffix");
+    let Writer { lease, revision } = f.service.execute(AcquireWriter { session }).unwrap() else {
+        panic!()
+    };
+    assert_eq!(revision, f.revision);
+    f.lease = lease;
+    assert_eq!(crate::diagnostics::get().decoded, 0);
+    // A large physical tail is only a hint. Replacing history after a
+    // checkpoint must make the now-small display available again.
+    let mut replace = f.append_record(vec![text("new history")]);
+    let JournalEntry::HistoryMutated(change) = &mut replace.entry else {
+        unreachable!()
+    };
+    change.mutation = HistoryMutationKind::Replace;
+    f.submit_append(replace);
+    f.service = StorageService::conversation();
+    let DisplaySnapshot {
+        projection: Some(projected),
+    } = f.service.execute(request).unwrap()
+    else {
+        panic!("large journal with small current state must still project")
+    };
+    assert_eq!(projected.snapshot.revision, f.revision);
+    let rows = projected.state.conversation.messages;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].display_text(), "new history");
+}
