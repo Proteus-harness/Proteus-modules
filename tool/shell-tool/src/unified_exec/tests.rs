@@ -412,25 +412,34 @@ fn exec_command_fails_closed_without_bwrap() {
 
 #[test]
 fn exec_command_rejects_external_workdir_without_escalation() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let external = tempfile::tempdir().expect("external workdir");
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("теста");
+    let external = root.path().join("теста-другой");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&external).unwrap();
     let call = json!({
         "id": "call_exec",
         "name": "exec_command",
-        "args": { "cmd": "pwd", "workdir": external.path() }
+        "args": { "cmd": "touch must-not-run", "workdir": external }
     });
-    let context_json =
-        serde_json::to_string(&invocation_context(workspace.path())).expect("context json");
-
-    let error = with_host(Arc::new(AtomicBool::new(false)), |host| {
+    let context_json = serde_json::to_string(&invocation_context(&workspace)).unwrap();
+    let reply = with_host(Arc::new(AtomicBool::new(false)), |host| {
         exec_command_impl(&call.to_string(), &context_json, None, host)
     })
-    .expect_err("external workdir must require escalation");
-
+    .expect("refused workdir is a tool result, not a module failure");
+    let result: proteus_contracts::domain::ToolResult = serde_json::from_str(&reply).unwrap();
+    assert!(!result.ok);
+    assert_eq!(result.call_id, "call_exec");
+    let error = result.error.unwrap();
+    assert!(error.contains("outside the workspace"), "{error}");
     assert!(
-        error.to_string().contains("outside the workspace"),
+        error.contains(&format!("{:?}", workspace.canonicalize().unwrap())),
         "{error}"
     );
+    assert!(error.contains(&format!("{external:?}")), "{error}");
+    assert!(error.contains("Omit workdir"), "{error}");
+    assert!(!workspace.join("must-not-run").exists());
+    assert!(!external.join("must-not-run").exists());
 }
 
 #[test]

@@ -219,7 +219,11 @@ fn invoke_command_with_cancel(
     external_terminal_requested: bool,
     is_cancelled: &mut dyn FnMut() -> std::io::Result<bool>,
 ) -> Result<String> {
-    let resolved = resolve_workdir(cwd, args.and_then(|args| args.get("workdir")), escalated)?;
+    let resolved = match resolve_workdir(cwd, args.and_then(|args| args.get("workdir")), escalated)
+    {
+        Ok(resolved) => resolved,
+        Err(error) => return result::workdir_error(call_id, error),
+    };
     let timeout_ms = args
         .and_then(|args| args.get("timeout_ms"))
         .and_then(Value::as_u64)
@@ -481,10 +485,14 @@ mod tests {
             "args": { "command": "pwd", "workdir": "no-such-dir" }
         });
 
-        let error = invoke_impl(&call.to_string(), &dir.path().display().to_string())
-            .expect_err("missing workdir must error");
-
-        assert!(error.to_string().contains("does not exist"), "{error}");
+        let reply = invoke_impl(&call.to_string(), &dir.path().display().to_string())
+            .expect("bad workdir is a tool result, not a module failure");
+        let result: proteus_contracts::domain::ToolResult = serde_json::from_str(&reply).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.call_id, "call_shell");
+        let error = result.error.unwrap();
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(error.contains("no-such-dir"), "{error}");
     }
 
     #[test]
@@ -637,19 +645,14 @@ mod tests {
             "args": { "command": "pwd", "workdir": external.path() }
         });
 
-        let error = invoke_impl(&call.to_string(), &workspace.path().display().to_string())
-            .expect_err("external workdir must require escalation");
-
-        assert!(
-            error.to_string().contains("outside the workspace"),
-            "{error}"
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("with_escalated_permissions=true"),
-            "{error}"
-        );
+        let reply = invoke_impl(&call.to_string(), &workspace.path().display().to_string())
+            .expect("refused workdir is a tool result, not a module failure");
+        let result: proteus_contracts::domain::ToolResult = serde_json::from_str(&reply).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.call_id, "call_shell");
+        let error = result.error.unwrap();
+        assert!(error.contains("outside the workspace"), "{error}");
+        assert!(error.contains("with_escalated_permissions=true"), "{error}");
     }
 
     #[test]

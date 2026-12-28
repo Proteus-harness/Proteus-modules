@@ -253,7 +253,7 @@ pub(crate) fn resolve_workdir(
         Some(value) => {
             let workdir = value
                 .as_str()
-                .ok_or_else(|| anyhow!("shell arg 'workdir' must be a string"))?;
+                .ok_or_else(|| anyhow!("'workdir' must be a string"))?;
             if workdir.trim().is_empty() {
                 Path::new(cwd).to_path_buf()
             } else {
@@ -268,8 +268,7 @@ pub(crate) fn resolve_workdir(
     };
     if !requested.is_dir() {
         return Err(anyhow!(
-            "shell workdir does not exist or is not a directory: {}",
-            requested.display()
+            "workdir {requested:?} does not exist or is not a directory (workspace: {cwd:?})."
         ));
     }
 
@@ -284,9 +283,9 @@ pub(crate) fn resolve_workdir(
     })?;
     if !escalated && !canonical_workdir.starts_with(&canonical_workspace) {
         return Err(anyhow!(
-            "shell workdir is outside the workspace and requires \
-             with_escalated_permissions=true: {}",
-            requested.display()
+            "workdir {requested:?} resolves outside the workspace {canonical_workspace:?}. \
+             Omit workdir to use the workspace root or choose a subdirectory. \
+             External directories require with_escalated_permissions=true and approval."
         ));
     }
     Ok(ResolvedWorkdir {

@@ -1,6 +1,13 @@
-//! One-shot shell output and completion rendering.
+//! Workdir rejections for both terminal tools and one-shot shell completion.
 use crate::execution::ShellOutput;
+use proteus_contracts::domain::ToolResult;
 use serde_json::{Value, json};
+
+// The module handled the call; no process or terminal session was started.
+pub(super) fn workdir_error(call_id: String, error: anyhow::Error) -> anyhow::Result<String> {
+    let result = ToolResult::error(call_id, error.to_string());
+    Ok(serde_json::to_string(&result)?)
+}
 
 pub(super) fn render_output(
     call_id: String,

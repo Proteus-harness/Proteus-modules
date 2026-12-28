@@ -113,11 +113,14 @@ fn execute_command(
 ) -> Result<String> {
     ensure_not_cancelled(host)?;
     let cwd = context.cwd.to_string_lossy();
-    let resolved = resolve_workdir(
+    let resolved = match resolve_workdir(
         cwd.as_ref(),
         args.and_then(|args| args.get("workdir")),
         escalated,
-    )?;
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => return crate::result::workdir_error(call_id, error),
+    };
     let yield_time_ms = resolve_yield_time_ms(args, DEFAULT_EXEC_YIELD_MS);
     let max_output_bytes = resolve_max_output_bytes(args);
     let tty = args
