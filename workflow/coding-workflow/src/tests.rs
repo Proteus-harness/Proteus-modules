@@ -14,6 +14,7 @@ mod codex_tool_dispatch;
 mod dynamic_tool_surface;
 mod failure_history;
 mod final_result;
+mod history_refs;
 mod instruction_propagation;
 mod intents;
 mod manual_compact;

@@ -27,6 +27,10 @@ pub struct CodingCodexLoopWorkflow;
 pub struct CodingProjectCheckWorkflow;
 
 impl WorkflowModule for CodingSingleLoopWorkflow {
+    fn supports_history_refs(&self) -> bool {
+        true
+    }
+
     fn run(
         &self,
         input: WorkflowModuleInput,
@@ -51,6 +55,10 @@ impl WorkflowModule for CodingCodexLoopWorkflow {
 }
 
 impl WorkflowModule for CodingPlanExecuteReviewWorkflow {
+    fn supports_history_refs(&self) -> bool {
+        true
+    }
+
     fn run(
         &self,
         input: WorkflowModuleInput,
@@ -61,6 +69,10 @@ impl WorkflowModule for CodingPlanExecuteReviewWorkflow {
 }
 
 impl WorkflowModule for CodingProjectCheckWorkflow {
+    fn supports_history_refs(&self) -> bool {
+        true
+    }
+
     fn run(
         &self,
         input: WorkflowModuleInput,
