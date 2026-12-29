@@ -109,16 +109,43 @@ fn git_diff_supports_path_filter() {
         output.lines().any(|line| line == " one"),
         "default context lost: {output}"
     );
-    let call = ToolCallDto {
+    let mut call = ToolCallDto {
         id: "zero-bytes".into(),
         name: "git_diff".into(),
         args: json!({"max_bytes":0}),
     };
     assert!(
-        invoke_impl(&call, dir.path(), GitCommand::Diff, || Ok(false))
+        invoke_impl(&mut call, dir.path(), GitCommand::Diff, || Ok(false))
             .unwrap_err()
             .contains("greater than zero")
     );
+}
+
+#[test]
+fn git_tool_drops_decoded_args_before_final_spawn_poll() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet"]);
+    for stop_at in [1, 2] {
+        let checks = std::cell::Cell::new(0);
+        let mut call = ToolCallDto {
+            id: "owned-args".into(),
+            name: "git_diff".into(),
+            args: json!({"context_lines": 0, "ignored": "x".repeat(96 * 1024)}),
+        };
+        let error = invoke_impl(&mut call, dir.path(), GitCommand::Diff, || {
+            checks.set(checks.get() + 1);
+            Ok(checks.get() == stop_at)
+        })
+        .unwrap_err();
+        assert_eq!(checks.get(), stop_at);
+        assert_eq!(error, "git command canceled");
+        assert_eq!(call.id, "owned-args");
+        assert_eq!(call.name, "git_diff");
+        assert_eq!(call.args.is_null(), stop_at == 2);
+    }
 }
 
 #[test]

@@ -10,6 +10,11 @@ fn observed_eof_is_strict_even_when_old_metadata_claims_more_bytes() {
         for limit in [6, 10] {
             let error = read_text_prefix(&path, limit, original_bytes, &mut scratch).unwrap_err();
             assert!(error.contains("failed to decode"));
+            assert_eq!(
+                read_single_raw(&path, ["== ", "tail.txt", " ==\n"], limit, original_bytes)
+                    .unwrap_err(),
+                error
+            );
         }
     }
 }
@@ -24,14 +29,16 @@ fn byte_cut_allows_only_incomplete_tail_and_preserves_conservative_metadata() {
         let read = read_text_prefix(&path, limit, 13, &mut scratch).unwrap();
         assert_eq!(read.text, "valid");
         assert!(read.truncated);
-        assert_eq!(read.original_bytes, 13);
+        let raw = read_single_raw(&path, ["== ", "🦀", " ==\n"], limit, 13).unwrap();
+        assert_eq!(raw, ("== 🦀 ==\nvalid".into(), true));
     }
     std::fs::write(&path, b"valid\xfftail").unwrap();
     assert!(read_text_prefix(&path, 7, 10, &mut scratch).is_err());
     std::fs::write(&path, "short").unwrap();
     let read = read_text_prefix(&path, 10, 100, &mut scratch).unwrap();
     assert_eq!(read.text, "short");
-    assert_eq!(read.original_bytes, 100);
+    let raw = read_single_raw(&path, ["", "", ""], 10, 100).unwrap();
+    assert_eq!(raw, ("short".into(), true));
     assert!(
         read.truncated,
         "retain the existing conservative metadata claim"
@@ -88,6 +95,7 @@ fn a_small_size_hint_does_not_clip_a_file_that_grew() {
     let mut scratch = Vec::new();
     let read = read_text_prefix(&path, 65, 1, &mut scratch).unwrap();
     assert_eq!(read.text, &text[..64]);
-    assert_eq!(read.original_bytes, 1);
+    let raw = read_single_raw(&path, ["", "", ""], 65, 1).unwrap();
+    assert_eq!(raw, (text[..64].into(), true));
     assert!(read.truncated);
 }

@@ -17,6 +17,7 @@ const MAX_MAX_BYTES_PER_FILE: usize = 100 * 1024;
 const MAX_FILES: usize = 20;
 const MIN_RAW_PREFIX_FOR_EXACT_APPEND: usize = 8 * 1024;
 const RAW_APPEND_HEADROOM: usize = 4 * 1024;
+const MIN_SINGLE_RAW_BYTES: usize = 64 * 1024;
 
 pub struct ReadManyFilesTool;
 
@@ -151,41 +152,58 @@ impl ToolModule for ReadManyFilesTool {
 
             let limit = content_budget.min(max_bytes_per_file);
             let original_bytes = metadata.len().try_into().unwrap_or(usize::MAX);
-            let file_read = match read_text_prefix(&absolute, limit, original_bytes, &mut scratch) {
-                Ok(read) => read,
-                Err(e) => return err_result(&call.id, &call.name, e),
-            };
-            if line_numbers {
-                output.reserve(header_len);
+            let (returned_bytes, file_truncated) = if !line_numbers
+                && path_count == 1
+                && original_bytes.min(limit) >= MIN_SINGLE_RAW_BYTES
+            {
+                let header = [header_prefix, requested_path, header_suffix];
+                let (text, truncated) =
+                    match read_single_raw(&absolute, header, limit, original_bytes) {
+                        Ok(read) => read,
+                        Err(e) => return err_result(&call.id, &call.name, e),
+                    };
+                output = text;
+                (output.len() - header_len, truncated)
             } else {
-                reserve_raw_append(
-                    &mut output,
-                    header_len,
-                    file_read.text.len(),
-                    remaining,
-                    index + 1 < path_count,
-                );
-            }
-            output.push_str(header_prefix);
-            output.push_str(requested_path);
-            output.push_str(header_suffix);
-            let start = output.len();
-            let rendered_truncated_by_budget = if line_numbers {
-                append_line_numbers(&mut output, file_read.text, content_budget)
-            } else {
-                // The raw read is already bounded by content_budget.
-                output.push_str(file_read.text);
-                false
+                let file_read =
+                    match read_text_prefix(&absolute, limit, original_bytes, &mut scratch) {
+                        Ok(read) => read,
+                        Err(e) => return err_result(&call.id, &call.name, e),
+                    };
+                if line_numbers {
+                    output.reserve(header_len);
+                } else {
+                    reserve_raw_append(
+                        &mut output,
+                        header_len,
+                        file_read.text.len(),
+                        remaining,
+                        index + 1 < path_count,
+                    );
+                }
+                output.push_str(header_prefix);
+                output.push_str(requested_path);
+                output.push_str(header_suffix);
+                let start = output.len();
+                let rendered_truncated_by_budget = if line_numbers {
+                    append_line_numbers(&mut output, file_read.text, content_budget)
+                } else {
+                    // The raw read is already bounded by content_budget.
+                    output.push_str(file_read.text);
+                    false
+                };
+                (
+                    output.len() - start,
+                    file_read.truncated || rendered_truncated_by_budget,
+                )
             };
-            let returned_bytes = output.len() - start;
-            let file_truncated = file_read.truncated || rendered_truncated_by_budget;
             any_file_truncated |= file_truncated;
-            total_original_bytes += file_read.original_bytes;
+            total_original_bytes += original_bytes;
             remaining -= header_len + returned_bytes;
 
             files.push(json!({
                 "path": requested_path,
-                "original_bytes": file_read.original_bytes,
+                "original_bytes": original_bytes,
                 "returned_bytes": returned_bytes,
                 "truncated": file_truncated,
             }));
@@ -226,7 +244,6 @@ impl ToolModule for ReadManyFilesTool {
 #[derive(Debug)]
 struct FileRead<'a> {
     text: &'a str,
-    original_bytes: usize,
     truncated: bool,
 }
 
@@ -265,9 +282,22 @@ fn read_text_prefix<'a>(
     original_bytes: usize,
     bytes: &'a mut Vec<u8>,
 ) -> Result<FileRead<'a>, String> {
+    bytes.clear();
+    let (at_budget_boundary, truncated) = read_raw_prefix(path, limit, original_bytes, bytes)?;
+    let text = decode_read_bytes(bytes, at_budget_boundary)
+        .map_err(|e| format!("failed to decode {} as UTF-8: {e}", path.display()))?;
+    Ok(FileRead { text, truncated })
+}
+
+fn read_raw_prefix(
+    path: &Path,
+    limit: usize,
+    original_bytes: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<(bool, bool), String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    bytes.clear();
+    let start = bytes.len();
     let read_limit = limit.saturating_add(1);
     // Metadata is a capacity hint only. A growing file must still be read
     // through the actual budget probe, while tiny files need little scratch.
@@ -276,18 +306,39 @@ fn read_text_prefix<'a>(
         .take(read_limit as u64)
         .read_to_end(bytes)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let at_budget_boundary = bytes.len() > limit;
-    let truncated = at_budget_boundary || original_bytes > bytes.len();
+    let bytes_read = bytes.len() - start;
+    let at_budget_boundary = bytes_read > limit;
+    let truncated = at_budget_boundary || original_bytes > bytes_read;
     if at_budget_boundary {
-        bytes.truncate(limit);
+        bytes.truncate(start + limit);
     }
-    let text = decode_read_bytes(bytes, at_budget_boundary)
-        .map_err(|e| format!("failed to decode {} as UTF-8: {e}", path.display()))?;
-    Ok(FileRead {
-        text,
-        original_bytes,
-        truncated,
-    })
+    Ok((at_budget_boundary, truncated))
+}
+
+fn read_single_raw(
+    path: &Path,
+    header: [&str; 3],
+    limit: usize,
+    original_bytes: usize,
+) -> Result<(String, bool), String> {
+    let header_len: usize = header.iter().map(|part| part.len()).sum();
+    let mut bytes = Vec::with_capacity(header_len + original_bytes.min(limit.saturating_add(1)));
+    for part in header {
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    let (at_budget_boundary, truncated) = read_raw_prefix(path, limit, original_bytes, &mut bytes)?;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let mut bytes = error.into_bytes();
+            let valid = decode_read_bytes(&bytes[header_len..], at_budget_boundary)
+                .map_err(|e| format!("failed to decode {} as UTF-8: {e}", path.display()))?
+                .len();
+            bytes.truncate(header_len + valid);
+            String::from_utf8(bytes).expect("UTF-8 header and checked raw body")
+        }
+    };
+    Ok((text, truncated))
 }
 
 /// A short raw suffix needs only the header and known body length, not
@@ -610,6 +661,47 @@ mod cancellation_tests {
         .unwrap();
         assert_eq!(wire, expected);
         assert_eq!(wire.capacity(), wire.len());
+    }
+
+    #[test]
+    fn direct_raw_read_preserves_metadata_at_a_split_utf8_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "a".repeat(MIN_SINGLE_RAW_BYTES - 1);
+        let source = format!("{prefix}🦀tail");
+        std::fs::write(dir.path().join("тест"), &source).unwrap();
+        let context = ToolModuleInvocationContext {
+            cwd: dir.path().to_path_buf(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            config: json!({}),
+            skills: Default::default(),
+        };
+        let call = json!({
+            "id": "read-single",
+            "name": "read_many_files",
+            "args": {
+                "paths": ["тест"],
+                "max_bytes_per_file": MIN_SINGLE_RAW_BYTES,
+                "max_bytes_total": 102400,
+            }
+        });
+        let mut host = Host {
+            checks: AtomicUsize::new(0),
+            stop_at: usize::MAX,
+        };
+        let result = ReadManyFilesTool
+            .invoke_json(
+                call.to_string(),
+                serde_json::to_string(&context).unwrap(),
+                &mut host,
+            )
+            .unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["output"], format!("== тест ==\n{prefix}"));
+        let metadata = &result["metadata"];
+        assert_eq!(metadata["total_original_bytes"], source.len());
+        assert_eq!(metadata["files"][0]["original_bytes"], source.len());
+        assert_eq!(metadata["files"][0]["returned_bytes"], prefix.len());
+        assert_eq!(metadata["files"][0]["truncated"], true);
     }
 
     #[test]

@@ -49,14 +49,19 @@ impl ContextProviderModule for SkillsContextProvider {
         &self,
         request: ProcessContextProviderRequest,
     ) -> Result<Vec<ContextChunk>, ProcessModuleError> {
-        let input = request.input;
-        if input.provider_id != PROVIDER_ID {
-            return Err(ProcessModuleError::new(format!(
-                "skill-pack received unexpected provider id '{}'",
-                input.provider_id
-            )));
-        }
-        let (skills, _) = discover_skills(&input.task.cwd, &request.skills, BodyMode::Omit)
+        let cwd = {
+            let input = request.input;
+            if input.provider_id != PROVIDER_ID {
+                return Err(ProcessModuleError::new(format!(
+                    "skill-pack received unexpected provider id '{}'",
+                    input.provider_id
+                )));
+            }
+            // Only the working directory is needed after provider admission.
+            // Release the prompt and metadata before catalog reads/encoding.
+            input.task.cwd
+        };
+        let (skills, _) = discover_skills(&cwd, &request.skills, BodyMode::Omit)
             .map_err(ProcessModuleError::new)?;
         Ok(vec![available_skills_chunk(
             skills.into_iter().filter(|skill| skill.enabled),
@@ -418,6 +423,14 @@ mod tests {
         let compact = request("check package".to_owned(), Value::Null);
         let expected = serde_json::to_string(&provider.provide(compact).unwrap()).unwrap();
         for repetitions in [512, 8192] {
+            let typed = request(
+                "Проверь \"длинный\" отчёт.\n".repeat(repetitions),
+                json!({"ignored": "metadata\trow".repeat(repetitions)}),
+            );
+            assert_eq!(
+                serde_json::to_string(&provider.provide(typed).unwrap()).unwrap(),
+                expected,
+            );
             let request = request(
                 "Проверь \"длинный\" отчёт.\n".repeat(repetitions),
                 json!({"ignored": "metadata\trow".repeat(repetitions)}),

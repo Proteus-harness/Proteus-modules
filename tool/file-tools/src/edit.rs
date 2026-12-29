@@ -133,7 +133,7 @@ impl ToolModule for EditFileTool {
             }
         }
 
-        let content = match std::fs::read_to_string(&target_path) {
+        let mut content = match std::fs::read_to_string(&target_path) {
             Ok(content) => content,
             Err(e) => {
                 return err_result(
@@ -227,12 +227,13 @@ impl ToolModule for EditFileTool {
             if content.len() >= LARGE_EDIT_BYTES
                 && let ([old], [new]) = (old_string.as_bytes(), new_string.as_bytes())
             {
-                let bytes = replace_ascii_byte(content, *old, *new);
+                let bytes = replace_ascii_byte(std::mem::take(&mut content), *old, *new);
                 debug_assert_eq!(bytes.len(), bytes_written);
                 target.write_all(&bytes)
             } else if should_reuse_dense_input(content.len(), old_string, new_string, replacements)
             {
-                let bytes = replace_nongrowing(content, old_string, new_string);
+                let bytes =
+                    replace_nongrowing(std::mem::take(&mut content), old_string, new_string);
                 debug_assert_eq!(bytes.len(), bytes_written);
                 target.write_all(&bytes)
             } else {
@@ -268,6 +269,8 @@ impl ToolModule for EditFileTool {
                 format!("failed to write {}: {e}", target_path.display()),
             );
         }
+        // The source is no longer needed once all writes have succeeded.
+        drop(content);
         if let Err(error) = target.commit() {
             return err_result(&call.id, &call.name, error);
         }

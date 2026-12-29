@@ -119,7 +119,7 @@ impl ToolModule for GitCommand {
         context_json: String,
         host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        invoke_tool(call_json.as_str(), context_json.as_str(), *self, || {
+        invoke_tool(call_json, context_json, *self, || {
             host.is_cancelled().map_err(std::io::Error::other)
         })
     }
@@ -134,24 +134,26 @@ struct ToolCallDto {
 }
 
 fn invoke_tool(
-    call_json: &str,
-    context_json: &str,
+    call_json: String,
+    context_json: String,
     command_kind: GitCommand,
     cancelled: impl Fn() -> std::io::Result<bool>,
 ) -> Result<String, ProcessModuleError> {
-    let call = match parse_call(call_json) {
+    let mut call = match parse_call(&call_json) {
         Ok(call) => call,
         Err(error) => return Err(ProcessModuleError::new(error)),
     };
-    let context: ToolModuleInvocationContext = match serde_json::from_str(context_json) {
-        Ok(context) => context,
+    drop(call_json);
+    let cwd = match serde_json::from_str::<ToolModuleInvocationContext>(&context_json) {
+        Ok(context) => context.cwd,
         Err(error) => {
             return Err(ProcessModuleError::new(format!(
                 "failed to parse ToolModuleInvocationContext: {error}"
             )));
         }
     };
-    invoke_impl(&call, &context.cwd, command_kind, cancelled).or_else(|error| {
+    drop(context_json);
+    invoke_impl(&mut call, &cwd, command_kind, cancelled).or_else(|error| {
         Ok(tool_result(
             &call.id,
             &call.name,
@@ -169,7 +171,7 @@ fn parse_call(call_json: &str) -> Result<ToolCallDto, String> {
 }
 
 fn invoke_impl(
-    call: &ToolCallDto,
+    call: &mut ToolCallDto,
     cwd: &Path,
     command_kind: GitCommand,
     cancelled: impl Fn() -> std::io::Result<bool>,
@@ -238,6 +240,8 @@ fn invoke_impl(
         }
     }
 
+    // The validated arguments now belong to Command. Keep only the reply identity.
+    drop(std::mem::take(&mut call.args));
     check_cancelled(&cancelled).map_err(|error| error.to_string())?;
     let child = command
         .spawn()
@@ -251,7 +255,7 @@ fn invoke_impl(
     .map_err(|e| format!("failed to wait for git: {e}"))?;
 
     Ok(finish_git_result(
-        &call,
+        call,
         command_kind,
         output,
         timed_out,

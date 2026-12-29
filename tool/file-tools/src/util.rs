@@ -112,8 +112,12 @@ fn collect_lines(
     use proteus_json_byte_count::serialized_json_str_len;
 
     let footer = serialized_json_str_len(OUTPUT_TRUNCATED) - 2;
+    // Quotes and the optional escaped newline + footer stay reserved.
+    // Even if every UTF-8 byte escaped as `\u00xx`, this raw prefix would fit.
+    let fast_raw_cap = (MAX_JSON_OUTPUT_BYTES - 4 - footer) / 6;
     let mut output = String::new();
     let mut encoded = 2; // output string quotes
+    let mut exact = false;
     let mut rows = 0;
     let mut with_footer = (0, 0);
     let (count, byte_limited) = rg_capture::visit_bounded_lines_until(
@@ -123,6 +127,23 @@ fn collect_lines(
         |line| {
             let line = render_line(line);
             let separator = 2 * usize::from(rows != 0);
+            if !exact {
+                let raw_end = output
+                    .len()
+                    .saturating_add(usize::from(rows != 0))
+                    .saturating_add(line.len());
+                if raw_end <= fast_raw_cap {
+                    append_collected_line(&mut output, line, rows != 0);
+                    rows += 1;
+                    with_footer = (rows, output.len());
+                    return ControlFlow::Continue(true);
+                }
+                // Count the admitted prefix, including its literal LF separators.
+                #[cfg(test)]
+                JSON_BODY_BYTES_COUNTED.with(|count| count.set(count.get() + output.len()));
+                encoded = serialized_json_str_len(&output);
+                exact = true;
+            }
             // JSON escaping cannot shrink UTF-8. A row whose raw bytes
             // already exceed the remaining budget needs no encoding pass.
             if encoded + separator + line.len() > MAX_JSON_OUTPUT_BYTES {
@@ -181,6 +202,41 @@ mod tests {
         assert_eq!(output, "one\nСтрока\n\r\n\ntail\r");
         assert_eq!(count, 5);
         assert!(!byte_limited);
+    }
+
+    #[test]
+    fn ordinary_results_need_no_escape_counting_pass() {
+        use super::JSON_BODY_BYTES_COUNTED;
+
+        let row = "dir/Строка-🦀-\"x\"-\t";
+        let input = format!("{row}\r\n").repeat(4096);
+        JSON_BODY_BYTES_COUNTED.with(|count| count.set(0));
+        let (output, rows, capped) = collect_lines(Cursor::new(input), 4096, |line| line).unwrap();
+        assert_eq!(rows, 4096);
+        assert_eq!(output, format!("{row}\n").repeat(rows - 1) + row);
+        assert!(!capped);
+        assert_eq!(JSON_BODY_BYTES_COUNTED.with(|count| count.get()), 0);
+    }
+
+    #[test]
+    fn deferred_counting_keeps_the_last_footer_safe_row() {
+        use super::{MAX_JSON_OUTPUT_BYTES, OUTPUT_TRUNCATED};
+        use proteus_json_byte_count::serialized_json_str_len;
+
+        let footer = serialized_json_str_len(OUTPUT_TRUNCATED) - 2;
+        let first = "x".repeat((MAX_JSON_OUTPUT_BYTES - 4 - footer) / 6);
+        let remaining = MAX_JSON_OUTPUT_BYTES - 4 - first.len();
+        let second = "\0".repeat(remaining / 6) + &"x".repeat(remaining % 6);
+        let two_rows = format!("{first}\n{second}");
+        let (output, rows, capped) =
+            collect_lines(Cursor::new(format!("{two_rows}\n")), 3, |line| line).unwrap();
+        assert_eq!((output, rows, capped), (two_rows.clone(), 2, false));
+        let (output, rows, capped) =
+            collect_lines(Cursor::new(format!("{two_rows}\nx\n")), 3, |line| line).unwrap();
+        assert_eq!(
+            (output, rows, capped),
+            (format!("{first}\n{OUTPUT_TRUNCATED}"), 1, true)
+        );
     }
 
     #[test]
