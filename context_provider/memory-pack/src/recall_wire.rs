@@ -26,10 +26,12 @@ impl<'needle> RecallMatcher<'needle> {
         if self.query.is_empty() {
             return true;
         }
-        if content.len() < self.query.len() {
-            // A long prompt must not need matcher setup for an empty file
-            // or a journal containing only shorter notes.
-            return false;
+        // A needle the size of the note can only match the entire note.
+        // Neither shorter nor equal-length notes need Finder setup.
+        match content.len().cmp(&self.query.len()) {
+            std::cmp::Ordering::Less => return false,
+            std::cmp::Ordering::Equal => return content == self.query,
+            std::cmp::Ordering::Greater => {}
         }
         // Two valid UTF-8 strings can only byte-match at scalar boundaries.
         self.finder

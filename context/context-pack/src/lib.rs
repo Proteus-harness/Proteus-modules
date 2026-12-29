@@ -105,10 +105,10 @@ fn build_simple_context(
         .filter(|_| config.max_search_results > 0)
     {
         chunks.extend(search_best_effort(
-            &task,
+            std::borrow::Cow::Owned(task),
             host,
             provider_id,
-            &task.text,
+            None,
             config.max_search_results,
             "simple_context",
         )?);

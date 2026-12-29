@@ -35,9 +35,9 @@ fn timestamp(s: &str) -> Result<u64> {
 }
 
 // Usage is mandatory; missing or malformed budget details only add a notice.
-pub(super) fn snapshot(
-    usage_bytes: Result<Vec<u8>>,
-    budget_bytes: Result<Vec<u8>>,
+pub(super) fn snapshot<B: std::ops::Deref<Target = [u8]>>(
+    usage_bytes: Result<B>,
+    budget_bytes: Result<B>,
     observed_at: u64,
 ) -> Result<ModelQuotaSnapshot> {
     let primary = usage_bucket(&usage_bytes?)?;

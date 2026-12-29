@@ -223,7 +223,10 @@ fn write_catalog_snapshot(path: &Path, data: &[u8]) -> Result<()> {
     temporary.persist(path)?;
     Ok(())
 }
-async fn bytes(request: RequestBuilder, limit: usize) -> Result<Vec<u8>> {
+async fn bytes(
+    request: RequestBuilder,
+    limit: usize,
+) -> Result<impl std::ops::Deref<Target = [u8]>> {
     let response = request.send().await.map_err(|e| e.without_url())?;
     super::transport::metadata_bytes("OpenCode metadata", response, limit).await
 }

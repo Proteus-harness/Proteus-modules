@@ -3,6 +3,7 @@ use crate::search_queries::extract_search_queries;
 use proteus_contracts::domain::SearchQuery;
 
 use std::{
+    borrow::Cow,
     collections::{
         HashMap,
         hash_map::{Entry, RandomState},
@@ -99,10 +100,10 @@ pub(super) fn search_chunks(
     let seed = RandomState::new();
     for query in queries {
         let results = search_best_effort(
-            task,
+            Cow::Borrowed(task),
             host,
             provider_id,
-            query,
+            Some(query),
             per_query_limit,
             "repo_aware_context",
         )?;
@@ -161,11 +162,11 @@ pub(super) fn external_provider_chunks(
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: &str,
 ) -> anyhow::Result<Vec<ContextChunk>> {
-    provider_chunks(task, host, provider_id, Value::Null)
+    provider_chunks(Cow::Borrowed(task), host, provider_id, Value::Null)
 }
 
 fn provider_chunks(
-    task: &AgentTask,
+    task: Cow<'_, AgentTask>,
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: &str,
     query: Value,
@@ -173,7 +174,7 @@ fn provider_chunks(
     check_context_cancelled(host)?;
     let request = ProcessContextProviderInput {
         provider_id: provider_id.to_owned(),
-        task: task.clone(),
+        task: task.into_owned(),
         metadata: query,
     };
     let result = host.context_provider_chunks(request);
@@ -183,15 +184,16 @@ fn provider_chunks(
 }
 
 pub(super) fn search_best_effort(
-    task: &AgentTask,
+    task: Cow<'_, AgentTask>,
     host: &mut ContextBuilderModuleHostMut<'_>,
     provider_id: &str,
-    text: &str,
+    text: Option<&str>,
     max_results: usize,
     use_case: &str,
 ) -> anyhow::Result<Vec<ContextChunk>> {
     let query = SearchQuery::new("", task.cwd.clone(), max_results).with_use_case(use_case);
-    match provider_chunks(task, host, provider_id, query_metadata(query, text)?) {
+    let query = query_metadata(query, text.unwrap_or(&task.text))?;
+    match provider_chunks(task, host, provider_id, query) {
         Ok(chunks) => Ok(chunks),
         Err(error) => {
             // A normal provider failure stays best-effort. Don't turn Stop
@@ -223,7 +225,12 @@ pub(super) fn recall_memory(
         return Ok(Vec::new());
     };
     let query = MemoryQuery::new("", limit);
-    provider_chunks(task, host, provider_id, query_metadata(query, &task.text)?)
+    provider_chunks(
+        Cow::Borrowed(task),
+        host,
+        provider_id,
+        query_metadata(query, &task.text)?,
+    )
 }
 
 // The provider wire requires separate task and query text fields. Serialize

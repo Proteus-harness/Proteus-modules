@@ -914,7 +914,7 @@ fn memory_provider_allocates_query_text_once_with_its_exact_wire_shape() {
 fn workspace_search_provider_does_not_copy_the_whole_query_twice() {
     use proteus_contracts::process_module::{ContextBuilderModuleHost, ProcessModuleResult};
     const SIZE: usize = 2 * 1024 * 1024 + 349;
-    struct SearchHost;
+    struct SearchHost(Option<usize>);
     impl ContextBuilderModuleHost for SearchHost {
         fn context_provider_json(&self, _: String, _: String) -> ProcessModuleResult<String> {
             unreachable!("typed callback")
@@ -924,6 +924,9 @@ fn workspace_search_provider_does_not_copy_the_whole_query_twice() {
             request: ProcessContextProviderInput,
         ) -> ProcessModuleResult<Vec<ContextChunk>> {
             assert_eq!(request.provider_id, "search-fixture");
+            if let Some(original) = self.0 {
+                assert_eq!(request.task.text.as_ptr() as usize, original);
+            }
             assert_eq!(request.metadata.as_object().unwrap().len(), 6);
             let query: SearchQuery = serde_json::from_value(request.metadata).unwrap();
             assert_eq!(query.text.len(), SIZE);
@@ -939,16 +942,27 @@ fn workspace_search_provider_does_not_copy_the_whole_query_twice() {
     let task = AgentTask::new("a".repeat(SIZE), ".".into());
     COUNT_EXACT_ALLOCATIONS.with(|count| count.set((SIZE, 0)));
     let result = search_best_effort(
-        &task,
-        &mut SearchHost,
+        std::borrow::Cow::Borrowed(&task),
+        &mut SearchHost(None),
         "search-fixture",
-        &task.text,
+        Some(&task.text),
         11,
         "simple_context",
     );
     let (_, allocations) = COUNT_EXACT_ALLOCATIONS.with(|count| count.replace((0, 0)));
     assert!(result.unwrap().is_empty());
     assert_eq!(allocations, 2);
+
+    let original = task.text.as_ptr() as usize;
+    let result = search_best_effort(
+        std::borrow::Cow::Owned(task),
+        &mut SearchHost(Some(original)),
+        "search-fixture",
+        None,
+        11,
+        "simple_context",
+    );
+    assert!(result.unwrap().is_empty());
 }
 
 #[test]

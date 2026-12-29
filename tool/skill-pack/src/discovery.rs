@@ -379,7 +379,7 @@ fn parse_skill_file(
     if frontmatter
         .compatibility
         .as_ref()
-        .is_some_and(|value| value.is_empty() || value.chars().count() > 500)
+        .is_some_and(|value| value.is_empty() || value.chars().nth(500).is_some())
     {
         return Err("invalid skill compatibility field".into());
     }
@@ -398,7 +398,11 @@ fn parse_skill_file(
             path.display()
         ));
     }
-    if description.chars().count() > MAX_DESCRIPTION_CHARACTERS {
+    if description
+        .chars()
+        .nth(MAX_DESCRIPTION_CHARACTERS)
+        .is_some()
+    {
         return Err(format!(
             "skill description exceeds {MAX_DESCRIPTION_CHARACTERS} characters: {}",
             path.display()

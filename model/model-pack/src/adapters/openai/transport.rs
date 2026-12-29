@@ -60,18 +60,58 @@ fn metadata_request_error(operation: &str, error: reqwest::Error) -> anyhow::Err
     anyhow::anyhow!("ChatGPT {operation} request failed: {cause:#}")
 }
 
+enum MetadataBody<B> {
+    Single(B),
+    Buffered(Vec<u8>),
+}
+
+impl<B: AsRef<[u8]>> std::ops::Deref for MetadataBody<B> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Single(bytes) => bytes.as_ref(),
+            Self::Buffered(bytes) => bytes,
+        }
+    }
+}
+
 pub(super) async fn metadata_bytes(
     operation: &str,
     response: reqwest::Response,
     limit: usize,
-) -> Result<Vec<u8>> {
+) -> Result<impl std::ops::Deref<Target = [u8]>> {
     ensure!(
         response.status().is_success(),
         "{operation} returned HTTP {}",
         response.status().as_u16()
     );
-    let mut raw = Vec::new();
     let mut chunks = response.bytes_stream();
+    let Some(first) = chunks
+        .next()
+        .await
+        .transpose()
+        .map_err(|e| e.without_url())?
+    else {
+        return Ok(MetadataBody::Buffered(Vec::new()));
+    };
+    ensure!(first.len() <= limit, "{operation} exceeds size limit");
+    let Some(second) = chunks
+        .next()
+        .await
+        .transpose()
+        .map_err(|e| e.without_url())?
+    else {
+        return Ok(MetadataBody::Single(first));
+    };
+    ensure!(
+        second.len() <= limit - first.len(),
+        "{operation} exceeds size limit"
+    );
+    let mut raw = Vec::with_capacity(first.len() + second.len());
+    raw.extend_from_slice(&first);
+    raw.extend_from_slice(&second);
+    drop((first, second));
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.map_err(|e| e.without_url())?;
         ensure!(
@@ -80,7 +120,7 @@ pub(super) async fn metadata_bytes(
         );
         raw.extend_from_slice(&chunk);
     }
-    Ok(raw)
+    Ok(MetadataBody::Buffered(raw))
 }
 
 pub(super) enum Transport {

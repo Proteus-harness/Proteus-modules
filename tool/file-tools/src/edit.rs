@@ -219,7 +219,11 @@ impl ToolModule for EditFileTool {
         // Sparse edits in large documents can write borrowed spans directly.
         // Dense, non-growing edits deliberately coalesce writes.
         let sparse_large = bytes_written >= LARGE_EDIT_BYTES && replacements <= 32;
-        let written = if replacements > 1 && new_string.len() <= old_string.len() && !sparse_large {
+        let written = if old_string == new_string {
+            // Keep the validated match count and atomic commit, but do not
+            // reconstruct bytes that the replacement leaves unchanged.
+            target.write_all(content.as_bytes())
+        } else if replacements > 1 && new_string.len() <= old_string.len() && !sparse_large {
             if content.len() >= LARGE_EDIT_BYTES
                 && let ([old], [new]) = (old_string.as_bytes(), new_string.as_bytes())
             {

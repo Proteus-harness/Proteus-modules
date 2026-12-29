@@ -5,6 +5,7 @@ use crate::error;
 use proteus_contracts::{model_standard::CanonicalMessage, process_module::ProcessModuleError};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
@@ -310,18 +311,33 @@ impl Store {
         mut matched: impl FnMut(&str, &str),
     ) -> io::Result<bool> {
         #[derive(Deserialize)]
-        struct Entry {
-            id: String,
+        struct Entry<'a> {
+            #[serde(borrow)]
+            id: Cow<'a, str>,
         }
         let index = regular(&path.join(INDEX), false)?;
-        for line in BufReader::new(index).lines() {
-            let line = line?;
-            let entry: Entry = serde_json::from_str(&line)?;
-            if requested.remove(entry.id.as_str()) {
-                matched(&entry.id, &line);
+        let mut reader = BufReader::new(index);
+        let mut line = String::new();
+        while reader.read_line(&mut line)? != 0 {
+            // Match BufRead::lines, including a bare CR on the last line.
+            if line.ends_with('\n') {
+                line.pop();
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+            }
+            let entry: Entry<'_> = serde_json::from_str(&line)?;
+            let id: &str = entry.id.as_ref();
+            if requested.remove(id) {
+                matched(id, &line);
             }
             if requested.is_empty() {
                 break;
+            }
+            if line.capacity() > 64 * 1024 {
+                line = String::new();
+            } else {
+                line.clear();
             }
         }
         Ok(requested.is_empty())
