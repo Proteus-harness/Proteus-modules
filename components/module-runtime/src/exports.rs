@@ -33,6 +33,7 @@ use crate::{NativeContextBuild, NativeToolInvoke, registry::CollectedModules, sl
 
 mod context_chunks_wire;
 mod history_runs;
+mod ref_pages;
 mod tools;
 mod workflow_tail;
 mod workflow_wire;
@@ -208,10 +209,10 @@ impl BoundModule {
                                 && workflow_tail::append(&self.binding.host_features))))
                         || matches!(&self.selected, BoundExport::Workflow(Some(workflow))
                             if (feature.as_str() == proteus_contracts::standard_process_authority::WORKFLOW_HISTORY_REFS
-                                || (feature.as_str() == history_runs::FEATURE && self.workflow_runs())) && workflow.supports_history_refs())
+                                || (matches!(feature.as_str(), history_runs::FEATURE | ref_pages::WORKFLOW) && self.workflow_runs())) && workflow.supports_history_refs())
                         || matches!(&self.selected, BoundExport::Hook(Some(hook))
                             if (feature.as_str() == proteus_contracts::contracts::HOOK_INDEXED_HISTORY_FEATURE
-                                || (matches!(feature.as_str(), history_runs::FEATURE | history_runs::COMPACT_REFS) && self.hook_runs())) && hook.indexes_history())
+                                || (matches!(feature.as_str(), history_runs::FEATURE | history_runs::COMPACT_REFS | ref_pages::HOOK) && self.hook_runs())) && hook.indexes_history())
                         || (self.binding.slot == "hook"
                         && matches!(
                             feature.as_str(),
@@ -316,17 +317,18 @@ impl BoundModule {
             let request: proteus_contracts::contracts::HistorySelectionRequest = decode(params)?;
             return encode(hook.select_history(&request.select_history)?);
         }
-        if params.get("compact_refs").is_some() {
-            ensure!(
-                hook.indexes_history()
-                    && self.hook_runs()
-                    && self
-                        .binding
-                        .host_features
-                        .iter()
-                        .any(|f| f == history_runs::COMPACT_REFS),
-                "compact hook references were not negotiated"
-            );
+        for (field, feature) in [
+            ("compact_refs", history_runs::COMPACT_REFS),
+            ("ref_pages", ref_pages::HOOK),
+        ] {
+            if params.get(field).is_some() {
+                ensure!(
+                    hook.indexes_history()
+                        && self.hook_runs()
+                        && self.binding.host_features.iter().any(|f| f == feature),
+                    "{feature} was not negotiated"
+                );
+            }
         }
         let mut input = decode_hook_input(
             params,
@@ -608,8 +610,17 @@ impl BoundModule {
         params: Value,
         bridge: &HostBridge,
     ) -> Result<Value> {
-        let input: ProcessWorkflowInput = decode(params)?;
         let workflow = workflow.ok_or_else(|| anyhow!("workflow module was not registered"))?;
+        let input: ProcessWorkflowInput = ref_pages::workflow(
+            params,
+            self.workflow_runs()
+                && workflow.supports_history_refs()
+                && self
+                    .binding
+                    .host_features
+                    .iter()
+                    .any(|f| f == ref_pages::WORKFLOW),
+        )?;
         let module_input = WorkflowModuleInput {
             task: input.task,
             history: input.history,
@@ -721,8 +732,8 @@ fn decode_hook_input(mut params: Value, shared_messages_negotiated: bool) -> Res
         .and_then(|fields| fields.remove("reuse_input_messages"))
     else {
         ensure!(
-            params.get("compact_refs").is_none(),
-            "compact_refs requires reuse_input_messages"
+            params.get("compact_refs").is_none() && params.get("ref_pages").is_none(),
+            "encoded hook references require reuse_input_messages"
         );
         return decode(params);
     };
@@ -738,8 +749,17 @@ fn decode_hook_input(mut params: Value, shared_messages_negotiated: bool) -> Res
         .as_object_mut()
         .and_then(|object| object.remove("compact_refs"))
     {
+        None if params.get("ref_pages").is_some() => {
+            Some(ref_pages::take_rows(&mut params, "/event/input/messages")?)
+        }
         None => None,
-        Some(Value::Bool(true)) => Some(history_runs::take_opening(&mut params)?),
+        Some(Value::Bool(true)) => {
+            ensure!(
+                params.get("ref_pages").is_none(),
+                "mixed hook opening formats"
+            );
+            Some(history_runs::take_opening(&mut params)?)
+        }
         _ => bail!("compact_refs must be true"),
     };
     let mut decoded: HookInput = decode(params)?;

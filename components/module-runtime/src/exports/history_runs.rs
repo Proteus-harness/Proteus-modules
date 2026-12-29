@@ -8,7 +8,7 @@ use proteus_contracts::{
 };
 
 const MIN_REFS: usize = 32;
-const MAX_REFS: usize = 32_768;
+pub(super) const MAX_REFS: usize = 32_768;
 
 fn stub(row: &Row) -> bool {
     row.metadata.history_ref_digest().is_some()
@@ -44,7 +44,6 @@ fn count_references(rows: &[Row], mut visit: impl FnMut(usize)) -> Option<usize>
     (count >= MIN_REFS).then_some(count)
 }
 
-#[cfg(test)]
 pub(super) fn eligible(rows: &[Row]) -> bool {
     count_references(rows, |_| {}).is_some()
 }
@@ -395,16 +394,53 @@ mod tests {
         assert!(decode_hook_input(bad, true).is_err());
     }
 
+    // Deliberately independent fixture: this probe uses nameless, phase-less
+    // assistant references around ordinary messages. Never page a visible row.
+    #[cfg(unix)]
+    fn paged_params(input: &HookInput) -> serde_json::Value {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use serde_json::json;
+        let HookEvent::BeforeContext { input: context, .. } = &input.event else {
+            unreachable!()
+        };
+        let mut params = json!(input);
+        params["ref_pages"] = json!(context.messages.len());
+        params["reuse_input_messages"] = json!(true);
+        params["event"]["output"]["messages"] = json!([]);
+        let mut wire = vec![];
+        let mut page = Vec::new();
+        for row in &context.messages {
+            if let Some(digest) = row.metadata.history_ref_digest() {
+                page.extend_from_slice(row.id.as_bytes());
+                page.extend([0, 0]);
+                page.extend_from_slice(digest);
+                page.extend([0xff; 8]);
+            } else {
+                if !page.is_empty() {
+                    wire.push(json!(STANDARD.encode(&page)));
+                    page.clear();
+                }
+                wire.push(json!(row));
+            }
+        }
+        if !page.is_empty() {
+            wire.push(json!(STANDARD.encode(page)));
+        }
+        params["event"]["input"]["messages"] = wire.into();
+        params
+    }
+
     #[cfg(unix)]
     #[test]
     fn hook_history_cache_preserves_sdk_miss_learn_and_compact_roundtrip() {
         for negotiated in [false, true] {
-            hook_roundtrip(negotiated);
+            hook_roundtrip(negotiated, false);
+            hook_roundtrip(negotiated, true);
         }
     }
 
     #[cfg(unix)]
-    fn hook_roundtrip(negotiated: bool) {
+    fn hook_roundtrip(negotiated: bool, pages: bool) {
         use crate::ModuleExport;
         use proteus_contracts::{
             contracts::{
@@ -486,7 +522,14 @@ mod tests {
             FEATURE.to_owned(),
         ];
         if negotiated {
-            features.push(COMPACT_REFS.to_owned());
+            features.push(
+                if pages {
+                    super::super::ref_pages::HOOK
+                } else {
+                    COMPACT_REFS
+                }
+                .to_owned(),
+            );
         }
         let binding = ProcessComponentExportInitialize::new(
             "hook",
@@ -534,7 +577,22 @@ mod tests {
             invoke("h:1:1", json!(compact))["result"]["result"],
             json!(HookResponse::RequireHistory)
         );
-        let reply = invoke("h:1:2", compact_params(&full));
+        let params = if pages {
+            let params = paged_params(&full);
+            for (field, value) in [
+                ("compact_refs", json!(true)),
+                ("ref_pages", json!(1)),
+                ("reuse_input_messages", json!(false)),
+            ] {
+                let mut bad = params.clone();
+                bad[field] = value;
+                assert!(super::super::decode_hook_input(bad, true).is_err());
+            }
+            params
+        } else {
+            compact_params(&full)
+        };
+        let reply = invoke("h:1:2", params);
         let learned = if negotiated {
             reply
         } else {
