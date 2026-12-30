@@ -499,7 +499,10 @@ impl CanonicalSnapshot {
             chunks::Reader::owned_rows(),
             project,
             visit,
-        )
+        )?;
+        // As in visit_after(base), only a complete, successful visit proves the tail.
+        self.visited.set(true);
+        Ok(())
     }
 
     /// The caller must supply the same private service key used at seal time.

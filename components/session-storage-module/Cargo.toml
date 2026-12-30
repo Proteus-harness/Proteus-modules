@@ -18,6 +18,7 @@ bench = false
 required-features = ["private-conversation"]
 
 [features]
+nano-standby = ["private-conversation", "session-storage/nano-standby"]
 default = ["private-record-store", "private-conversation"]
 private-record-store = ["dep:record-store", "dep:rusqlite", "dep:uuid"]
 private-conversation = ["dep:proteus-canonical-wire", "private-record-store", "record-store/object-io", "session-storage/private-conversation"]

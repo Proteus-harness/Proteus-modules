@@ -666,6 +666,24 @@ fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix()
         cold.read(base + 2, |record| Ok(record.receipt)).unwrap(),
         second_receipt
     );
+    // Neither callback may publish a proof on a partial scan, even if the
+    // last receipt already matched the pinned head.
+    assert!(
+        cold.visit_owned_rows(|_| anyhow::bail!("project"), |_: ()| Ok(()))
+            .is_err()
+    );
+    assert!(cold.verified_tail().is_err());
+    assert!(
+        cold.visit_owned_rows(
+            |row| Ok(row.receipt.current),
+            |revision| {
+                ensure!(revision != cold.head(), "stop at head");
+                Ok(())
+            }
+        )
+        .is_err()
+    );
+    assert!(cold.verified_tail().is_err());
     for (snapshot, expected) in [
         (&cold, vec![first_receipt.clone(), second_receipt.clone()]),
         (&pinned, vec![first_receipt.clone()]),
@@ -685,6 +703,7 @@ fn canonical_rows_preserve_logical_revisions_exact_retries_and_a_pinned_prefix()
             )
             .unwrap();
         assert_eq!(receipts, expected);
+        assert!(snapshot.verified_tail().is_ok());
     }
     let mut visited = 0;
     cold.visit_after(base + 1, |record| {
@@ -899,6 +918,7 @@ fn canonical_chunk_corruption_blocks_read_and_cold_writer_admission() {
         )
         .unwrap_err();
     assert_eq!(format!("{point_error:#}"), format!("{sweep_error:#}"));
+    assert!(snapshot.verified_tail().is_err());
     assert!(snapshot.visit_after(base, |_| Ok(())).is_err());
     assert!(CanonicalWriter::open_reusing(root.path(), &binding, base, Some(&proof)).is_err());
     assert!(CanonicalWriter::open(root.path(), &binding, base).is_err());

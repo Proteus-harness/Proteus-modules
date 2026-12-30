@@ -13,6 +13,10 @@ pub(crate) struct Residency {
     pub(crate) restart: std::sync::Mutex<
         Option<proteus_contracts::contracts::session_storage::resume_prefix::PrefixReceipt>,
     >,
+    #[cfg(all(unix, feature = "nano-standby"))]
+    pub(super) image: Option<Box<super::park::Image>>,
+    #[cfg(all(unix, feature = "nano-standby"))]
+    pub(super) declined: Option<usize>,
     pages: Option<HistoryPages>,
     // Cumulative byte lower bounds, indexed by the last included row.
     sizes: Vec<usize>,
@@ -32,6 +36,11 @@ impl Residency {
         } else {
             #[cfg(all(unix, feature = "private-conversation"))]
             self.restart.get_mut().unwrap().take_if(|p| p.rows > len);
+            #[cfg(all(unix, feature = "nano-standby"))]
+            {
+                self.image.take_if(|p| p.rows > len);
+                self.declined.take_if(|n| *n > len);
+            }
             if len < self.sizes.len() {
                 self.sizes.truncate(len);
                 // The replaced suffix will be measured again, including
@@ -115,6 +124,13 @@ impl Fold {
         }
         if !due {
             return;
+        }
+        // Even a partial paging pass can move previously inline bodies out
+        // of RAM. A subsequent thaw must not recreate those hot bodies.
+        #[cfg(all(unix, feature = "nano-standby"))]
+        {
+            resident.image = None;
+            resident.declined = None;
         }
         resident.pending = 0;
         resident.pending_base = resident.measured();

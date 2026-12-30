@@ -41,8 +41,12 @@ pub(crate) struct Fold {
 }
 
 pub(crate) mod history_digest;
+#[cfg(all(unix, feature = "nano-standby"))]
+mod park;
 mod residency;
 pub(crate) use history_digest::HistoryDigest;
+#[cfg(all(unix, feature = "nano-standby"))]
+pub(crate) use park::Parked;
 
 impl Fold {
     fn history_change(record: &JournalRecord) -> Option<HistoryMutationKind> {

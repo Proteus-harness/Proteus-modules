@@ -303,9 +303,17 @@ impl State {
             return Err(error);
         }
         fold.evict_history();
+        let revision = fold.revision();
+        #[cfg(all(unix, feature = "nano-standby"))]
+        if matches!(
+            record.entry,
+            JournalEntry::ModelRequestRecorded(_) | JournalEntry::ModelRequestSummaryRecorded(_)
+        ) {
+            self.park_waiting_writer(&commit.lease);
+        }
         Ok((
             SessionStorageResponse::Committed {
-                ack: commit_ack(fold.revision(), record),
+                ack: commit_ack(revision, record),
             },
             unchanged,
         ))

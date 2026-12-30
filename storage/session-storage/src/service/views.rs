@@ -104,8 +104,18 @@ impl State {
             {
                 writer.recovered_fold(session, self.kind, &mut self.suspended)?;
             }
+            // A standby still owns the live pinned stage. Snapshot and
+            // display/usage polling must not rehydrate the entire history.
+            let live_revision = self
+                .writers
+                .get(session)
+                .and_then(|w| w.fold.as_ref())
+                .map(Fold::revision);
+            #[cfg(feature = "nano-standby")]
+            let live_revision =
+                live_revision.or_else(|| self.parked(session).map(crate::fold::Parked::revision));
             let (source, revision, large) = if let Some(writer) = self.writers.get_mut(session)
-                && let Some(fold) = &writer.fold
+                && let Some(live_revision) = live_revision
                 && let WriterSource::Conversation(source) = &mut writer.backend
             {
                 let pinned = source.snapshot(id)?;
@@ -113,7 +123,7 @@ impl State {
                     observed = cache::SourceFiles::observe(&owner);
                     previous_boundary = source.remember_snapshot(pinned.fingerprint());
                 }
-                (pinned, fold.revision(), false)
+                (pinned, live_revision, false)
             } else {
                 observed = cache::SourceFiles::observe(&owner);
                 if let Some(snapshot) = self
@@ -355,7 +365,23 @@ impl State {
         cancelled: &dyn Fn() -> bool,
         project: impl FnOnce(UsageRead<'_>) -> T,
     ) -> Result<T> {
+        #[cfg(all(unix, feature = "nano-standby"))]
+        let parked = self
+            .suspended
+            .as_ref()
+            .and_then(|s| s.parked_for(&snapshot.session));
         let source = checked_snapshot(&mut self.snapshots, snapshot)?;
+        #[cfg(all(unix, feature = "nano-standby"))]
+        if let Some(parked) = parked
+            && parked.revision() == snapshot.revision
+            && let Some(writer) = self.writers.get(&snapshot.session)
+            && let WriterSource::Conversation(backend) = &writer.backend
+            && backend.matches_tip(snapshot)
+            && source.is_verified_unchanged()?
+        {
+            ensure!(!cancelled(), "storage read canceled");
+            return Ok(project(UsageRead::Resident(parked.usage())));
+        }
         if let Some(usage) = source.source.projected_usage()? {
             ensure!(!cancelled(), "storage read canceled");
             return Ok(project(UsageRead::Pinned(usage)));

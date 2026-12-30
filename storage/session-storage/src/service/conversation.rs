@@ -330,16 +330,39 @@ fn replay_rows(
         );
         Ok(())
     };
-    // Keep short scans inline, including empty writer admission.
-    let tail = if head.session_seq - base.session_seq < 128 {
+    let decode_row = |receipt: &CanonicalReceipt, body: &[u8]| {
+        decode(
+            &owner.root,
+            id,
+            receipt.current.session_seq,
+            receipt.record_id,
+            body,
+        )
+    };
+    let tail = if head.session_seq - base.session_seq >= 128 {
+        replay_parallel(tail, base.session_seq, fingerprint, decode_row, consume)?
+    } else if let Some(hash) = &mut fingerprint
+        && base.session_seq == 0
+        && head.session_seq > 1
+        && head.session_seq == head.history_revision
+    {
+        // A bulk history import builds a typed fold while reading. Drop the
+        // raw row before applying it and avoid caching a second copy of the
+        // import's chunks. This is only a scheduling hint: every record still
+        // goes through decode and consume before the digest can be used.
+        tail.visit_owned_rows(
+            |row| {
+                let record = decode_row(&row.receipt, row.body)?;
+                hash.update(row.body);
+                Ok((row.receipt, record))
+            },
+            |(receipt, record)| consume(receipt, record),
+        )?;
+        tail
+    } else {
+        // Keep the shared block cache for repeated checkpoints in mixed tails.
         tail.visit_after(base.session_seq, |row| {
-            let record = decode(
-                &owner.root,
-                id,
-                row.receipt.current.session_seq,
-                row.receipt.record_id,
-                row.body,
-            )?;
+            let record = decode_row(&row.receipt, row.body)?;
             consume(row.receipt, record)?;
             if let Some(hash) = &mut fingerprint {
                 hash.update(row.body);
@@ -347,22 +370,6 @@ fn replay_rows(
             Ok(())
         })?;
         tail
-    } else {
-        replay_parallel(
-            tail,
-            base.session_seq,
-            fingerprint,
-            |receipt, body| {
-                decode(
-                    &owner.root,
-                    id,
-                    receipt.current.session_seq,
-                    receipt.record_id,
-                    body,
-                )
-            },
-            consume,
-        )?
     };
     ensure!(
         head == current && !cancelled(),
@@ -1113,6 +1120,46 @@ impl WriterBackend {
                 && source.revision == tip.revision
                 && source.content_sha256 == lower_hex(&tip.hash.clone().finalize())
         })
+    }
+
+    // Unlike hibernation, standby keeps the writer's own verified stage and
+    // tip. Reopening the stage on every model response scans the sealed donor.
+    #[cfg(feature = "nano-standby")]
+    pub(super) fn release_caches(&mut self) {
+        self.writer.release_idle_memory();
+    }
+
+    #[cfg(feature = "nano-standby")]
+    pub(super) fn recover_parked(
+        &mut self,
+        dir: &Path,
+        id: SessionId,
+        parked: crate::fold::Parked,
+    ) -> Result<Fold> {
+        let revision = parked.revision();
+        let recovered = parked.thaw().filter(|fold| {
+            fold.revision() == revision
+                && self.verified.as_ref().is_some_and(|(_, tip)| {
+                    tip.revision == revision && tip.verified_files(&self.owner)
+                })
+        });
+        let fold = match recovered {
+            Some(fold) => fold,
+            None => {
+                self.verified = None;
+                self.restore_fold(id)?
+            }
+        };
+        // A scratch read or canonical replay can overlap an external change.
+        // Check the owner and physical head after either path, under the lease.
+        ensure!(
+            owner(dir)?.as_ref() == Some(&self.owner)
+                && fold.revision() == revision
+                && self.writer.head()? == position(revision)
+                && self.verified_files(),
+            "Conversation changed during standby"
+        );
+        Ok(fold)
     }
 
     pub(super) fn suspend(&mut self) -> Option<Box<WriterTip>> {

@@ -180,6 +180,15 @@ impl StorageService {
         refs: &[(usize, Uuid)],
     ) -> Option<Vec<proteus_contracts::model_standard::CanonicalMessage>> {
         let mut state = self.lock_state().ok()?;
+        // A live parked writer can still resolve the same transport delta.
+        // Do not force a cold replay for an unrelated or stale request.
+        #[cfg(feature = "nano-standby")]
+        if state
+            .parked(&commit.lease.session)
+            .is_some_and(|p| p.revision() == commit.expected)
+        {
+            state.writer_fold(&commit.lease).ok()?;
+        }
         let writer = leased_writer(&mut state.writers, &commit.lease).ok()?;
         let fold = writer.fold.as_ref()?;
         if fold.revision() != commit.expected {
@@ -692,6 +701,8 @@ fn publish_derived(
 }
 
 thread_local! {
+    #[cfg(all(feature = "nano-standby", target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+    static PARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EVICTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -713,6 +724,28 @@ struct ReleaseEvicted;
 
 impl Drop for ReleaseEvicted {
     fn drop(&mut self) {
+        // Only purge on a successful park, outside the State lock. malloc_trim
+        // cannot release pages owned by the stock process's jemalloc arena.
+        #[cfg(all(
+            feature = "nano-standby",
+            target_os = "linux",
+            target_env = "gnu",
+            target_arch = "x86_64"
+        ))]
+        if PARKED.replace(false) {
+            use std::ptr::null_mut;
+            // SAFETY: static NUL-terminated command; MALLCTL_ARENAS_ALL (4096).
+            // Purge has no input or output. Failure leaves the usual decay in place.
+            unsafe {
+                tikv_jemalloc_sys::mallctl(
+                    c"arena.4096.purge".as_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    0,
+                );
+            }
+        }
         if EVICTED.get() >= SESSION_STORAGE_PAGE_BYTE_BUDGET {
             release_allocator_pages();
         }
@@ -813,7 +846,9 @@ impl Writer {
                 let saved = suspended.take_if(|saved| saved.session() == session);
                 let mut fold = match saved
                     .filter(|_| !self.tokens.is_empty())
-                    .and_then(|saved| saved.restore_conversation(source))
+                    .map(|saved| saved.restore_conversation(source, dir))
+                    .transpose()?
+                    .flatten()
                 {
                     Some(fold) => fold,
                     None => source.restore_fold(id)?,

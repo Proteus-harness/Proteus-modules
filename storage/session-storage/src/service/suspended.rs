@@ -21,9 +21,19 @@ enum SavedHead {
     Conversation(Box<conversation::WriterTip>, StagedFold),
     #[cfg(all(unix, feature = "private-conversation"))]
     Paged(Box<conversation::WriterTip>, Box<Fold>),
+    #[cfg(all(unix, feature = "nano-standby"))]
+    Parked(crate::fold::Parked),
 }
 
 impl SuspendedWriter {
+    #[cfg(all(unix, feature = "nano-standby"))]
+    pub(super) fn parked_for(&self, session: &SessionLocator) -> Option<&crate::fold::Parked> {
+        match &self.head {
+            SavedHead::Parked(parked) if &self.session == session => Some(parked),
+            _ => None,
+        }
+    }
+
     pub(super) fn session(&self) -> &SessionLocator {
         &self.session
     }
@@ -37,15 +47,25 @@ impl SuspendedWriter {
     pub(super) fn restore_conversation(
         self,
         source: &mut conversation::WriterBackend,
-    ) -> Option<Fold> {
+        _dir: &Path,
+    ) -> Result<Option<Fold>> {
         let (tip, fold) = match self.head {
             SavedHead::Conversation(tip, staged) => {
-                (tip, serde_json::from_reader(BufReader::new(staged.0)).ok()?)
+                let Ok(fold) = serde_json::from_reader(BufReader::new(staged.0)) else {
+                    return Ok(None);
+                };
+                (tip, fold)
             }
             SavedHead::Paged(tip, fold) => (tip, *fold),
-            SavedHead::Journal(..) => return None,
+            #[cfg(feature = "nano-standby")]
+            SavedHead::Parked(parked) => {
+                return source
+                    .recover_parked(_dir, self.session.session_id, parked)
+                    .map(Some);
+            }
+            SavedHead::Journal(..) => return Ok(None),
         };
-        source.restore_checkpoint(tip, &fold).then_some(fold)
+        Ok(source.restore_checkpoint(tip, &fold).then_some(fold))
     }
 
     pub(super) fn restore_journal(
@@ -57,6 +77,8 @@ impl SuspendedWriter {
             SavedHead::Journal(head, file) => (head, file),
             #[cfg(all(unix, feature = "private-conversation"))]
             SavedHead::Conversation(..) | SavedHead::Paged(..) => return None,
+            #[cfg(all(unix, feature = "nano-standby"))]
+            SavedHead::Parked(..) => return None,
         };
         let unchanged = match catalog::source_stamp(dir, kind) {
             Ok(observed) if &observed == head.stamps.as_ref() => true,
@@ -269,7 +291,46 @@ impl State {
         }
     }
 
+    #[cfg(all(unix, feature = "nano-standby"))]
+    pub(super) fn parked(&self, session: &SessionLocator) -> Option<&crate::fold::Parked> {
+        self.suspended.as_ref()?.parked_for(session)
+    }
+
+    #[cfg(all(unix, feature = "nano-standby"))]
+    pub(super) fn park_waiting_writer(&mut self, lease: &StorageWriterLease) {
+        if self.suspended.is_some() {
+            return;
+        }
+        let Ok(writer) = leased_writer(&mut self.writers, lease) else {
+            return;
+        };
+        let WriterSource::Conversation(source) = &mut writer.backend else {
+            return;
+        };
+        if !source.verified_files()
+            || !writer
+                .fold
+                .as_mut()
+                .is_some_and(|fold| crate::fold::Parked::prepare(source.root(), fold))
+        {
+            return;
+        }
+        source.release_caches();
+        let fold = writer.fold.take().expect("prepared live writer");
+        self.suspended = Some(SuspendedWriter {
+            session: lease.session.clone(),
+            head: SavedHead::Parked(crate::fold::Parked::freeze(fold)),
+        });
+        #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+        super::PARKED.set(true);
+    }
+
     pub(super) fn suspend_writer(&mut self, lease: &StorageWriterLease) -> Result<bool> {
+        #[cfg(all(unix, feature = "nano-standby"))]
+        if self.parked(&lease.session).is_some() {
+            leased_writer(&mut self.writers, lease)?;
+            return Ok(false);
+        }
         let writer = leased_writer(&mut self.writers, lease)?;
         let fold = writer.fold.take();
         let had_fold = fold.is_some();
@@ -419,3 +480,6 @@ mod conversation_stage_tests {
         assert_eq!(capacity, expected, "staged input retained spare capacity");
     }
 }
+
+#[cfg(all(test, unix, feature = "nano-standby"))]
+mod standby_tests;

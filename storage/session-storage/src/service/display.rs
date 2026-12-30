@@ -170,10 +170,20 @@ impl StorageService {
             // replay and stage its entire journal just to refuse the display
             // envelope. An external change still requires the strict pass.
             #[cfg(all(unix, feature = "private-conversation"))]
-            if let Some(writer) = state.writers.get(&session)
-                && let Some(fold) = &writer.fold
+            let oversized = state
+                .writers
+                .get(&session)
+                .and_then(|w| w.fold.as_ref())
+                .is_some_and(|f| f.payload_at_least(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES));
+            #[cfg(all(unix, feature = "nano-standby"))]
+            let oversized = oversized
+                || state
+                    .parked(&session)
+                    .is_some_and(crate::fold::Parked::oversized_display);
+            #[cfg(all(unix, feature = "private-conversation"))]
+            if oversized
+                && let Some(writer) = state.writers.get(&session)
                 && let WriterSource::Conversation(source) = &writer.backend
-                && fold.payload_at_least(SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES)
                 && let Some(dir) = descriptor.local_path.as_deref()
                 && let Some(owner) = conversation::owner(dir)?
                 && source.verified_owner(&owner)

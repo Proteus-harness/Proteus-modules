@@ -74,6 +74,16 @@ fn wide_replay_pages_appends_before_the_display_limit_without_losing_rows() {
     })
     .unwrap();
     assert_eq!(snapshot.revision(), fold.revision());
+    let mut expected = HashContext::new();
+    open_tail(&owner)
+        .unwrap()
+        .visit_after(0, |row| {
+            expected.update(row.body);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(snapshot.fingerprint(), lower_hex(&expected.finalize()));
+    assert!(snapshot.tail.verified_tail().is_ok());
     let rows = fold.validation.history();
     assert!(rows.iter().map(|m| m.id).eq(messages));
     assert!(rows[0] == first, "replay changed the paged message");
