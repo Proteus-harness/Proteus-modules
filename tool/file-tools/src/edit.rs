@@ -230,6 +230,20 @@ impl ToolModule for EditFileTool {
                 let bytes = replace_ascii_byte(std::mem::take(&mut content), *old, *new);
                 debug_assert_eq!(bytes.len(), bytes_written);
                 target.write_all(&bytes)
+            } else if content.len() >= 512 * 1024
+                && old_string.len() >= 8
+                && old_string.len() == new_string.len()
+                && content.len() / replacements < 32
+            {
+                let bytes = replace_dense_equal(
+                    std::mem::take(&mut content),
+                    old_string,
+                    new_string,
+                    &offsets[..saved],
+                    match_base,
+                );
+                debug_assert_eq!(bytes.len(), bytes_written);
+                target.write_all(&bytes)
             } else if should_reuse_dense_input(content.len(), old_string, new_string, replacements)
             {
                 let bytes = if content.len() / replacements >= 128
@@ -237,7 +251,13 @@ impl ToolModule for EditFileTool {
                 {
                     delete_spaced_ascii(std::mem::take(&mut content), *old)
                 } else {
-                    replace_nongrowing(std::mem::take(&mut content), old_string, new_string)
+                    replace_nongrowing(
+                        std::mem::take(&mut content),
+                        old_string,
+                        new_string,
+                        &offsets[..saved],
+                        match_base,
+                    )
                 };
                 debug_assert_eq!(bytes.len(), bytes_written);
                 target.write_all(&bytes)
@@ -435,7 +455,58 @@ fn spaced_ascii_deletion_reuses_the_owned_buffer() {
     }
 }
 
-fn replace_nongrowing(content: String, needle: &str, replacement: &str) -> Vec<u8> {
+/// Dense, equal-width edits never move the unmodified bytes. Find a bounded
+/// batch against the original suffix before writing any of its matches, so
+/// the finder can advance through hits without restarting for each one.
+#[inline(never)]
+fn replace_dense_equal(
+    content: String,
+    needle: &str,
+    replacement: &str,
+    known: &[usize],
+    resume: usize,
+) -> Vec<u8> {
+    debug_assert!(!needle.is_empty() && needle.len() == replacement.len());
+    let mut bytes = content.into_bytes();
+    let needle = needle.as_bytes();
+    let replacement = replacement.as_bytes();
+    let finder = Finder::new(needle);
+    let mut read = 0;
+    for &at in known {
+        bytes[at..at + needle.len()].copy_from_slice(replacement);
+        read = at + needle.len();
+    }
+    read = read.max(resume);
+    let mut offsets = [0usize; 256];
+    loop {
+        let mut found = finder.find_iter(&bytes[read..]);
+        let mut count = 0;
+        for (slot, at) in offsets.iter_mut().zip(&mut found) {
+            *slot = at;
+            count += 1;
+        }
+        if count == 0 {
+            break;
+        }
+        for &at in &offsets[..count] {
+            let at = read + at;
+            bytes[at..at + needle.len()].copy_from_slice(replacement);
+        }
+        if count < offsets.len() {
+            break;
+        }
+        read += offsets[count - 1] + needle.len();
+    }
+    bytes
+}
+
+fn replace_nongrowing(
+    content: String,
+    needle: &str,
+    replacement: &str,
+    known: &[usize],
+    resume: usize,
+) -> Vec<u8> {
     debug_assert!(!needle.is_empty() && replacement.len() <= needle.len());
     let needle = needle.as_bytes();
     let replacement = replacement.as_bytes();
@@ -450,15 +521,25 @@ fn replace_nongrowing(content: String, needle: &str, replacement: &str) -> Vec<u
     let finder = Finder::new(needle);
     let mut read = 0;
     let mut written = 0;
-    while let Some(offset) = finder.find(&bytes[read..]) {
-        let start = read + offset;
-        if read != written && offset != 0 {
+    let compact = |bytes: &mut [u8], read: usize, written: usize, start: usize| {
+        let unchanged = start - read;
+        if read != written && unchanged != 0 {
             bytes.copy_within(read..start, written);
         }
-        written += offset;
+        let written = written + unchanged;
         bytes[written..written + replacement.len()].copy_from_slice(replacement);
-        written += replacement.len();
-        read = start + needle.len();
+        (start + needle.len(), written + replacement.len())
+    };
+    // The validation/count pass already proved these absolute non-overlapping
+    // positions. Do not search their prefix again. A wide prefix proof also
+    // supplies the first unsaved match (or the end of the source).
+    for &start in known {
+        (read, written) = compact(&mut bytes, read, written, start);
+    }
+    let mut search = read.max(resume);
+    while let Some(offset) = finder.find(&bytes[search..]) {
+        (read, written) = compact(&mut bytes, read, written, search + offset);
+        search = read;
     }
     // The replacement never grows. Every destination ends at or before
     // the unread suffix, including when replacement contains the needle.
@@ -467,6 +548,36 @@ fn replace_nongrowing(content: String, needle: &str, replacement: &str) -> Vec<u
         bytes.truncate(written + bytes.len() - read);
     }
     bytes
+}
+
+#[test]
+fn dense_nongrowing_edit_resumes_after_saved_matches() {
+    for (needle, replacement) in [("anchorXX", "short"), ("запись語🦀", "é"), ("aaaa", "aa")] {
+        for count in [1, 31, 32, 33, 64, 1024] {
+            for leading in [0, 768 * 1024] {
+                let text = format!(
+                    "{}{}{}",
+                    "x".repeat(leading),
+                    format!("{needle} tail\n").repeat(count),
+                    "x".repeat(768 * 1024),
+                );
+                let mut offsets = [0; SAVED_MATCH_OFFSETS];
+                let (saved, base) = wide_edit_prefix(&text, needle, &mut offsets).unwrap_or_else(|| {
+                    let mut saved = 0;
+                    for ((offset, _), slot) in text.match_indices(needle).zip(&mut offsets) {
+                        *slot = offset;
+                        saved += 1;
+                    }
+                    (saved, 0)
+                });
+                let expected = text.replace(needle, replacement);
+                let ptr = text.as_ptr();
+                let actual = replace_nongrowing(text, needle, replacement, &offsets[..saved], base);
+                assert_eq!(actual, expected.as_bytes());
+                assert_eq!(actual.as_ptr(), ptr);
+            }
+        }
+    }
 }
 
 // Preserve the original writer's iterator type in every ordinary or early

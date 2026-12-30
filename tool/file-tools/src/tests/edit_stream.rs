@@ -233,3 +233,35 @@ fn large_single_ascii_substitutions_reuse_the_input_and_preserve_utf8() {
         assert_eq!(MATERIALIZED_EDIT_BYTES.get(), 0, "needle {old:?}");
     }
 }
+
+#[test]
+fn dense_equal_width_edits_keep_the_owned_buffer_and_original_match_order() {
+    use crate::edit::MATERIALIZED_EDIT_BYTES;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dense-equal.txt");
+    for (needle, replacement, gap, prefix) in [
+        ("abcdefgh", "ijklmnop", "xyz", 0),
+        ("aaaaaaaa", "aaaaaaba", "a", 0),
+        ("🦀🦀", "éééé", "α", 32 * 1024),
+        ("ABCDEFGHIJKLMNOP", "qrstuvwxyz012345", "x", 256 * 1024),
+    ] {
+        let input = "x".repeat(prefix) + &format!("{needle}{gap}").repeat(60_000);
+        assert!(input.len() >= 512 * 1024 && input.len() <= 2 * 1024 * 1024);
+        let expected = input.replace(needle, replacement);
+        let count = input.matches(needle).count();
+        assert!(input.len() / count < 32);
+        std::fs::write(&path, &input).unwrap();
+        MATERIALIZED_EDIT_BYTES.set(0);
+        let result = invoke(
+            &EditFileTool,
+            dir.path(),
+            json!({"path":"dense-equal.txt","old_string":needle,"new_string":replacement,"replace_all":true}),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["metadata"]["replacements"], count);
+        assert_eq!(result["metadata"]["bytes_written"], expected.len());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(MATERIALIZED_EDIT_BYTES.get(), 0);
+    }
+}
