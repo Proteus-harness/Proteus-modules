@@ -45,17 +45,33 @@ impl RequestRetry {
                 // error decoding; do not replace it with a generic retry error.
                 return response;
             }
-            drop(response);
             attempt += 1;
+            let delay = match &response {
+                Err(err) if err.is_connect() || err.is_timeout() => reconnect_delay(attempt),
+                _ => backoff(attempt),
+            };
+            drop(response);
             // The caller owns the model deadline and cancellation. Dropping
             // this future cancels both the request and this backoff sleep.
-            tokio::time::sleep(backoff(attempt)).await;
+            tokio::time::sleep(delay).await;
             next = template
                 .as_ref()
                 .and_then(reqwest::RequestBuilder::try_clone)
                 .unwrap_or_else(&mut build);
         }
     }
+}
+
+// A local proxy can refuse CONNECT immediately while the VPN is switching.
+// Keep a fast first probe but allow 90 s in the default five retries. This
+// replaces (not nests) the short 5xx backoff and never replays an open stream.
+fn reconnect_delay(attempt: u64) -> Duration {
+    Duration::from_secs(match attempt {
+        1 => 2,
+        2 => 8,
+        3 => 20,
+        _ => 30,
+    })
 }
 
 fn backoff(attempt: u64) -> Duration {

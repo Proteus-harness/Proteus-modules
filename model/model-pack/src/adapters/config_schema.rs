@@ -214,7 +214,7 @@ fn add_transport_fields(fields: &mut Vec<Field>, websocket: bool) {
         Field::new(
             REQUEST_MAX_RETRIES.key,
             "Повторы запроса",
-            "Повторы при транспортных ошибках и HTTP 5xx; значения выше 100 ограничиваются сотней.",
+            "При сбое подключения или тайм-ауте паузы составляют 2, 8, 20 и далее по 30 с. Для HTTP 5xx паузы короче. 0 отключает повторы запроса, максимум — 100.",
             Kind::integer(0),
         )
         .with_default(REQUEST_MAX_RETRIES.default),

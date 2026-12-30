@@ -44,6 +44,7 @@ async fn a_failed_proxy_tunnel_uses_the_configured_request_budget() {
         .proxy(reqwest::Proxy::https(url).unwrap())
         .build()
         .unwrap();
+    let started = tokio::time::Instant::now();
     let result = RequestRetry::from_config(&json!({}))
         .unwrap()
         .send(|| {
@@ -54,6 +55,70 @@ async fn a_failed_proxy_tunnel_uses_the_configured_request_budget() {
         .await;
     assert!(result.unwrap_err().is_connect());
     assert_eq!(count.load(Ordering::SeqCst), 6);
+    assert!(started.elapsed() >= Duration::from_secs(90));
+    server.abort();
+}
+
+#[test]
+fn connection_waits_stay_bounded_with_a_custom_budget() {
+    assert_eq!(
+        (1..=5)
+            .map(|n| reconnect_delay(n).as_secs())
+            .collect::<Vec<_>>(),
+        [2, 8, 20, 30, 30]
+    );
+    assert_eq!(reconnect_delay(100), Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn refused_connection_recovers_when_the_listener_returns_during_backoff() {
+    // Bind but don't listen: the first attempt encounters ECONNREFUSED.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let started = tokio::time::Instant::now();
+    let server = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let listener = socket.listen(1).unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+    };
+    let policy = RequestRetry { max_retries: 1 };
+    let send = policy.send(|| client.get(&url));
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(send, server)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().text().await.unwrap(), "ok");
+    assert!(started.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_connection_wait_leaves_no_background_request() {
+    let (url, requests, server) = http_fixture(vec![502]).await;
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::https(url).unwrap())
+        .build()
+        .unwrap();
+    let policy = RequestRetry { max_retries: 5 };
+    let send = policy.send(|| client.get("https://example.invalid/responses"));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), send)
+            .await
+            .is_err()
+    );
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
     server.abort();
 }
 
