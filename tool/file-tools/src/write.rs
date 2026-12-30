@@ -1,17 +1,19 @@
 //! `write_file` tool: создаёт или перезаписывает файл внутри workspace.
 
-use std::{io::Write, path::Path};
+use std::{borrow::Cow, io::Write, path::Path};
 
 use proteus_contracts::{
     contracts::ProcessToolInvokeInput,
     domain::ToolCallSurface,
     process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::util::{
     err_result, ok_result, parse_invocation, required_string, workspace_file_for_atomic_write,
 };
+
+const LARGE_WRITE_BYTES: usize = 128 * 1024;
 
 pub struct WriteFileTool;
 
@@ -50,7 +52,7 @@ impl ToolModule for WriteFileTool {
         context_json: String,
         _host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
-        let (call, context) = parse_invocation(call_json, context_json)?;
+        let (mut call, context) = parse_invocation(call_json, context_json)?;
 
         let path_str = match required_string(&call.args, "path", &call.name) {
             Ok(p) => p,
@@ -60,7 +62,18 @@ impl ToolModule for WriteFileTool {
             Ok(c) => c,
             Err(e) => return err_result(&call.id, &call.name, e),
         };
-        write_content(&call.id, &call.name, &context.cwd, path_str, content)
+        if content.len() < LARGE_WRITE_BYTES {
+            return write_content(&call.id, &call.name, &context.cwd, path_str, Cow::Borrowed(content));
+        }
+
+        // The decoded JSON call owns this buffer. Move it out so the writer
+        // can retire it before committing the staged file.
+        let Some(Value::String(content)) = call.args.get_mut("content") else {
+            unreachable!("content was validated above");
+        };
+        let content = std::mem::take(content);
+        let path_str = required_string(&call.args, "path", &call.name).expect("validated path");
+        write_content(&call.id, &call.name, &context.cwd, path_str, Cow::Owned(content))
     }
 }
 
@@ -85,7 +98,7 @@ pub fn native_invoke(input: &ProcessToolInvokeInput) -> Option<Result<String, Pr
         &call.name,
         &input.cwd,
         path_str,
-        content,
+        Cow::Borrowed(content),
     ))
 }
 
@@ -94,7 +107,7 @@ fn write_content(
     name: &str,
     cwd: &Path,
     path_str: &str,
-    content: &str,
+    content: Cow<'_, str>,
 ) -> Result<String, ProcessModuleError> {
     let mut target = match workspace_file_for_atomic_write(cwd, Path::new(path_str)) {
         Ok(p) => p,
@@ -111,6 +124,7 @@ fn write_content(
         );
     }
 
+    drop(content);
     if let Err(error) = target.commit() {
         return err_result(id, name, error);
     }

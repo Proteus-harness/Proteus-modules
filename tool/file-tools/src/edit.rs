@@ -232,8 +232,13 @@ impl ToolModule for EditFileTool {
                 target.write_all(&bytes)
             } else if should_reuse_dense_input(content.len(), old_string, new_string, replacements)
             {
-                let bytes =
-                    replace_nongrowing(std::mem::take(&mut content), old_string, new_string);
+                let bytes = if content.len() / replacements >= 128
+                    && let ([old], []) = (old_string.as_bytes(), new_string.as_bytes())
+                {
+                    delete_spaced_ascii(std::mem::take(&mut content), *old)
+                } else {
+                    replace_nongrowing(std::mem::take(&mut content), old_string, new_string)
+                };
                 debug_assert_eq!(bytes.len(), bytes_written);
                 target.write_all(&bytes)
             } else {
@@ -249,6 +254,21 @@ impl ToolModule for EditFileTool {
                 offsets[..saved].iter().map(|&offset| (offset, old_string)),
                 matches.take(replacements - saved),
                 match_base,
+                new_string,
+            )
+        } else if let [byte] = old_string.as_bytes()
+            && replacements > saved
+            && content.len() - offsets[saved - 1] > BULK_MATCH_BYTES
+        {
+            // As in the count above, a one-byte UTF-8 needle is ASCII; its byte hits are character boundaries.
+            let base = offsets[saved - 1] + 1;
+            let suffix = memchr::memchr_iter(*byte, &content.as_bytes()[base..])
+                .take(replacements - saved)
+                .map(|pos| (base + pos, old_string));
+            write_replacements(
+                &mut target,
+                &content,
+                offsets[..saved].iter().map(|&offset| (offset, old_string)).chain(suffix),
                 new_string,
             )
         } else {
@@ -378,6 +398,41 @@ fn should_reuse_dense_input(bytes: usize, needle: &str, replacement: &str, count
     bytes >= LARGE_EDIT_BYTES
         && ((needle.len() == 1 && replacement.is_empty())
             || (needle.len() >= 4 && bytes / count >= 32))
+}
+
+#[inline(never)]
+fn delete_spaced_ascii(content: String, old: u8) -> Vec<u8> {
+    // The caller supplies a one-byte UTF-8 match. Jump over unchanged
+    // spans and compact them in the original allocation.
+    let mut bytes = content.into_bytes();
+    let mut read = 0;
+    let mut written = 0;
+    while let Some(offset) = memchr::memchr(old, &bytes[read..]) {
+        let end = read + offset;
+        if read != written && offset != 0 {
+            bytes.copy_within(read..end, written);
+        }
+        written += offset;
+        read = end + 1;
+    }
+    if read != written {
+        bytes.copy_within(read.., written);
+        bytes.truncate(written + bytes.len() - read);
+    }
+    bytes
+}
+
+#[test]
+fn spaced_ascii_deletion_reuses_the_owned_buffer() {
+    for block in ["x".to_owned(), "aé中🦀".repeat(16), "longer text".repeat(64)] {
+        let repetitions = 512 * 1024 / (block.len() + 1);
+        let text = format!("{block}\t").repeat(repetitions);
+        let expected = text.replace('\t', "");
+        let ptr = text.as_ptr();
+        let bytes = delete_spaced_ascii(text, b'\t');
+        assert_eq!(bytes, expected.as_bytes());
+        assert_eq!(bytes.as_ptr(), ptr);
+    }
 }
 
 fn replace_nongrowing(content: String, needle: &str, replacement: &str) -> Vec<u8> {
