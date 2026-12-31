@@ -15,7 +15,7 @@ use std::{
 use proteus_contracts::process_module::{
     ModuleRegistry, ProcessModuleError, ToolModule, ToolModuleHostMut, ToolModuleInvocationContext,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
 
 const TIMEOUT_MS: u64 = 60_000;
@@ -282,8 +282,18 @@ fn finish_git_result(
     max_bytes: usize,
 ) -> String {
     let ok = output.status.success() && !timed_out;
-    let mut rendered = render_git_output(output.stdout.bytes, output.stderr.bytes);
-    if rendered.is_empty() && ok {
+    let (mut rendered, split) = if !output.stdout.bytes.is_empty() && !output.stderr.bytes.is_empty() {
+        (
+            String::new(),
+            Some((output.stdout.bytes, output.stderr.bytes)),
+        )
+    } else {
+        (
+            render_single_git_output(output.stdout.bytes, output.stderr.bytes),
+            None,
+        )
+    };
+    if split.is_none() && rendered.is_empty() && ok {
         rendered = match command_kind {
             GitCommand::Status => "(clean working tree)".to_owned(),
             GitCommand::Diff => "(no diff)".to_owned(),
@@ -311,6 +321,10 @@ fn finish_git_result(
         "timeout_ms": TIMEOUT_MS,
         "max_bytes": max_bytes,
     });
+
+    if let Some((stdout, stderr)) = split {
+        return encode_split_git_result(&call.id, &call.name, ok, stdout, stderr, error, metadata);
+    }
 
     let width = rendered.len();
     // Keep the shortcut around the usual 64 KiB line-oriented capture.
@@ -361,22 +375,85 @@ fn owned_lossy_output(bytes: Vec<u8>) -> String {
     }
 }
 
-fn render_git_output(stdout: Vec<u8>, stderr: Vec<u8>) -> String {
-    // A failed command often has only diagnostics. The captured input
-    // already owns those bytes; move its allocation into the reply.
+fn render_single_git_output(stdout: Vec<u8>, stderr: Vec<u8>) -> String {
+    debug_assert!(stdout.is_empty() || stderr.is_empty());
     if stdout.is_empty() {
-        return owned_lossy_output(stderr);
+        owned_lossy_output(stderr)
+    } else {
+        owned_lossy_output(stdout)
     }
-    let mut rendered = owned_lossy_output(stdout);
-    if !stderr.is_empty() {
-        let diagnostic = String::from_utf8_lossy(&stderr);
-        // Reserve before the newline rather than doubling a full stdout
-        // buffer for one separator and a short diagnostic.
-        rendered.reserve_exact(1 + diagnostic.len());
-        rendered.push('\n');
-        rendered.push_str(&diagnostic);
+}
+
+struct JoinedGitOutput<'a> {
+    stdout: &'a str,
+    stderr: &'a str,
+}
+
+impl std::fmt::Display for JoinedGitOutput<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.stdout)?;
+        formatter.write_str("\n")?;
+        formatter.write_str(self.stderr)
     }
-    rendered
+}
+
+impl Serialize for JoinedGitOutput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+// Stream the two captured channels into one JSON string. Keep the existing
+// result's actual map order (including serde_json's preserve_order feature)
+// instead of materializing another full joined output String.
+struct SplitGitReply<'a> {
+    shell: &'a serde_json::Map<String, Value>,
+    output: JoinedGitOutput<'a>,
+}
+
+impl Serialize for SplitGitReply<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.shell.len()))?;
+        for (key, value) in self.shell {
+            if key == "output" {
+                map.serialize_entry(key, &self.output)?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+fn encode_split_git_result(
+    call_id: &str,
+    name: &str,
+    ok: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    error: Option<String>,
+    metadata: Value,
+) -> String {
+    let stdout = owned_lossy_output(stdout);
+    let diagnostic = String::from_utf8_lossy(&stderr);
+    let shell = tool_result(call_id, name, ok, String::new(), error, metadata);
+    let reply = SplitGitReply {
+        shell: shell.as_object().expect("Git result object"),
+        output: JoinedGitOutput {
+            stdout: &stdout,
+            stderr: &diagnostic,
+        },
+    };
+    // As for the single-channel writer, ordinary line-oriented output
+    // usually needs only modest escape headroom. Stock serde handles more.
+    let width = stdout.len() + diagnostic.len() + 1;
+    let mut wire = Vec::with_capacity(width + width / 16 + 512);
+    serde_json::to_writer(&mut wire, &reply).expect("writing Git result JSON to a Vec");
+    drop(stdout);
+    drop(diagnostic);
+    drop(stderr);
+    wire.shrink_to_fit();
+    String::from_utf8(wire).expect("Git result JSON is UTF-8")
 }
 
 fn tool_result(

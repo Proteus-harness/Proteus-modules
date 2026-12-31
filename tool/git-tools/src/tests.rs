@@ -236,11 +236,26 @@ fn captured_git_output_keeps_lossy_decoding_and_channel_separator() {
         (&b""[..], &b"err\xff\n"[..], "err�\n"),
         (&b"out\xf0\x9f"[..], &b""[..], "out�"),
         (&b"out\xff"[..], &b"err\xff"[..], "out�\nerr�"),
+        (&b"out\xf0\x9f"[..], &b"\x92\xa9err"[..], "out�\n��err"),
     ] {
-        assert_eq!(
-            render_git_output(stdout.to_vec(), stderr.to_vec()),
-            expected
-        );
+        if stdout.is_empty() || stderr.is_empty() {
+            assert_eq!(
+                render_single_git_output(stdout.to_vec(), stderr.to_vec()),
+                expected
+            );
+        } else {
+            let wire = encode_split_git_result(
+                "id",
+                "git_diff",
+                true,
+                stdout.to_vec(),
+                stderr.to_vec(),
+                None,
+                json!({}),
+            );
+            let reply: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(reply["output"], expected);
+        }
     }
 }
 
@@ -452,11 +467,11 @@ fn canceled_git_status_returns_no_stale_output_and_next_call_succeeds() {
 }
 
 #[test]
-fn git_render_moves_stderr_only_output_and_sizes_mixed_output_once() {
+fn git_render_moves_stderr_only_output_and_sizes_split_reply_once() {
     let diagnostic = "подробности ⚙\n".repeat(8_000).into_bytes();
     let bytes = diagnostic.len();
     let ptr = diagnostic.as_ptr();
-    let only_error = render_git_output(Vec::new(), diagnostic);
+    let only_error = render_single_git_output(Vec::new(), diagnostic);
     println!(
         "stderr-only output buffer reused: {}",
         std::ptr::eq(only_error.as_ptr(), ptr)
@@ -466,10 +481,20 @@ fn git_render_moves_stderr_only_output_and_sizes_mixed_output_once() {
 
     let raw = vec![b'x'; 88_000];
     let warning = b"warning: ordinary line ending";
-    let mixed = render_git_output(raw, warning.to_vec());
-    assert_eq!(mixed.len(), 88_000 + 1 + warning.len());
-    assert!(mixed.ends_with("\nwarning: ordinary line ending"));
-    println!("mixed output capacity: {}", mixed.capacity());
+    let mixed = encode_split_git_result(
+        "id",
+        "git_diff",
+        true,
+        raw,
+        warning.to_vec(),
+        None,
+        json!({}),
+    );
+    let reply: Value = serde_json::from_str(&mixed).unwrap();
+    let text = reply["output"].as_str().unwrap();
+    assert_eq!(text.len(), 88_000 + 1 + warning.len());
+    assert!(text.ends_with("\nwarning: ordinary line ending"));
+    println!("split reply capacity: {}", mixed.capacity());
     assert!(std::ptr::eq(only_error.as_ptr(), ptr));
     assert_eq!(mixed.capacity(), mixed.len());
 }
@@ -659,4 +684,55 @@ fn large_git_reply_keeps_the_exact_compact_tool_result() {
         .to_string();
         assert_eq!(wire, expected);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn split_git_wire_keeps_independent_lossy_cut_boundaries_and_lengths() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let call = ToolCallDto {
+        id: "id".into(),
+        name: "git_diff".into(),
+        args: Value::Null,
+    };
+    let wire = finish_git_result(
+        &call,
+        GitCommand::Diff,
+        GitOutput {
+            status: ExitStatus::from_raw(7 << 8),
+            stdout: BoundedBuffer {
+                bytes: b"out\xf0\x9f".to_vec(),
+                original_len: 100,
+                truncated: true,
+            },
+            stderr: BoundedBuffer {
+                bytes: b"\x92\xa9err".to_vec(),
+                original_len: 200,
+                truncated: true,
+            },
+        },
+        false,
+        5,
+    );
+    let expected = tool_result(
+        &call.id,
+        &call.name,
+        false,
+        "out�\n��err".into(),
+        Some("git exited with code 7".into()),
+        json!({
+            "status": 7,
+            "stdout_bytes": 100,
+            "stderr_bytes": 200,
+            "stdout_truncated": true,
+            "stderr_truncated": true,
+            "timed_out": false,
+            "timeout_ms": TIMEOUT_MS,
+            "max_bytes": 5,
+        }),
+    )
+    .to_string();
+    assert_eq!(wire, expected);
+    assert_eq!(wire.capacity(), wire.len());
 }

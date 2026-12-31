@@ -50,6 +50,75 @@ pub(crate) fn read_reply_shell(
     Ok((envelope, shell))
 }
 
+pub(crate) fn encode_owned_ascii_result(
+    id: &str,
+    name: &str,
+    output: String,
+    metadata: serde_json::Value,
+) -> ProcessModuleResult<String> {
+    encode_owned_ascii_result_known_size(id, name, output, metadata, None)
+}
+
+fn encode_owned_ascii_result_known_size(
+    id: &str,
+    name: &str,
+    output: String,
+    metadata: serde_json::Value,
+    encoded: Option<usize>,
+) -> ProcessModuleResult<String> {
+    debug_assert!(output.is_ascii());
+    const SLOT: &str = "\"output\":\"\"";
+    let shell = ok_result(id, name, String::new(), metadata.clone())?;
+    let mut slots = shell.match_indices(SLOT);
+    let (Some((key, _)), None) = (slots.next(), slots.next()) else {
+        return ok_result(id, name, output, metadata);
+    };
+    let quote = key + SLOT.len() - 2;
+    let raw = output.len();
+    let encoded =
+        encoded.unwrap_or_else(|| proteus_json_byte_count::serialized_json_str_len(&output));
+    let total = shell.len() - 2 + encoded;
+    if encoded == raw + 2 {
+        let mut output = output;
+        output.reserve_exact(total - raw);
+        output.insert_str(0, &shell[..quote + 1]);
+        output.push_str(&shell[quote + 1..]);
+        output.shrink_to_fit();
+        return Ok(output);
+    }
+    // The final body starts to the right of every unread source byte.
+    // Work backward so a bounded, encoded chunk can replace its source
+    // without overwriting the unread prefix.
+    let mut bytes = output.into_bytes();
+    bytes.reserve_exact(total - raw);
+    bytes.resize(total, 0);
+    let body_end = quote + encoded - 1;
+    {
+        let mut read = raw;
+        let mut write = body_end;
+        // Encode bounded ASCII chunks with the same stock serializer as
+        // the SDK. Only this scratch allocation is separate from the reply.
+        let mut scratch = Vec::with_capacity(6 * 4096 + 2);
+        while read > 0 {
+            let start = read.saturating_sub(4096);
+            let chunk = std::str::from_utf8(&bytes[start..read]).expect("ASCII source chunk");
+            scratch.clear();
+            serde_json::to_writer(&mut scratch, chunk).expect("writing a JSON string to a Vec");
+            let encoded = &scratch[1..scratch.len() - 1];
+            write -= encoded.len();
+            bytes[write..write + encoded.len()].copy_from_slice(encoded);
+            read = start;
+        }
+        debug_assert_eq!(write, quote + 1);
+    }
+    bytes[quote] = b'"';
+    bytes[body_end] = b'"';
+    bytes[..quote].copy_from_slice(shell[..quote].as_bytes());
+    bytes[body_end + 1..].copy_from_slice(shell[quote + 2..].as_bytes());
+    bytes.shrink_to_fit();
+    Ok(String::from_utf8(bytes).expect("validated source and JSON escapes"))
+}
+
 pub(crate) fn exact_batch_read_result(
     id: &str,
     name: &str,
@@ -74,29 +143,62 @@ pub(crate) fn exact_batch_read_result(
 const MAX_JSON_OUTPUT_BYTES: usize = 1024 * 1024;
 const OUTPUT_TRUNCATED: &str = "[Output truncated at 1 MiB. Narrow the query or search scope.]";
 
+pub(crate) struct CollectedLines {
+    output: String,
+    pub(crate) count: usize,
+    pub(crate) byte_limited: bool,
+    encoded_bytes: Option<usize>,
+}
+
+impl CollectedLines {
+    pub(crate) fn into_reply(
+        self,
+        id: &str,
+        name: &str,
+        metadata: serde_json::Value,
+    ) -> ProcessModuleResult<String> {
+        // The exact budget pass already counted this ASCII body, including
+        // any whole-row rollback and footer. Reuse that witness rather than
+        // growing another complete reply or counting its text again.
+        if let Some(encoded) = self.encoded_bytes
+            && self.output.is_ascii()
+        {
+            encode_owned_ascii_result_known_size(id, name, self.output, metadata, Some(encoded))
+        } else {
+            ok_result(id, name, self.output, metadata)
+        }
+    }
+}
+
 pub(crate) fn run_lines_limited(
     command: Command,
     max_results: usize,
     timeout: Duration,
     render_line: fn(&str) -> &str,
     cancelled: impl Fn() -> std::io::Result<bool>,
-) -> std::io::Result<(String, usize, bool)> {
-    let (mut output, count, byte_limited) = if max_results == 0 {
-        (String::new(), 0, false)
+) -> std::io::Result<CollectedLines> {
+    let mut result = if max_results == 0 {
+        CollectedLines {
+            output: String::new(),
+            count: 0,
+            byte_limited: false,
+            encoded_bytes: None,
+        }
     } else {
         rg_capture::capture_cancellable(command, timeout, "command", cancelled, move |reader| {
             let result = collect_lines(reader, max_results, render_line)?;
-            let stop = result.1 >= max_results || result.2;
+            let stop = result.count >= max_results || result.byte_limited;
             Ok((result, stop))
         })?
     };
-    if count == 0 && !byte_limited {
-        output.push_str("(no matches)");
+    if result.count == 0 && !result.byte_limited {
+        result.output.push_str("(no matches)");
+        result.encoded_bytes = None;
     } else {
         // Discard spare capture capacity before serializing the tool reply.
-        output.shrink_to_fit();
+        result.output.shrink_to_fit();
     }
-    Ok((output, count, byte_limited))
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -108,7 +210,7 @@ fn collect_lines(
     reader: impl BufRead,
     max_results: usize,
     render_line: fn(&str) -> &str,
-) -> std::io::Result<(String, usize, bool)> {
+) -> std::io::Result<CollectedLines> {
     use proteus_json_byte_count::serialized_json_str_len;
 
     let footer = serialized_json_str_len(OUTPUT_TRUNCATED) - 2;
@@ -119,7 +221,7 @@ fn collect_lines(
     let mut encoded = 2; // output string quotes
     let mut exact = false;
     let mut rows = 0;
-    let mut with_footer = (0, 0);
+    let mut with_footer = (0, 0, None);
     let (count, byte_limited) = rg_capture::visit_bounded_lines_until(
         reader,
         max_results,
@@ -135,13 +237,15 @@ fn collect_lines(
                 if raw_end <= fast_raw_cap {
                     append_collected_line(&mut output, line, rows != 0);
                     rows += 1;
-                    with_footer = (rows, output.len());
+                    with_footer = (rows, output.len(), None);
                     return ControlFlow::Continue(true);
                 }
                 // Count the admitted prefix, including its literal LF separators.
                 #[cfg(test)]
                 JSON_BODY_BYTES_COUNTED.with(|count| count.set(count.get() + output.len()));
                 encoded = serialized_json_str_len(&output);
+                // The previous fast prefix still fits with the footer.
+                with_footer.2 = Some(encoded);
                 exact = true;
             }
             // JSON escaping cannot shrink UTF-8. A row whose raw bytes
@@ -160,18 +264,30 @@ fn collect_lines(
             rows += 1;
             encoded = next;
             if encoded + 2 + footer <= MAX_JSON_OUTPUT_BYTES {
-                with_footer = (rows, output.len());
+                with_footer = (rows, output.len(), Some(encoded));
             }
             ControlFlow::Continue(true)
         },
     )?;
     if !byte_limited {
-        return Ok((output, count, false));
+        return Ok(CollectedLines {
+            output,
+            count,
+            byte_limited: false,
+            encoded_bytes: exact.then_some(encoded),
+        });
     }
     // Retain a whole-line prefix with space for the explanatory footer.
     output.truncate(with_footer.1);
     append_collected_line(&mut output, OUTPUT_TRUNCATED, with_footer.0 != 0);
-    Ok((output, with_footer.0, true))
+    Ok(CollectedLines {
+        output,
+        count: with_footer.0,
+        byte_limited: true,
+        encoded_bytes: with_footer.2.map(|prefix| {
+            prefix + 2 * usize::from(with_footer.0 != 0) + footer
+        }),
+    })
 }
 // The caller already admitted each complete row (or footer) against the
 // encoded ceiling. Do not geometrically grow the raw buffer past that budget.
@@ -190,8 +306,16 @@ fn append_collected_line(output: &mut String, line: &str, separator: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::collect_lines;
-    use std::io::{BufReader, Cursor, ErrorKind};
+    use std::io::{BufRead, BufReader, Cursor, ErrorKind};
+
+    fn collect_lines(
+        reader: impl BufRead,
+        max_results: usize,
+        render_line: fn(&str) -> &str,
+    ) -> std::io::Result<(String, usize, bool)> {
+        let result = super::collect_lines(reader, max_results, render_line)?;
+        Ok((result.output, result.count, result.byte_limited))
+    }
 
     #[test]
     fn capture_keeps_blank_lines_and_matches_lines_endings() {
@@ -304,6 +428,41 @@ mod tests {
     }
 
     #[test]
+    fn counted_ascii_reply_reuses_exact_body_size_through_footer_rollback() {
+        use super::{MAX_JSON_OUTPUT_BYTES, OUTPUT_TRUNCATED};
+        use serde_json::json;
+
+        let first = "x".repeat((MAX_JSON_OUTPUT_BYTES - 4 - OUTPUT_TRUNCATED.len()) / 6);
+        let remaining = MAX_JSON_OUTPUT_BYTES - 4 - first.len();
+        let second = "\0".repeat(remaining / 6) + &"x".repeat(remaining % 6);
+        for text in [
+            format!("{first}\n{second}\n"),
+            format!("{first}\n{second}\nx\n"),
+            format!("{}\n", "a line with ordinary ASCII text".repeat(30_000)),
+            format!("{}\n", "🦀".repeat(60_000)),
+        ] {
+            let result = super::collect_lines(Cursor::new(text), 10, |line| line).unwrap();
+            let encoded = result.encoded_bytes.expect("large collection counted its body");
+            assert_eq!(encoded, serde_json::to_string(&result.output).unwrap().len());
+            let ascii = result.output.is_ascii();
+            let metadata = json!({"path": "🦀/file", "pattern": "\"output\":\"\""});
+            let expected =
+                super::ok_result("id", "grep", result.output.clone(), metadata.clone()).unwrap();
+            let actual = result.into_reply("id", "grep", metadata).unwrap();
+            assert_eq!(actual, expected);
+            if ascii {
+                assert_eq!(actual.capacity(), actual.len());
+            }
+        }
+
+        let result = super::collect_lines(Cursor::new(first + "x"), 1, |line| line).unwrap();
+        let metadata = json!({"output": ""});
+        let expected =
+            super::ok_result("id", "grep", result.output.clone(), metadata.clone()).unwrap();
+        assert_eq!(result.into_reply("id", "grep", metadata).unwrap(), expected);
+    }
+
+    #[test]
     fn capture_stops_at_cap_without_decoding_later_lines() {
         let input = &b"a\n\n\xff\n"[..];
         assert_eq!(
@@ -316,5 +475,44 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidData
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn owned_ascii_result_matches_compact_sdk_reply_and_capacity() {
+    use serde_json::json;
+    let ascii: String = (0..=127).map(char::from).collect();
+    for text in [
+        "unescaped".repeat(40_000),
+        ascii.repeat(4096),
+        format!(
+            "{}{}{}",
+            "literal".repeat(4096),
+            "\t\n\"\\".repeat(65536),
+            "tail"
+        ),
+    ] {
+        let metadata = json!({"path":"file \"output\":\"\"", "total_lines":5});
+        let expected = ok_result(
+            "escaped \"output\":\"\"",
+            "read_file",
+            text.clone(),
+            metadata.clone(),
+        )
+        .unwrap();
+        let actual =
+            encode_owned_ascii_result("escaped \"output\":\"\"", "read_file", text, metadata)
+                .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.capacity(), actual.len());
+    }
+    for prefix in 4088..4105 {
+        for suffix in 4093..4101 {
+            let text = format!("{}{ascii}{}", "x".repeat(prefix), "y".repeat(suffix));
+            let expected = ok_result("id", "read_file", text.clone(), json!({})).unwrap();
+            let actual = encode_owned_ascii_result("id", "read_file", text, json!({})).unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 }

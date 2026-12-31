@@ -11,7 +11,7 @@ use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModu
 use serde_json::{Value, json};
 
 use crate::util::{
-    err_result, ok_result, optional_positive_usize, parse_invocation, required_string,
+    err_result, optional_positive_usize, parse_invocation, required_string,
     run_lines_limited, workspace_path,
 };
 
@@ -93,7 +93,7 @@ impl ToolModule for GrepTool {
             .arg(&search_path)
             .stdin(std::process::Stdio::null());
 
-        let (output_text, match_count, byte_limited) = match run_lines_limited(
+        let collected = match run_lines_limited(
             command,
             max_results,
             RG_TIMEOUT,
@@ -110,6 +110,8 @@ impl ToolModule for GrepTool {
             }
         };
 
+        let match_count = collected.count;
+        let byte_limited = collected.byte_limited;
         let truncated = byte_limited || match_count >= max_results;
 
         let mut metadata = json!({
@@ -122,6 +124,6 @@ impl ToolModule for GrepTool {
         if byte_limited {
             metadata["truncation_reason"] = json!("output_budget");
         }
-        ok_result(&call.id, &call.name, output_text, metadata)
+        collected.into_reply(&call.id, &call.name, metadata)
     }
 }

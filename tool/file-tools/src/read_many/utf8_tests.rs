@@ -99,3 +99,44 @@ fn a_small_size_hint_does_not_clip_a_file_that_grew() {
     assert_eq!(raw, (text[..64].into(), true));
     assert!(read.truncated);
 }
+
+#[test]
+fn single_raw_incomplete_tail_witness_keeps_header_and_error_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide.txt");
+    let header = ["== ", "🦀файл", " ==\n"];
+    let prefix = "Я界🦀".repeat(10_000);
+    let text = format!("{prefix}🦀tail");
+    std::fs::write(&path, &text).unwrap();
+    let mut scratch = Vec::new();
+    for omitted in 1..4 {
+        let limit = prefix.len() + omitted;
+        let read = read_text_prefix(&path, limit, text.len(), &mut scratch).unwrap();
+        assert_eq!(read.text, prefix);
+        let raw = read_single_raw(&path, header, limit, text.len()).unwrap();
+        assert_eq!(raw.0, format!("{}{prefix}", header.concat()));
+        assert!(raw.1);
+    }
+
+    // The metadata hint is not evidence that the byte budget was hit.
+    let mut invalid = prefix.into_bytes();
+    invalid.extend_from_slice(&"🦀".as_bytes()[..2]);
+    std::fs::write(&path, &invalid).unwrap();
+    let expected = read_text_prefix(&path, invalid.len(), invalid.len() + 5, &mut scratch)
+        .unwrap_err();
+    assert_eq!(
+        read_single_raw(&path, header, invalid.len(), invalid.len() + 5).unwrap_err(),
+        expected
+    );
+
+    // An interior invalid byte must retain the body-relative error even
+    // when the file really does exceed the budget.
+    invalid[0] = 0xff;
+    std::fs::write(&path, &invalid).unwrap();
+    let expected = read_text_prefix(&path, invalid.len() - 1, invalid.len(), &mut scratch)
+        .unwrap_err();
+    assert_eq!(
+        read_single_raw(&path, header, invalid.len() - 1, invalid.len()).unwrap_err(),
+        expected
+    );
+}

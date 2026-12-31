@@ -12,8 +12,8 @@ use serde_json::json;
 
 use crate::read_text::decode_read_bytes;
 use crate::util::{
-    err_result, ok_result, optional_positive_usize, parse_invocation, read_reply_shell,
-    required_string, workspace_path,
+    encode_owned_ascii_result, err_result, ok_result, optional_positive_usize, parse_invocation,
+    read_reply_shell, required_string, workspace_path,
 };
 
 pub(crate) const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -168,6 +168,12 @@ fn read_result(
 ) -> Result<String, ProcessModuleError> {
     if output.len() < 128 * 1024 {
         return ok_result(id, name, output, metadata);
+    }
+    // The in-place ASCII encoder avoids keeping an owned raw file and a
+    // separately grown reply live together. Unicode still uses the stock
+    // formatter, whose Unicode validation is faster on that input.
+    if output.is_ascii() {
+        return encode_owned_ascii_result(id, name, output, metadata);
     }
     use serde_json::Value;
 

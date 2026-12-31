@@ -9,8 +9,9 @@ use proteus_contracts::{
     contracts::{ProcessContextProviderRequest, ProcessSkillCatalogInput},
     domain::{ContextChunk, SkillCatalog, SkillDescriptor, SkillRuntimeSettings},
     process_module::{
-        ContextProviderModule, ContextProviderModuleObject, ModuleRegistry, ProcessModuleError,
-        ToolModule, ToolModuleHostMut, ToolModuleInvocationContext, ToolModuleObject,
+        ContextProviderModule, ContextProviderModuleObject, ModuleInvocation, ModuleRegistry,
+        ProcessModuleError, ToolModule, ToolModuleHostMut, ToolModuleInvocationContext,
+        ToolModuleObject,
     },
 };
 use serde::Deserialize;
@@ -49,46 +50,93 @@ impl ContextProviderModule for SkillsContextProvider {
         &self,
         request: ProcessContextProviderRequest,
     ) -> Result<Vec<ContextChunk>, ProcessModuleError> {
-        let cwd = {
-            let input = request.input;
-            if input.provider_id != PROVIDER_ID {
-                return Err(ProcessModuleError::new(format!(
-                    "skill-pack received unexpected provider id '{}'",
-                    input.provider_id
-                )));
-            }
-            // Only the working directory is needed after provider admission.
-            // Release the prompt and metadata before catalog reads/encoding.
-            input.task.cwd
-        };
-        let (skills, _) = discover_skills(&cwd, &request.skills, BodyMode::Omit)
-            .map_err(ProcessModuleError::new)?;
-        Ok(vec![available_skills_chunk(
-            skills.into_iter().filter(|skill| skill.enabled),
-        )])
+        provide_checked(request, &mut || Ok(()))
+    }
+
+    fn provide_for_invocation(
+        &self,
+        request: ProcessContextProviderRequest,
+        invocation: &dyn ModuleInvocation,
+    ) -> Result<Vec<ContextChunk>, ProcessModuleError> {
+        provide_checked(request, &mut || context_stop(invocation))
     }
 
     fn skill_catalog(
         &self,
         input: ProcessSkillCatalogInput,
     ) -> Result<Option<SkillCatalog>, ProcessModuleError> {
-        let (skills, warnings) = discover_skills(&input.cwd, &input.skills, BodyMode::Omit)
-            .map_err(ProcessModuleError::new)?;
-        Ok(Some(SkillCatalog {
-            skills: skills
-                .into_iter()
-                .map(|skill| SkillDescriptor {
-                    id: skill.id,
-                    name: skill.name,
-                    description: skill.description,
-                    path: skill.path,
-                    source: skill.source.as_str().into(),
-                    enabled: skill.enabled,
-                })
-                .collect(),
-            warnings,
-        }))
+        catalog_checked(input, &mut || Ok(()))
     }
+
+    fn skill_catalog_for_invocation(
+        &self,
+        input: ProcessSkillCatalogInput,
+        invocation: &dyn ModuleInvocation,
+    ) -> Result<Option<SkillCatalog>, ProcessModuleError> {
+        catalog_checked(input, &mut || context_stop(invocation))
+    }
+}
+
+fn context_stop(invocation: &dyn ModuleInvocation) -> Result<(), String> {
+    if invocation.is_cancelled() {
+        Err("context provider canceled".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn provide_checked(
+    request: ProcessContextProviderRequest,
+    check_stop: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Vec<ContextChunk>, ProcessModuleError> {
+    check_stop().map_err(ProcessModuleError::new)?;
+    let cwd = {
+        let input = request.input;
+        if input.provider_id != PROVIDER_ID {
+            return Err(ProcessModuleError::new(format!(
+                "skill-pack received unexpected provider id '{}'",
+                input.provider_id
+            )));
+        }
+        // Only the working directory is needed after provider admission.
+        // Release the prompt and metadata before catalog reads/encoding.
+        input.task.cwd
+    };
+    let skills = discover_skills(&cwd, &request.skills, BodyMode::Omit, None, check_stop)
+        .map_err(ProcessModuleError::new)?;
+    Ok(vec![available_skills_chunk(
+        skills.into_iter().filter(|skill| skill.enabled),
+    )])
+}
+
+fn catalog_checked(
+    input: ProcessSkillCatalogInput,
+    check_stop: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Option<SkillCatalog>, ProcessModuleError> {
+    check_stop().map_err(ProcessModuleError::new)?;
+    let mut warnings = Vec::new();
+    let skills = discover_skills(
+        &input.cwd,
+        &input.skills,
+        BodyMode::Omit,
+        Some(&mut warnings),
+        check_stop,
+    )
+    .map_err(ProcessModuleError::new)?;
+    Ok(Some(SkillCatalog {
+        skills: skills
+            .into_iter()
+            .map(|skill| SkillDescriptor {
+                id: skill.id,
+                name: skill.name,
+                description: skill.description,
+                path: skill.path,
+                source: skill.source.as_str().into(),
+                enabled: skill.enabled,
+            })
+            .collect(),
+        warnings,
+    }))
 }
 
 impl ToolModule for SkillTool {
@@ -127,7 +175,7 @@ impl ToolModule for SkillTool {
         &self,
         call_json: String,
         context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
+        host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
         let call: ToolCallDto = match serde_json::from_str(call_json.as_str()) {
             Ok(call) => call,
@@ -146,7 +194,20 @@ impl ToolModule for SkillTool {
                 )));
             }
         };
-        let result = invoke_skill(call, &context.cwd, &context.skills);
+        let mut probe_error = None;
+        let result = invoke_skill_checked(call, &context.cwd, &context.skills, &mut || match host
+            .is_cancelled()
+        {
+            Ok(false) => Ok(()),
+            Ok(true) => Err("skill canceled".to_owned()),
+            Err(error) => {
+                probe_error = Some(error);
+                Err("skill canceled".to_owned())
+            }
+        });
+        if let Some(error) = probe_error {
+            return Err(error);
+        }
         encode_skill_result(&result)
     }
 }
@@ -202,7 +263,17 @@ struct SkillArgs {
     name: String,
 }
 
+#[cfg(test)]
 fn invoke_skill(call: ToolCallDto, cwd: &Path, settings: &SkillRuntimeSettings) -> Value {
+    invoke_skill_checked(call, cwd, settings, &mut || Ok(()))
+}
+
+fn invoke_skill_checked(
+    call: ToolCallDto,
+    cwd: &Path,
+    settings: &SkillRuntimeSettings,
+    check_stop: &mut dyn FnMut() -> Result<(), String>,
+) -> Value {
     if call.name != TOOL_NAME {
         return tool_error(&call.id, format!("unexpected tool name '{}'", call.name));
     }
@@ -210,8 +281,14 @@ fn invoke_skill(call: ToolCallDto, cwd: &Path, settings: &SkillRuntimeSettings) 
         Ok(args) => args,
         Err(error) => return tool_error(&call.id, format!("invalid skill arguments: {error}")),
     };
-    let skills = match discover_skills(cwd, settings, BodyMode::Selected(&args.name)) {
-        Ok((skills, _)) => skills,
+    let skills = match discover_skills(
+        cwd,
+        settings,
+        BodyMode::Selected(&args.name),
+        None,
+        check_stop,
+    ) {
+        Ok(skills) => skills,
         Err(error) => return tool_error(&call.id, error),
     };
     let Some(skill) = skills
@@ -744,5 +821,183 @@ mod tests {
 
         assert_eq!(result["ok"], false);
         assert!(result["error"].as_str().unwrap().contains("not available"));
+    }
+    #[test]
+    fn actual_invocation_control_stops_skill_scan_and_preserves_ordinary_reply() {
+        use proteus_contracts::{
+            contracts::{ExecutionAttribution, ProcessContextProviderInput},
+            domain::{AgentTask, new_execution_id},
+            process_module::ToolModuleHost,
+        };
+        use std::{
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            time::{Duration, Instant},
+        };
+        struct Running {
+            probes: AtomicUsize,
+            stop: AtomicBool,
+            stop_on: usize,
+        }
+        impl Running {
+            fn new(stop_on: usize) -> Self {
+                Self {
+                    probes: AtomicUsize::new(0),
+                    stop: AtomicBool::new(false),
+                    stop_on,
+                }
+            }
+            fn signal_at_probe(&self) {
+                let start = Instant::now();
+                while self.probes.load(Ordering::Relaxed) < self.stop_on
+                    && start.elapsed() < Duration::from_secs(2)
+                {
+                    std::thread::yield_now();
+                }
+                self.stop.store(true, Ordering::SeqCst);
+            }
+        }
+        impl ModuleInvocation for Running {
+            fn id(&self) -> &str {
+                "skill-fixture"
+            }
+            fn deadline(&self) -> Option<Instant> {
+                None
+            }
+            fn is_cancelled(&self) -> bool {
+                let probe = self.probes.fetch_add(1, Ordering::Relaxed) + 1;
+                if probe == self.stop_on {
+                    let start = Instant::now();
+                    while !self.stop.load(Ordering::SeqCst)
+                        && start.elapsed() < Duration::from_secs(2)
+                    {
+                        std::thread::yield_now();
+                    }
+                }
+                self.stop.load(Ordering::SeqCst)
+            }
+        }
+        impl ToolModuleHost for Running {
+            fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+                Ok(ModuleInvocation::is_cancelled(self))
+            }
+        }
+        struct Failing(AtomicUsize);
+        impl ToolModuleHost for Failing {
+            fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+                if self.0.fetch_add(1, Ordering::Relaxed) >= 4 {
+                    Err(ProcessModuleError::new("fixture probe failed"))
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir(workspace.path().join(".git")).unwrap();
+        for i in 0..32 {
+            let name = format!("skill-{i:03}");
+            let skill = workspace
+                .path()
+                .join(".proteus/skills")
+                .join(&name)
+                .join("SKILL.md");
+            fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            fs::write(
+                skill,
+                format!("---\nname: {name}\ndescription: Check source\n---\nInstructions\n"),
+            )
+            .unwrap();
+        }
+        let request = || ProcessContextProviderRequest {
+            input: ProcessContextProviderInput {
+                provider_id: PROVIDER_ID.to_owned(),
+                task: AgentTask::new("check", workspace.path().to_owned()),
+                metadata: Value::Null,
+            },
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            skills: Default::default(),
+        };
+        let catalog = || ProcessSkillCatalogInput {
+            cwd: workspace.path().to_owned(),
+            skills: Default::default(),
+        };
+        let context = || ToolModuleInvocationContext {
+            skills: Default::default(),
+            cwd: workspace.path().to_owned(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            config: Value::Null,
+        };
+        let call = r#"{"id":"skill-stop","name":"skill","args":{"name":"skill-000"}}"#;
+        let provider = SkillsContextProvider;
+        let mut normal = Running::new(usize::MAX);
+        let expected = serde_json::to_value(provider.provide(request()).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(provider.provide_for_invocation(request(), &normal).unwrap())
+                .unwrap(),
+            expected,
+        );
+        assert!(normal.probes.load(Ordering::Relaxed) > 8);
+        for for_catalog in [false, true] {
+            let stop = Running::new(8);
+            std::thread::scope(|scope| {
+                scope.spawn(|| stop.signal_at_probe());
+                let error = if for_catalog {
+                    provider
+                        .skill_catalog_for_invocation(catalog(), &stop)
+                        .unwrap_err()
+                } else {
+                    provider
+                        .provide_for_invocation(request(), &stop)
+                        .unwrap_err()
+                };
+                assert_eq!(error.message, "context provider canceled");
+            });
+            assert_eq!(stop.probes.load(Ordering::Relaxed), 8);
+        }
+        let stop = Running::new(8);
+        std::thread::scope(|scope| {
+            scope.spawn(|| stop.signal_at_probe());
+            // ToolModuleHost takes &self. A reference wrapper delegates to
+            // the same invocation state without competing for &mut access.
+            struct Host<'a>(&'a Running);
+            impl ToolModuleHost for Host<'_> {
+                fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+                    ToolModuleHost::is_cancelled(self.0)
+                }
+            }
+            let response: Value = serde_json::from_str(
+                &SkillTool
+                    .invoke_json(
+                        call.into(),
+                        serde_json::to_string(&context()).unwrap(),
+                        &mut Host(&stop),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(response["ok"], false);
+            assert_eq!(response["error"], "skill canceled");
+        });
+        assert_eq!(stop.probes.load(Ordering::Relaxed), 8);
+        let error = SkillTool
+            .invoke_json(
+                call.into(),
+                serde_json::to_string(&context()).unwrap(),
+                &mut Failing(AtomicUsize::new(0)),
+            )
+            .unwrap_err();
+        assert_eq!(error.message, "fixture probe failed");
+        let response: Value = serde_json::from_str(
+            &SkillTool
+                .invoke_json(
+                    call.into(),
+                    serde_json::to_string(&context()).unwrap(),
+                    &mut normal,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["output"], "Instructions");
     }
 }

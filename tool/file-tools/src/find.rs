@@ -6,7 +6,7 @@ use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModu
 use serde_json::{Value, json};
 
 use crate::util::{
-    err_result, ok_result, optional_positive_usize, optional_string_array, parse_invocation,
+    err_result, optional_positive_usize, optional_string_array, parse_invocation,
     required_string, run_lines_limited, workspace_path,
 };
 
@@ -115,7 +115,7 @@ impl ToolModule for FindFilesTool {
             .arg(&root_relative)
             .stdin(std::process::Stdio::null());
 
-        let (output, match_count, byte_limited) = match run_lines_limited(
+        let collected = match run_lines_limited(
             command,
             max_results,
             FIND_TIMEOUT,
@@ -131,6 +131,8 @@ impl ToolModule for FindFilesTool {
                 );
             }
         };
+        let match_count = collected.count;
+        let byte_limited = collected.byte_limited;
         let mut metadata = json!({
             "pattern": pattern,
             "path": root.display().to_string(),
@@ -142,7 +144,7 @@ impl ToolModule for FindFilesTool {
         if byte_limited {
             metadata["truncation_reason"] = json!("output_budget");
         }
-        ok_result(&call.id, &call.name, output, metadata)
+        collected.into_reply(&call.id, &call.name, metadata)
     }
 }
 

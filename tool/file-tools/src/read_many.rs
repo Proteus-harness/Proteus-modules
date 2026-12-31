@@ -330,11 +330,21 @@ fn read_single_raw(
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => {
+            let failure = error.utf8_error();
             let mut bytes = error.into_bytes();
-            let valid = decode_read_bytes(&bytes[header_len..], at_budget_boundary)
-                .map_err(|e| format!("failed to decode {} as UTF-8: {e}", path.display()))?
-                .len();
-            bytes.truncate(header_len + valid);
+            let valid = if at_budget_boundary && failure.error_len().is_none() {
+                // This incomplete scalar follows an already validated
+                // header and text prefix. Its absolute offset is sufficient
+                // to omit the budget-cut tail without validating again.
+                failure.valid_up_to()
+            } else {
+                // Keep the body-relative diagnostic and strict observed EOF.
+                header_len
+                    + decode_read_bytes(&bytes[header_len..], at_budget_boundary)
+                        .map_err(|e| format!("failed to decode {} as UTF-8: {e}", path.display()))?
+                        .len()
+            };
+            bytes.truncate(valid);
             String::from_utf8(bytes).expect("UTF-8 header and checked raw body")
         }
     };

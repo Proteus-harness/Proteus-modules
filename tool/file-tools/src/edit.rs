@@ -2,12 +2,16 @@
 //! (opencode edit shape: old_string → new_string, опционально replace_all).
 
 use std::{
-    io::{self, BufWriter, Write},
+    fs::File,
+    io::{self, BufWriter, Read, Write},
     path::Path,
 };
 
 use memchr::memmem::Finder;
-use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut};
+use proteus_contracts::{
+    process_module::{ProcessModuleError, ToolModule, ToolModuleHostMut},
+    tool_support::WorkspaceAtomicFile,
+};
 use serde_json::json;
 
 use crate::util::{
@@ -63,7 +67,7 @@ impl ToolModule for EditFileTool {
         &self,
         call_json: String,
         context_json: String,
-        _host: &mut ToolModuleHostMut<'_>,
+        host: &mut ToolModuleHostMut<'_>,
     ) -> Result<String, ProcessModuleError> {
         let (call, context) = parse_invocation(call_json, context_json)?;
 
@@ -100,6 +104,9 @@ impl ToolModule for EditFileTool {
             );
         }
 
+        if host.is_cancelled()? {
+            return err_result(&call.id, &call.name, "edit_file canceled".to_owned());
+        }
         let cwd_path = context.cwd.as_path();
         let target_path = match workspace_path(cwd_path, Path::new(path_str)) {
             Ok(p) => p,
@@ -133,7 +140,7 @@ impl ToolModule for EditFileTool {
             }
         }
 
-        let mut content = match std::fs::read_to_string(&target_path) {
+        let mut content = match read_edit_content(&target_path) {
             Ok(content) => content,
             Err(e) => {
                 return err_result(
@@ -151,6 +158,39 @@ impl ToolModule for EditFileTool {
                 "old_string not found in file content; make sure it matches exactly, including whitespace".to_owned(),
             )
         };
+        // Non-growing replace-all has no size overflow or ambiguity to
+        // discover in a separate pass. Count while updating the same owned
+        // bytes, then stage exactly one descriptor-bound write. Keep the
+        // existing vectorized one-byte path.
+        if replace_all && old_string.len() > 1 && old_string.len() >= new_string.len() {
+            let (bytes, replacements) = if old_string.len() == new_string.len() {
+                replace_all_equal(content, old_string, new_string)
+            } else {
+                replace_all_shrink(content, old_string, new_string)
+            };
+            if replacements == 0 {
+                return missing();
+            }
+            if host.is_cancelled()? {
+                return err_result(&call.id, &call.name, "edit_file canceled".to_owned());
+            }
+            let mut target = match workspace_file_for_atomic_write(cwd_path, &target_path) {
+                Ok(file) => CheckedEditWriter::new(file, || host.is_cancelled()),
+                Err(error) => return err_result(&call.id, &call.name, error),
+            };
+            let bytes_written = bytes.len();
+            let written = target.write_all(&bytes);
+            drop(bytes);
+            return finish_edit(
+                &call.id,
+                &call.name,
+                &target_path,
+                target,
+                written,
+                replacements,
+                bytes_written,
+            );
+        }
         // Wide multi-byte needles can skip clean prefixes in bulk. Keep the
         // same 32 offsets: on a dense tail the ordinary iterator resumes at
         // the first unsaved match, not the beginning of the file.
@@ -212,8 +252,11 @@ impl ToolModule for EditFileTool {
             );
         };
 
+        if host.is_cancelled()? {
+            return err_result(&call.id, &call.name, "edit_file canceled".to_owned());
+        }
         let mut target = match workspace_file_for_atomic_write(cwd_path, &target_path) {
-            Ok(file) => file,
+            Ok(file) => CheckedEditWriter::new(file, || host.is_cancelled()),
             Err(error) => return err_result(&call.id, &call.name, error),
         };
         // Sparse edits in large documents can write borrowed spans directly.
@@ -230,34 +273,15 @@ impl ToolModule for EditFileTool {
                 let bytes = replace_ascii_byte(std::mem::take(&mut content), *old, *new);
                 debug_assert_eq!(bytes.len(), bytes_written);
                 target.write_all(&bytes)
-            } else if content.len() >= 512 * 1024
-                && old_string.len() >= 8
-                && old_string.len() == new_string.len()
-                && content.len() / replacements < 32
+            } else if content.len() >= LARGE_EDIT_BYTES
+                && let ([old], []) = (old_string.as_bytes(), new_string.as_bytes())
             {
-                let bytes = replace_dense_equal(
-                    std::mem::take(&mut content),
-                    old_string,
-                    new_string,
-                    &offsets[..saved],
-                    match_base,
-                );
-                debug_assert_eq!(bytes.len(), bytes_written);
-                target.write_all(&bytes)
-            } else if should_reuse_dense_input(content.len(), old_string, new_string, replacements)
-            {
-                let bytes = if content.len() / replacements >= 128
-                    && let ([old], []) = (old_string.as_bytes(), new_string.as_bytes())
-                {
+                let bytes = if content.len() / replacements >= 128 {
                     delete_spaced_ascii(std::mem::take(&mut content), *old)
                 } else {
-                    replace_nongrowing(
-                        std::mem::take(&mut content),
-                        old_string,
-                        new_string,
-                        &offsets[..saved],
-                        match_base,
-                    )
+                    let mut bytes = std::mem::take(&mut content).into_bytes();
+                    bytes.retain(|byte| byte != old);
+                    bytes
                 };
                 debug_assert_eq!(bytes.len(), bytes_written);
                 target.write_all(&bytes)
@@ -267,6 +291,24 @@ impl ToolModule for EditFileTool {
                 MATERIALIZED_EDIT_BYTES.with(|bytes| bytes.set(replaced.len()));
                 target.write_all(replaced.as_bytes())
             }
+        } else if content.len() >= LARGE_EDIT_BYTES
+            && old_string.len() == 1
+            && (2..=64).contains(&new_string.len())
+            && replacements >= 32 * 1024
+            && offsets[..saved]
+                .windows(2)
+                .filter(|pair| pair[1] == pair[0] + 1)
+                .count()
+                >= saved * 2 / 3
+        {
+            // Densely repeated ASCII bytes (such as indentation tabs) need
+            // not send one write to the buffered writer for every scalar.
+            // The validated offsets still determine the exact replacement.
+            let base = offsets[saved - 1] + 1;
+            let suffix = memchr::memchr_iter(old_string.as_bytes()[0], &content.as_bytes()[base..])
+                .map(|pos| base + pos);
+            let matches = offsets[..saved].iter().copied().chain(suffix);
+            write_growing_runs(&mut target, &content, matches, new_string)
         } else if match_base != 0 && replacements > saved {
             write_replacements_from_suffix(
                 &mut target,
@@ -302,34 +344,339 @@ impl ToolModule for EditFileTool {
                 new_string,
             )
         };
-        if let Err(e) = written {
-            return err_result(
-                &call.id,
-                &call.name,
-                format!("failed to write {}: {e}", target_path.display()),
-            );
-        }
-        // The source is no longer needed once all writes have succeeded.
+        // The source is no longer needed once the write has completed.
         drop(content);
-        if let Err(error) = target.commit() {
-            return err_result(&call.id, &call.name, error);
-        }
-
-        let metadata = json!({
-            "path": target_path.display().to_string(),
-            "replacements": replacements,
-            "bytes_written": bytes_written,
-        });
-        ok_result(
+        finish_edit(
             &call.id,
             &call.name,
-            format!(
-                "Replaced {replacements} occurrence(s) in {}",
-                target_path.display()
-            ),
-            metadata,
+            &target_path,
+            target,
+            written,
+            replacements,
+            bytes_written,
         )
     }
+}
+
+// The earlier path metadata check keeps its existing fast diagnostic, but
+// it is not evidence of the actual byte count after opening or a concurrent
+// extension. Never stage an edit based on more than the declared input limit.
+fn read_edit_content(path: &Path) -> io::Result<String> {
+    let file = File::open(path)?;
+    // Like fs::read_to_string, use fresh descriptor metadata only as a
+    // reservation hint. Include the overflow probe for exact-cap files.
+    let hint = file.metadata().map_or(0, |metadata| metadata.len());
+    read_bounded_edit(file, hint)
+}
+
+fn read_bounded_edit(reader: impl Read, size_hint: u64) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size_hint.min(MAX_EDIT_FILE_BYTES) as usize + 1)?;
+    reader
+        .take(MAX_EDIT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_EDIT_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file grew beyond the 2 MiB edit budget",
+        ));
+    }
+    // Match fs::read_to_string's invalid UTF-8 diagnostic for ordinary input.
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn edit_reads_the_actual_limit_after_metadata_grows_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("growing.txt");
+    let file = File::create(&path).unwrap();
+    file.set_len(MAX_EDIT_FILE_BYTES - 1).unwrap();
+    let admitted = std::fs::metadata(&path).unwrap().len();
+    assert!(admitted <= MAX_EDIT_FILE_BYTES);
+    // Deterministic substitute for a writer racing the earlier stat.
+    file.set_len(64 * 1024 * 1024).unwrap();
+    let error = read_edit_content(&path).unwrap_err();
+    assert_eq!(error.to_string(), "file grew beyond the 2 MiB edit budget");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 64 * 1024 * 1024);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    struct CountingReader {
+        remaining: u64,
+        read: u64,
+    }
+    impl Read for CountingReader {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let count = self.remaining.min(bytes.len() as u64) as usize;
+            bytes[..count].fill(b'x');
+            self.remaining -= count as u64;
+            self.read += count as u64;
+            Ok(count)
+        }
+    }
+    let mut reader = CountingReader {
+        remaining: 64 * 1024 * 1024,
+        read: 0,
+    };
+    let error = read_bounded_edit(&mut reader, admitted).unwrap_err();
+    assert_eq!(error.to_string(), "file grew beyond the 2 MiB edit budget");
+    assert_eq!(reader.read, MAX_EDIT_FILE_BYTES + 1);
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_edit_keeps_existing_utf8_io_and_exact_size_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.txt");
+    for bytes in [
+        Vec::new(),
+        b"small\r\ntext\n".to_vec(),
+        "я🦀終".repeat(100).into_bytes(),
+        vec![b'a'; MAX_EDIT_FILE_BYTES as usize - 1],
+        vec![b'x'; MAX_EDIT_FILE_BYTES as usize],
+        b"valid\xff".to_vec(),
+        b"valid\xf0\x9f".to_vec(),
+    ] {
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = std::fs::read_to_string(&path).map_err(|e| (e.kind(), e.to_string()));
+        let observed = read_edit_content(&path).map_err(|e| (e.kind(), e.to_string()));
+        assert_eq!(observed, expected);
+    }
+    std::fs::remove_file(&path).unwrap();
+    let expected = std::fs::read_to_string(&path).unwrap_err();
+    let observed = read_edit_content(&path).unwrap_err();
+    assert_eq!(
+        (observed.kind(), observed.to_string()),
+        (expected.kind(), expected.to_string())
+    );
+    let expected = std::fs::read_to_string(dir.path()).unwrap_err();
+    let observed = read_edit_content(dir.path()).unwrap_err();
+    assert_eq!(
+        (observed.kind(), observed.to_string()),
+        (expected.kind(), expected.to_string())
+    );
+
+    // Read errors still precede decoding errors for ordinary partial input.
+    struct BrokenAfterInvalid(bool);
+    impl Read for BrokenAfterInvalid {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if self.0 {
+                return Err(io::Error::other("fixture read failed"));
+            }
+            self.0 = true;
+            output[0] = 0xff;
+            Ok(1)
+        }
+    }
+    let error = read_bounded_edit(BrokenAfterInvalid(false), 0).unwrap_err();
+    assert_eq!(error.to_string(), "fixture read failed");
+
+    // The real cap takes precedence over UTF-8 only on an oversized read.
+    let mut oversized = vec![b'a'; MAX_EDIT_FILE_BYTES as usize + 1];
+    oversized[0] = 0xff;
+    std::fs::write(&path, &oversized).unwrap();
+    assert_eq!(
+        read_edit_content(&path).unwrap_err().to_string(),
+        "file grew beyond the 2 MiB edit budget",
+    );
+}
+
+const EDIT_CANCEL_INTERVAL: usize = 64 * 1024;
+
+enum EditStop {
+    Canceled,
+    Host(ProcessModuleError),
+}
+
+struct CheckedEditWriter<W, F> {
+    inner: W,
+    is_cancelled: F,
+    remaining: usize,
+    stop: Option<EditStop>,
+}
+
+impl<W, F: FnMut() -> Result<bool, ProcessModuleError>> CheckedEditWriter<W, F> {
+    fn new(inner: W, is_cancelled: F) -> Self {
+        Self {
+            inner,
+            is_cancelled,
+            remaining: EDIT_CANCEL_INTERVAL,
+            stop: None,
+        }
+    }
+
+    fn check_stop(&mut self) -> io::Result<()> {
+        if self.stop.is_none() {
+            self.stop = match (self.is_cancelled)() {
+                Ok(false) => None,
+                Ok(true) => Some(EditStop::Canceled),
+                Err(error) => Some(EditStop::Host(error)),
+            };
+        }
+        if self.stop.is_some() {
+            // Latch at the next write boundary, including BufWriter drop.
+            self.remaining = 0;
+            // Do not use Interrupted: write_all would retry cancellation.
+            Err(io::Error::other("edit_file stopped"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<W: Write, F: FnMut() -> Result<bool, ProcessModuleError>> Write for CheckedEditWriter<W, F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            self.check_stop()?;
+            self.remaining = EDIT_CANCEL_INTERVAL;
+        }
+        let limit = bytes.len().min(self.remaining);
+        let written = self.inner.write(&bytes[..limit])?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.stop.is_some() {
+            self.check_stop()?;
+        }
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn growing_edit_observes_stop_after_a_bounded_physical_prefix() {
+    #[derive(Default)]
+    struct CountingWriter {
+        bytes: usize,
+        maximum: usize,
+    }
+    impl Write for CountingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.maximum = self.maximum.max(bytes.len());
+            let count = bytes.len().min(4096);
+            self.bytes += count;
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let source = "a".repeat(MAX_EDIT_FILE_BYTES as usize);
+    let replacement = "z".repeat(4096);
+    let planned = source.len() as u64 * replacement.len() as u64;
+    assert_eq!(planned, 8 * 1024 * 1024 * 1024);
+    let mut writer = CheckedEditWriter::new(CountingWriter::default(), || Ok(true));
+    let error = write_replacements(
+        &mut writer,
+        &source,
+        source.match_indices("a"),
+        &replacement,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert!(matches!(writer.stop, Some(EditStop::Canceled)));
+    assert_eq!(writer.inner.bytes, EDIT_CANCEL_INTERVAL);
+    assert!(writer.inner.maximum <= EDIT_CANCEL_INTERVAL);
+    assert!(writer.write_all(b"later").is_err());
+    assert_eq!(writer.inner.bytes, EDIT_CANCEL_INTERVAL);
+}
+
+#[cfg(test)]
+#[test]
+fn checked_edit_writer_keeps_output_and_bounds_large_physical_writes() {
+    #[derive(Default)]
+    struct RecordingWriter {
+        bytes: Vec<u8>,
+        maximum: usize,
+    }
+    impl Write for RecordingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.maximum = self.maximum.max(bytes.len());
+            let count = bytes.len().min(17_003);
+            self.bytes.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let input = "я🦀
+"
+    .repeat(40_000);
+    let mut probes = 0;
+    let mut writer = CheckedEditWriter::new(RecordingWriter::default(), || {
+        probes += 1;
+        Ok(false)
+    });
+    writer.write_all(input.as_bytes()).unwrap();
+    writer.flush().unwrap();
+    writer.check_stop().unwrap();
+    assert_eq!(writer.inner.bytes, input.as_bytes());
+    assert!(writer.inner.maximum <= EDIT_CANCEL_INTERVAL);
+    assert!(writer.stop.is_none());
+    drop(writer);
+    assert_eq!(probes, (input.len() - 1) / EDIT_CANCEL_INTERVAL + 1);
+}
+
+fn stopped_edit(id: &str, name: &str, stop: EditStop) -> Result<String, ProcessModuleError> {
+    match stop {
+        EditStop::Canceled => err_result(id, name, "edit_file canceled".to_owned()),
+        EditStop::Host(error) => Err(error),
+    }
+}
+
+fn finish_edit(
+    id: &str,
+    name: &str,
+    target_path: &Path,
+    mut target: CheckedEditWriter<
+        WorkspaceAtomicFile,
+        impl FnMut() -> Result<bool, ProcessModuleError>,
+    >,
+    written: io::Result<()>,
+    replacements: usize,
+    bytes_written: usize,
+) -> Result<String, ProcessModuleError> {
+    if let Some(stop) = target.stop.take() {
+        return stopped_edit(id, name, stop);
+    }
+    if let Err(e) = written {
+        return err_result(
+            id,
+            name,
+            format!("failed to write {}: {e}", target_path.display()),
+        );
+    }
+    // An abandoned stage is removed by WorkspaceAtomicFile::drop. This
+    // check is before publication, not a promise to undo a started commit.
+    if target.check_stop().is_err() {
+        return stopped_edit(id, name, target.stop.take().expect("stopped edit"));
+    }
+    if let Err(error) = target.inner.commit() {
+        return err_result(id, name, error);
+    }
+
+    let metadata = json!({
+        "path": target_path.display().to_string(),
+        "replacements": replacements,
+        "bytes_written": bytes_written,
+    });
+    ok_result(
+        id,
+        name,
+        format!(
+            "Replaced {replacements} occurrence(s) in {}",
+            target_path.display()
+        ),
+        metadata,
+    )
 }
 
 #[cold]
@@ -412,14 +759,6 @@ fn replace_ascii_byte(content: String, old: u8, new: u8) -> Vec<u8> {
     bytes
 }
 
-fn should_reuse_dense_input(bytes: usize, needle: &str, replacement: &str, count: usize) -> bool {
-    // Keep the library's fast single-byte substitution and very short,
-    // tightly repeated multibyte cases. The general finder restarts at each hit.
-    bytes >= LARGE_EDIT_BYTES
-        && ((needle.len() == 1 && replacement.is_empty())
-            || (needle.len() >= 4 && bytes / count >= 32))
-}
-
 #[inline(never)]
 fn delete_spaced_ascii(content: String, old: u8) -> Vec<u8> {
     // The caller supplies a one-byte UTF-8 match. Jump over unchanged
@@ -455,36 +794,27 @@ fn spaced_ascii_deletion_reuses_the_owned_buffer() {
     }
 }
 
-/// Dense, equal-width edits never move the unmodified bytes. Find a bounded
-/// batch against the original suffix before writing any of its matches, so
-/// the finder can advance through hits without restarting for each one.
+/// Count matches against the original suffix and update only their fixed
+/// width locations. Batch offsets before mutating to keep the finder
+/// advancing within the same original slice, even if a replacement
+/// contains the needle itself.
 #[inline(never)]
-fn replace_dense_equal(
-    content: String,
-    needle: &str,
-    replacement: &str,
-    known: &[usize],
-    resume: usize,
-) -> Vec<u8> {
-    debug_assert!(!needle.is_empty() && needle.len() == replacement.len());
+fn replace_all_equal(content: String, needle: &str, replacement: &str) -> (Vec<u8>, usize) {
+    debug_assert!(needle.len() > 1 && needle.len() == replacement.len());
     let mut bytes = content.into_bytes();
     let needle = needle.as_bytes();
     let replacement = replacement.as_bytes();
     let finder = Finder::new(needle);
     let mut read = 0;
-    for &at in known {
-        bytes[at..at + needle.len()].copy_from_slice(replacement);
-        read = at + needle.len();
-    }
-    read = read.max(resume);
+    let mut total = 0;
     let mut offsets = [0usize; 256];
     loop {
         let mut found = finder.find_iter(&bytes[read..]);
-        let mut count = 0;
-        for (slot, at) in offsets.iter_mut().zip(&mut found) {
-            *slot = at;
-            count += 1;
-        }
+        let count = offsets
+            .iter_mut()
+            .zip(&mut found)
+            .map(|(slot, at)| *slot = at)
+            .count();
         if count == 0 {
             break;
         }
@@ -492,94 +822,165 @@ fn replace_dense_equal(
             let at = read + at;
             bytes[at..at + needle.len()].copy_from_slice(replacement);
         }
+        total += count;
         if count < offsets.len() {
             break;
         }
         read += offsets[count - 1] + needle.len();
     }
-    bytes
-}
-
-fn replace_nongrowing(
-    content: String,
-    needle: &str,
-    replacement: &str,
-    known: &[usize],
-    resume: usize,
-) -> Vec<u8> {
-    debug_assert!(!needle.is_empty() && replacement.len() <= needle.len());
-    let needle = needle.as_bytes();
-    let replacement = replacement.as_bytes();
-    let mut bytes = content.into_bytes();
-    if let ([old], []) = (needle, replacement) {
-        bytes.retain(|byte| byte != old);
-        return bytes;
-    }
-
-    // UTF-8 substring boundaries agree with the byte finder: a valid,
-    // nonempty UTF-8 string never starts with a continuation byte.
-    let finder = Finder::new(needle);
-    let mut read = 0;
-    let mut written = 0;
-    let compact = |bytes: &mut [u8], read: usize, written: usize, start: usize| {
-        let unchanged = start - read;
-        if read != written && unchanged != 0 {
-            bytes.copy_within(read..start, written);
-        }
-        let written = written + unchanged;
-        bytes[written..written + replacement.len()].copy_from_slice(replacement);
-        (start + needle.len(), written + replacement.len())
-    };
-    // The validation/count pass already proved these absolute non-overlapping
-    // positions. Do not search their prefix again. A wide prefix proof also
-    // supplies the first unsaved match (or the end of the source).
-    for &start in known {
-        (read, written) = compact(&mut bytes, read, written, start);
-    }
-    let mut search = read.max(resume);
-    while let Some(offset) = finder.find(&bytes[search..]) {
-        (read, written) = compact(&mut bytes, read, written, search + offset);
-        search = read;
-    }
-    // The replacement never grows. Every destination ends at or before
-    // the unread suffix, including when replacement contains the needle.
-    if read != written {
-        bytes.copy_within(read.., written);
-        bytes.truncate(written + bytes.len() - read);
-    }
-    bytes
+    (bytes, total)
 }
 
 #[test]
-fn dense_nongrowing_edit_resumes_after_saved_matches() {
-    for (needle, replacement) in [("anchorXX", "short"), ("запись語🦀", "é"), ("aaaa", "aa")] {
-        for count in [1, 31, 32, 33, 64, 1024] {
-            for leading in [0, 768 * 1024] {
-                let text = format!(
-                    "{}{}{}",
-                    "x".repeat(leading),
-                    format!("{needle} tail\n").repeat(count),
-                    "x".repeat(768 * 1024),
-                );
-                let mut offsets = [0; SAVED_MATCH_OFFSETS];
-                let (saved, base) = wide_edit_prefix(&text, needle, &mut offsets).unwrap_or_else(|| {
-                    let mut saved = 0;
-                    for ((offset, _), slot) in text.match_indices(needle).zip(&mut offsets) {
-                        *slot = offset;
-                        saved += 1;
-                    }
-                    (saved, 0)
-                });
+fn equal_width_replace_all_counts_and_edits_original_suffix_in_one_pass() {
+    for (needle, replacement) in [
+        ("aa", "ba"),
+        ("aaaa", "aaba"),
+        ("🦀", "éé"),
+        ("old anchor", "new anchor"),
+        ("стар", "éééé"),
+    ] {
+        for count in [0, 1, 2, 31, 32, 33, 255, 256, 257, 512, 1024] {
+            for gap in ["", "x", "α🦀\r\n"] {
+                let text = format!("{gap}{}{}", format!("{needle}{gap}").repeat(count), "tail");
                 let expected = text.replace(needle, replacement);
-                let ptr = text.as_ptr();
-                let actual = replace_nongrowing(text, needle, replacement, &offsets[..saved], base);
+                let expected_count = text.matches(needle).count();
+                let allocation = text.as_ptr();
+                let (actual, actual_count) = replace_all_equal(text, needle, replacement);
                 assert_eq!(actual, expected.as_bytes());
-                assert_eq!(actual.as_ptr(), ptr);
+                assert_eq!(actual_count, expected_count);
+                assert_eq!(actual.as_ptr(), allocation);
             }
         }
     }
 }
 
+/// Count and compact non-overlapping multi-byte matches in the original
+/// allocation. Each destination ends before the unread suffix. No match
+/// can be introduced by replacement text that has already been written.
+#[inline(never)]
+fn replace_all_shrink(content: String, needle: &str, replacement: &str) -> (Vec<u8>, usize) {
+    debug_assert!(needle.len() > 1 && replacement.len() < needle.len());
+    let mut bytes = content.into_bytes();
+    let needle = needle.as_bytes();
+    let replacement = replacement.as_bytes();
+    let finder = Finder::new(needle);
+    let mut read = 0;
+    let mut written = 0;
+    let mut total = 0;
+    let mut offsets = [0usize; 256];
+    loop {
+        let base = read;
+        let mut found = finder.find_iter(&bytes[base..]);
+        let count = offsets
+            .iter_mut()
+            .zip(&mut found)
+            .map(|(slot, at)| *slot = at)
+            .count();
+        if count == 0 {
+            break;
+        }
+        let mut i = 0;
+        while i < count {
+            let at = base + offsets[i];
+            let mut end = i + 1;
+            while end < count && offsets[end] == offsets[end - 1] + needle.len() {
+                end += 1;
+            }
+            let mut repetitions = end - i;
+            if i == 0 && end == offsets.len() {
+                // The whole batch is one exact repeated original block.
+                // Follow it by comparing original blocks before mutating,
+                // then count only the short tail of that run.
+                let block_len = needle.len() * repetitions;
+                let mut scan = at + block_len;
+                while bytes[scan..].starts_with(&bytes[at..at + block_len]) {
+                    scan += block_len;
+                    repetitions += offsets.len();
+                }
+                repetitions += bytes[scan..]
+                    .chunks_exact(needle.len())
+                    .take_while(|part| *part == needle)
+                    .count();
+            }
+
+            let unchanged = at - read;
+            if read != written && unchanged != 0 {
+                bytes.copy_within(read..at, written);
+            }
+            written += unchanged;
+            let length = replacement.len() * repetitions;
+            if replacement.len() == 1 {
+                bytes[written..written + length].fill(replacement[0]);
+            } else if length != 0 {
+                bytes[written..written + replacement.len()].copy_from_slice(replacement);
+                // Copy the already written replacement prefix to expand
+                // adjacent matches in bulk; all these destinations are
+                // still within the source span we just proved.
+                let mut filled = replacement.len();
+                while filled < length {
+                    let next = filled.min(length - filled);
+                    bytes.copy_within(written..written + next, written + filled);
+                    filled += next;
+                }
+            }
+            written += length;
+            read = at + needle.len() * repetitions;
+            total += repetitions;
+            i = end;
+        }
+        if count < offsets.len() {
+            break;
+        }
+    }
+    if read != written {
+        bytes.copy_within(read.., written);
+        bytes.truncate(written + bytes.len() - read);
+    }
+    (bytes, total)
+}
+
+#[test]
+fn shrinking_replace_all_preserves_original_matches_and_owned_buffer() {
+    for (needle, replacement) in [
+        ("anchorXX", "short"),
+        ("запись語🦀", "é"),
+        ("aaaa", "aa"),
+        ("aa", ""),
+        ("aa", "b"),
+        ("🦀", "é"),
+    ] {
+        for count in [0, 1, 31, 32, 33, 255, 256, 257, 511, 512, 513, 1024, 2049] {
+            for gap in ["", "x", "α🦀\r\n"] {
+                let text = format!(
+                    "{gap}{}{gap}{}tail",
+                    needle.repeat(count),
+                    format!("{needle}{gap}").repeat(count),
+                );
+                let expected = text.replace(needle, replacement);
+                let expected_count = text.matches(needle).count();
+                let allocation = text.as_ptr();
+                let (actual, actual_count) = replace_all_shrink(text, needle, replacement);
+                assert_eq!(actual, expected.as_bytes());
+                assert_eq!(actual_count, expected_count);
+                assert_eq!(actual.as_ptr(), allocation);
+            }
+        }
+        let text = format!(
+            "{}{}{}",
+            "x".repeat(768 * 1024),
+            format!("{needle} tail\n").repeat(257),
+            "x".repeat(768 * 1024),
+        );
+        let expected = text.replace(needle, replacement);
+        let expected_count = text.matches(needle).count();
+        let allocation = text.as_ptr();
+        let (actual, actual_count) = replace_all_shrink(text, needle, replacement);
+        assert_eq!(actual, expected.as_bytes());
+        assert_eq!(actual_count, expected_count);
+        assert_eq!(actual.as_ptr(), allocation);
+    }
+}
 // Preserve the original writer's iterator type in every ordinary or early
 // dense edit; only late resumed iterators need absolute offset translation.
 #[cold]
@@ -619,4 +1020,102 @@ fn write_replacements<'a>(
     let tail = &content.as_bytes()[cursor..];
     out.write_all(tail)?;
     out.flush()
+}
+
+/// Emit adjacent matches using one bounded repeated-replacement page.
+/// All offsets are nonoverlapping one-byte ASCII matches in source order.
+fn write_growing_runs(
+    target: impl Write,
+    content: &str,
+    offsets: impl Iterator<Item = usize>,
+    replacement: &str,
+) -> io::Result<()> {
+    let copies = 8192 / replacement.len();
+    let page = replacement.repeat(copies);
+    let mut out = BufWriter::new(target);
+    let mut cursor = 0;
+    let mut matches = offsets.peekable();
+    let (mut observed, mut groups) = (0, 0);
+    while let Some(offset) = matches.next() {
+        out.write_all(&content.as_bytes()[cursor..offset])?;
+        cursor = offset + 1;
+        let mut count = 1;
+        while matches.peek() == Some(&cursor) {
+            let _ = matches.next();
+            cursor += 1;
+            count += 1;
+        }
+        observed += count;
+        groups += 1;
+        while count >= copies {
+            out.write_all(page.as_bytes())?;
+            count -= copies;
+        }
+        out.write_all(&page.as_bytes()[..count * replacement.len()])?;
+        if observed >= 4096 {
+            // A dense prefix does not guarantee a dense tail. Resume the
+            // ordinary span writer if adjacency stops amortizing the runs.
+            if groups * 3 > observed {
+                for offset in matches {
+                    out.write_all(&content.as_bytes()[cursor..offset])?;
+                    out.write_all(replacement.as_bytes())?;
+                    cursor = offset + 1;
+                }
+                break;
+            }
+            observed = 0;
+            groups = 0;
+        }
+    }
+    out.write_all(&content.as_bytes()[cursor..])?;
+    out.flush()
+}
+
+#[test]
+fn growing_runs_match_nonoverlapping_replacements_and_adaptive_tail() {
+    for text in [
+        "\t\t\t\tlet x = y;\n".repeat(20_000),
+        "\t".repeat(40_000) + &"\tx".repeat(40_000),
+        "\t".repeat(8193),
+        "я🦀\t\tβ\n\tlast".to_owned(),
+    ] {
+        for replacement in ["  ", "    ", "🦀", "abc🦀def"] {
+            let mut output = Vec::new();
+            write_growing_runs(
+                &mut output,
+                &text,
+                memchr::memchr_iter(b'\t', text.as_bytes()),
+                replacement,
+            )
+            .unwrap();
+            assert_eq!(output, text.replace('\t', replacement).as_bytes());
+        }
+    }
+}
+
+#[test]
+fn growing_runs_propagate_buffered_write_failure() {
+    struct FailingWriter(usize);
+    impl Write for FailingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "fixture"));
+            }
+            let len = self.0.min(data.len());
+            self.0 -= len;
+            Ok(len)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let content = "\t".repeat(40_000);
+    let error = write_growing_runs(
+        FailingWriter(9000),
+        &content,
+        memchr::memchr_iter(b'\t', content.as_bytes()),
+        "    ",
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
 }

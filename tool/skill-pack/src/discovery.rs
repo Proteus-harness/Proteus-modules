@@ -71,6 +71,87 @@ pub(crate) struct SkillDocument {
     pub(crate) source: SkillSource,
 }
 
+// User/project rows only append or override an existing key. Once the
+// catalog exceeds its cap it cannot succeed, but later rows must still be
+// validated for duplicate/override diagnostics and the exact final count.
+enum CatalogDraft {
+    Full(BTreeMap<String, SkillDocument>),
+    OverLimit(BTreeMap<String, SkillIdentity>),
+}
+struct SkillIdentity {
+    path: PathBuf,
+    source: SkillSource,
+}
+impl CatalogDraft {
+    fn insert(&mut self, document: SkillDocument) -> Result<(), String> {
+        fn duplicate(name: &str, old: &Path, new: &Path) -> String {
+            format!(
+                "duplicate skill name '{}' in {} and {}",
+                name,
+                old.display(),
+                new.display()
+            )
+        }
+        match self {
+            Self::Full(skills) => {
+                match skills.entry(document.name.clone()) {
+                    Entry::Occupied(entry) if entry.get().source == document.source => {
+                        return Err(duplicate(&document.name, &entry.get().path, &document.path));
+                    }
+                    Entry::Occupied(mut entry) => {
+                        entry.insert(document);
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(document);
+                    }
+                }
+                if skills.len() > MAX_SKILLS {
+                    *self = Self::OverLimit(
+                        std::mem::take(skills)
+                            .into_iter()
+                            .map(|(name, doc)| {
+                                (
+                                    name,
+                                    SkillIdentity {
+                                        path: doc.path,
+                                        source: doc.source,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            Self::OverLimit(identities) => {
+                let SkillDocument {
+                    name, path, source, ..
+                } = document;
+                match identities.entry(name) {
+                    Entry::Occupied(entry) if entry.get().source == source => {
+                        return Err(duplicate(entry.key(), &entry.get().path, &path));
+                    }
+                    Entry::Occupied(mut entry) => {
+                        entry.insert(SkillIdentity { path, source });
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(SkillIdentity { path, source });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn finish(self) -> Result<Vec<SkillDocument>, String> {
+        match self {
+            Self::Full(skills) => Ok(skills.into_values().collect()),
+            Self::OverLimit(identities) => Err(format!(
+                "skill discovery found {} skills; maximum is {MAX_SKILLS}",
+                identities.len()
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct SkillFrontmatter {
     name: String,
@@ -79,36 +160,100 @@ struct SkillFrontmatter {
     _license: Option<String>,
     compatibility: Option<String>,
     #[serde(rename = "metadata")]
-    _metadata: Option<BTreeMap<String, String>>,
+    _metadata: Option<ValidatedSkillMetadata>,
     #[serde(rename = "allowed-tools")]
     _allowed_tools: Option<String>,
 }
+
+/// Optional metadata is currently schema-validated, not consumed. Validate
+/// the same String keys and values as BTreeMap without retaining sorted nodes.
+#[derive(Debug)]
+struct ValidatedSkillMetadata;
+
+impl<'de> Deserialize<'de> for ValidatedSkillMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MetadataVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MetadataVisitor {
+            type Value = ValidatedSkillMetadata;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                // Reuse one validated key and value buffer instead of
+                // retaining all pairs or building a sorted map.
+                struct StringSeed<'a>(&'a mut String);
+                impl<'de> serde::de::DeserializeSeed<'de> for StringSeed<'_> {
+                    type Value = ();
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<(), D::Error> {
+                        String::deserialize_in_place(deserializer, self.0)
+                    }
+                }
+                let mut key = String::new();
+                let mut value = String::new();
+                while map
+                    .next_entry_seed(StringSeed(&mut key), StringSeed(&mut value))?
+                    .is_some()
+                {}
+                Ok(ValidatedSkillMetadata)
+            }
+        }
+
+        deserializer.deserialize_map(MetadataVisitor)
+    }
+}
+
+// A directory can be very large even when none of its entries is a skill.
+// Keep cancellation checks on enumeration as well as the actual file reads.
+const ENUMERATE_CANCEL_INTERVAL: usize = 128;
+// Each skill read is already bounded to 256 KiB. Amortize the local
+// cancellation probe over at most four candidate files.
+const SKILL_CANCEL_INTERVAL: usize = 4;
+type StopCheck<'a> = dyn FnMut() -> Result<(), String> + 'a;
 
 pub(crate) fn discover_skills(
     cwd: &Path,
     settings: &SkillRuntimeSettings,
     body_mode: BodyMode<'_>,
-) -> Result<(Vec<SkillDocument>, Vec<String>), String> {
+    mut warnings: Option<&mut Vec<String>>,
+    check_stop: &mut StopCheck<'_>,
+) -> Result<Vec<SkillDocument>, String> {
+    // The catalog supplies a warning sink. Other consumers still validate
+    // every entry but never retain diagnostics they cannot return.
     let project_root = workspace_root(cwd).join(".proteus/skills");
     let user_root = user_skills_root();
-    let mut skills = discover_from_roots(user_root.as_deref(), &project_root, body_mode)?;
-    let mut warnings = Vec::new();
+    let mut skills =
+        discover_from_roots_checked(user_root.as_deref(), &project_root, body_mode, check_stop)?;
     let mut bytes = Vec::new();
     for package in &settings.packages {
+        check_stop()?;
         let body_mode = body_mode.for_package(&package.id);
         let root = package.root.join("skills");
         let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
-                warnings.push(plugin_warning(
-                    &package.id,
-                    format_args!("{}: {error}", root.display()),
-                ));
+                if let Some(warnings) = warnings.as_mut() {
+                    warnings.push(plugin_warning(
+                        &package.id,
+                        format_args!("{}: {error}", root.display()),
+                    ));
+                }
                 continue;
             }
         };
-        for entry in entries {
+        for (index, entry) in entries.enumerate() {
+            if index % SKILL_CANCEL_INTERVAL == 0 {
+                check_stop()?;
+            }
             let result = (|| {
                 let entry = entry.map_err(|error| error.to_string())?;
                 if !could_be_skill_directory(&entry) {
@@ -156,7 +301,11 @@ pub(crate) fn discover_skills(
                     skills.push(skill);
                 }
                 Ok(None) => {}
-                Err(error) => warnings.push(plugin_warning(&package.id, format_args!("{error}"))),
+                Err(error) => {
+                    if let Some(warnings) = warnings.as_mut() {
+                        warnings.push(plugin_warning(&package.id, format_args!("{error}")));
+                    }
+                }
             }
         }
     }
@@ -164,7 +313,8 @@ pub(crate) fn discover_skills(
         skill.enabled &= !settings.disabled.contains(&skill.id);
     }
     skills.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok((skills, warnings))
+    check_stop()?;
+    Ok(skills)
 }
 
 fn plugin_warning(package_id: &str, detail: std::fmt::Arguments<'_>) -> String {
@@ -185,15 +335,32 @@ fn workspace_root(cwd: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+#[cfg(test)]
 pub(crate) fn discover_from_roots(
     user_root: Option<&Path>,
     project_root: &Path,
     body_mode: BodyMode<'_>,
 ) -> Result<Vec<SkillDocument>, String> {
-    let mut skills = BTreeMap::new();
+    discover_from_roots_checked(user_root, project_root, body_mode, &mut || Ok(()))
+}
+
+fn discover_from_roots_checked(
+    user_root: Option<&Path>,
+    project_root: &Path,
+    body_mode: BodyMode<'_>,
+    check_stop: &mut StopCheck<'_>,
+) -> Result<Vec<SkillDocument>, String> {
+    let mut skills = CatalogDraft::Full(BTreeMap::new());
     let mut bytes = Vec::new();
     if let Some(root) = user_root {
-        insert_root(&mut skills, root, SkillSource::User, body_mode, &mut bytes)?;
+        insert_root(
+            &mut skills,
+            root,
+            SkillSource::User,
+            body_mode,
+            &mut bytes,
+            check_stop,
+        )?;
     }
     insert_root(
         &mut skills,
@@ -201,14 +368,10 @@ pub(crate) fn discover_from_roots(
         SkillSource::Project,
         body_mode,
         &mut bytes,
+        check_stop,
     )?;
-    if skills.len() > MAX_SKILLS {
-        return Err(format!(
-            "skill discovery found {} skills; maximum is {MAX_SKILLS}",
-            skills.len()
-        ));
-    }
-    Ok(skills.into_values().collect())
+    check_stop()?;
+    skills.finish()
 }
 
 fn could_be_skill_directory(entry: &fs::DirEntry) -> bool {
@@ -219,25 +382,45 @@ fn could_be_skill_directory(entry: &fs::DirEntry) -> bool {
         .is_ok_and(|kind| !kind.is_dir() && !kind.is_symlink())
 }
 
-fn ordered_candidate_names(entries: fs::ReadDir) -> io::Result<Vec<PathBuf>> {
+fn ordered_candidate_names(
+    mut entries: fs::ReadDir,
+    root: &Path,
+    check_stop: &mut StopCheck<'_>,
+) -> Result<Vec<PathBuf>, String> {
     let mut candidates = Vec::new();
-    for entry in entries {
-        let entry = entry?;
+    let mut visited = 0usize;
+    loop {
+        if visited % ENUMERATE_CANCEL_INTERVAL == 0 {
+            check_stop()?;
+        }
+        let Some(entry) = entries.next() else {
+            break;
+        };
+        visited += 1;
+        let entry = entry.map_err(|error| {
+            format!(
+                "failed to enumerate skills root {}: {error}",
+                root.display()
+            )
+        })?;
         if could_be_skill_directory(&entry) {
             candidates.push(PathBuf::from(entry.file_name()));
         }
     }
+    check_stop()?;
     candidates.sort();
     Ok(candidates)
 }
 
 fn insert_root(
-    skills: &mut BTreeMap<String, SkillDocument>,
+    skills: &mut CatalogDraft,
     root: &Path,
     source: SkillSource,
     body_mode: BodyMode<'_>,
     bytes: &mut Vec<u8>,
+    check_stop: &mut StopCheck<'_>,
 ) -> Result<(), String> {
+    check_stop()?;
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -252,15 +435,13 @@ fn insert_root(
     let canonical_root = root
         .canonicalize()
         .map_err(|error| format!("failed to resolve skills root {}: {error}", root.display()))?;
-    let candidates = ordered_candidate_names(entries).map_err(|error| {
-        format!(
-            "failed to enumerate skills root {}: {error}",
-            root.display()
-        )
-    })?;
+    let candidates = ordered_candidate_names(entries, root, check_stop)?;
 
     let mut directory = PathBuf::new();
-    for name in candidates {
+    for (index, name) in candidates.into_iter().enumerate() {
+        if index % SKILL_CANCEL_INTERVAL == 0 {
+            check_stop()?;
+        }
         directory.clear();
         directory.push(root);
         directory.push(name);
@@ -293,24 +474,7 @@ fn insert_root(
             size_hint,
             bytes,
         )?;
-        // Each source is scanned once, user before project. The selected
-        // document already records both the root identity and duplicate path.
-        match skills.entry(document.name.clone()) {
-            Entry::Occupied(entry) if entry.get().source == source => {
-                return Err(format!(
-                    "duplicate skill name '{}' in {} and {}",
-                    document.name,
-                    entry.get().path.display(),
-                    document.path.display()
-                ));
-            }
-            Entry::Occupied(mut entry) => {
-                entry.insert(document);
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(document);
-            }
-        }
+        skills.insert(document)?;
     }
     Ok(())
 }
@@ -445,12 +609,50 @@ fn read_skill_metadata(
     mut reader: impl BufRead,
     header: &mut Vec<u8>,
 ) -> io::Result<(usize, bool)> {
-    reader.read_until(b'\n', header)?;
-    if header.as_slice() != b"---\n" && header.as_slice() != b"---\r\n" {
-        // Let the shared parser diagnose malformed frontmatter after the
-        // original whole-file size and UTF-8 checks.
-        reader.read_to_end(header)?;
-        return Ok((header.len(), true));
+    // A normal opening marker fits in the reader's first window. Borrow
+    // it directly; malformed headers only need a bounded prefix.
+    const INVALID_PREFIX_BYTES: usize = 4096;
+    let opening = loop {
+        match reader.fill_buf() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+            Ok(bytes) => {
+                let (len, opening) = if bytes.starts_with(b"---\n") {
+                    (4, Some(true))
+                } else if bytes.starts_with(b"---\r\n") {
+                    (5, Some(true))
+                } else if bytes.len() >= 5 {
+                    (bytes.len().min(INVALID_PREFIX_BYTES), Some(false))
+                } else {
+                    (0, None)
+                };
+                header.extend_from_slice(&bytes[..len]);
+                reader.consume(len);
+                break opening;
+            }
+        }
+    };
+    let opening = match opening {
+        Some(opening) => opening,
+        None => {
+            reader.by_ref().take(5).read_until(b'\n', header)?;
+            header.as_slice() == b"---\n" || header.as_slice() == b"---\r\n"
+        }
+    };
+    if !opening {
+        // Small invalid files keep their ordinary read-to-end path. Once
+        // the bounded prefix fills, validate it with the remaining stream
+        // (it may end within a UTF-8 scalar) without retaining the body.
+        reader
+            .by_ref()
+            .take((INVALID_PREFIX_BYTES - header.len()) as u64)
+            .read_to_end(header)?;
+        if header.len() < INVALID_PREFIX_BYTES {
+            return Ok((header.len(), true));
+        }
+        let result = read_utf8_tail(header.as_slice().chain(reader));
+        header.clear();
+        return result;
     }
     loop {
         let start = header.len();
@@ -554,6 +756,95 @@ fn validate_name(name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn discarded_metadata_preserves_string_map_schema_and_errors() {
+        for raw in [
+            "null",
+            "{}",
+            "x: value",
+            "x: 42",
+            "x: true",
+            "x: first\nx: second",
+            "x: &v text\ny: *v",
+            "\"🦀\": \"Пример\"",
+            "x: [one, two]",
+            "? [one, two]\n: value",
+            "x: {nested: value}",
+            "x: *missing",
+            "not a map",
+            "x: [",
+        ] {
+            let expected = serde_yaml::from_str::<Option<BTreeMap<String, String>>>(raw)
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let actual = serde_yaml::from_str::<Option<ValidatedSkillMetadata>>(raw)
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            assert_eq!(actual, expected, "{raw:?}");
+        }
+
+        let mut frontmatter = String::from("name: review\ndescription: Review\nmetadata:\n");
+        for i in 0..10_000 {
+            use std::fmt::Write;
+            writeln!(&mut frontmatter, "  k{i:07}: value000").unwrap();
+        }
+        assert!(frontmatter.len() <= MAX_SKILL_FILE_BYTES as usize);
+        let skill: SkillFrontmatter = serde_yaml::from_str(&frontmatter).unwrap();
+        assert_eq!(skill.name, "review");
+        assert_eq!(skill.description, "Review");
+        assert!(skill._metadata.is_some());
+    }
+
+    #[test]
+    fn plugin_diagnostics_can_be_omitted_without_changing_discovered_skills() {
+        use proteus_contracts::domain::SkillPackageRoot;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        let blocked = tempfile::tempdir().unwrap();
+        let skills = package.path().join("skills");
+        write_skill(&skills, "valid", "Review files", "instruction body");
+        let invalid = skills.join("invalid");
+        fs::create_dir_all(&invalid).unwrap();
+        fs::write(invalid.join("SKILL.md"), "not frontmatter").unwrap();
+        fs::write(blocked.path().join("skills"), "not a directory").unwrap();
+        let settings = SkillRuntimeSettings {
+            disabled: vec!["kit:valid".to_owned()],
+            packages: vec![
+                SkillPackageRoot {
+                    id: "blocked".into(),
+                    root: blocked.path().canonicalize().unwrap(),
+                    enabled: true,
+                },
+                SkillPackageRoot {
+                    id: "kit".into(),
+                    root: package.path().canonicalize().unwrap(),
+                    enabled: true,
+                },
+            ],
+        };
+        let mode = BodyMode::Selected("kit:valid");
+        let mut warnings = Vec::new();
+        let observed = discover_skills(
+            workspace.path(),
+            &settings,
+            mode,
+            Some(&mut warnings),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let unobserved =
+            discover_skills(workspace.path(), &settings, mode, None, &mut || Ok(())).unwrap();
+        assert_eq!(observed, unobserved);
+        let valid = observed.iter().find(|doc| doc.id == "kit:valid").unwrap();
+        assert!(!valid.enabled);
+        assert_eq!(valid.body, "instruction body");
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].starts_with("plugin \"blocked\": "));
+        assert!(warnings[1].starts_with("plugin \"kit\": "));
+        assert!(warnings[1].contains("missing opening YAML frontmatter marker"));
+    }
+
     fn write_skill(root: &Path, name: &str, description: &str, body: &str) {
         let directory = root.join(name);
         fs::create_dir_all(&directory).expect("skill directory");
@@ -578,7 +869,11 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("alpha", root.path().join("alias")).unwrap();
 
-        let names = ordered_candidate_names(fs::read_dir(root.path()).unwrap()).unwrap();
+        let names =
+            ordered_candidate_names(fs::read_dir(root.path()).unwrap(), root.path(), &mut || {
+                Ok(())
+            })
+            .unwrap();
         let mut expected = vec![PathBuf::from("alpha"), PathBuf::from("zeta")];
         #[cfg(unix)]
         expected.insert(0, PathBuf::from("alias"));
@@ -917,6 +1212,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn invalid_opening_does_not_retain_the_file_and_preserves_validation() {
+        let root = tempfile::tempdir().expect("root");
+        let path = root.path().join("SKILL.md");
+        for prefix in [
+            &b"missing marker\n"[..],
+            &b"invalid first line without a delimiter"[..],
+            "abc🦀".as_bytes(), // bounded prefix can bisect UTF-8
+            &b"---\rx"[..],
+        ] {
+            for tail in [None, Some(0xff)] {
+                for oversized in [false, true] {
+                    let mut bytes = prefix.to_vec();
+                    bytes.resize(MAX_SKILL_FILE_BYTES as usize + usize::from(oversized), b'x');
+                    if let Some(byte) = tail {
+                        *bytes.last_mut().unwrap() = byte;
+                    }
+                    fs::write(&path, &bytes).unwrap();
+                    let mut full = Vec::new();
+                    let expected = parse_skill_file(
+                        path.clone(),
+                        "review",
+                        SkillSource::Project,
+                        BodyMode::Selected("review"),
+                        0,
+                        &mut full,
+                    )
+                    .unwrap_err();
+                    let mut scratch = Vec::new();
+                    let actual = parse_skill_file(
+                        path.clone(),
+                        "review",
+                        SkillSource::Project,
+                        BodyMode::Omit,
+                        0,
+                        &mut scratch,
+                    )
+                    .unwrap_err();
+                    assert_eq!(actual, expected);
+                    assert!(
+                        scratch.capacity() <= 8192,
+                        "retained {} bytes",
+                        scratch.capacity()
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn metadata_mode_keeps_root_containment_checks() {
@@ -933,5 +1277,164 @@ mod tests {
 
         assert!(full.contains("escapes its project root"), "{full}");
         assert_eq!(metadata, full);
+    }
+    #[test]
+    fn oversized_root_discards_payloads_without_changing_later_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user");
+        let project = root.path().join("project");
+        let desc = "🦀".repeat(MAX_DESCRIPTION_CHARACTERS);
+        for i in 0..MAX_SKILLS {
+            write_skill(&user, &format!("skill-{i:03}"), &desc, "instructions");
+        }
+        let admitted =
+            discover_from_roots(Some(&user), &project, BodyMode::Selected("skill-000")).unwrap();
+        assert_eq!(admitted.len(), MAX_SKILLS);
+        assert_eq!(admitted[0].description, desc);
+        assert_eq!(admitted[0].body, "instructions");
+
+        write_skill(&user, "skill-over-limit", &desc, "body");
+        let mut retained = CatalogDraft::Full(BTreeMap::new());
+        let mut scratch = Vec::new();
+        insert_root(
+            &mut retained,
+            &user,
+            SkillSource::User,
+            BodyMode::Selected("skill-000"),
+            &mut scratch,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let CatalogDraft::OverLimit(identities) = &retained else {
+            panic!("overflow must retain only identities");
+        };
+        assert_eq!(identities.len(), MAX_SKILLS + 1);
+        assert_eq!(identities["skill-000"].source, SkillSource::User);
+
+        write_skill(&project, "skill-000", "project override", "new body");
+        insert_root(
+            &mut retained,
+            &project,
+            SkillSource::Project,
+            BodyMode::Selected("skill-000"),
+            &mut scratch,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let CatalogDraft::OverLimit(identities) = &retained else {
+            panic!("overrides must not restore payloads");
+        };
+        assert_eq!(identities.len(), MAX_SKILLS + 1);
+        let overridden = &identities["skill-000"];
+        assert_eq!(overridden.source, SkillSource::Project);
+        assert!(overridden.path.starts_with(project.canonicalize().unwrap()));
+        let override_path = overridden.path.clone();
+
+        let duplicate = insert_root(
+            &mut retained,
+            &project,
+            SkillSource::Project,
+            BodyMode::Omit,
+            &mut scratch,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            duplicate,
+            format!(
+                "duplicate skill name 'skill-000' in {} and {}",
+                override_path.display(),
+                override_path.display(),
+            )
+        );
+        assert_eq!(
+            discover_from_roots(Some(&user), &project, BodyMode::Omit).unwrap_err(),
+            format!(
+                "skill discovery found {} skills; maximum is {MAX_SKILLS}",
+                MAX_SKILLS + 1
+            ),
+        );
+
+        let malformed = project.join("zz-invalid");
+        fs::create_dir_all(&malformed).unwrap();
+        fs::write(malformed.join("SKILL.md"), "not frontmatter").unwrap();
+        let error = discover_from_roots(Some(&user), &project, BodyMode::Omit).unwrap_err();
+        assert!(
+            error.contains("missing opening YAML frontmatter marker"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn discovery_stop_does_not_parse_the_remaining_sorted_candidates() {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..128 {
+            write_skill(
+                root.path(),
+                &format!("skill-{i:03}"),
+                "Check source",
+                "body",
+            );
+        }
+        let mut retained = CatalogDraft::Full(BTreeMap::new());
+        let mut scratch = Vec::new();
+        let mut probes = 0;
+        let error = insert_root(
+            &mut retained,
+            root.path(),
+            SkillSource::Project,
+            BodyMode::Omit,
+            &mut scratch,
+            &mut || {
+                probes += 1;
+                if probes == 6 {
+                    Err("fixture canceled".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "fixture canceled");
+        let CatalogDraft::Full(partial) = retained else {
+            panic!("stopped before catalog cap");
+        };
+        assert_eq!(partial.len(), SKILL_CANCEL_INTERVAL);
+        assert_eq!(partial.keys().next().unwrap(), "skill-000");
+        assert_eq!(probes, 6);
+        assert_eq!(
+            discover_from_roots(None, root.path(), BodyMode::Omit)
+                .unwrap()
+                .len(),
+            128,
+        );
+    }
+
+    #[test]
+    fn discovery_stop_interrupts_directory_enumeration_before_sorting() {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..257 {
+            fs::create_dir(root.path().join(format!("candidate-{i:03}"))).unwrap();
+        }
+        let mut probes = 0;
+        let error =
+            ordered_candidate_names(fs::read_dir(root.path()).unwrap(), root.path(), &mut || {
+                probes += 1;
+                if probes == 2 {
+                    Err("fixture canceled".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error, "fixture canceled");
+        assert_eq!(probes, 2);
+        assert_eq!(
+            ordered_candidate_names(fs::read_dir(root.path()).unwrap(), root.path(), &mut || Ok(
+                ()
+            ))
+            .unwrap()
+            .len(),
+            257,
+        );
     }
 }
