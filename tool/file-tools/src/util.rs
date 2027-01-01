@@ -9,7 +9,7 @@ use proteus_contracts::{
 };
 
 pub(crate) use proteus_contracts::tool_support::{
-    err_result, ok_result, optional_positive_usize, optional_string_array, required_string,
+    err_result, ok_result, optional_positive_usize, required_string,
     workspace_file_for_atomic_write, workspace_path,
 };
 

@@ -31,14 +31,14 @@ fn run_rg(query: SearchQuery) -> Result<Vec<ContextChunk>, String> {
 }
 
 fn run_rg_cancellable(
-    query: SearchQuery,
+    mut query: SearchQuery,
     cancelled: impl Fn() -> std::io::Result<bool>,
 ) -> Result<Vec<ContextChunk>, String> {
     if query.text.trim().is_empty() || query.max_results == 0 {
         return Ok(Vec::new());
     }
 
-    let command = build_rg_command(&query);
+    let command = prepare_rg_command(&mut query);
     match run_rg_limited(command, query, RG_TIMEOUT, cancelled) {
         Ok(chunks) => Ok(chunks),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -48,7 +48,19 @@ fn run_rg_cancellable(
     }
 }
 
-fn build_rg_command(query: &SearchQuery) -> Command {
+fn prepare_rg_command(query: &mut SearchQuery) -> Command {
+    let (command, universal_prefix) = build_rg_command(query);
+    if universal_prefix {
+        // The root walk actually reached a literal prefix that normalizes
+        // to empty, so the admitted OR predicate matches every path.
+        // Keep the list length (and allocation) to preserve the existing
+        // per-path verdict cache policy. Only the first predicate need run.
+        query.starts_with[0].clear();
+    }
+    command
+}
+
+fn build_rg_command(query: &SearchQuery) -> (Command, bool) {
     let mut command = Command::new("rg");
     command.arg("--json").arg("--max-filesize").arg("1M");
     // All suffixes form an OR predicate. If any literal cannot be narrowed
@@ -64,11 +76,12 @@ fn build_rg_command(query: &SearchQuery) -> Command {
         }
     }
     command.arg("--").arg(&query.text);
-    for root in search_roots(query) {
+    let (roots, universal_prefix) = search_roots(query);
+    for root in roots {
         command.arg(root);
     }
     command.current_dir(&query.cwd).stdin(Stdio::null());
-    command
+    (command, universal_prefix)
 }
 
 #[cfg(test)]
@@ -90,7 +103,7 @@ fn workspace_root_makes_later_candidate_directory_probes_unnecessary() {
     prefixes.extend((0..4096).map(|i| format!("src/file-{i}.rs")));
     let query = SearchQuery::new("needle", cwd, 10).with_path_filters(prefixes, [".rs"]);
     ROOT_DIR_PROBES.set(0);
-    let command = build_rg_command(&query);
+    let (command, _) = build_rg_command(&query);
     assert_eq!(command.get_args().last(), Some(std::ffi::OsStr::new(".")));
     assert!(query.matches_path("tests/shared.rs"));
     assert!(!query.matches_path("tests/shared.md"));
@@ -98,9 +111,9 @@ fn workspace_root_makes_later_candidate_directory_probes_unnecessary() {
     assert_eq!(ROOT_DIR_PROBES.get(), 0);
 }
 
-fn search_roots(query: &SearchQuery) -> Vec<PathBuf> {
+fn search_roots(query: &SearchQuery) -> (Vec<PathBuf>, bool) {
     let candidates = query.starts_with.iter().filter_map(|prefix| {
-        let path = safe_relative_root(prefix)?;
+        let (path, universal_prefix) = safe_relative_root(prefix)?;
         // A prefix is a predicate, not necessarily an existing path.
         // Only a trailing slash permits narrowing to that directory;
         // otherwise siblings with the same filename prefix also match.
@@ -115,23 +128,25 @@ fn search_roots(query: &SearchQuery) -> Vec<PathBuf> {
         {
             root = root.parent()?;
         }
-        Some(if root.as_os_str().is_empty() {
+        let root = if root.as_os_str().is_empty() {
             PathBuf::from(".")
         } else {
             root.to_path_buf()
-        })
+        };
+        Some((root, universal_prefix))
     });
     let mut roots = std::collections::BTreeSet::new();
-    for root in candidates {
-        // All subsequent advisory roots are already covered. Literal
-        // prefix/suffix checks still run independently on each match.
+    for (root, universal_prefix) in candidates {
+        // All subsequent advisory roots are already covered. Only an
+        // actual empty-normalizing prefix certifies the literal OR filter,
+        // not an ordinary prefix whose advisory parent is the workspace.
         if root == Path::new(".") {
-            return vec![root];
+            return (vec![root], universal_prefix);
         }
         roots.insert(root);
     }
     if roots.is_empty() {
-        return vec![PathBuf::from(".")];
+        return (vec![PathBuf::from(".")], false);
     }
     // Paths sort by component: all descendants of a retained root precede
     // the next sibling. Only the last retained root can cover this candidate.
@@ -144,13 +159,14 @@ fn search_roots(query: &SearchQuery) -> Vec<PathBuf> {
             selected.push(root);
         }
     }
-    selected
+    (selected, false)
 }
 
-fn safe_relative_root(prefix: &str) -> Option<PathBuf> {
-    let trimmed = prefix.trim_start_matches("./").trim_end_matches('/');
+fn safe_relative_root(prefix: &str) -> Option<(PathBuf, bool)> {
+    let prefix = prefix.trim_start_matches("./");
+    let trimmed = prefix.trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "." {
-        return Some(PathBuf::from("."));
+        return Some((PathBuf::from("."), prefix.is_empty()));
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
@@ -164,7 +180,7 @@ fn safe_relative_root(prefix: &str) -> Option<PathBuf> {
     }) {
         return None;
     }
-    Some(path.to_path_buf())
+    Some((path.to_path_buf(), false))
 }
 
 fn suffix_glob(suffix: &str) -> Option<String> {

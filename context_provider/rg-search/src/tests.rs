@@ -24,7 +24,7 @@ fn parse_rg_match_normalizes_current_dir_prefix() {
 #[test]
 fn rg_command_searches_workspace_path_explicitly() {
     let query = SearchQuery::new("needle", std::path::PathBuf::from("/tmp/workspace"), 10);
-    let command = build_rg_command(&query);
+    let command = build_rg_command(&query).0;
     let args = command
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -43,7 +43,7 @@ fn rg_command_uses_safe_path_filters_as_search_roots_and_globs() {
     fs::create_dir(dir.join("src")).unwrap();
     let query = SearchQuery::new("needle", dir.clone(), 10)
         .with_path_filters(["src/", "../outside", "/tmp"], [".rs", "../secret"]);
-    let command = build_rg_command(&query);
+    let command = build_rg_command(&query).0;
     let args = command
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -56,7 +56,8 @@ fn rg_command_uses_safe_path_filters_as_search_roots_and_globs() {
     assert!(!args.iter().any(|arg| arg.contains("secret")));
     let plain = build_rg_command(
         &SearchQuery::new("needle", dir.clone(), 10).with_path_filters(["src/"], [".rs"]),
-    );
+    )
+    .0;
     let plain_args = plain
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -85,7 +86,7 @@ fn search_roots_keep_distinct_siblings_and_drop_all_covered_descendants() {
         [] as [&str; 0],
     );
     assert_eq!(
-        search_roots(&query),
+        search_roots(&query).0,
         ["a", "a!", "ab/y", "z/k"].map(PathBuf::from)
     );
     fs::remove_dir_all(dir).unwrap();
@@ -538,7 +539,7 @@ fn ordinary_rg_records_do_not_build_discarded_submatch_values() {
     )
     .unwrap();
     let query = SearchQuery::new("needle", dir.path().to_owned(), 2);
-    let raw = build_rg_command(&query).output().unwrap();
+    let raw = build_rg_command(&query).0.output().unwrap();
     assert!(raw.status.success());
     let raw_text = std::str::from_utf8(&raw.stdout).unwrap();
     let (rows, allocated) = allocations::measure(|| {
@@ -675,4 +676,387 @@ fn plain_rg_hits_do_not_allocate_json_object_trees() {
         allocated < 1_200_000,
         "allocated {allocated} bytes for {COUNT} ordinary hits"
     );
+}
+
+#[test]
+fn wide_universal_prefix_keeps_real_rg_command_and_results() {
+    use proteus_contracts::{
+        contracts::{ExecutionAttribution, ProcessToolInvokeInput},
+        domain::{ToolCall, ToolResult, ToolSpec, new_execution_id, validate_tool_call_args},
+        process_module::{ProcessModuleError, ToolModule, ToolModuleHost, ToolModuleInvocationContext},
+    };
+
+    struct Host;
+    impl ToolModuleHost for Host {
+        fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
+            Ok(false)
+        }
+    }
+
+    const COUNT: usize = 1000;
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::create_dir(dir.path().join("docs")).unwrap();
+    for i in 0..COUNT {
+        fs::write(dir.path().join(format!("docs/match-{i:04}.rs")), "needle\n").unwrap();
+    }
+    fs::write(dir.path().join("docs/filtered.txt"), "needle\n").unwrap();
+    let mut prefixes: Vec<_> = (0..COUNT).map(|i| format!("src/indexed-{i:04}")).collect();
+    prefixes.push("./".into());
+    let query = SearchQuery::new("needle", dir.path().to_owned(), COUNT)
+        .with_path_filters(prefixes.clone(), [".rs"]);
+
+    ROOT_DIR_PROBES.set(0);
+    let (mut before, witness) = build_rg_command(&query);
+    assert!(witness);
+    assert_eq!(ROOT_DIR_PROBES.get(), COUNT);
+    let mut canonical = query.clone();
+    let first_capacity = canonical.starts_with[0].capacity();
+    ROOT_DIR_PROBES.set(0);
+    let after = prepare_rg_command(&mut canonical);
+    // The original root walk still probes all preceding candidate parents.
+    assert_eq!(ROOT_DIR_PROBES.get(), COUNT);
+    assert_eq!(canonical.starts_with.len(), query.starts_with.len());
+    assert!(canonical.starts_with[0].is_empty());
+    assert_eq!(canonical.starts_with[0].capacity(), first_capacity);
+    assert_eq!(canonical.starts_with[1..], query.starts_with[1..]);
+    assert_eq!(canonical.ends_with, query.ends_with);
+    assert_eq!(before.get_program(), after.get_program());
+    assert_eq!(
+        before.get_args().collect::<Vec<_>>(),
+        after.get_args().collect::<Vec<_>>()
+    );
+    assert_eq!(before.get_current_dir(), after.get_current_dir());
+
+    // Feed the same real rg stdout to both parsers, so parallel rg enumeration
+    // cannot confuse exact order/metadata parity across independent processes.
+    let output = before.output().unwrap();
+    assert!(output.status.success());
+    PATH_FILTER_CHECKS.set(0);
+    let old = read_rg_matches(output.stdout.as_slice(), &query).unwrap();
+    assert_eq!(PATH_FILTER_CHECKS.get(), COUNT);
+    PATH_FILTER_CHECKS.set(0);
+    let new = read_rg_matches(output.stdout.as_slice(), &canonical).unwrap();
+    assert_eq!(PATH_FILTER_CHECKS.get(), COUNT);
+    assert_eq!(old, new);
+    assert_eq!(old.0.len(), COUNT);
+    assert!(old.1);
+    for row in &old.0 {
+        let path = row.path.as_deref().unwrap().to_str().unwrap();
+        assert!(path.starts_with("docs/") && path.ends_with(".rs"));
+        assert_eq!(row.content, "needle");
+        assert_eq!(row.metadata["line"], 1);
+        assert_eq!(
+            query.starts_with.iter().position(|prefix| {
+                path.starts_with(prefix.trim_start_matches("./"))
+            }),
+            Some(COUNT)
+        );
+        assert_eq!(
+            canonical.starts_with.iter().position(|prefix| {
+                path.starts_with(prefix.trim_start_matches("./"))
+            }),
+            Some(0)
+        );
+    }
+    // Each distinct file needs all old predicates but one empty predicate
+    // after the witness. These are source arithmetic, not new counters.
+    assert_eq!(COUNT * query.starts_with.len(), 1_001_000);
+    assert_eq!(old.0.len(), 1000);
+
+    // Exercise the real legal model-call schema, typed request and ToolModule
+    // route, not just a direct helper. The original arguments remain intact.
+    let args = json!({
+        "query": "needle",
+        "max_results": COUNT,
+        "starts_with": prefixes,
+        "ends_with": [".rs"]
+    });
+    let raw_args = serde_json::to_string(&args).unwrap();
+    assert_eq!(raw_args.len(), 19_078);
+    let call = ToolCall::new("wide-search", "search", args).with_raw_arguments(raw_args);
+    assert_eq!(serde_json::to_string(&call).unwrap().len(), 40_254);
+    let tool = tool::SearchTool::configured(&json!({})).unwrap();
+    let spec: ToolSpec = serde_json::from_str(&tool.spec_json()).unwrap();
+    assert!(validate_tool_call_args(&call, &spec).is_none());
+    let attribution = ExecutionAttribution::detached(new_execution_id());
+    let context = ToolModuleInvocationContext {
+        cwd: dir.path().to_owned(), attribution: attribution.clone(),
+        skills: Default::default(), config: Value::Null,
+    };
+    let request = ProcessToolInvokeInput {
+        call: call.clone(), cwd: context.cwd.clone(), attribution,
+        skills: Default::default(),
+    };
+    assert!(serde_json::to_vec(&request).unwrap().len() < 64 * 1024);
+    ROOT_DIR_PROBES.set(0);
+    let result: ToolResult = serde_json::from_str(&tool.invoke_json(
+        serde_json::to_string(&call).unwrap(),
+        serde_json::to_string(&context).unwrap(),
+        &mut Host,
+    ).unwrap()).unwrap();
+    assert_eq!(ROOT_DIR_PROBES.get(), COUNT);
+    assert!(result.ok);
+    assert_eq!(result.metadata["results"], COUNT);
+    assert!(result.error.is_none() && result.content.is_empty());
+    assert!(result.output.len() < 200_000);
+    let actual: Vec<ContextChunk> =
+        serde_json::from_value(result.metadata["chunks"].clone()).unwrap();
+    assert_eq!(result.output, tool::format_search_output(&actual));
+    // Native rg itself may enumerate parallel files in a different order.
+    // Each fixture file has exactly one match, so compare the complete rows
+    // sorted only for this independent invocation.
+    let sorted = |mut rows: Vec<ContextChunk>| {
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        rows
+    };
+    assert_eq!(sorted(actual), sorted(old.0));
+}
+
+#[test]
+fn universal_prefix_normalization_keeps_small_and_wide_nonuniversal_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    let wide: Vec<_> = (0..1000).map(|i| format!("src/indexed-{i:04}")).collect();
+
+    // A reached universal prefix is valid regardless of the cache cutoff.
+    let mut cases = vec![
+        (vec![], false),
+        (vec!["src/".into()], false),
+        (vec!["./".into()], true),
+        (wide.clone(), false),
+    ];
+    for count in [7, 8] {
+        let mut paths = wide[..count - 1].to_vec();
+        paths.push("./".into());
+        cases.push((paths, true));
+    }
+    let mut early = vec!["src".to_owned()];
+    early.extend(wide.clone());
+    early.push("./".into());
+    // An earlier advisory workspace root must not lead to a second scan,
+    // even if an unvisited later prefix happens to be universal.
+    cases.push((early, false));
+    // Only empty-normalizing spellings can be certified, and only when
+    // the ordinary root walk reaches their advisory workspace root.
+    assert!(Path::new(".").parent().is_some_and(|root| root.as_os_str().is_empty()));
+    for (alternative, collapses) in [
+        ("", true), ("././", true), ("./././", true),
+        (".", false), ("./.", false), ("src/", false), ("../", false), ("/tmp", false),
+    ] {
+        let mut paths = wide[..8].to_vec();
+        paths.push(alternative.into());
+        cases.push((paths, collapses));
+    }
+    for (prefixes, witness_expected) in cases {
+        for suffixes in [vec![], vec![".rs"], vec![".rs", "../no-glob"]] {
+            let query = SearchQuery::new("needle", dir.path().to_owned(), 12)
+                .with_use_case("fixture")
+                .with_path_filters(prefixes.clone(), suffixes);
+            ROOT_DIR_PROBES.set(0);
+            let (original, witness) = build_rg_command(&query);
+            assert_eq!(witness, witness_expected);
+            let original_probes = ROOT_DIR_PROBES.get();
+            if prefixes.first().is_some_and(|prefix| prefix == "src") {
+                assert_eq!(original_probes, 0);
+            }
+            let mut candidate = query.clone();
+            let first_capacity = candidate.starts_with.first().map(String::capacity);
+            ROOT_DIR_PROBES.set(0);
+            let command = prepare_rg_command(&mut candidate);
+            assert_eq!(ROOT_DIR_PROBES.get(), original_probes);
+            assert_eq!(candidate.starts_with.len(), query.starts_with.len());
+            assert_eq!(candidate.starts_with.first().map(String::capacity), first_capacity);
+            if witness {
+                assert!(candidate.starts_with[0].is_empty());
+                assert_eq!(candidate.starts_with[1..], query.starts_with[1..]);
+            } else {
+                assert_eq!(candidate.starts_with, query.starts_with);
+            }
+            assert_eq!(candidate.text, query.text);
+            assert_eq!(candidate.cwd, query.cwd);
+            assert_eq!(candidate.max_results, query.max_results);
+            assert_eq!(candidate.use_case, query.use_case);
+            assert_eq!(candidate.ends_with, query.ends_with);
+            assert_eq!(
+                original.get_args().collect::<Vec<_>>(),
+                command.get_args().collect::<Vec<_>>()
+            );
+            for path in ["", "src/indexed-0001.rs", "src-other/a.rs", "docs/a.rs", "./x.rs", "文.txt"] {
+                assert_eq!(query.matches_path(path), candidate.matches_path(path));
+            }
+        }
+    }
+
+    fs::write(dir.path().join("src/indexed-0001.rs"), "needle\n").unwrap();
+    fs::create_dir(dir.path().join("docs")).unwrap();
+    fs::write(dir.path().join("docs/other.rs"), "needle\n").unwrap();
+    // Actual ordinary and wide non-universal controls retain their native
+    // rg arguments and exact results from the same captured stdout.
+    let mut bare = vec!["src".to_owned()];
+    bare.extend(wide.clone());
+    let mut hidden = bare.clone();
+    hidden.push("./".into());
+    for (prefixes, expected) in [
+        (vec!["src/".to_owned()], 1),
+        (vec!["./".to_owned()], 2),
+        (bare, 1),
+        (hidden, 2),
+        (wide, 1),
+    ] {
+        let query = SearchQuery::new("needle", dir.path().to_owned(), 10)
+            .with_path_filters(prefixes, [".rs"]);
+        let mut candidate = query.clone();
+        let mut command = build_rg_command(&query).0;
+        let candidate_command = prepare_rg_command(&mut candidate);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            candidate_command.get_args().collect::<Vec<_>>(),
+        );
+        let raw = command.output().unwrap();
+        assert!(raw.status.success());
+        let old = read_rg_matches(raw.stdout.as_slice(), &query).unwrap();
+        assert_eq!(old.0.len(), expected);
+        assert_eq!(
+            old,
+            read_rg_matches(raw.stdout.as_slice(), &candidate).unwrap(),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn universal_prefix_witness_stops_at_an_earlier_missing_directory() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    fs::create_dir(&target).unwrap();
+    symlink(&target, dir.path().join("link")).unwrap();
+    let mut prefixes: Vec<_> = (0..8).map(|i| format!("link/file-{i}")).collect();
+    prefixes.push("./".into());
+    let query = SearchQuery::new("needle", dir.path().to_owned(), 10)
+        .with_path_filters(prefixes, [".rs"]);
+    let mut candidate = query.clone();
+    assert_eq!(search_roots(&query), (vec![PathBuf::from(".")], true));
+    let command = prepare_rg_command(&mut candidate);
+    assert!(candidate.starts_with[0].is_empty());
+    fs::remove_dir(&target).unwrap();
+    // A missing first directory now yields the workspace root earlier,
+    // so the later universal is not observed. Keep the entire predicate.
+    assert_eq!(search_roots(&query), (vec![PathBuf::from(".")], false));
+    let mut missing = query.clone();
+    let missing_command = prepare_rg_command(&mut missing);
+    assert_eq!(missing.starts_with, query.starts_with);
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        missing_command.get_args().collect::<Vec<_>>(),
+    );
+    for path in ["docs/file.rs", "link/file-0.rs", "docs/file.txt"] {
+        assert_eq!(candidate.matches_path(path), missing.matches_path(path));
+    }
+}
+
+#[test]
+fn universal_prefix_normalization_keeps_blank_and_cancel_admission() {
+    use std::cell::Cell;
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    let mut prefixes: Vec<_> = (0..8).map(|i| format!("src/file-{i}")).collect();
+    prefixes.push("./".into());
+    let checks = Cell::new(0);
+    for (text, max_results) in [("", 10), ("needle", 0)] {
+        let query = SearchQuery::new(text, dir.path().to_owned(), max_results)
+            .with_path_filters(prefixes.clone(), [".rs"]);
+        ROOT_DIR_PROBES.set(0);
+        let result = run_rg_cancellable(query, || {
+            checks.set(checks.get() + 1);
+            Ok(true)
+        }).unwrap();
+        assert!(result.is_empty());
+        assert_eq!(checks.get(), 0);
+        assert_eq!(ROOT_DIR_PROBES.get(), 0);
+    }
+    let query = SearchQuery::new("needle", dir.path().to_owned(), 10)
+        .with_path_filters(prefixes, [".rs"]);
+    let before = run_rg_limited(build_rg_command(&query).0, query.clone(), RG_TIMEOUT, || {
+        checks.set(checks.get() + 1);
+        Ok(true)
+    }).unwrap_err();
+    assert_eq!(checks.get(), 1);
+    checks.set(0);
+    let after = run_rg_cancellable(query, || {
+        checks.set(checks.get() + 1);
+        Ok(true)
+    }).unwrap_err();
+    assert_eq!(after, format!("failed to run ripgrep: {before}"));
+    assert_eq!(checks.get(), 1);
+
+    // Both paths still ask rg to report the same malformed regexp.
+    let mut prefixes: Vec<_> = (0..8).map(|i| format!("src/file-{i}")).collect();
+    prefixes.push("./".into());
+    let invalid = SearchQuery::new("[", dir.path().to_owned(), 10)
+        .with_path_filters(prefixes, [".rs"]);
+    let before = run_rg_limited(
+        build_rg_command(&invalid).0, invalid.clone(), RG_TIMEOUT, || Ok(false),
+    ).unwrap_err();
+    let after = run_rg_cancellable(invalid, || Ok(false)).unwrap_err();
+    assert_eq!(after, format!("failed to run ripgrep: {before}"));
+}
+
+#[test]
+fn universal_prefix_normalization_preserves_cached_suffix_verdicts() {
+    // Native rg output with one or two files, many matching rows. A broad
+    // prefix may be first or last; without it the original query is unchanged.
+    // Keeping the admitted list length preserves the existing cache policy.
+    for files in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        for i in 0..files {
+            fs::write(dir.path().join(format!("src/repeated-{i}.rs")), "needle\n".repeat(512)).unwrap();
+        }
+        let concrete: Vec<_> = (0..8).map(|i| format!("src/repeated-{i}")).collect();
+        for suffix_count in [0usize, 1, 7, 8] {
+            let mut suffixes: Vec<_> = (0..suffix_count.saturating_sub(1))
+                .map(|i| format!(".unused{i}")).collect();
+            if suffix_count != 0 {
+                suffixes.push(".rs".into());
+            }
+            for broad in [None, Some(0), Some(concrete.len())] {
+                let mut prefixes = concrete.clone();
+                if let Some(index) = broad {
+                    prefixes.insert(index, "./".into());
+                }
+                let query = SearchQuery::new("needle", dir.path().to_owned(), 1025)
+                    .with_path_filters(prefixes, suffixes.clone());
+                let mut candidate = query.clone();
+                let (mut before, witness) = build_rg_command(&query);
+                assert_eq!(witness, broad.is_some());
+                let after = prepare_rg_command(&mut candidate);
+                assert_eq!(candidate.starts_with.len(), query.starts_with.len());
+                assert_eq!(candidate.starts_with[0].is_empty(), broad.is_some());
+                assert_eq!(
+                    candidate.starts_with.len() + candidate.ends_with.len(),
+                    query.starts_with.len() + query.ends_with.len()
+                );
+                assert_eq!(
+                    before.get_args().collect::<Vec<_>>(),
+                    after.get_args().collect::<Vec<_>>(),
+                );
+                let raw = before.output().unwrap();
+                assert!(raw.status.success());
+                PATH_FILTER_CHECKS.set(0);
+                let old = read_rg_matches(raw.stdout.as_slice(), &query).unwrap();
+                let checks = PATH_FILTER_CHECKS.get();
+                assert_eq!(old.0.len(), files * 512);
+                assert!(!old.1);
+                if files == 1 {
+                    assert_eq!(checks, 1);
+                }
+                PATH_FILTER_CHECKS.set(0);
+                let new = read_rg_matches(raw.stdout.as_slice(), &candidate).unwrap();
+                assert_eq!(PATH_FILTER_CHECKS.get(), checks);
+                assert_eq!(old, new);
+            }
+        }
+    }
 }
