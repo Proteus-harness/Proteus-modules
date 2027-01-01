@@ -71,6 +71,12 @@ impl ToolModule for ExecCommandTool {
             spec["input_schema"]["properties"]["cmd"]["description"] =
                 "Bash command to execute.".into();
         }
+        #[cfg(target_os = "linux")]
+        {
+            let hint = " To see a local picture, use the standalone command `view-image [--crop X Y W H] [--max-edge N] 'relative/path.png'` (PNG/JPEG/WebP/GIF; one preview, sandboxed and noninteractive; no pipes). Only view task images safe to send to the model.";
+            let description = spec["description"].as_str().unwrap();
+            spec["description"] = format!("{description}{hint}").into();
+        }
         if self.capture.is_some() {
             let description = spec["description"].as_str().unwrap().to_owned();
             spec["description"] = format!("{description} This binding explicitly retains a bounded raw output prefix in ephemeral local storage. Capture admission failure prevents command launch. After launch, capture overflow or storage failure does not change the command's outcome. Results include a source capture handle for read_exec_capture; incomplete streams are never declared complete.").into();
