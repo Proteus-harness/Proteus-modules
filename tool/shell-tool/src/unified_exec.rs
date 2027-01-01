@@ -31,6 +31,8 @@ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
 
 mod capture;
+#[cfg(target_os = "linux")]
+mod image;
 mod output;
 mod pipe_lifetime;
 mod process;
@@ -136,6 +138,10 @@ fn execute_command(
 
     let shell =
         crate::managed_context::ExecShell::resolve(managed_context, context, &resolved.workspace)?;
+    #[cfg(target_os = "linux")]
+    if let Some(request) = image::request(cmd) {
+        return image::view(call_id, request, args, &resolved, sandbox.as_ref(), tty, host);
+    }
     let owner = ExecSessionOwner::from_context(context, &resolved.workspace);
     // Capture admission must precede session pruning as well as OS spawn.
     let started = Instant::now();
