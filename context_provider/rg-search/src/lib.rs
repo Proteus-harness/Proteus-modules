@@ -2,9 +2,9 @@
 
 use std::borrow::Cow;
 use std::{
-    io::BufRead,
+    io::{BufRead, BufReader},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     time::Duration,
 };
 
@@ -31,15 +31,25 @@ fn run_rg(query: SearchQuery) -> Result<Vec<ContextChunk>, String> {
 }
 
 fn run_rg_cancellable(
-    mut query: SearchQuery,
+    query: SearchQuery,
     cancelled: impl Fn() -> std::io::Result<bool>,
 ) -> Result<Vec<ContextChunk>, String> {
+    run_rg_cancellable_into(query, cancelled, read_rg_matches)
+}
+
+fn run_rg_cancellable_into<T: Default + Send + 'static>(
+    mut query: SearchQuery,
+    cancelled: impl Fn() -> std::io::Result<bool>,
+    read: impl FnOnce(BufReader<ChildStdout>, &SearchQuery) -> std::io::Result<(T, bool)>
+        + Send
+        + 'static,
+) -> Result<T, String> {
     if query.text.trim().is_empty() || query.max_results == 0 {
-        return Ok(Vec::new());
+        return Ok(T::default());
     }
 
     let command = prepare_rg_command(&mut query);
-    match run_rg_limited(command, query, RG_TIMEOUT, cancelled) {
+    match run_rg_limited_into(command, query, RG_TIMEOUT, cancelled, read) {
         Ok(chunks) => Ok(chunks),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Err("ripgrep executable 'rg' was not found in PATH".to_owned())
@@ -196,17 +206,30 @@ fn suffix_glob(suffix: &str) -> Option<String> {
     Some(format!("*{suffix}"))
 }
 
+#[cfg(test)]
 fn run_rg_limited(
     command: Command,
     query: SearchQuery,
     timeout: Duration,
     cancelled: impl Fn() -> std::io::Result<bool>,
 ) -> std::io::Result<Vec<ContextChunk>> {
+    run_rg_limited_into(command, query, timeout, cancelled, read_rg_matches)
+}
+
+fn run_rg_limited_into<T: Default + Send + 'static>(
+    command: Command,
+    query: SearchQuery,
+    timeout: Duration,
+    cancelled: impl Fn() -> std::io::Result<bool>,
+    read: impl FnOnce(BufReader<ChildStdout>, &SearchQuery) -> std::io::Result<(T, bool)>
+        + Send
+        + 'static,
+) -> std::io::Result<T> {
     if query.max_results == 0 {
-        return Ok(Vec::new());
+        return Ok(T::default());
     }
     rg_capture::capture_cancellable(command, timeout, "rg", cancelled, move |reader| {
-        read_rg_matches(reader, &query)
+        read(reader, &query)
     })
 }
 
@@ -225,7 +248,17 @@ fn read_rg_matches(
     reader: impl BufRead,
     query: &SearchQuery,
 ) -> std::io::Result<(Vec<ContextChunk>, bool)> {
-    let mut chunks = Vec::new();
+    read_rg_matches_into(reader, query, Vec::new(), |chunks, matched| {
+        chunks.push(matched.into_chunk());
+    })
+}
+
+fn read_rg_matches_into<T>(
+    reader: impl BufRead,
+    query: &SearchQuery,
+    mut rows: T,
+    mut push: impl for<'a> FnMut(&mut T, AdmittedMatch<'a>),
+) -> std::io::Result<(T, bool)> {
     // rg commonly emits a run of matches for the same file. For a large
     // filter list, remember one verdict per search rather than re-evaluating
     // every predicate in that run. Short lists need no cache allocation.
@@ -237,7 +270,7 @@ fn read_rg_matches(
     let mut previous_path: Option<(String, bool)> = None;
     // Limit scratch retained between reads, not the line being read.
     let count = rg_capture::visit_bounded_lines(reader, query.max_results, 8 * 1024, |line| {
-        let Some(chunk) = parse_rg_match(line, |path| {
+        let Some(matched) = parse_admitted_match(line, |path| {
             if cache_paths && path.len() <= 4096 {
                 if let Some((previous, matched)) = &previous_path
                     && previous == path
@@ -255,15 +288,23 @@ fn read_rg_matches(
         }) else {
             return false;
         };
-        chunks.push(chunk);
+        push(&mut rows, matched);
         true
     })?;
-    Ok((chunks, count != 0 && count == query.max_results))
+    Ok((rows, count != 0 && count == query.max_results))
 }
 
+#[cfg(test)]
 fn parse_rg_match(line: &str, matches_path: impl FnOnce(&str) -> bool) -> Option<ContextChunk> {
+    parse_admitted_match(line, matches_path).map(AdmittedMatch::into_chunk)
+}
+
+fn parse_admitted_match(
+    line: &str,
+    matches_path: impl FnOnce(&str) -> bool,
+) -> Option<AdmittedMatch<'_>> {
     let matched = match_wire::project(line).ok()??;
-    build_rg_match(
+    admit_rg_match(
         matched.path,
         matched.line_number,
         matched.text,
@@ -291,21 +332,59 @@ fn project_rg_match(
     build_rg_match(path.into(), line_number, content.into(), matches_path)
 }
 
+#[cfg(test)]
 fn build_rg_match(
     path: Cow<'_, str>,
     line_number: u64,
     content: Cow<'_, str>,
     matches_path: impl FnOnce(&str) -> bool,
 ) -> Option<ContextChunk> {
+    admit_rg_match(path, line_number, content, matches_path).map(AdmittedMatch::into_chunk)
+}
+
+// Keep the accepted path and text in their original decoder ownership until
+// the consumer decides whether it needs a new path owner.
+struct AdmittedMatch<'a> {
+    path: Cow<'a, str>,
+    prefix: usize,
+    line_number: u64,
+    text: Cow<'a, str>,
+}
+
+impl AdmittedMatch<'_> {
+    fn into_chunk(self) -> ContextChunk {
+        let content = own_rg_content(self.text);
+        let path = own_rg_path(self.path, self.prefix);
+        ContextChunk::new("rg", content)
+            .with_path(path.into())
+            .with_metadata(json!({ "line": self.line_number }))
+    }
+}
+
+fn admit_rg_match<'a>(
+    path: Cow<'a, str>,
+    line_number: u64,
+    content: Cow<'a, str>,
+    matches_path: impl FnOnce(&str) -> bool,
+) -> Option<AdmittedMatch<'a>> {
     let normalized = normalize_rg_path(&path);
     if !matches_path(normalized) {
         return None;
     }
     let prefix = path.len() - normalized.len();
+    Some(AdmittedMatch {
+        path,
+        prefix,
+        line_number,
+        text: content,
+    })
+}
+
+fn own_rg_content(content: Cow<'_, str>) -> String {
     let trimmed = content.trim_end_matches(['\n', '\r']);
     // A UTF-8 string cannot have more scalars than bytes. Only long byte
     // strings need the full character-boundary check.
-    let content = if trimmed.len() > MATCH_LINE_MAX_CHARS
+    if trimmed.len() > MATCH_LINE_MAX_CHARS
         && trimmed.chars().nth(MATCH_LINE_MAX_CHARS).is_some()
     {
         drop(content);
@@ -324,21 +403,19 @@ fn build_rg_match(
                 }
             }
         }
-    };
-    let path = match path {
-        Cow::Borrowed(_) => normalized.to_owned(),
+    }
+}
+
+fn own_rg_path(path: Cow<'_, str>, prefix: usize) -> String {
+    match path {
+        Cow::Borrowed(path) => path[prefix..].to_owned(),
         Cow::Owned(mut path) => {
             if prefix != 0 {
                 drop(path.drain(..prefix));
             }
             path
         }
-    };
-    Some(
-        ContextChunk::new("rg", content)
-            .with_path(path.into())
-            .with_metadata(json!({ "line": line_number })),
-    )
+    }
 }
 
 #[test]

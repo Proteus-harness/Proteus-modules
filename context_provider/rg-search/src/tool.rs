@@ -1,7 +1,7 @@
-use std::{fmt, sync::LazyLock};
+use std::{fmt, io::BufRead, path::Path, sync::LazyLock};
 
 use proteus_contracts::{
-    domain::{ContextChunk, SearchQuery, ToolCall, ToolSafety, ToolSpec},
+    domain::{ContextChunk, ContextRenderMode, SearchQuery, ToolCall, ToolSafety, ToolSpec},
     process_module::{
         ProcessModuleError, ProcessModuleResult, ToolModule, ToolModuleHost,
         ToolModuleInvocationContext,
@@ -93,10 +93,86 @@ impl ToolModule for SearchTool {
             }
             (call.id, search_query(call.args, context.cwd)?)
         };
-        let chunks =
-            super::run_rg_cancellable(query, || host.is_cancelled().map_err(std::io::Error::other))
-                .map_err(ProcessModuleError::new)?;
-        encode_workspace_reply(&call_id, chunks)
+        let hits = super::run_rg_cancellable_into(
+            query,
+            || host.is_cancelled().map_err(std::io::Error::other),
+            read_workspace_matches,
+        )
+        .map_err(ProcessModuleError::new)?;
+        encode_workspace_reply(&call_id, hits)
+    }
+}
+
+// The workspace tool needs a printable path and line, not a ContextChunk
+// and its source String and one-entry Value map for every accepted row.
+// Adjacent hits normally come from one file; keep its path just once.
+// A flat row table preserves the original order without a per-file Vec.
+#[derive(Default)]
+struct WorkspaceHits {
+    paths: Vec<String>,
+    rows: Vec<WorkspaceHit>,
+}
+
+struct WorkspaceHit {
+    path_index: usize,
+    line: u64,
+    content: String,
+}
+
+impl WorkspaceHits {
+    fn push(&mut self, matched: super::AdmittedMatch<'_>) {
+        let super::AdmittedMatch {
+            path,
+            prefix,
+            line_number,
+            text,
+        } = matched;
+        let content = super::own_rg_content(text);
+        let path_index = if self
+            .paths
+            .last()
+            .is_some_and(|previous| previous.as_str() == &path[prefix..])
+        {
+            self.paths.len() - 1
+        } else {
+            let index = self.paths.len();
+            self.paths.push(super::own_rg_path(path, prefix));
+            index
+        };
+        self.rows.push(WorkspaceHit {
+            path_index,
+            line: line_number,
+            content,
+        });
+    }
+
+    fn path(&self, hit: &WorkspaceHit) -> &str {
+        &self.paths[hit.path_index]
+    }
+}
+
+fn read_workspace_matches(
+    reader: impl BufRead,
+    query: &SearchQuery,
+) -> std::io::Result<(WorkspaceHits, bool)> {
+    super::read_rg_matches_into(reader, query, WorkspaceHits::default(), WorkspaceHits::push)
+}
+
+#[derive(Clone, Copy)]
+enum ReplyHits<'a> {
+    Workspace(&'a WorkspaceHits),
+    // The old arbitrary-chunk serializer is retained as a parity oracle.
+    #[cfg(test)]
+    Chunks(&'a [ContextChunk]),
+}
+
+impl ReplyHits<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Workspace(hits) => hits.rows.len(),
+            #[cfg(test)]
+            Self::Chunks(chunks) => chunks.len(),
+        }
     }
 }
 
@@ -113,19 +189,28 @@ struct WorkspaceReply<'a> {
     metadata: WorkspaceMetadata<'a>,
 }
 
-fn encode_workspace_reply(call_id: &str, chunks: Vec<ContextChunk>) -> ProcessModuleResult<String> {
+fn encode_workspace_reply(call_id: &str, hits: WorkspaceHits) -> ProcessModuleResult<String> {
+    encode_reply(call_id, ReplyHits::Workspace(&hits))
+}
+
+#[cfg(test)]
+fn encode_chunk_reply(call_id: &str, chunks: Vec<ContextChunk>) -> ProcessModuleResult<String> {
+    encode_reply(call_id, ReplyHits::Chunks(&chunks))
+}
+
+fn encode_reply(call_id: &str, hits: ReplyHits<'_>) -> ProcessModuleResult<String> {
     let reply = WorkspaceReply {
         call_id,
         ok: true,
-        output: WorkspaceOutput(&chunks),
+        output: WorkspaceOutput(hits),
         content: [],
         error: None,
-        metadata: WorkspaceMetadata(&chunks),
+        metadata: WorkspaceMetadata(hits),
     };
     serde_json::to_string(&reply).map_err(error)
 }
 
-struct WorkspaceOutput<'a>(&'a [ContextChunk]);
+struct WorkspaceOutput<'a>(ReplyHits<'a>);
 
 impl Serialize for WorkspaceOutput<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -135,24 +220,33 @@ impl Serialize for WorkspaceOutput<'_> {
 
 impl fmt::Display for WorkspaceOutput<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_search_output(
-            formatter,
-            self.0.iter().map(|chunk| {
-                (
-                    chunk
-                        .path
-                        .as_deref()
-                        .and_then(std::path::Path::to_str)
-                        .unwrap_or(&chunk.source),
-                    chunk.metadata["line"].as_u64(),
-                    chunk.content.as_str(),
-                )
-            }),
-        )
+        match self.0 {
+            ReplyHits::Workspace(hits) => write_search_output(
+                formatter,
+                hits.rows.iter().map(|hit| {
+                    (hits.path(hit), Some(hit.line), hit.content.as_str())
+                }),
+            ),
+            #[cfg(test)]
+            ReplyHits::Chunks(chunks) => write_search_output(
+                formatter,
+                chunks.iter().map(|chunk| {
+                    (
+                        chunk
+                            .path
+                            .as_deref()
+                            .and_then(Path::to_str)
+                            .unwrap_or(&chunk.source),
+                        chunk.metadata["line"].as_u64(),
+                        chunk.content.as_str(),
+                    )
+                }),
+            ),
+        }
     }
 }
 
-struct WorkspaceMetadata<'a>(&'a [ContextChunk]);
+struct WorkspaceMetadata<'a>(ReplyHits<'a>);
 
 // The old Value maps used the active serde_json key order. Dependency feature
 // unification can enable preserve_order even though this crate never asks for
@@ -179,40 +273,74 @@ impl Serialize for WorkspaceMetadata<'_> {
     }
 }
 
-struct WorkspaceRows<'a, const INSERTION: bool>(&'a [ContextChunk]);
+struct WorkspaceRows<'a, const INSERTION: bool>(ReplyHits<'a>);
 
 impl<const INSERTION: bool> Serialize for WorkspaceRows<'_, INSERTION> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut rows = serializer.serialize_seq(Some(self.0.len()))?;
-        for chunk in self.0 {
-            rows.serialize_element(&WorkspaceRow::<INSERTION>(chunk))?;
+        match self.0 {
+            ReplyHits::Workspace(hits) => {
+                for hit in &hits.rows {
+                    rows.serialize_element(&WorkspaceRow::<_, INSERTION> {
+                        source: "rg",
+                        path: Some(Path::new(hits.path(hit))),
+                        content: &hit.content,
+                        render_mode: ContextRenderMode::SourceAnnotated,
+                        score: None,
+                        metadata: WorkspaceLine { line: hit.line },
+                    })?;
+                }
+            }
+            #[cfg(test)]
+            ReplyHits::Chunks(chunks) => {
+                for chunk in chunks {
+                    rows.serialize_element(&WorkspaceRow::<_, INSERTION> {
+                        source: &chunk.source,
+                        path: chunk.path.as_deref(),
+                        content: &chunk.content,
+                        render_mode: chunk.render_mode,
+                        // Match Value's f64 expansion and nonfinite null.
+                        score: chunk.score.map(f64::from),
+                        metadata: &chunk.metadata,
+                    })?;
+                }
+            }
         }
         rows.end()
     }
 }
 
-struct WorkspaceRow<'a, const INSERTION: bool>(&'a ContextChunk);
+#[derive(Serialize)]
+struct WorkspaceLine {
+    line: u64,
+}
 
-impl<const INSERTION: bool> Serialize for WorkspaceRow<'_, INSERTION> {
+struct WorkspaceRow<'a, M, const INSERTION: bool> {
+    source: &'a str,
+    path: Option<&'a Path>,
+    content: &'a str,
+    render_mode: ContextRenderMode,
+    score: Option<f64>,
+    metadata: M,
+}
+
+impl<M: Serialize, const INSERTION: bool> Serialize for WorkspaceRow<'_, M, INSERTION> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let chunk = self.0;
-        // Match the f64 expansion (and null for nonfinite scores) from Value.
-        let score = chunk.score.map(f64::from);
         let mut row = serializer.serialize_struct("WorkspaceRow", 6)?;
         if INSERTION {
-            row.serialize_field("source", &chunk.source)?;
-            row.serialize_field("path", &chunk.path)?;
-            row.serialize_field("content", &chunk.content)?;
-            row.serialize_field("render_mode", &chunk.render_mode)?;
-            row.serialize_field("score", &score)?;
-            row.serialize_field("metadata", &chunk.metadata)?;
+            row.serialize_field("source", &self.source)?;
+            row.serialize_field("path", &self.path)?;
+            row.serialize_field("content", &self.content)?;
+            row.serialize_field("render_mode", &self.render_mode)?;
+            row.serialize_field("score", &self.score)?;
+            row.serialize_field("metadata", &self.metadata)?;
         } else {
-            row.serialize_field("content", &chunk.content)?;
-            row.serialize_field("metadata", &chunk.metadata)?;
-            row.serialize_field("path", &chunk.path)?;
-            row.serialize_field("render_mode", &chunk.render_mode)?;
-            row.serialize_field("score", &score)?;
-            row.serialize_field("source", &chunk.source)?;
+            row.serialize_field("content", &self.content)?;
+            row.serialize_field("metadata", &self.metadata)?;
+            row.serialize_field("path", &self.path)?;
+            row.serialize_field("render_mode", &self.render_mode)?;
+            row.serialize_field("score", &self.score)?;
+            row.serialize_field("source", &self.source)?;
         }
         row.end()
     }
@@ -388,7 +516,7 @@ fn workspace_tool_reply_preserves_unusual_chunk_metadata() {
         workspace_metadata(chunks.clone()).unwrap(),
     );
     assert_eq!(
-        encode_workspace_reply("call", chunks).unwrap(),
+        encode_chunk_reply("call", chunks).unwrap(),
         serde_json::to_string(&expected).unwrap(),
     );
 }
@@ -400,7 +528,7 @@ fn workspace_tool_preserves_invalid_utf8_path_error() {
     let row = ContextChunk::new("rg", "text")
         .with_path(std::ffi::OsString::from_vec(vec![b'a', 0xff]).into());
     let expected = serde_json::to_value(&row).unwrap_err();
-    let actual = encode_workspace_reply("call", vec![row]).unwrap_err();
+    let actual = encode_chunk_reply("call", vec![row]).unwrap_err();
     assert_eq!(actual.message, expected.to_string());
 }
 
@@ -429,7 +557,7 @@ fn workspace_search_streams_the_exact_canonical_tool_reply() {
             None,
             workspace_metadata(chunks.clone()).unwrap(),
         );
-        let reply = encode_workspace_reply(call, chunks).unwrap();
+        let reply = encode_chunk_reply(call, chunks).unwrap();
         assert_eq!(reply, serde_json::to_string(&expected).unwrap());
         assert_eq!(
             serde_json::from_str::<ToolResult>(&reply).unwrap(),
@@ -494,4 +622,231 @@ fn workspace_search_preserves_the_reply_from_real_ripgrep() {
         );
         assert_eq!(invoke(true).unwrap_err().message, "search was canceled");
     }
+}
+
+#[test]
+fn workspace_path_runs_keep_exact_accepted_order_and_wire() {
+    use proteus_contracts::domain::ToolResult;
+
+    let row = |path: &str, line: u64, text: &str| {
+        json!({
+            "type": "match",
+            "data": {"path":{"text":path}, "line_number":line, "lines":{"text":text}}
+        })
+        .to_string()
+    };
+    let exact = "界".repeat(2000);
+    let overlong = "🦀".repeat(2001);
+    let lines = [
+        "malformed JSON".to_owned(),
+        row("./src/a.rs", 1, " needle \t\r\n"),
+        row("docs/foreign.rs", 2, "filtered"),
+        r#"{"type":"match","data":{"path":{"text":"src/\u0061.rs"},"line_number":3,"lines":{"text":"quote \" and slash \\"}}}"#.to_owned(),
+        row("src/é\"🦀.rs", 4, &exact),
+        row("src/a.rs", u64::MAX, &overlong),
+        row("src/a.rs", 5, "\t\n"),
+    ];
+    let input = lines.join("\n");
+    for cached in [false, true] {
+        let suffixes = if cached {
+            vec![".a", ".b", ".c", ".d", ".e", ".f", ".rs"]
+        } else {
+            vec![".rs"]
+        };
+        for limit in [0, 1, 2, 3, 4, 5, 20] {
+            let query = SearchQuery::new("needle", ".".into(), limit)
+                .with_path_filters(["src/"], suffixes.clone());
+            super::PATH_FILTER_CHECKS.set(0);
+            let (chunks, old_cap) = super::read_rg_matches(input.as_bytes(), &query).unwrap();
+            let old_checks = super::PATH_FILTER_CHECKS.get();
+            super::PATH_FILTER_CHECKS.set(0);
+            let (hits, new_cap) = read_workspace_matches(input.as_bytes(), &query).unwrap();
+            assert_eq!(super::PATH_FILTER_CHECKS.get(), old_checks);
+            assert_eq!(old_cap, new_cap);
+            assert_eq!(chunks.len(), hits.rows.len());
+            assert_eq!(hits.rows.len(), limit.min(5));
+            let runs = chunks.first().map_or(0, |_| {
+                1 + chunks
+                    .windows(2)
+                    .filter(|pair| pair[0].path != pair[1].path)
+                    .count()
+            });
+            assert_eq!(hits.paths.len(), runs);
+            for (hit, chunk) in hits.rows.iter().zip(&chunks) {
+                assert_eq!(Path::new(hits.path(hit)), chunk.path.as_deref().unwrap());
+                assert_eq!(hit.line, chunk.metadata["line"].as_u64().unwrap());
+                assert_eq!(hit.content, chunk.content);
+            }
+            let call = "call\\quote\"ю";
+            let stock = ToolResult::new(
+                call.into(),
+                true,
+                format_search_output(&chunks),
+                vec![],
+                None,
+                workspace_metadata(chunks.clone()).unwrap(),
+            );
+            let expected = encode_chunk_reply(call, chunks).unwrap();
+            assert_eq!(expected, serde_json::to_string(&stock).unwrap());
+            assert_eq!(encode_workspace_reply(call, hits).unwrap(), expected);
+        }
+    }
+
+    let mut invalid = input.into_bytes();
+    invalid.extend_from_slice(&[b'\n', 0xff, b'\n']);
+    for limit in [1, 5, 20] {
+        let query = SearchQuery::new("needle", ".".into(), limit)
+            .with_path_filters(["src/"], [".rs"]);
+        let old = super::read_rg_matches(invalid.as_slice(), &query);
+        let grouped = read_workspace_matches(invalid.as_slice(), &query);
+        match (old, grouped) {
+            (Ok((chunks, old_cap)), Ok((hits, new_cap))) => {
+                assert_eq!(chunks.len(), limit);
+                assert!(old_cap && new_cap);
+                assert_eq!(
+                    encode_workspace_reply("cap", hits).unwrap(),
+                    encode_chunk_reply("cap", chunks).unwrap()
+                );
+            }
+            (Err(old), Err(new)) => {
+                assert_eq!(limit, 20);
+                assert_eq!(old.kind(), new.kind());
+                assert_eq!(old.to_string(), new.to_string());
+            }
+            _ => panic!("accepted limit changed late UTF-8 error"),
+        }
+    }
+
+    let empty = SearchQuery::new("needle", ".".into(), 0);
+    assert!(
+        super::run_rg_limited(
+            std::process::Command::new("must-not-launch"),
+            empty,
+            super::RG_TIMEOUT,
+            || panic!("zero cap must not start capture"),
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workspace_wide_same_file_path_has_one_owner_and_exact_real_tool_reply() {
+    use proteus_contracts::{
+        contracts::{ExecutionAttribution, ProcessToolInvokeInput},
+        domain::{ToolResult, new_execution_id, validate_tool_call_args},
+    };
+
+    struct Host {
+        checks: std::sync::atomic::AtomicUsize,
+        cancel_after: Option<usize>,
+    }
+
+    impl ToolModuleHost for Host {
+        fn is_cancelled(&self) -> ProcessModuleResult<bool> {
+            let checks = self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            Ok(self.cancel_after.is_some_and(|at| checks >= at))
+        }
+    }
+
+    const COUNT: usize = 10_000;
+    let workspace = tempfile::tempdir().unwrap();
+    let path = format!("{}.rs", "a".repeat(237));
+    assert_eq!(path.len(), 240);
+    let body = "needle\n".repeat(COUNT);
+    assert_eq!(body.len(), 70_000);
+    std::fs::write(workspace.path().join(&path), body).unwrap();
+
+    let tool = SearchTool::configured(&json!({})).unwrap();
+    let spec: ToolSpec = serde_json::from_str(&tool.spec_json()).unwrap();
+    let context = ToolModuleInvocationContext {
+        cwd: workspace.path().to_owned(),
+        attribution: ExecutionAttribution::detached(new_execution_id()),
+        skills: Default::default(),
+        config: Value::Null,
+    };
+    let invoke = |args: Value, cancel_after: Option<usize>| {
+        let raw_args = serde_json::to_string(&args).unwrap();
+        let call = ToolCall::new("wide-search", "search", args).with_raw_arguments(raw_args);
+        assert!(validate_tool_call_args(&call, &spec).is_none());
+        let request = ProcessToolInvokeInput {
+            call: call.clone(),
+            cwd: context.cwd.clone(),
+            attribution: context.attribution.clone(),
+            skills: Default::default(),
+        };
+        assert!(serde_json::to_vec(&request).unwrap().len() < 64 * 1024);
+        tool.invoke_json(
+            serde_json::to_string(&call).unwrap(),
+            serde_json::to_string(&context).unwrap(),
+            &mut Host {
+                checks: std::sync::atomic::AtomicUsize::new(0),
+                cancel_after,
+            },
+        )
+    };
+
+    for (args, limit) in [
+        (json!({"query":"needle"}), 20),
+        (json!({"query":"needle","max_results":0}), 0),
+        (json!({"query":"needle","max_results":1}), 1),
+        (json!({"query":"needle","max_results":COUNT}), COUNT),
+    ] {
+        let query = SearchQuery::new("needle", context.cwd.clone(), limit);
+        let chunks = super::run_rg_cancellable(query.clone(), || Ok(false)).unwrap();
+        let hits =
+            super::run_rg_cancellable_into(query, || Ok(false), read_workspace_matches).unwrap();
+        assert_eq!(hits.rows.len(), limit);
+        assert_eq!(chunks.len(), limit);
+        assert_eq!(hits.paths.len(), usize::from(limit != 0));
+        if limit != 0 {
+            assert_eq!(hits.paths[0], path);
+            assert_eq!(hits.paths.iter().map(String::len).sum::<usize>(), 240);
+        }
+        assert!(hits.rows.iter().enumerate().all(|(i, hit)| {
+            hit.path_index == 0 && hit.line == i as u64 + 1 && hit.content == "needle"
+        }));
+        assert_eq!(
+            chunks
+                .iter()
+                .filter_map(|chunk| chunk.path.as_ref())
+                .map(|path| path.as_os_str().len())
+                .sum::<usize>(),
+            limit * 240,
+        );
+        let expected = ToolResult::new(
+            "wide-search".into(),
+            true,
+            format_search_output(&chunks),
+            vec![],
+            None,
+            workspace_metadata(chunks.clone()).unwrap(),
+        );
+        let expected = serde_json::to_string(&expected).unwrap();
+        let legacy = encode_chunk_reply("wide-search", chunks).unwrap();
+        let grouped = encode_workspace_reply("wide-search", hits).unwrap();
+        let actual = invoke(args, None).unwrap();
+        assert!(
+            expected == legacy && expected == grouped && expected == actual,
+            "real wire changed at limit {limit}"
+        );
+        assert!(expected.len() < 128 * 1024 * 1024);
+    }
+
+    assert_eq!(
+        invoke(json!({"query":"needle"}), Some(1)).unwrap_err().message,
+        "search was canceled"
+    );
+    assert_eq!(
+        invoke(json!({"query":"needle"}), Some(3)).unwrap_err().message,
+        "failed to run ripgrep: rg canceled"
+    );
+    let invalid = SearchQuery::new("[", context.cwd.clone(), 20);
+    let old = super::run_rg_cancellable(invalid, || Ok(false)).unwrap_err();
+    assert_eq!(invoke(json!({"query":"["}), None).unwrap_err().message, old);
+    assert_eq!(
+        invoke(json!({"query":"missing"}), None).unwrap(),
+        encode_workspace_reply("wide-search", WorkspaceHits::default()).unwrap()
+    );
 }
