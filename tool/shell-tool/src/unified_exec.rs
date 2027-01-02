@@ -140,7 +140,15 @@ fn execute_command(
         crate::managed_context::ExecShell::resolve(managed_context, context, &resolved.workspace)?;
     #[cfg(target_os = "linux")]
     if let Some(request) = image::request(cmd) {
-        return image::view(call_id, request, args, &resolved, sandbox.as_ref(), tty, host);
+        return image::view(
+            call_id,
+            request,
+            args,
+            &resolved,
+            sandbox.as_ref(),
+            tty,
+            host,
+        );
     }
     let owner = ExecSessionOwner::from_context(context, &resolved.workspace);
     // Capture admission must precede session pruning as well as OS spawn.

@@ -282,17 +282,18 @@ fn finish_git_result(
     max_bytes: usize,
 ) -> String {
     let ok = output.status.success() && !timed_out;
-    let (mut rendered, split) = if !output.stdout.bytes.is_empty() && !output.stderr.bytes.is_empty() {
-        (
-            String::new(),
-            Some((output.stdout.bytes, output.stderr.bytes)),
-        )
-    } else {
-        (
-            render_single_git_output(output.stdout.bytes, output.stderr.bytes),
-            None,
-        )
-    };
+    let (mut rendered, split) =
+        if !output.stdout.bytes.is_empty() && !output.stderr.bytes.is_empty() {
+            (
+                String::new(),
+                Some((output.stdout.bytes, output.stderr.bytes)),
+            )
+        } else {
+            (
+                render_single_git_output(output.stdout.bytes, output.stderr.bytes),
+                None,
+            )
+        };
     if split.is_none() && rendered.is_empty() && ok {
         rendered = match command_kind {
             GitCommand::Status => "(clean working tree)".to_owned(),

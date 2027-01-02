@@ -63,7 +63,13 @@ impl ToolModule for WriteFileTool {
             Err(e) => return err_result(&call.id, &call.name, e),
         };
         if content.len() < LARGE_WRITE_BYTES {
-            return write_content(&call.id, &call.name, &context.cwd, path_str, Cow::Borrowed(content));
+            return write_content(
+                &call.id,
+                &call.name,
+                &context.cwd,
+                path_str,
+                Cow::Borrowed(content),
+            );
         }
 
         // The decoded JSON call owns this buffer. Move it out so the writer
@@ -73,7 +79,13 @@ impl ToolModule for WriteFileTool {
         };
         let content = std::mem::take(content);
         let path_str = required_string(&call.args, "path", &call.name).expect("validated path");
-        write_content(&call.id, &call.name, &context.cwd, path_str, Cow::Owned(content))
+        write_content(
+            &call.id,
+            &call.name,
+            &context.cwd,
+            path_str,
+            Cow::Owned(content),
+        )
     }
 }
 

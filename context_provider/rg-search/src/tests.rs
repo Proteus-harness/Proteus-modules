@@ -683,7 +683,9 @@ fn wide_universal_prefix_keeps_real_rg_command_and_results() {
     use proteus_contracts::{
         contracts::{ExecutionAttribution, ProcessToolInvokeInput},
         domain::{ToolCall, ToolResult, ToolSpec, new_execution_id, validate_tool_call_args},
-        process_module::{ProcessModuleError, ToolModule, ToolModuleHost, ToolModuleInvocationContext},
+        process_module::{
+            ProcessModuleError, ToolModule, ToolModuleHost, ToolModuleInvocationContext,
+        },
     };
 
     struct Host;
@@ -747,15 +749,17 @@ fn wide_universal_prefix_keeps_real_rg_command_and_results() {
         assert_eq!(row.content, "needle");
         assert_eq!(row.metadata["line"], 1);
         assert_eq!(
-            query.starts_with.iter().position(|prefix| {
-                path.starts_with(prefix.trim_start_matches("./"))
-            }),
+            query
+                .starts_with
+                .iter()
+                .position(|prefix| { path.starts_with(prefix.trim_start_matches("./")) }),
             Some(COUNT)
         );
         assert_eq!(
-            canonical.starts_with.iter().position(|prefix| {
-                path.starts_with(prefix.trim_start_matches("./"))
-            }),
+            canonical
+                .starts_with
+                .iter()
+                .position(|prefix| { path.starts_with(prefix.trim_start_matches("./")) }),
             Some(0)
         );
     }
@@ -781,20 +785,29 @@ fn wide_universal_prefix_keeps_real_rg_command_and_results() {
     assert!(validate_tool_call_args(&call, &spec).is_none());
     let attribution = ExecutionAttribution::detached(new_execution_id());
     let context = ToolModuleInvocationContext {
-        cwd: dir.path().to_owned(), attribution: attribution.clone(),
-        skills: Default::default(), config: Value::Null,
+        cwd: dir.path().to_owned(),
+        attribution: attribution.clone(),
+        skills: Default::default(),
+        config: Value::Null,
     };
     let request = ProcessToolInvokeInput {
-        call: call.clone(), cwd: context.cwd.clone(), attribution,
+        call: call.clone(),
+        cwd: context.cwd.clone(),
+        attribution,
         skills: Default::default(),
     };
     assert!(serde_json::to_vec(&request).unwrap().len() < 64 * 1024);
     ROOT_DIR_PROBES.set(0);
-    let result: ToolResult = serde_json::from_str(&tool.invoke_json(
-        serde_json::to_string(&call).unwrap(),
-        serde_json::to_string(&context).unwrap(),
-        &mut Host,
-    ).unwrap()).unwrap();
+    let result: ToolResult = serde_json::from_str(
+        &tool
+            .invoke_json(
+                serde_json::to_string(&call).unwrap(),
+                serde_json::to_string(&context).unwrap(),
+                &mut Host,
+            )
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(ROOT_DIR_PROBES.get(), COUNT);
     assert!(result.ok);
     assert_eq!(result.metadata["results"], COUNT);
@@ -839,10 +852,20 @@ fn universal_prefix_normalization_keeps_small_and_wide_nonuniversal_controls() {
     cases.push((early, false));
     // Only empty-normalizing spellings can be certified, and only when
     // the ordinary root walk reaches their advisory workspace root.
-    assert!(Path::new(".").parent().is_some_and(|root| root.as_os_str().is_empty()));
+    assert!(
+        Path::new(".")
+            .parent()
+            .is_some_and(|root| root.as_os_str().is_empty())
+    );
     for (alternative, collapses) in [
-        ("", true), ("././", true), ("./././", true),
-        (".", false), ("./.", false), ("src/", false), ("../", false), ("/tmp", false),
+        ("", true),
+        ("././", true),
+        ("./././", true),
+        (".", false),
+        ("./.", false),
+        ("src/", false),
+        ("../", false),
+        ("/tmp", false),
     ] {
         let mut paths = wide[..8].to_vec();
         paths.push(alternative.into());
@@ -866,7 +889,10 @@ fn universal_prefix_normalization_keeps_small_and_wide_nonuniversal_controls() {
             let command = prepare_rg_command(&mut candidate);
             assert_eq!(ROOT_DIR_PROBES.get(), original_probes);
             assert_eq!(candidate.starts_with.len(), query.starts_with.len());
-            assert_eq!(candidate.starts_with.first().map(String::capacity), first_capacity);
+            assert_eq!(
+                candidate.starts_with.first().map(String::capacity),
+                first_capacity
+            );
             if witness {
                 assert!(candidate.starts_with[0].is_empty());
                 assert_eq!(candidate.starts_with[1..], query.starts_with[1..]);
@@ -882,7 +908,14 @@ fn universal_prefix_normalization_keeps_small_and_wide_nonuniversal_controls() {
                 original.get_args().collect::<Vec<_>>(),
                 command.get_args().collect::<Vec<_>>()
             );
-            for path in ["", "src/indexed-0001.rs", "src-other/a.rs", "docs/a.rs", "./x.rs", "文.txt"] {
+            for path in [
+                "",
+                "src/indexed-0001.rs",
+                "src-other/a.rs",
+                "docs/a.rs",
+                "./x.rs",
+                "文.txt",
+            ] {
                 assert_eq!(query.matches_path(path), candidate.matches_path(path));
             }
         }
@@ -934,8 +967,8 @@ fn universal_prefix_witness_stops_at_an_earlier_missing_directory() {
     symlink(&target, dir.path().join("link")).unwrap();
     let mut prefixes: Vec<_> = (0..8).map(|i| format!("link/file-{i}")).collect();
     prefixes.push("./".into());
-    let query = SearchQuery::new("needle", dir.path().to_owned(), 10)
-        .with_path_filters(prefixes, [".rs"]);
+    let query =
+        SearchQuery::new("needle", dir.path().to_owned(), 10).with_path_filters(prefixes, [".rs"]);
     let mut candidate = query.clone();
     assert_eq!(search_roots(&query), (vec![PathBuf::from(".")], true));
     let command = prepare_rg_command(&mut candidate);
@@ -971,34 +1004,46 @@ fn universal_prefix_normalization_keeps_blank_and_cancel_admission() {
         let result = run_rg_cancellable(query, || {
             checks.set(checks.get() + 1);
             Ok(true)
-        }).unwrap();
+        })
+        .unwrap();
         assert!(result.is_empty());
         assert_eq!(checks.get(), 0);
         assert_eq!(ROOT_DIR_PROBES.get(), 0);
     }
-    let query = SearchQuery::new("needle", dir.path().to_owned(), 10)
-        .with_path_filters(prefixes, [".rs"]);
-    let before = run_rg_limited(build_rg_command(&query).0, query.clone(), RG_TIMEOUT, || {
-        checks.set(checks.get() + 1);
-        Ok(true)
-    }).unwrap_err();
+    let query =
+        SearchQuery::new("needle", dir.path().to_owned(), 10).with_path_filters(prefixes, [".rs"]);
+    let before = run_rg_limited(
+        build_rg_command(&query).0,
+        query.clone(),
+        RG_TIMEOUT,
+        || {
+            checks.set(checks.get() + 1);
+            Ok(true)
+        },
+    )
+    .unwrap_err();
     assert_eq!(checks.get(), 1);
     checks.set(0);
     let after = run_rg_cancellable(query, || {
         checks.set(checks.get() + 1);
         Ok(true)
-    }).unwrap_err();
+    })
+    .unwrap_err();
     assert_eq!(after, format!("failed to run ripgrep: {before}"));
     assert_eq!(checks.get(), 1);
 
     // Both paths still ask rg to report the same malformed regexp.
     let mut prefixes: Vec<_> = (0..8).map(|i| format!("src/file-{i}")).collect();
     prefixes.push("./".into());
-    let invalid = SearchQuery::new("[", dir.path().to_owned(), 10)
-        .with_path_filters(prefixes, [".rs"]);
+    let invalid =
+        SearchQuery::new("[", dir.path().to_owned(), 10).with_path_filters(prefixes, [".rs"]);
     let before = run_rg_limited(
-        build_rg_command(&invalid).0, invalid.clone(), RG_TIMEOUT, || Ok(false),
-    ).unwrap_err();
+        build_rg_command(&invalid).0,
+        invalid.clone(),
+        RG_TIMEOUT,
+        || Ok(false),
+    )
+    .unwrap_err();
     let after = run_rg_cancellable(invalid, || Ok(false)).unwrap_err();
     assert_eq!(after, format!("failed to run ripgrep: {before}"));
 }
@@ -1012,12 +1057,17 @@ fn universal_prefix_normalization_preserves_cached_suffix_verdicts() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("src")).unwrap();
         for i in 0..files {
-            fs::write(dir.path().join(format!("src/repeated-{i}.rs")), "needle\n".repeat(512)).unwrap();
+            fs::write(
+                dir.path().join(format!("src/repeated-{i}.rs")),
+                "needle\n".repeat(512),
+            )
+            .unwrap();
         }
         let concrete: Vec<_> = (0..8).map(|i| format!("src/repeated-{i}")).collect();
         for suffix_count in [0usize, 1, 7, 8] {
             let mut suffixes: Vec<_> = (0..suffix_count.saturating_sub(1))
-                .map(|i| format!(".unused{i}")).collect();
+                .map(|i| format!(".unused{i}"))
+                .collect();
             if suffix_count != 0 {
                 suffixes.push(".rs".into());
             }

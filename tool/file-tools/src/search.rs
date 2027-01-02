@@ -11,8 +11,8 @@ use proteus_contracts::process_module::{ProcessModuleError, ToolModule, ToolModu
 use serde_json::{Value, json};
 
 use crate::util::{
-    err_result, optional_positive_usize, parse_invocation, required_string,
-    run_lines_limited, workspace_path,
+    err_result, optional_positive_usize, parse_invocation, required_string, run_lines_limited,
+    workspace_path,
 };
 
 pub struct GrepTool;

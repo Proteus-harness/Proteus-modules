@@ -284,9 +284,9 @@ fn collect_lines(
         output,
         count: with_footer.0,
         byte_limited: true,
-        encoded_bytes: with_footer.2.map(|prefix| {
-            prefix + 2 * usize::from(with_footer.0 != 0) + footer
-        }),
+        encoded_bytes: with_footer
+            .2
+            .map(|prefix| prefix + 2 * usize::from(with_footer.0 != 0) + footer),
     })
 }
 // The caller already admitted each complete row (or footer) against the
@@ -442,8 +442,13 @@ mod tests {
             format!("{}\n", "🦀".repeat(60_000)),
         ] {
             let result = super::collect_lines(Cursor::new(text), 10, |line| line).unwrap();
-            let encoded = result.encoded_bytes.expect("large collection counted its body");
-            assert_eq!(encoded, serde_json::to_string(&result.output).unwrap().len());
+            let encoded = result
+                .encoded_bytes
+                .expect("large collection counted its body");
+            assert_eq!(
+                encoded,
+                serde_json::to_string(&result.output).unwrap().len()
+            );
             let ascii = result.output.is_ascii();
             let metadata = json!({"path": "🦀/file", "pattern": "\"output\":\"\""});
             let expected =

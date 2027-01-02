@@ -93,11 +93,10 @@ async fn refused_connection_recovers_when_the_listener_returns_during_backoff() 
     };
     let policy = RequestRetry { max_retries: 1 };
     let send = policy.send(|| client.get(&url));
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
-        tokio::join!(send, server)
-    })
-    .await
-    .unwrap();
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(send, server) })
+            .await
+            .unwrap();
     assert_eq!(result.unwrap().text().await.unwrap(), "ok");
     assert!(started.elapsed() >= Duration::from_secs(2));
 }

@@ -122,8 +122,8 @@ fn single_raw_incomplete_tail_witness_keeps_header_and_error_offsets() {
     let mut invalid = prefix.into_bytes();
     invalid.extend_from_slice(&"🦀".as_bytes()[..2]);
     std::fs::write(&path, &invalid).unwrap();
-    let expected = read_text_prefix(&path, invalid.len(), invalid.len() + 5, &mut scratch)
-        .unwrap_err();
+    let expected =
+        read_text_prefix(&path, invalid.len(), invalid.len() + 5, &mut scratch).unwrap_err();
     assert_eq!(
         read_single_raw(&path, header, invalid.len(), invalid.len() + 5).unwrap_err(),
         expected
@@ -133,8 +133,8 @@ fn single_raw_incomplete_tail_witness_keeps_header_and_error_offsets() {
     // when the file really does exceed the budget.
     invalid[0] = 0xff;
     std::fs::write(&path, &invalid).unwrap();
-    let expected = read_text_prefix(&path, invalid.len() - 1, invalid.len(), &mut scratch)
-        .unwrap_err();
+    let expected =
+        read_text_prefix(&path, invalid.len() - 1, invalid.len(), &mut scratch).unwrap_err();
     assert_eq!(
         read_single_raw(&path, header, invalid.len() - 1, invalid.len()).unwrap_err(),
         expected

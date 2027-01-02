@@ -41,8 +41,8 @@ fn run_rg_cancellable_into<T: Default + Send + 'static>(
     mut query: SearchQuery,
     cancelled: impl Fn() -> std::io::Result<bool>,
     read: impl FnOnce(BufReader<ChildStdout>, &SearchQuery) -> std::io::Result<(T, bool)>
-        + Send
-        + 'static,
+    + Send
+    + 'static,
 ) -> Result<T, String> {
     if query.text.trim().is_empty() || query.max_results == 0 {
         return Ok(T::default());
@@ -222,8 +222,8 @@ fn run_rg_limited_into<T: Default + Send + 'static>(
     timeout: Duration,
     cancelled: impl Fn() -> std::io::Result<bool>,
     read: impl FnOnce(BufReader<ChildStdout>, &SearchQuery) -> std::io::Result<(T, bool)>
-        + Send
-        + 'static,
+    + Send
+    + 'static,
 ) -> std::io::Result<T> {
     if query.max_results == 0 {
         return Ok(T::default());
@@ -384,9 +384,7 @@ fn own_rg_content(content: Cow<'_, str>) -> String {
     let trimmed = content.trim_end_matches(['\n', '\r']);
     // A UTF-8 string cannot have more scalars than bytes. Only long byte
     // strings need the full character-boundary check.
-    if trimmed.len() > MATCH_LINE_MAX_CHARS
-        && trimmed.chars().nth(MATCH_LINE_MAX_CHARS).is_some()
-    {
+    if trimmed.len() > MATCH_LINE_MAX_CHARS && trimmed.chars().nth(MATCH_LINE_MAX_CHARS).is_some() {
         drop(content);
         OMITTED_MATCH_LINE.to_owned()
     } else {

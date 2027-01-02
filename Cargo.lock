@@ -2248,7 +2248,7 @@ dependencies = [
 [[package]]
 name = "proteus-content-types"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "proteus-kernel-contracts",
  "serde",
@@ -2266,7 +2266,7 @@ dependencies = [
 [[package]]
 name = "proteus-contracts"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2290,8 +2290,8 @@ dependencies = [
 
 [[package]]
 name = "proteus-core"
-version = "0.2.2"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+version = "0.2.3"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2370,7 +2370,7 @@ dependencies = [
 [[package]]
 name = "proteus-kernel"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "proteus-kernel-contracts",
  "tokio",
@@ -2379,7 +2379,7 @@ dependencies = [
 [[package]]
 name = "proteus-kernel-contracts"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "serde",
  "serde_json",
@@ -2397,7 +2397,7 @@ dependencies = [
 [[package]]
 name = "proteus-model-contracts"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "serde",
 ]
@@ -2415,7 +2415,7 @@ dependencies = [
 [[package]]
 name = "proteus-module-protocol"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "anyhow",
  "proteus-kernel-contracts",
@@ -2444,7 +2444,7 @@ dependencies = [
 [[package]]
 name = "proteus-module-sdk"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "anyhow",
  "proteus-contracts",
@@ -2475,7 +2475,7 @@ dependencies = [
 [[package]]
 name = "proteus-process-host"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "anyhow",
  "libc",
@@ -2541,7 +2541,7 @@ dependencies = [
 [[package]]
 name = "proteus-session-semantics"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "anyhow",
  "im",
@@ -2621,7 +2621,7 @@ dependencies = [
 [[package]]
 name = "proteus-tui"
 version = "0.2.0"
-source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=6b35ec528b44cf42c3fcd17206ced1f26d0efea5#6b35ec528b44cf42c3fcd17206ced1f26d0efea5"
+source = "git+https://github.com/Proteus-harness/Proteus-core.git?rev=594dcf2a4aff94d715144e5ea14079ecd5afd515#594dcf2a4aff94d715144e5ea14079ecd5afd515"
 dependencies = [
  "anyhow",
  "async-stream",

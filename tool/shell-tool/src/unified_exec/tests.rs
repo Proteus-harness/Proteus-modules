@@ -14,11 +14,11 @@ use super::*;
 use proteus_contracts::process_module::ProcessModuleError;
 
 #[cfg(target_os = "linux")]
-mod view_image;
-#[cfg(target_os = "linux")]
 mod managed;
 #[cfg(target_os = "linux")]
 mod sandbox_parent;
+#[cfg(target_os = "linux")]
+mod view_image;
 
 struct TestToolHost {
     cancelled: Arc<AtomicBool>,

@@ -330,7 +330,10 @@ impl ToolModule for EditFileTool {
             write_replacements(
                 &mut target,
                 &content,
-                offsets[..saved].iter().map(|&offset| (offset, old_string)).chain(suffix),
+                offsets[..saved]
+                    .iter()
+                    .map(|&offset| (offset, old_string))
+                    .chain(suffix),
                 new_string,
             )
         } else {
@@ -783,7 +786,11 @@ fn delete_spaced_ascii(content: String, old: u8) -> Vec<u8> {
 
 #[test]
 fn spaced_ascii_deletion_reuses_the_owned_buffer() {
-    for block in ["x".to_owned(), "aé中🦀".repeat(16), "longer text".repeat(64)] {
+    for block in [
+        "x".to_owned(),
+        "aé中🦀".repeat(16),
+        "longer text".repeat(64),
+    ] {
         let repetitions = 512 * 1024 / (block.len() + 1);
         let text = format!("{block}\t").repeat(repetitions);
         let expected = text.replace('\t', "");

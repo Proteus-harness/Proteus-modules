@@ -6,9 +6,9 @@
 ## Runtime SDK
 
 - Репозиторий: [Proteus-core](https://github.com/Proteus-harness/Proteus-core).
-- Revision: `6b35ec528b44cf42c3fcd17206ced1f26d0efea5`.
+- Revision: `594dcf2a4aff94d715144e5ea14079ecd5afd515`.
 - Public JS entry API: `examples/modules/hook-process`; `hook/v1`, wire v1.
-- Лицензия: [MIT](https://github.com/Proteus-harness/Proteus-core/blob/6b35ec528b44cf42c3fcd17206ced1f26d0efea5/LICENSE).
+- Лицензия: [MIT](https://github.com/Proteus-harness/Proteus-core/blob/594dcf2a4aff94d715144e5ea14079ecd5afd515/LICENSE).
 - Helper/runtime digests: [sdk-pin.json](sdk-pin.json). Подключение — явный
   локальный путь; автоматического скачивания или npm install нет.
 

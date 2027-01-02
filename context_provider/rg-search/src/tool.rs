@@ -223,9 +223,9 @@ impl fmt::Display for WorkspaceOutput<'_> {
         match self.0 {
             ReplyHits::Workspace(hits) => write_search_output(
                 formatter,
-                hits.rows.iter().map(|hit| {
-                    (hits.path(hit), Some(hit.line), hit.content.as_str())
-                }),
+                hits.rows
+                    .iter()
+                    .map(|hit| (hits.path(hit), Some(hit.line), hit.content.as_str())),
             ),
             #[cfg(test)]
             ReplyHits::Chunks(chunks) => write_search_output(
@@ -695,8 +695,8 @@ fn workspace_path_runs_keep_exact_accepted_order_and_wire() {
     let mut invalid = input.into_bytes();
     invalid.extend_from_slice(&[b'\n', 0xff, b'\n']);
     for limit in [1, 5, 20] {
-        let query = SearchQuery::new("needle", ".".into(), limit)
-            .with_path_filters(["src/"], [".rs"]);
+        let query =
+            SearchQuery::new("needle", ".".into(), limit).with_path_filters(["src/"], [".rs"]);
         let old = super::read_rg_matches(invalid.as_slice(), &query);
         let grouped = read_workspace_matches(invalid.as_slice(), &query);
         match (old, grouped) {
@@ -745,7 +745,10 @@ fn workspace_wide_same_file_path_has_one_owner_and_exact_real_tool_reply() {
 
     impl ToolModuleHost for Host {
         fn is_cancelled(&self) -> ProcessModuleResult<bool> {
-            let checks = self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let checks = self
+                .checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
             Ok(self.cancel_after.is_some_and(|at| checks >= at))
         }
     }
@@ -835,11 +838,15 @@ fn workspace_wide_same_file_path_has_one_owner_and_exact_real_tool_reply() {
     }
 
     assert_eq!(
-        invoke(json!({"query":"needle"}), Some(1)).unwrap_err().message,
+        invoke(json!({"query":"needle"}), Some(1))
+            .unwrap_err()
+            .message,
         "search was canceled"
     );
     assert_eq!(
-        invoke(json!({"query":"needle"}), Some(3)).unwrap_err().message,
+        invoke(json!({"query":"needle"}), Some(3))
+            .unwrap_err()
+            .message,
         "failed to run ripgrep: rg canceled"
     );
     let invalid = SearchQuery::new("[", context.cwd.clone(), 20);
